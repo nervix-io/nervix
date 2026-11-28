@@ -409,10 +409,11 @@ it handled, so a page resumed after any branch took another batch, released rows
 refused as `stale_continuation`. A branch that is stopping refuses the read as `owner_unavailable`.
 A unit that has not yet installed every branch its node held, while it restores them after its
 task starts or takes the unit over, refuses the read as `not_ready` instead of reporting the
-branches it has not restored as empty. Gathering the copied rows' columns charges the owner's bulk
-memory the rows' bytes, and a page read through another node also sets each row's body aside, so a
-page ends before a row the bulk memory left cannot hold, with complete counts and a continuation,
-as a [window page](#inspect-retained-window-state) does. A page always returns its first row: when
+branches it has not restored as empty. The owner's bulk charge covers the selected column buffers,
+the views and indices used to gather them, and the runs that identify their branches. A page read
+through another node also sets each row's body aside. A page ends before a row the bulk memory
+left cannot hold, with complete counts and a continuation, as a [window
+page](#inspect-retained-window-state) does. A page always returns its first row: when
 the owner's bulk memory cannot hold even that row now, the read waits for room for it rather than
 being refused.
 
@@ -437,6 +438,11 @@ branches: unavailable (owner_unavailable)
 rows: unavailable (owner_unavailable)
 state bytes: unavailable (owner_unavailable)
 ```
+
+`DESCRIBE REORDERER` also reports `persistent state: false` and `replicated state: false`: the rows
+a reorderer holds live only in its running branch tasks. No snapshot saves them and no replica
+copies them, so they are lost with their owner node, and a node's shutdown cuts them, as [Saving
+What The Node Holds](shutdown.md#saving-what-the-node-holds) describes.
 
 ## Window processor
 
@@ -533,11 +539,11 @@ Two additional typed sections describe each selected branch, including an empty 
 
 `LIMIT`, continuation offsets and complete row counts count only retained input rows. Headers and
 accumulator facts do not advance the row position; they do consume the reply's byte bound and are
-repeated on each page. Metadata that cannot fit is refused as `reply_too_large`. Gathering a row's
-columns charges the owner's bulk memory twice the row's bytes, after every selected branch's
-metadata is charged. A page read through another node also sets the row's bytes aside once more for
-the Arrow body that carries it, so it holds fewer rows than one its owner presents. A page therefore
-also ends before a row the bulk memory left cannot hold, with complete counts and a continuation,
+repeated on each page. Metadata that cannot fit is refused as `reply_too_large`. The owner charges
+for each selected branch's metadata first. It then charges for the selected input and argument
+columns, the views and indices that gather them, and the runs that identify their branches. A page
+read through another node also sets aside memory for the Arrow bodies that carry those columns.
+A page ends before a row the bulk memory left cannot hold, with complete counts and a continuation,
 and it always returns its first row: when the owner's bulk memory cannot hold even that row now,
 the read waits for room for it rather than being refused. Read through
 another node, a single row whose encoded columns exceed the owner's snapshot section bound, 8 MiB,
@@ -786,11 +792,29 @@ ONNX session memory are outside that count. A stateless inferencer reports zero.
 
 For a running stateful inferencer, the summary reports each execution unit's owner and replicas,
 the branches in its published state and their bytes, and publication, persistence and replica
-progress. These are observations of immutable publications, not a synchronized state cut. Revisions
+progress:
+
+```text
+owner: node-1
+replicas: node-2
+branches: 2
+state bytes: 16
+published revision: 7
+persisted revision: 7
+replica node-2 replicated revision: 7
+```
+
+These are observations of immutable publications, not a synchronized state cut. Revisions
 are branch-local: a unit's revision at each stage is the highest branch revision observed at that
 stage, not a checkpoint covering every branch. Missing observations are shown as unavailable;
-revision zero remains a valid observed baseline. The summary reads no tensor values or branch-key
-values. Any node can serve the command by asking the scheduled unit owners for their typed facts.
+revision zero remains a valid observed baseline. A partitioned inferencer prefixes each line with
+its partition, as in `partition 1 branches: 1`, as [`DESCRIBE REORDERER`](#inspect-held-rows) does.
+A unit whose owner cannot answer, such as a unit whose owner node stopped, reports the typed refusal
+in place of each count and of each replica's progress, as in
+`branches: unavailable (owner_unavailable)`, once failure detection judges that owner gone, and
+every unit whose owner answers still reports its own. The summary reads no tensor values or
+branch-key values. Any node can serve the command by asking the scheduled unit owners for their
+typed facts.
 
 The [inferencer state metrics](metrics-and-observability.md#inferencer-state) measure active state
 bytes, snapshot failures and branch initialization on each execution owner.
@@ -819,10 +843,10 @@ preserved. If any input or branch-key field is sensitive, the entire `values` ce
 port names, shape and lifecycle metadata remain visible. There is no implicit leakage exception.
 
 Complete row counts, `LIMIT` and continuation offsets count tensor rows. Header rows consume
-the reply's section and byte bounds separately. A page retains the publication of each branch it
-returns tensors from only while it copies them, charging the owner's bulk memory the publication's
-footprint, and building a tensor row takes four times its bytes; a page read through another node
-also sets each row's bytes aside for the body that carries it. A page therefore ends before a row
+the reply's section and byte bounds separately. The owner charges for the tensor values, shape
+elements, port text, offsets and branch headers that the page builds. It reuses one publication
+charge as it copies tensors from one branch at a time. A page read through another node also sets
+aside the Arrow bodies that carry its rows. A page therefore ends before a row
 the bulk memory left cannot hold, with complete counts and a continuation, and it always returns its
 first row: when the owner's bulk memory cannot hold even that row now, the read waits for room for
 it rather than being refused. A continuation names the complete selected
@@ -1003,7 +1027,9 @@ alive, so the byte count is the logical Arrow bytes of the batches the held reco
 batch counted once however many of its records are pending.
 
 `DESCRIBE CORRELATOR` reports the same `branches:`, `rows:` and `state bytes:` lines as
-`DESCRIBE REORDERER`, counting the records of both sides.
+`DESCRIBE REORDERER`, counting the records of both sides, and the same `persistent state: false` and
+`replicated state: false` lines: the records a correlator holds live only in its running branch
+tasks too, and no snapshot or replica keeps them.
 
 ## Reingestor
 
@@ -1139,7 +1165,7 @@ SET error_reference = error.reference,
     attempted_total = partial_output.total
 ```
 
-`error` is structured: `error.class` is one of the ten [error
+`error` is structured: `error.class` is one of the eleven [error
 classes](./errors-and-diagnostics.md#the-message-error-record), `error.node` and `error.node_kind`
 name the node whose route failed, and `error.external_code`, when an outside system refused the
 row with a code of its own such as a PostgreSQL SQLSTATE, holds that code and is null otherwise.

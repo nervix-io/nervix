@@ -269,6 +269,12 @@ The first row of a page is required, and the read waits for room for it; every l
 while the share has room for it now, so a page ends where the share's room ends, with complete
 counts and a continuation. A receiving coordinator admits a page's memory one step ahead of what
 spends it: the descriptor's length first, then everything the bodies take, before it reads a body.
+Processor pages charge for the selected column buffers, the views and indices that gather them,
+and the stored run records that name their branches. Inferencer pages size their column builders
+for the accepted tensors and headers. Owner pages add the descriptor and Arrow body charges when
+they send the page to another node. The reader reports what its current bulk memory can hold with
+the bodies' decoding charge. The owner stops before an optional row that would exceed that room.
+The reader can wait for memory to receive the first row.
 Only a size the whole class could never hold is refused, at once, as `reply_too_large`; a receiver
 that finds no room before the read's deadline refuses it as `deadline`. Each step's charge comes from
 the charge rule of the owner that spends it. [Cluster
@@ -327,14 +333,19 @@ and its validation; [Rust WASM Guest SDK](./wasm-guest-sdk.md#describing-state) 
 
 ## Summaries In DESCRIBE
 
-A summary never needs a full read. `DESCRIBE DEDUPLICATOR`, `DESCRIBE REORDERER`,
-`DESCRIBE CORRELATOR` and `DESCRIBE WINDOW PROCESSOR` report each execution unit's `branches:`, row
-or key count and `state bytes:` through the same owner routing with a page that asks for no row,
-and a unit whose owner cannot answer reports the typed refusal in place of each count, as in
+A summary asks the owner for counts with a zero-row page. `DESCRIBE RELAY` for a materialized relay,
+`DESCRIBE DEDUPLICATOR`, `DESCRIBE REORDERER`, `DESCRIBE CORRELATOR` and `DESCRIBE WINDOW PROCESSOR`
+report each execution unit's `branches:`, row or key count and `state bytes:`. A unit whose owner
+cannot answer reports the typed refusal in place of each count, as in
 `rows: unavailable (owner_unavailable)`. `DESCRIBE INFERENCER` reports each unit's published
-branches, bytes and persistence progress, and `DESCRIBE WASM PROCESSOR` the default generation, the
-latest reset and the counts of checkpoint stages and recoveries. These summaries read no row,
-tensor, key or guest value.
+branches, bytes and persistence progress from its owner's typed summary, and a unit whose owner
+cannot answer reports the same typed refusal in place of each of them, as in
+`branches: unavailable (owner_unavailable)`. The processor summaries prefix a partitioned unit's
+lines with its partition, as in `partition 1 rows: 1`, and the materialized relay summary with the
+label of its placement line, as in `partition 1: rows: 1`. `DESCRIBE WASM PROCESSOR` reports the
+default generation, the latest reset and the counts of checkpoint stages and recoveries. These
+summaries read no row, tensor, key or guest value. The materialized relay summary uses the owner's
+stored state when the domain is stopped.
 
 ## Concurrency
 

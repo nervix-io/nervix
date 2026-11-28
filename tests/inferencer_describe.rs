@@ -10,14 +10,51 @@
 
 use std::time::Duration;
 
-use cucumber::then;
+use cucumber::{gherkin::Step, then};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::task::consume_budget;
 
 use crate::{
-    ScenarioWorld, common::phase_deadline::PhaseDeadline, expand_placeholders,
-    run_plexus_commands_on_node,
+    ScenarioWorld, common::phase_deadline::PhaseDeadline, docstring, expand_placeholders,
+    run_plexus_commands_on_node, running_leader_node,
 };
+
+/// Waits until the leader's `DESCRIBE INFERENCER` contains the step's text, which may name saved
+/// placeholders, and keeps the output it last read for later assertions. The leader is the one the
+/// running nodes agree on, so the step also reads after a node stopped. A description that fails
+/// is read again until the wait ends, and the failure is reported then.
+#[then(expr = "within {string} DESCRIBE INFERENCER {string} on the leader node contains")]
+async fn inferencer_description_contains(
+    world: &mut ScenarioWorld,
+    within: String,
+    inferencer: String,
+    #[step] step: &Step,
+) {
+    let duration = nervix_models::parse_duration_text(&within)
+        .assured("the scenario declares a valid duration");
+    let deadline = PhaseDeadline::after(duration);
+    let inferencer = expand_placeholders(world, &inferencer);
+    let expected = expand_placeholders(world, docstring(step));
+    let expected = expected.trim();
+    let command = format!("DESCRIBE INFERENCER {inferencer};");
+    let mut last = String::new();
+    while !deadline.has_passed() {
+        consume_budget().await;
+        let leader = running_leader_node(world).await;
+        match run_plexus_commands_on_node(world, &leader, &command).await {
+            Ok(output) => {
+                if output.contains(expected) {
+                    world.last_command_output = Some(output);
+                    return;
+                }
+                last = output;
+            }
+            Err(error) => last = error,
+        }
+        deadline.pause(Duration::from_millis(50)).await;
+    }
+    panic!("DESCRIBE INFERENCER {inferencer} on the leader did not contain {expected}: {last}");
+}
 
 #[then(
     expr = "within {string} node {string} describes inferencer {string} with {int} branches and \

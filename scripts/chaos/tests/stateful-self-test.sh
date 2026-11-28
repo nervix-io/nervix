@@ -808,8 +808,9 @@ stateful_entity_placement "${tmp_dir}/partition-description.txt" \
     | jq -e '.owner == "-" and (.units | map(.unit)) == [0,1,2,3]
         and .units[0].owner == "node-1" and .units[1].owner == "node-2"' >/dev/null \
     || fail 'partition placement lost a unit or conflated its owners'
-# DESCRIBE INFERENCER names each execution unit in its own block: the unit, its owner and its
-# replicas, then the state that owner reports. The indented definition is never read as placement.
+# DESCRIBE INFERENCER writes each execution unit's owner and replicas, then the state that owner
+# reports. A partition prefixes each of these lines with its label, and a single unit writes them
+# unprefixed. The indented definition is never read as placement.
 inferencer_description() {
     cat <<'EOF'
 inferencer: chaos_running
@@ -827,21 +828,24 @@ definition:
     WORKING MEMORY RELEASED
 EOF
 }
+# Writes one unit's lines, each prefixed with PREFIX: empty for a single unit, `partition N ` for a
+# partition.
 inferencer_unit() {
-    printf 'unit: %s\n  owner: %s\n  replicas: %s\n' "$1" "$2" "$3"
-    printf '  branches: 1\n  state bytes: 8\n  published revision: 41\n  persisted revision: 40\n'
+    printf '%sowner: %s\n%sreplicas: %s\n' "$1" "$2" "$1" "$3"
+    printf '%sbranches: 1\n%sstate bytes: 8\n' "$1" "$1"
+    printf '%spublished revision: 41\n%spersisted revision: 40\n' "$1" "$1"
 }
-{ inferencer_description; inferencer_unit Single node-2 node-3; } >"${tmp_dir}/inferencer-single.txt"
-printf '  replica node-3 replicated revision: 40\n' >>"${tmp_dir}/inferencer-single.txt"
+{ inferencer_description; inferencer_unit '' node-2 node-3; } >"${tmp_dir}/inferencer-single.txt"
+printf 'replica node-3 replicated revision: 40\n' >>"${tmp_dir}/inferencer-single.txt"
 stateful_entity_placement "${tmp_dir}/inferencer-single.txt" \
     | jq -e '.owner == "node-2" and .replicas == "node-3" and .units == []' >/dev/null \
-    || fail 'the inferencer single-unit placement was not read from its unit block'
+    || fail 'the inferencer single-unit placement was not read from its unit lines'
 {
     inferencer_description
-    inferencer_unit 'Partition(0)' node-1 node-3
-    inferencer_unit 'Partition(1)' node-2 node-3
-    inferencer_unit 'Partition(2)' node-1 'node-2, node-3'
-    inferencer_unit 'Partition(3)' node-2 node-1
+    inferencer_unit 'partition 0 ' node-1 node-3
+    inferencer_unit 'partition 1 ' node-2 node-3
+    inferencer_unit 'partition 2 ' node-1 'node-2, node-3'
+    inferencer_unit 'partition 3 ' node-2 node-1
 } >"${tmp_dir}/inferencer-partitions.txt"
 stateful_entity_placement "${tmp_dir}/inferencer-partitions.txt" \
     | jq -e '.owner == "-" and (.units | map(.unit)) == [0,1,2,3]
@@ -849,8 +853,12 @@ stateful_entity_placement "${tmp_dir}/inferencer-partitions.txt" \
         and .units[2].replicas == "node-2, node-3"' >/dev/null \
     || fail 'the inferencer partition placement lost a unit or conflated its owners'
 # On one node a unit has no replicas, and a unit without an execution node names no owner.
-{ inferencer_description; printf 'unit: Single\n  owner: unavailable\n  replicas: \n  state: unavailable\n'; } \
-    >"${tmp_dir}/inferencer-unowned.txt"
+{
+    inferencer_description
+    printf 'owner: unavailable\nreplicas: \n'
+    printf '%s: unavailable (owner_unavailable)\n' branches 'state bytes' 'published revision' \
+        'persisted revision'
+} >"${tmp_dir}/inferencer-unowned.txt"
 stateful_entity_placement "${tmp_dir}/inferencer-unowned.txt" \
     | jq -e '.owner == "unavailable" and .replicas == "-" and .units == []' >/dev/null \
     || fail 'an inferencer unit without an execution node or replicas was misread'
@@ -860,8 +868,8 @@ stateful_entity_placement "${tmp_dir}/inferencer-unscheduled.txt" \
     || fail 'an unscheduled inferencer was given an owner'
 {
     inferencer_description
-    inferencer_unit 'Partition(0)' node-1 node-3
-    inferencer_unit 'Instance(0)' node-1 node-3
+    inferencer_unit 'partition 0 ' node-1 node-3
+    inferencer_unit 'instance 0 ' node-1 node-3
 } >"${tmp_dir}/inferencer-unreadable.txt"
 stateful_entity_placement "${tmp_dir}/inferencer-unreadable.txt" \
     | jq -e '.owner == "-" and .units == []' >/dev/null \
@@ -902,7 +910,7 @@ stateful_entity_placement "${tmp_dir}/inferencer-unreadable.txt" \
         local owner
         inferencer_description >"${file}"
         for owner in "$@"; do
-            inferencer_unit "Partition(${unit})" "${owner}" - >>"${file}"
+            inferencer_unit "partition ${unit} " "${owner}" '' >>"${file}"
             unit=$((unit + 1))
         done
         inferencer_answer="${file}"
