@@ -106,6 +106,31 @@ fn a_unit_whose_owner_cannot_answer_reports_the_refusal_in_place_of_each_count()
     );
 }
 
+/// A unit that has no execution node has nobody to answer for it: its owner reads `unavailable`
+/// and the typed refusal takes the place of each count, as the other stateful processors report
+/// such a unit.
+#[test]
+fn a_unit_without_an_owner_reports_its_owner_and_counts_as_unavailable() {
+    let unit = InferencerUnitDescription {
+        unit: Unit::SINGLE,
+        owner: None,
+        replicas: vec![node("node-2")],
+        state: Err(StateInspectionRejection::OwnerUnavailable),
+    };
+    assert_eq!(
+        unit.lines(),
+        [
+            "owner: unavailable",
+            "replicas: node-2",
+            "branches: unavailable (owner_unavailable)",
+            "state bytes: unavailable (owner_unavailable)",
+            "published revision: unavailable (owner_unavailable)",
+            "persisted revision: unavailable (owner_unavailable)",
+            "replica node-2 replicated revision: unavailable (owner_unavailable)",
+        ]
+    );
+}
+
 /// An owner that is not ready yet says so. An owner that does not serve the unit, holds no such
 /// entity or could not read its summary leaves the owner unavailable.
 #[test]
