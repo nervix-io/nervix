@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static io.nervix.client.suite.support.Cluster.*;
 import io.nervix.client.Nervix;
 import io.nervix.client.suite.support.Cluster;
+import java.util.HashMap;
 import java.util.List;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -55,6 +56,18 @@ public final class InspectionTests {
                 assertNull(licenseInspection.domain()); assertNull(licenseInspection.entityName());
                 assertEquals("LICENSE", licenseInspection.entityKind());
                 assertNull(licenseInspection.rejection()); assertEquals(2, licenseInspection.counts().rows());
+                var facts = new HashMap<String, Nervix.FieldType>();
+                try (var licenseUnit = licenseInspection.units().getFirst()) {
+                    for (var licenseSection : licenseUnit.sections()) {
+                        try (licenseSection; var columns = licenseSection.schema()) {
+                            for (var field : columns.fields(Nervix.Part.ROWS)) facts.put(field.name(), field.type());
+                        }
+                    }
+                }
+                assertEquals(Nervix.FieldType.STRING, facts.get("policy"));
+                assertEquals(Nervix.FieldType.DATETIME, facts.get("licensing_time"));
+                assertEquals(Nervix.FieldType.U64, facts.get("cluster_key_generation"));
+                assertEquals(Nervix.FieldType.BOOL, facts.get("acknowledged"));
             }
             Nervix.Inspection inspection;
             try (var cancel = deadline(); var outcome = session.command(

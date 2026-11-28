@@ -1335,6 +1335,25 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
         uint64_t license_branches = 0, license_rows = 0, license_bytes = 0;
         REQUIRE(nx_inspection_counts(license_inspection, &license_branches, &license_rows, &license_bytes));
         REQUIRE(license_branches == 0 && license_rows == 2 && license_bytes > 0);
+        nx_schema *license_facts = NULL; /* the `summary` section's columns, one per fact */
+        suite_check(nx_inspection_schema(license_inspection, 0, 0, &license_facts));
+        HOLD(nx_schema, license_facts);
+        const uint8_t *fact = NULL;
+        size_t fact_len = 0;
+        nx_type fact_type = NX_TYPE_STRING;
+        bool fact_nullable = true, fact_sensitive = true;
+        suite_check(nx_schema_field(license_facts, NX_PART_ROWS, 6, &fact, &fact_len, &fact_type,
+                                    &fact_nullable, &fact_sensitive));
+        REQUIRE(suite_equal(fact, fact_len, "licensing_time") && fact_type == NX_TYPE_DATETIME);
+        REQUIRE(!fact_nullable && !fact_sensitive);
+        suite_drop(license_facts);
+        nx_schema *transition_facts = NULL; /* an empty section keeps its columns */
+        suite_check(nx_inspection_schema(license_inspection, 0, 2, &transition_facts));
+        HOLD(nx_schema, transition_facts);
+        suite_check(nx_schema_field(transition_facts, NX_PART_ROWS, 10, &fact, &fact_len, &fact_type,
+                                    &fact_nullable, &fact_sensitive));
+        REQUIRE(suite_equal(fact, fact_len, "acknowledged") && fact_type == NX_TYPE_BOOL);
+        suite_drop(transition_facts);
         const uint8_t *license_json = NULL;
         size_t license_json_len = 0;
         nx_inspection_json(license_inspection, &license_json, &license_json_len);

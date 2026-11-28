@@ -310,8 +310,12 @@ It is part of `just test-client-conformance` and has the focused
 `just test-native-binding-inspection` runner. The host suites register
 `test_inspection_metadata_and_verified_frames_survive_their_parents` (pytest/minitest) and
 `inspectionMetadataAndVerifiedFramesSurviveTheirParents` (JUnit); the corresponding host guides
-include their `inspection` anchors. Native owner tests additionally check u64 boundaries, all
-refusal variants, exact complete JSON/frame bytes and independent schema and slice lifetimes.
+include their `inspection` anchors. Those tests read license facts by column name and type, as an
+application does: a string, an unsigned integer, a datetime and a boolean. The C contract's
+`test_inspection_retains_typed_state_after_its_outcome_is_released`, which C++ runs too, reads
+`licensing_time` as a datetime and `acknowledged` as a boolean. Native owner tests additionally
+check u64 boundaries, all refusal variants, exact complete JSON/frame bytes and independent schema
+and slice lifetimes.
 The shared host property `client-host-inspection-views` is registered for 64 cases with 32-byte
 inputs; it does not add a wire format or synchronization owner.
 `client-python-inspection-enums` separately registers the new bidirectional enum conversions
