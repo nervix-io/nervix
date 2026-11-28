@@ -506,6 +506,16 @@ impl FakeIngestor {
 
 #[async_trait]
 impl PacedIngestorConnector for FakeIngestor {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "The test harness records each paced poll's beat and the instant it ran \
+                      before answering it",
+            key = "one scripted ingestor observation log",
+            bound = "one synchronous poll observation; guards end before any await"
+        )
+    )]
     async fn poll(
         &mut self,
         host: &IngestorHost,
