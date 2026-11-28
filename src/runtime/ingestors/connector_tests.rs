@@ -671,6 +671,48 @@ async fn a_failed_poll_without_a_hint_defers_nothing() {
     assert_eq!(hints, [None]);
 }
 
+#[nervix_primitives::test(start_paused = true)]
+async fn a_shutdown_ends_a_deferred_polls_wait_at_once() {
+    let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
+    let mut connector = empty_ingestor(observations.clone());
+    connector
+        .polls
+        .extend([slowed_down_poll(Duration::from_secs(3_600)), empty_poll()]);
+    let cadence = BeatCadence::every(Duration::from_secs(10), 3);
+    let start = cadence.start;
+    let host = FakeHost::running(observations.clone());
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let running = nervix_primitives::task::spawn(run_paced_ingestor(
+        connector,
+        host,
+        cadence,
+        NonZeroUsize::MIN,
+        shutdown,
+        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+    ));
+    // At 12 s the 10 s beat's poll is deferred: it waits for the hour the first poll's answer
+    // asked for, or for the 20 s beat.
+    sleep(Duration::from_secs(12)).await;
+    shutdown_tx.send_replace(true);
+    running.await.assured("the paced loop ends without a panic");
+    assert_eq!(
+        Instant::now().saturating_duration_since(start),
+        Duration::from_secs(12),
+        "the loop ends when the shutdown arrives, without waiting for a beat or for the hint"
+    );
+    let scheduled: Vec<Timestamp> = observations
+        .lock()
+        .paced_polls
+        .iter()
+        .map(|(scheduled_at, _)| *scheduled_at)
+        .collect();
+    assert_eq!(
+        scheduled,
+        [Timestamp::from_unix_nanos(0)],
+        "the deferred poll never runs"
+    );
+}
+
 #[async_trait]
 impl PacedIngestorCadence for FailedCadence {
     async fn next(
