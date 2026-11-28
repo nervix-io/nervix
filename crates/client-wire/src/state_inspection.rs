@@ -21,7 +21,7 @@ mod codec;
 mod presentation;
 mod stream;
 mod wasm;
-pub use stream::{BufferedWasmStateRead, WasmStateRecord};
+pub use stream::{BufferedWasmStateRead, WasmStateReadSequence, WasmStateRecord};
 pub use wasm::{
     MAX_ENCODED_WASM_BRANCH_ENTRY_BYTES, encoded_wasm_branch_entry_bytes, wasm_unit_summary_lines,
 };

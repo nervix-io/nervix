@@ -46,7 +46,7 @@ use nervix_client_wire::{
     SubscriptionRefusal, SubscriptionRows, SubscriptionType, SuggestRequest,
     Suggestion as WireSuggestion, SuggestionKind, SuggestionStatus, TextEdit, TransferAssembly,
     TransferError, TransferPart, UnsubscribeDisposition, UnsubscribeOutcome, UnsubscribeRequest,
-    VerifiedFrame, WasmStateRecord,
+    VerifiedFrame, WasmStateReadSequence, WasmStateRecord,
     websocket::{CONSOLE_SESSION_PATH, ClientWebSocketCodec, WebSocketData},
 };
 use nervix_dataflow_graph::{
@@ -864,6 +864,13 @@ enum Routed {
     WasmLine(String),
 }
 
+#[derive(Default)]
+struct ConsoleWasmRead {
+    sequence: WasmStateReadSequence,
+    text: BufferedWasmStateRead,
+    displayed: bool,
+}
+
 /// A request and the terminal reply that answers it.
 struct AnsweredRequest {
     request: IssuedRequest,
@@ -972,9 +979,7 @@ struct SessionRequests {
     in_flight: BTreeMap<RequestId, SentRequest>,
     /// The replies too large for one frame whose parts are still arriving.
     transfers: BTreeMap<RequestId, TransferAssembly>,
-    wasm_reads: BTreeMap<RequestId, BufferedWasmStateRead>,
-    /// Presence means JSON lines were shown, and the value tracks the current statement.
-    wasm_line_reads: BTreeMap<RequestId, bool>,
+    wasm_reads: BTreeMap<RequestId, ConsoleWasmRead>,
     /// The latest completion request. An earlier one is no longer awaited, so its stale
     /// suggestions are never shown.
     latest_suggestion: Option<LookupPosition>,
@@ -1007,7 +1012,6 @@ impl SessionRequests {
             in_flight: BTreeMap::new(),
             transfers: BTreeMap::new(),
             wasm_reads: BTreeMap::new(),
-            wasm_line_reads: BTreeMap::new(),
             latest_suggestion: None,
             latest_choices: BTreeMap::new(),
             leader_confirmed: false,
@@ -1351,42 +1355,22 @@ impl SessionRequests {
 
     fn route_reply(&mut self, mut reply: nervix_client_wire::Reply) -> Routed {
         let request_id = reply.request_id;
-        if let ReplyBody::WasmStateRecord(record) = reply.body {
-            if !self
+        if matches!(reply.body, ReplyBody::WasmStateRecord(_))
+            && self
                 .in_flight
                 .get(&request_id)
                 .and_then(|sent| sent.awaited.as_ref())
                 .is_some_and(|issued| matches!(issued.request, ConsoleRequest::Command { .. }))
-            {
-                return Routed::Untracked;
-            }
-            if let WasmStateRecord::Started { format, .. } = record.as_ref() {
-                if *format == nervix_models::WasmStateInspectionFormat::Jsonl {
-                    self.wasm_line_reads.insert(request_id, true);
-                } else if let Some(active) = self.wasm_line_reads.get_mut(&request_id) {
-                    *active = false;
-                }
-            }
-            if self.wasm_line_reads.get(&request_id) == Some(&true) {
-                return Routed::WasmLine(record.json_line());
-            }
-            let limits = self
-                .limits
-                .assured("replies follow the verified session opening");
-            return match self
-                .wasm_reads
-                .entry(request_id)
-                .or_default()
-                .push(*record, &limits)
-            {
-                Ok(()) => Routed::Pending,
-                Err(error) => Routed::Unreadable(error.change_context(TransferError::InvalidReply)),
-            };
+            && let ReplyBody::WasmStateRecord(record) = reply.body
+        {
+            return self.route_wasm_record(request_id, *record);
         }
-        self.wasm_line_reads.remove(&request_id);
         if let Some(read) = self.wasm_reads.remove(&request_id)
             && let ReplyBody::Command(outcome) = &mut reply.body
-            && let Err(error) = read.finish(outcome)
+            && let Err(error) = read
+                .sequence
+                .finish(outcome)
+                .and_then(|()| read.text.finish(outcome))
         {
             return Routed::Unreadable(error.change_context(TransferError::InvalidReply));
         }
@@ -1396,6 +1380,27 @@ impl SessionRequests {
                 body: reply.body,
             })),
             None => Routed::Untracked,
+        }
+    }
+
+    fn route_wasm_record(&mut self, request: RequestId, record: WasmStateRecord) -> Routed {
+        let limits = self
+            .limits
+            .assured("replies follow the verified session opening");
+        let read = self.wasm_reads.entry(request).or_default();
+        match read.sequence.accept(&record, &limits) {
+            Ok(nervix_models::WasmStateInspectionFormat::Jsonl) => {
+                read.displayed = true;
+                Routed::WasmLine(record.json_line())
+            }
+            Ok(nervix_models::WasmStateInspectionFormat::Text) => match read
+                .text
+                .push(record, &limits)
+            {
+                Ok(()) => Routed::Pending,
+                Err(error) => Routed::Unreadable(error.change_context(TransferError::InvalidReply)),
+            },
+            Err(error) => Routed::Unreadable(error.change_context(TransferError::InvalidReply)),
         }
     }
 
@@ -1476,7 +1481,11 @@ impl SessionRequests {
         let handoff = self.last_handoff.take();
         let in_flight = std::mem::take(&mut self.in_flight);
         for (request_id, request) in in_flight {
-            if self.wasm_line_reads.remove(&request_id).is_some() {
+            if self
+                .wasm_reads
+                .remove(&request_id)
+                .is_some_and(|read| read.displayed)
+            {
                 continue;
             }
             let Some(issued) = request.awaited else {
@@ -1498,7 +1507,6 @@ impl SessionRequests {
         self.connection_held.clear();
         self.transfers.clear();
         self.wasm_reads.clear();
-        self.wasm_line_reads.clear();
         self.next_request_id = NonZeroU64::MIN;
         self.latest_suggestion = None;
         self.latest_choices.clear();

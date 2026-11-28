@@ -345,6 +345,35 @@ fn a_wasm_read_announces_its_requested_presentation() {
 }
 
 #[test]
+fn a_stream_checks_branch_order_and_counts_without_buffering_the_page() {
+    let records = wasm_records(
+        wasm_inspection(),
+        WasmStateInspectionFormat::Jsonl,
+        0,
+        "resume",
+    );
+    let [started, unit, first, second, completed] = records.as_slice() else {
+        panic!("the sample has one unit and two returned branches");
+    };
+    let limits = SessionLimits::DEFAULT;
+    let mut read = WasmStateReadSequence::default();
+    assert!(read.accept(first, &limits).is_err());
+    for record in [started, unit, second] {
+        read.accept(record, &limits)
+            .assured("an ordered read prefix");
+    }
+    assert!(read.accept(first, &limits).is_err());
+    let wrong_counts = WasmStateRecord::Completed {
+        counts: StateInspectionCounts::default(),
+        continuation: None,
+    };
+    assert!(read.accept(&wrong_counts, &limits).is_err());
+    read.accept(completed, &limits)
+        .assured("a completed page keeps complete counts even when a branch was omitted");
+    assert!(read.accept(completed, &limits).is_err());
+}
+
+#[test]
 fn a_cut_wasm_read_keeps_its_completed_records_and_typed_refusal() {
     let state = wasm_inspection();
     let mut read = BufferedWasmStateRead::default();

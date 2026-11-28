@@ -31,7 +31,8 @@ use nervix_client_wire::{
     ClientRequestKind, DomainInfo, EncodedFrame, Leadership, OpenIngestorDisposition, ProducerId,
     Reply, ReplyBody, ReplyBodyKind, RequestId, RowSchema, ServerFrame, ServerMessage,
     SessionLimits, SubscribeDisposition, SubscriptionHandle, SubscriptionOpened, TransferAssembly,
-    TransferPart, UnsubscribeDisposition, VerifiedFrame, WasmStateRecord, grpc::EXCHANGE_PATH,
+    TransferPart, UnsubscribeDisposition, VerifiedFrame, WasmStateReadSequence, WasmStateRecord,
+    grpc::EXCHANGE_PATH,
 };
 use nervix_models::{CommandExecutionReference, RelayName};
 use nervix_primitives::{
@@ -1070,6 +1071,7 @@ pub(crate) struct ExchangeReader {
     subscriptions: SubscriptionRegistry,
     transfers: HashMap<RequestId, TransferAssembly>,
     wasm_reads: HashMap<RequestId, BufferedWasmStateRead>,
+    wasm_sequences: HashMap<RequestId, WasmStateReadSequence>,
     failure: Option<Status>,
 }
 
@@ -1095,6 +1097,7 @@ impl ExchangeReader {
             subscriptions: SubscriptionRegistry::default(),
             transfers: HashMap::default(),
             wasm_reads: HashMap::default(),
+            wasm_sequences: HashMap::default(),
             failure: None,
         }
     }
@@ -1175,6 +1178,12 @@ impl ExchangeReader {
         // A read can expire during an individual record transfer. Its terminal reply frees the
         // incomplete record, and every complete record already delivered stays with the reader.
         self.transfers.remove(&reply.request_id);
+        if let Some(sequence) = self.wasm_sequences.remove(&reply.request_id)
+            && let ReplyBody::Command(outcome) = &reply.body
+            && let Err(error) = sequence.finish(outcome)
+        {
+            return Self::violated(error, "finishing a streamed WASM state command");
+        }
         if let Some(read) = self.wasm_reads.remove(&reply.request_id)
             && let ReplyBody::Command(outcome) = &mut reply.body
             && let Err(error) = read.finish(outcome)
@@ -1236,16 +1245,24 @@ impl ExchangeReader {
 
     fn wasm_record(&mut self, request_id: RequestId, record: WasmStateRecord) -> ReaderFlow {
         let observer = {
-            let pending = self.pending.lock();
+            let mut pending = self.pending.lock();
             let PendingReplies::Open { waiters, .. } = &*pending else {
                 return ReaderFlow::Continue;
             };
             let Some(waiter) = waiters.get(&request_id) else {
                 self.wasm_reads.remove(&request_id);
+                self.wasm_sequences.remove(&request_id);
                 return ReaderFlow::Continue;
             };
             if waiter.expected.request != ClientRequestKind::Command {
-                return Self::violated("record did not answer a command", "routing WASM state");
+                let end = ExchangeEnd::ReplyKindMismatch {
+                    request: waiter.expected.request,
+                    reply: ReplyBodyKind::WasmStateRecord,
+                };
+                pending.end(end);
+                let violation = pending.failure();
+                drop(pending);
+                return Self::violated(violation, "routing WASM state");
             }
             if let Some(observer) = &waiter.wasm_records {
                 // Claim the record before releasing the waiter lock. A cancelled or closed
@@ -1256,6 +1273,14 @@ impl ExchangeReader {
             waiter.wasm_records.clone()
         };
         if let Some(observer) = observer {
+            if let Err(error) = self
+                .wasm_sequences
+                .entry(request_id)
+                .or_default()
+                .accept(&record, &self.limits)
+            {
+                return Self::violated(error, "checking streamed WASM state for a command");
+            }
             observer.write(record);
         } else if let Err(error) = self
             .wasm_reads

@@ -15,7 +15,8 @@ use std::fmt::Write as _;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    DomainNodeRef, ModelKind, Unit, WasmBranchStateInspection, WasmStateInspectionFormat,
+    DomainNodeRef, ModelKind, Unit, WasmBranchStateInspection, WasmStateEntryKey,
+    WasmStateInspectionFormat,
 };
 
 use super::{
@@ -28,7 +29,7 @@ use super::{
     },
 };
 use crate::{
-    CommandOutcome, ServerFrame, SessionLimits, VerifiedFrame,
+    CommandOutcome, ServerFrame, SessionLimits, StatementDisposition, VerifiedFrame,
     codec::{Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError, wire_enum},
     common::{decode_node_ref, encode_node_ref},
     execution_unit::{decode_placement_unit, encode_placement_unit},
@@ -316,11 +317,203 @@ fn invalid_record(field: &'static str, kind: &'static str) -> Report<WireDecodeE
     Report::new(WireDecodeError::InvalidValue { field, kind })
 }
 
+/// Checks the order and counts of a command's WASM state records without retaining any records.
+#[derive(Default)]
+pub struct WasmStateReadSequence(Option<ReadSequence>);
+
+struct ReadSequence {
+    statement: usize,
+    format: WasmStateInspectionFormat,
+    units: u64,
+    seen_units: u64,
+    total_branches: u64,
+    returned_branches: usize,
+    current_unit: Option<UnitSequence>,
+    complete: bool,
+}
+
+struct UnitSequence {
+    unit: Unit,
+    entries_left: usize,
+    last: Option<WasmStateEntryKey>,
+}
+
+impl WasmStateReadSequence {
+    /// Checks one record and returns the presentation of the statement it belongs to.
+    pub fn accept(
+        &mut self,
+        record: &WasmStateRecord,
+        limits: &SessionLimits,
+    ) -> Result<WasmStateInspectionFormat, Report<WireDecodeError>> {
+        if let WasmStateRecord::Started {
+            statement,
+            unit_count,
+            format,
+            ..
+        } = record
+        {
+            let statement = usize::try_from(*statement)
+                .ok()
+                .filter(|statement| *statement < limits.collection_entries())
+                .ok_or_else(|| {
+                    invalid_record("WasmStateRecord.statement", "a bounded statement index")
+                })?;
+            if self
+                .0
+                .as_ref()
+                .is_some_and(|read| !read.complete || read.statement >= statement)
+            {
+                return Err(invalid_record(
+                    "WasmStateRecord.statement",
+                    "one complete read at a time in statement order",
+                ));
+            }
+            if !usize::try_from(*unit_count).is_ok_and(|count| count <= limits.collection_entries())
+            {
+                return Err(invalid_record(
+                    "WasmStateRecord.unit_count",
+                    "a bounded unit count",
+                ));
+            }
+            self.0 = Some(ReadSequence {
+                statement,
+                format: *format,
+                units: *unit_count,
+                seen_units: 0,
+                total_branches: 0,
+                returned_branches: 0,
+                current_unit: None,
+                complete: false,
+            });
+            return Ok(*format);
+        }
+        let read = self
+            .0
+            .as_mut()
+            .filter(|read| !read.complete)
+            .ok_or_else(|| invalid_record("WasmStateRecord", "an unfinished read"))?;
+        match record {
+            WasmStateRecord::Started { .. } => {}
+            WasmStateRecord::Unit(unit) => read.unit(unit)?,
+            WasmStateRecord::Branch { unit, entry, .. } => {
+                read.branch(*unit, entry.key(), limits)?
+            }
+            WasmStateRecord::Completed { counts, .. } => read.complete(*counts)?,
+        }
+        Ok(read.format)
+    }
+
+    /// The last statement must either complete its records or end with a refusal.
+    pub fn finish(self, outcome: &CommandOutcome) -> Result<(), Report<WireDecodeError>> {
+        let Some(read) = self.0 else {
+            return Ok(());
+        };
+        let terminal_matches = if outcome.statements.is_empty() {
+            read.statement == 0
+                && (read.complete
+                    || outcome.state.as_ref().is_some_and(|state| {
+                        matches!(state.result, StateInspectionResult::Rejected(_))
+                    }))
+        } else {
+            outcome
+                .statements
+                .get(read.statement)
+                .is_some_and(|statement| {
+                    read.complete || matches!(statement.disposition, StatementDisposition::Failed)
+                })
+        };
+        if !terminal_matches {
+            return Err(invalid_record(
+                "WasmStateRecord.statement",
+                "a read and its terminal result",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ReadSequence {
+    fn unit(&mut self, unit: &StateInspectionUnit) -> Result<(), Report<WireDecodeError>> {
+        let state = unit
+            .wasm
+            .as_ref()
+            .ok_or_else(|| invalid_record("WasmStateRecord.unit", "WASM unit facts"))?;
+        if self.seen_units >= self.units
+            || self
+                .current_unit
+                .as_ref()
+                .is_some_and(|prior| prior.unit >= unit.unit)
+        {
+            return Err(invalid_record(
+                "WasmStateRecord.unit",
+                "ordered units in the reported count",
+            ));
+        }
+        self.total_branches = self
+            .total_branches
+            .checked_add(unit.counts.branches)
+            .ok_or_else(|| {
+                invalid_record("WasmStateRecord.unit", "a representable branch count")
+            })?;
+        self.seen_units += 1;
+        self.current_unit = Some(UnitSequence {
+            unit: unit.unit,
+            entries_left: state.entries,
+            last: None,
+        });
+        Ok(())
+    }
+
+    fn branch(
+        &mut self,
+        unit: Unit,
+        key: WasmStateEntryKey,
+        limits: &SessionLimits,
+    ) -> Result<(), Report<WireDecodeError>> {
+        let current = self
+            .current_unit
+            .as_mut()
+            .filter(|current| current.unit == unit)
+            .ok_or_else(|| {
+                invalid_record("WasmStateRecord.branch", "a branch of the current unit")
+            })?;
+        if current.entries_left == 0
+            || self.returned_branches >= limits.collection_entries()
+            || current.last.is_some_and(|last| last >= key)
+        {
+            return Err(invalid_record(
+                "WasmStateRecord.branch",
+                "ordered branches within the reply bound",
+            ));
+        }
+        current.entries_left -= 1;
+        current.last = Some(key);
+        self.returned_branches += 1;
+        Ok(())
+    }
+
+    fn complete(&mut self, counts: StateInspectionCounts) -> Result<(), Report<WireDecodeError>> {
+        if self.seen_units != self.units
+            || self.total_branches != counts.branches
+            || counts.rows != 0
+            || counts.bytes != 0
+        {
+            return Err(invalid_record(
+                "WasmStateRecord.counts",
+                "complete counts of the reported units",
+            ));
+        }
+        self.complete = true;
+        Ok(())
+    }
+}
+
 /// The ordinary command API explicitly asks for a complete value. It folds the wire records into
 /// that value at the caller, within the same bounds as the command's reply. Consumers that write
 /// records as they arrive have no need for this buffer.
 #[derive(Default)]
 pub struct BufferedWasmStateRead {
+    sequence: WasmStateReadSequence,
     read: Option<BufferedRead>,
     finished: Vec<(usize, String)>,
     presentation_bytes: usize,
@@ -334,7 +527,6 @@ struct BufferedRead {
     page: StateInspectionPage,
     complete: bool,
     branch_bytes: usize,
-    branches: usize,
 }
 
 impl BufferedWasmStateRead {
@@ -343,6 +535,7 @@ impl BufferedWasmStateRead {
         record: WasmStateRecord,
         limits: &SessionLimits,
     ) -> Result<(), Report<WireDecodeError>> {
+        self.sequence.accept(&record, limits)?;
         if let WasmStateRecord::Started {
             entity,
             binding,
@@ -352,32 +545,11 @@ impl BufferedWasmStateRead {
         } = &record
         {
             self.finish_previous(limits)?;
-            let statement = usize::try_from(*statement)
-                .ok()
-                .filter(|statement| *statement < limits.collection_entries())
-                .ok_or_else(|| {
-                    invalid_record("WasmStateRecord.statement", "a bounded statement index")
-                })?;
-            if self
-                .finished
-                .last()
-                .is_some_and(|(previous, _)| *previous >= statement)
-            {
-                return Err(invalid_record(
-                    "WasmStateRecord.statement",
-                    "reads in statement order",
-                ));
-            }
-            if u64::try_from(limits.collection_entries()).is_ok_and(|bound| unit_count > &bound) {
-                return Err(invalid_record(
-                    "WasmStateRecord.unit_count",
-                    "a bounded unit count",
-                ));
-            }
             self.read = Some(BufferedRead {
                 entity: entity.clone(),
                 format: *format,
-                statement,
+                statement: usize::try_from(*statement)
+                    .assured("the sequence checked the statement index"),
                 message: String::new(),
                 page: StateInspectionPage {
                     counts: StateInspectionCounts::default(),
@@ -388,19 +560,12 @@ impl BufferedWasmStateRead {
                 },
                 complete: false,
                 branch_bytes: 0,
-                branches: 0,
             });
         }
         let read = self
             .read
             .as_mut()
-            .ok_or_else(|| invalid_record("WasmStateRecord", "a started read"))?;
-        if read.complete {
-            return Err(invalid_record(
-                "WasmStateRecord",
-                "records before the read completed",
-            ));
-        }
+            .assured("the sequence checked that a read has started");
         if read.format == WasmStateInspectionFormat::Jsonl {
             let line = record.json_line();
             self.presentation_bytes =
@@ -409,24 +574,22 @@ impl BufferedWasmStateRead {
         }
         match record {
             WasmStateRecord::Started { .. } => {}
-            WasmStateRecord::Unit(unit) => read.unit(*unit)?,
-            WasmStateRecord::Branch { unit, entry, .. } => read.branch(unit, *entry, limits)?,
+            WasmStateRecord::Unit(unit) => read.page.units.push(*unit),
+            WasmStateRecord::Branch { entry, .. } => read.branch(*entry, limits)?,
             WasmStateRecord::Completed {
                 counts,
                 continuation,
-            } => read.complete(counts, continuation)?,
+            } => {
+                read.complete = true;
+                read.page.counts = counts;
+                read.page.continuation = continuation;
+            }
         }
         Ok(())
     }
 
     fn finish_previous(&mut self, limits: &SessionLimits) -> Result<(), Report<WireDecodeError>> {
         if let Some(read) = self.read.take() {
-            if !read.complete {
-                return Err(invalid_record(
-                    "WasmStateRecord",
-                    "one ordered read at a time",
-                ));
-            }
             let statement = read.statement;
             let is_text = read.format == WasmStateInspectionFormat::Text;
             let (_, message) = read.outcome("")?;
@@ -442,19 +605,11 @@ impl BufferedWasmStateRead {
     /// Finishes the command with the records it actually received. The terminal refusal remains
     /// typed even when a reader received an independently usable prefix before it.
     pub fn finish(mut self, outcome: &mut CommandOutcome) -> Result<(), Report<WireDecodeError>> {
+        self.sequence.finish(outcome)?;
         let Some(read) = self.read.take() else {
             return Ok(());
         };
         if outcome.statements.is_empty() {
-            if !self.finished.is_empty()
-                || read.statement != 0
-                || (!read.complete && outcome.state.is_none())
-            {
-                return Err(invalid_record(
-                    "WasmStateRecord",
-                    "one read and its terminal result",
-                ));
-            }
             let (state, message) = read.outcome(&outcome.message)?;
             if let Some(state) = state {
                 outcome.state = Some(Box::new(state));
@@ -498,27 +653,8 @@ fn checked_presentation_size(
 }
 
 impl BufferedRead {
-    fn unit(&mut self, unit: StateInspectionUnit) -> Result<(), Report<WireDecodeError>> {
-        let seen = u64::try_from(self.page.units.len()).assured("memory sizes fit u64");
-        if seen >= self.page.unit_count
-            || self
-                .page
-                .units
-                .last()
-                .is_some_and(|previous| previous.unit >= unit.unit)
-        {
-            return Err(invalid_record(
-                "WasmStateRecord.unit",
-                "ordered units in the reported count",
-            ));
-        }
-        self.page.units.push(unit);
-        Ok(())
-    }
-
     fn branch(
         &mut self,
-        unit: Unit,
         entry: WasmBranchStateInspection,
         limits: &SessionLimits,
     ) -> Result<(), Report<WireDecodeError>> {
@@ -526,23 +662,8 @@ impl BufferedRead {
             .page
             .units
             .last_mut()
-            .filter(|header| header.unit == unit)
             .and_then(|header| header.wasm.as_mut())
-            .ok_or_else(|| {
-                invalid_record("WasmStateRecord.branch", "a branch of the current unit")
-            })?;
-        if state.branches.len() >= state.entries
-            || self.branches >= limits.collection_entries()
-            || state
-                .branches
-                .last()
-                .is_some_and(|previous| previous.key() >= entry.key())
-        {
-            return Err(invalid_record(
-                "WasmStateRecord.branch",
-                "ordered branches within the reply bound",
-            ));
-        }
+            .assured("the sequence checked that the branch belongs to the current WASM unit");
         let bytes = super::wasm::encoded_wasm_branch_entry_bytes(&entry, limits)
             .map_err(|_| invalid_record("WasmStateRecord.branch", "a bounded branch record"))?;
         self.branch_bytes = self
@@ -550,38 +671,7 @@ impl BufferedRead {
             .checked_add(bytes)
             .filter(|bytes| *bytes <= limits.transfer_bytes())
             .ok_or_else(|| invalid_record("WasmStateRecord.branch", "a bounded command reply"))?;
-        self.branches = self
-            .branches
-            .checked_add(1)
-            .assured("the branch limit is checked above");
         state.branches.push(entry);
-        Ok(())
-    }
-
-    fn complete(
-        &mut self,
-        counts: StateInspectionCounts,
-        continuation: Option<String>,
-    ) -> Result<(), Report<WireDecodeError>> {
-        let unit_count = u64::try_from(self.page.units.len()).assured("memory sizes fit u64");
-        let branches = self
-            .page
-            .units
-            .iter()
-            .try_fold(0u64, |total, unit| total.checked_add(unit.counts.branches));
-        if unit_count != self.page.unit_count
-            || branches != Some(counts.branches)
-            || counts.rows != 0
-            || counts.bytes != 0
-        {
-            return Err(invalid_record(
-                "WasmStateRecord.counts",
-                "complete counts of the reported units",
-            ));
-        }
-        self.complete = true;
-        self.page.counts = counts;
-        self.page.continuation = continuation;
         Ok(())
     }
 
