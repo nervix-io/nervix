@@ -228,6 +228,7 @@ impl Runtime {
                 remote_dispatch: Arc::new(RemoteDispatchRegistry::new(
                     executor.clone(),
                     settings.data_plane.delivery_capacity().arch_into(),
+                    settings.data_plane.relay_memory_recheck,
                 )),
                 remote_ack_watcher_shutdown: CancellationToken::new(),
                 remote_ack_watcher_tasks: TaskTracker::new(),
@@ -290,6 +291,8 @@ impl Runtime {
                     .assured("runtime bootstrap inputs have positive durations"),
                 ),
                 state_replication_poll_interval: settings.data_plane.replication_poll(),
+                checkpoint_announcement_retry: settings.data_plane.checkpoint_announcement_retry,
+                replica_confirmation_recheck: settings.data_plane.replica_confirmation_recheck,
                 temp_dir,
                 executor,
                 metrics: RuntimeMetrics::default(),

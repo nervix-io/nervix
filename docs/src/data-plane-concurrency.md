@@ -257,8 +257,10 @@ recurring beat reads it as each beat is armed, and a message-error route's beat 
 armed and again after each beat fires or once nothing is buffered. A committed change therefore
 reaches a running owner at its next keepalive, or its next beat, with no rebuild. A receiver whose relay
 budget has no room for a batch's watches holds the unadmitted batch on its own channel lane and
-reads the budget again at one thirty-thousandth of its original admission budget (10 milliseconds at the five-minute default); it registers for no release notification and never
-queues in the budget's semaphore, whose released permits would otherwise go to the held charge
+checks the budget again after the node's `--runtime-relay-memory-recheck` (10 milliseconds by
+default), or when the delivery's admission deadline arrives if that comes sooner. It polls the
+budget directly so each release into the class stays independent of the hold. It stays outside
+the budget's semaphore queue, whose released permits would otherwise go to the held charge
 ahead of the relay work that frees it. The batch task returns each watch's share as that watch
 ends, through its exclusively owned reservation, so the hold involves no shared state beyond the
 budget's own atomic permit count. A sender storing a delivery's record acknowledgements waits for
@@ -1340,14 +1342,15 @@ boundary names, a Kafka offset commit waiting for its replica quorum, and a WASM
 for the branch lifecycle that authorizes its first checkpoint. The reset wait retains its route,
 follows the current replica assignment and rejects loss of identity or primary ownership. A
 checkpoint promised to replicas never confirms with fewer replicas, using the same typed boundary
-as a guest checkpoint. A recheck at one tenth of the local replication cadence (100 milliseconds by default) observes assignment changes even without a replica
-report. A report that lands between the read and the wait therefore wakes the wait instead of
-leaving it to its deadline.
+as a guest checkpoint. `--runtime-replica-confirmation-recheck` (100 milliseconds by default)
+sets how often the guest checkpoint and reset wait observe assignment changes between reports.
+A report that lands between the read and the wait still wakes the waiter immediately.
 
 One announcer at a time offers a placement's revision. An offer raises the revision the running
 announcer offers or, with none running, starts one. The announcer sends the revision to the
-replicas that lag behind it, again at one tenth of the local replication cadence, and ends in the same step that finds
-every replica the committed schedule assigns holding it, so a revision offered while it ends is
+replicas that lag behind it and waits for `--runtime-checkpoint-announcement-retry` (100
+milliseconds by default) before trying again. It ends in the same step that finds every replica
+the committed schedule assigns holding it, so a revision offered while it ends is
 either sent by that step or starts the next announcer. It also ends when this node stops being the
 placement's primary, when the replicated state goes away, and when the runtime stops. An announcer
 whose task ends before it finished hands its announcement back to the next offer.

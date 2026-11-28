@@ -34,6 +34,12 @@ pub struct DataPlaneArgs {
     pub branch_expiration_scan: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeReplicationPoll::NAME, long = nervix_models::RuntimeReplicationPoll::NAME, env = "NERVIX_RUNTIME_REPLICATION_POLL", help = super::settings::capability_help::<nervix_models::RuntimeReplicationPoll>("Cadence of state replication polls", HumanDuration(<nervix_models::RuntimeReplicationPoll as nervix_models::SettingDefinition>::default_value(&()))))]
     pub replication_poll: Option<HumanDuration>,
+    #[arg(id = nervix_models::RuntimeRelayMemoryRecheck::NAME, long = nervix_models::RuntimeRelayMemoryRecheck::NAME, env = "NERVIX_RUNTIME_RELAY_MEMORY_RECHECK", help = super::settings::capability_help::<nervix_models::RuntimeRelayMemoryRecheck>("Delay before a held relay delivery checks for room again", HumanDuration(<nervix_models::RuntimeRelayMemoryRecheck as nervix_models::SettingDefinition>::default_value(&()))))]
+    pub relay_memory_recheck: Option<HumanDuration>,
+    #[arg(id = nervix_models::RuntimeCheckpointAnnouncementRetry::NAME, long = nervix_models::RuntimeCheckpointAnnouncementRetry::NAME, env = "NERVIX_RUNTIME_CHECKPOINT_ANNOUNCEMENT_RETRY", help = super::settings::capability_help::<nervix_models::RuntimeCheckpointAnnouncementRetry>("Delay before a checkpoint owner repeats an offer to lagging replicas", HumanDuration(<nervix_models::RuntimeCheckpointAnnouncementRetry as nervix_models::SettingDefinition>::default_value(&()))))]
+    pub checkpoint_announcement_retry: Option<HumanDuration>,
+    #[arg(id = nervix_models::RuntimeReplicaConfirmationRecheck::NAME, long = nervix_models::RuntimeReplicaConfirmationRecheck::NAME, env = "NERVIX_RUNTIME_REPLICA_CONFIRMATION_RECHECK", help = super::settings::capability_help::<nervix_models::RuntimeReplicaConfirmationRecheck>("Delay before a WASM checkpoint or reset checks its replica assignment again", HumanDuration(<nervix_models::RuntimeReplicaConfirmationRecheck as nervix_models::SettingDefinition>::default_value(&()))))]
+    pub replica_confirmation_recheck: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeCatchUpConcurrency::NAME, long = nervix_models::RuntimeCatchUpConcurrency::NAME, env = "NERVIX_RUNTIME_CATCH_UP_CONCURRENCY", help = super::settings::capability_help::<nervix_models::RuntimeCatchUpConcurrency>("Checkpoint fetches admitted in one catch-up round", <nervix_models::RuntimeCatchUpConcurrency as nervix_models::SettingDefinition>::default_value(&())))]
     pub catch_up_concurrency: Option<u64>,
     #[arg(id = nervix_models::RuntimeCatchUpPages::NAME, long = nervix_models::RuntimeCatchUpPages::NAME, env = "NERVIX_RUNTIME_CATCH_UP_PAGES", help = super::settings::capability_help::<nervix_models::RuntimeCatchUpPages>("Catalog pages visited in one catch-up round", <nervix_models::RuntimeCatchUpPages as nervix_models::SettingDefinition>::default_value(&())))]
@@ -78,6 +84,9 @@ impl DataPlaneArgs {
             reconnect_max: self.reconnect_max.map(|value| value.0),
             branch_expiration_scan: self.branch_expiration_scan.map(|value| value.0),
             replication_poll: self.replication_poll.map(|value| value.0),
+            relay_memory_recheck: self.relay_memory_recheck.map(|value| value.0),
+            checkpoint_announcement_retry: self.checkpoint_announcement_retry.map(|value| value.0),
+            replica_confirmation_recheck: self.replica_confirmation_recheck.map(|value| value.0),
             catch_up_concurrency: self.catch_up_concurrency,
             catch_up_pages: self.catch_up_pages,
             retained_removals: self.retained_removals,
@@ -107,6 +116,13 @@ impl DataPlaneArgs {
             reconnect_max: Some(HumanDuration(settings.reconnect_max())),
             branch_expiration_scan: Some(HumanDuration(settings.branch_expiration_scan())),
             replication_poll: Some(HumanDuration(settings.replication_poll())),
+            relay_memory_recheck: Some(HumanDuration(settings.relay_memory_recheck())),
+            checkpoint_announcement_retry: Some(HumanDuration(
+                settings.checkpoint_announcement_retry(),
+            )),
+            replica_confirmation_recheck: Some(HumanDuration(
+                settings.replica_confirmation_recheck(),
+            )),
             catch_up_concurrency: Some(settings.catch_up_concurrency()),
             catch_up_pages: Some(settings.catch_up_pages()),
             retained_removals: Some(settings.retained_removals()),
@@ -171,6 +187,18 @@ impl DataPlaneArgs {
         command_line.optional(
             nervix_models::RuntimeReplicationPoll::NAME,
             self.replication_poll,
+        );
+        command_line.optional(
+            nervix_models::RuntimeRelayMemoryRecheck::NAME,
+            self.relay_memory_recheck,
+        );
+        command_line.optional(
+            nervix_models::RuntimeCheckpointAnnouncementRetry::NAME,
+            self.checkpoint_announcement_retry,
+        );
+        command_line.optional(
+            nervix_models::RuntimeReplicaConfirmationRecheck::NAME,
+            self.replica_confirmation_recheck,
         );
         command_line.optional(
             nervix_models::RuntimeCatchUpConcurrency::NAME,

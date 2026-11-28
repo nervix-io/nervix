@@ -16,7 +16,10 @@ use futures_util::FutureExt as _;
 use nervix_execution::{MemoryBudgetSnapshot, MemoryClass};
 
 use super::*;
-use crate::runtime::relay_memory_hold::RECHECK_INTERVAL;
+
+fn default_recheck() -> Setting<RuntimeRelayMemoryRecheck> {
+    nervix_models::DataPlaneSettings::default().relay_memory_recheck
+}
 
 fn relay_memory(executor: &Executor) -> MemoryBudgetSnapshot {
     executor.memory(MemoryClass::Relay)
@@ -34,6 +37,7 @@ async fn a_charge_the_relay_budget_has_room_for_is_taken_at_once() {
         watches(3),
         std::future::pending(),
         nervix_models::RemoteAckTiming::default().remote_relay_total_timeout,
+        default_recheck(),
     )
     .await;
 
@@ -54,16 +58,19 @@ async fn a_held_delivery_takes_its_charge_once_room_returns() {
     let occupied = executor
         .try_reserve(MemoryClass::Relay, capacity)
         .assured("an empty relay budget takes its whole capacity");
+    let admission_bound = REMOTE_RELAY_TOTAL_TIMEOUT * 2;
+    let recheck = default_recheck();
     let hold = RemoteAckWatchCharge::hold(
         &executor,
         watches(2),
         std::future::pending(),
-        nervix_models::RemoteAckTiming::default().remote_relay_total_timeout,
+        admission_bound,
+        recheck,
     );
     let mut hold = std::pin::pin!(hold);
 
     assert!(hold.as_mut().now_or_never().is_none());
-    nervix_primitives::time::advance(REMOTE_RELAY_TOTAL_TIMEOUT / 2).await;
+    nervix_primitives::time::advance(admission_bound / 2).await;
     assert!(
         hold.as_mut().now_or_never().is_none(),
         "a full budget holds the delivery back"
@@ -71,7 +78,7 @@ async fn a_held_delivery_takes_its_charge_once_room_returns() {
     assert_eq!(relay_memory(&executor).refused, 0);
 
     drop(occupied);
-    nervix_primitives::time::advance(RECHECK_INTERVAL).await;
+    nervix_primitives::time::advance(*recheck.value()).await;
     let Some(Ok(RemoteAckWatchHold::Charged(charge))) = hold.as_mut().now_or_never() else {
         panic!("the hold takes its charge at its first recheck after room returns");
     };
@@ -92,6 +99,7 @@ async fn watches_the_whole_relay_budget_could_never_hold_are_refused_at_once() {
         watches(too_many),
         std::future::pending(),
         nervix_models::RemoteAckTiming::default().remote_relay_total_timeout,
+        default_recheck(),
     )
     .await;
 
@@ -122,6 +130,7 @@ async fn a_cancelled_delivery_ends_its_hold_without_a_charge() {
                 .discarded("a dropped sender cancels the delivery as surely as a sent value");
         },
         nervix_models::RemoteAckTiming::default().remote_relay_total_timeout,
+        default_recheck(),
     );
     let mut hold = std::pin::pin!(hold);
 
@@ -144,11 +153,14 @@ async fn a_hold_still_without_room_at_the_admission_bound_is_refused() {
     let occupied = executor
         .try_reserve(MemoryClass::Relay, capacity)
         .assured("an empty relay budget takes its whole capacity");
+    let recheck = Setting::resolve(Some(REMOTE_RELAY_TOTAL_TIMEOUT * 2), &())
+        .assured("a local recheck can be longer than a delivery's deadline");
     let hold = RemoteAckWatchCharge::hold(
         &executor,
         watches(1),
         std::future::pending(),
         nervix_models::RemoteAckTiming::default().remote_relay_total_timeout,
+        recheck,
     );
     let mut hold = std::pin::pin!(hold);
 
@@ -172,6 +184,7 @@ async fn each_ended_watch_returns_its_share_and_the_task_share_returns_with_the_
         watches(3),
         std::future::pending(),
         nervix_models::RemoteAckTiming::default().remote_relay_total_timeout,
+        default_recheck(),
     )
     .await;
     let Ok(RemoteAckWatchHold::Charged(mut charge)) = hold else {

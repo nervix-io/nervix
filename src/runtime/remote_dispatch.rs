@@ -1995,8 +1995,14 @@ impl Runtime {
                 dispatcher.local_node_id(),
                 &dispatcher.executor,
             );
-        match RemoteAckWatchCharge::hold(&dispatcher.executor, watches, cancelled, total_timeout)
-            .await?
+        match RemoteAckWatchCharge::hold(
+            &dispatcher.executor,
+            watches,
+            cancelled,
+            total_timeout,
+            self.inner.remote_dispatch.relay_memory_recheck(),
+        )
+        .await?
         {
             RemoteAckWatchHold::Charged(charge) => {
                 Ok(RemoteAckWatchAdmission::Charged { dispatcher, charge })
