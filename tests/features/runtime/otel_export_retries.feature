@@ -320,8 +320,10 @@ Feature: OTEL Export requests through unknown outcomes
     And HTTP receiver "collector" request 2 arrived at least "<minimum_gap>" after request 1
 
     Examples:
-      | cluster_size | case                                    | response                                | minimum_gap |
-      | 1            | only up to MAX when it asks for an hour | respond 503; header Retry-After: 3600   | 3s          |
-      | 3            | only up to MAX when it asks for an hour | respond 503; header Retry-After: 3600   | 3s          |
-      | 1            | never when its seconds are fractional   | respond 429; header Retry-After: 3600.5 | 100ms       |
-      | 3            | never when its seconds are fractional   | respond 429; header Retry-After: 3600.5 | 100ms       |
+      | cluster_size | case                                    | response                                                        | minimum_gap |
+      | 1            | only up to MAX when it asks for an hour | respond 503; header Retry-After: 3600                           | 3s          |
+      | 3            | only up to MAX when it asks for an hour | respond 503; header Retry-After: 3600                           | 3s          |
+      | 1            | never when its seconds are fractional   | respond 429; header Retry-After: 3600.5                         | 100ms       |
+      | 3            | never when its seconds are fractional   | respond 429; header Retry-After: 3600.5                         | 100ms       |
+      | 1            | never when it is repeated               | respond 429; header Retry-After: 3600; header Retry-After: 3600 | 100ms       |
+      | 3            | never when it is repeated               | respond 429; header Retry-After: 3600; header Retry-After: 3600 | 100ms       |

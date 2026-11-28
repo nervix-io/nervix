@@ -408,10 +408,12 @@ Feature: Sentry emission
       """
 
     Examples:
-      | cluster_size | case                                  | response                                                       | minimum_gap |
-      | 1            | from its rate limits                  | respond 429; header X-Sentry-Rate-Limits: 2:error:organization | 2s          |
-      | 3            | from its rate limits                  | respond 429; header X-Sentry-Rate-Limits: 2:error:organization | 2s          |
-      | 1            | when its Retry-After asks for an hour | respond 429; header Retry-After: 3600                          | 3s          |
-      | 3            | when its Retry-After asks for an hour | respond 429; header Retry-After: 3600                          | 3s          |
-      | 1            | never for a fractional Retry-After    | respond 429; header Retry-After: 3600.5                        | 100ms       |
-      | 3            | never for a fractional Retry-After    | respond 429; header Retry-After: 3600.5                        | 100ms       |
+      | cluster_size | case                                  | response                                                        | minimum_gap |
+      | 1            | from its rate limits                  | respond 429; header X-Sentry-Rate-Limits: 2:error:organization  | 2s          |
+      | 3            | from its rate limits                  | respond 429; header X-Sentry-Rate-Limits: 2:error:organization  | 2s          |
+      | 1            | when its Retry-After asks for an hour | respond 429; header Retry-After: 3600                           | 3s          |
+      | 3            | when its Retry-After asks for an hour | respond 429; header Retry-After: 3600                           | 3s          |
+      | 1            | never for a fractional Retry-After    | respond 429; header Retry-After: 3600.5                         | 100ms       |
+      | 3            | never for a fractional Retry-After    | respond 429; header Retry-After: 3600.5                         | 100ms       |
+      | 1            | never for a repeated Retry-After      | respond 429; header Retry-After: 3600; header Retry-After: 3600 | 100ms       |
+      | 3            | never for a repeated Retry-After      | respond 429; header Retry-After: 3600; header Retry-After: 3600 | 100ms       |

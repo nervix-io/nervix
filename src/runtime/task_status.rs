@@ -347,6 +347,16 @@ mod tests {
             retry: u8,
         }
 
+        // Each failure carries the back-off hint of as many seconds as its retry, so an observer
+        // that reads a failure's error, retry and hint from different publications sees them
+        // disagree.
+        fn hint_of(retry: u8) -> Option<BackoffHint> {
+            BackoffHint::new(
+                std::time::Duration::from_secs(u64::from(retry)),
+                nervix_connector::BackoffHintSource::RetryAfter,
+            )
+        }
+
         nervix_model_harness::shuttle::check_random(
             || {
                 shuttle::future::block_on(async {
@@ -367,7 +377,12 @@ mod tests {
                                     retry: 3,
                                 },
                             };
-                            writer.fail_owned(owner, sequence.first.into(), Some(sequence.retry));
+                            writer.fail_owned(
+                                owner,
+                                sequence.first.into(),
+                                Some(sequence.retry),
+                                hint_of(sequence.retry),
+                            );
                             nervix_primitives::task::yield_now().await;
                             writer.clear_owned(owner);
                             nervix_primitives::task::yield_now().await;
@@ -375,6 +390,7 @@ mod tests {
                                 owner,
                                 sequence.second.into(),
                                 Some(sequence.retry + 1),
+                                hint_of(sequence.retry + 1),
                             );
                         }));
                     }
@@ -390,6 +406,7 @@ mod tests {
                                     other => panic!("unexpected published failure: {other}"),
                                 };
                                 assert_eq!(failure.retry, Some(retry));
+                                assert_eq!(failure.backoff_hint, hint_of(retry));
                             }
                             if let Some(publication) = reader.failures() {
                                 for owner in [FailureOwner::Task, FailureOwner::Connector] {
@@ -404,6 +421,7 @@ mod tests {
                                             }
                                         };
                                         assert_eq!(failure.retry, Some(retry));
+                                        assert_eq!(failure.backoff_hint, hint_of(retry));
                                     }
                                 }
                             }
@@ -442,6 +460,8 @@ mod tests {
                     assert_eq!(connector.retry, Some(4));
                     assert_eq!(published_task.retry, Some(2));
                     assert_eq!(published_connector.retry, Some(4));
+                    assert_eq!(published_task.backoff_hint, hint_of(2));
+                    assert_eq!(published_connector.backoff_hint, hint_of(4));
                 });
             },
             1_000,
