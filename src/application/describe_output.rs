@@ -729,18 +729,38 @@ fn format_schedule_placement_lines(scheduled_node: Option<&ScheduledNode>) -> Ve
     {
         return format_partition_placement_lines(scheduled_node);
     }
-    let owner = match scheduled_node.and_then(ScheduledNode::execution_node) {
+    let owner = placement_owner(scheduled_node.and_then(ScheduledNode::execution_node));
+    let replicas = match scheduled_node {
+        Some(scheduled_node) => scheduled_node.replica_nodes(),
+        None => Vec::new(),
+    };
+    let replicas = placement_replicas(replicas, ", ");
+    vec![format!("owner: {owner}"), format!("replicas: {replicas}")]
+}
+
+/// The owner of a unit as every placement line writes it: `-` while no node executes the unit.
+pub(in crate::application) fn placement_owner(owner: Option<&ClusterNodeName>) -> &str {
+    match owner {
         Some(owner) => owner.as_str(),
         None => "-",
-    };
-    let mut replicas = "-".to_string();
-    if let Some(scheduled_node) = scheduled_node {
-        let rendered = format_replica_nodes(scheduled_node);
-        if !rendered.is_empty() {
-            replicas = rendered;
-        }
     }
-    vec![format!("owner: {owner}"), format!("replicas: {replicas}")]
+}
+
+/// The replicas of a unit as every placement line writes them, in order and separated by
+/// `separator`: `-` when the unit has none.
+pub(in crate::application) fn placement_replicas<'a>(
+    replicas: impl IntoIterator<Item = &'a ClusterNodeName>,
+    separator: &str,
+) -> String {
+    let names = replicas
+        .into_iter()
+        .map(ClusterNodeName::as_str)
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        "-".to_owned()
+    } else {
+        names.join(separator)
+    }
 }
 
 /// The partition count of a partitioned relay, then one line per partition naming its owner and
@@ -751,34 +771,13 @@ fn format_partition_placement_lines(scheduled_node: &ScheduledNode) -> Vec<Strin
         let nervix_models::UnitKind::Partition(partition) = unit.kind() else {
             continue;
         };
-        let owner = match scheduled_node.unit_execution_node(*unit) {
-            Some(owner) => owner.as_str(),
-            None => "-",
-        };
-        let replicas = scheduled
-            .replica_nodes()
-            .iter()
-            .map(|node| node.as_str())
-            .collect::<Vec<_>>();
-        let replicas = if replicas.is_empty() {
-            "-".to_string()
-        } else {
-            replicas.join(",")
-        };
+        let owner = placement_owner(scheduled_node.unit_execution_node(*unit));
+        let replicas = placement_replicas(scheduled.replica_nodes(), ",");
         lines.push(format!(
             "partition {partition}: owner={owner} replicas={replicas}"
         ));
     }
     lines
-}
-
-fn format_replica_nodes(scheduled_node: &ScheduledNode) -> String {
-    scheduled_node
-        .replica_nodes()
-        .iter()
-        .map(|node| node.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn format_processor_output_lines(outputs: &ProcessorOutputs) -> Vec<String> {

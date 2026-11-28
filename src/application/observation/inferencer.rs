@@ -23,7 +23,10 @@ use super::{
     CommandResult, ObservationError, SessionServiceImpl, command_error, command_ok,
     inspection_pages::inspection_refusal,
 };
-use crate::registry::{InferencerStatePlan, inferencer_model_fingerprint};
+use crate::{
+    application::describe_output::{placement_owner, placement_replicas},
+    registry::{InferencerStatePlan, inferencer_model_fingerprint},
+};
 
 /// One typed envelope owns every rendered fact; tensor declarations remain semantic Models.
 struct InferencerDescription {
@@ -251,9 +254,10 @@ impl InferencerDescription {
 
 impl InferencerUnitDescription {
     /// The lines `DESCRIBE INFERENCER` reports for this unit. A partition prefixes each line with
-    /// its label, as the other stateful processors' `DESCRIBE` labels a unit, and a unit whose
-    /// owner cannot answer reports its typed refusal in place of each count and of each scheduled
-    /// replica's progress.
+    /// its label, as the other stateful processors' `DESCRIBE` labels a unit. A missing owner and a
+    /// missing replica list read as `-`, as every placement line writes them, and a unit whose owner
+    /// cannot answer reports its typed refusal in place of each count and of each scheduled replica's
+    /// progress.
     fn lines(&self) -> Vec<String> {
         let label = self.unit.label_suffix();
         let prefix = if label.is_empty() {
@@ -261,16 +265,8 @@ impl InferencerUnitDescription {
         } else {
             format!("{} ", label.trim_start())
         };
-        let owner = match &self.owner {
-            Some(node) => node.as_str(),
-            None => "unavailable",
-        };
-        let replicas = self
-            .replicas
-            .iter()
-            .map(|node| node.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let owner = placement_owner(self.owner.as_ref());
+        let replicas = placement_replicas(&self.replicas, ", ");
         let mut lines = vec![
             format!("{prefix}owner: {owner}"),
             format!("{prefix}replicas: {replicas}"),
