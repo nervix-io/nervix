@@ -390,6 +390,12 @@ Feature: Bounded typed reorderer and correlator state inspection
       branches: 1
       rows: 1
       """
+    And the last command output contains
+      """
+      branch-local: true
+      persistent state: false
+      replicated state: false
+      """
     When these Plexus commands are executed on the leader node
       """
       STOP;
@@ -400,7 +406,8 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
     Then the last command output contains
       """
-      replicated state: true
+      persistent state: false
+      replicated state: false
       outputs: 1
       output 0: into=ordered construction=present branch=NODE-WIDE flush=1h max-batch-size=1MiB
       labels: {}
@@ -414,7 +421,8 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
     Then the last command output contains
       """
-      replicated state: true
+      persistent state: false
+      replicated state: false
       outputs: 1
       output 0: into=settled construction=present branch=NODE-WIDE flush=IMMEDIATE
       labels: {}

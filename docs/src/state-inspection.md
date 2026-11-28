@@ -336,10 +336,14 @@ A summary asks the owner for counts with a zero-row page. `DESCRIBE RELAY` for a
 report each execution unit's `branches:`, row or key count and `state bytes:`. A unit whose owner
 cannot answer reports the typed refusal in place of each count, as in
 `rows: unavailable (owner_unavailable)`. `DESCRIBE INFERENCER` reports each unit's published
-branches, bytes and persistence progress, and `DESCRIBE WASM PROCESSOR` the default generation, the
-latest reset and the counts of checkpoint stages and recoveries. These summaries read no row,
-tensor, key or guest value. The materialized relay summary uses the owner's stored state when the
-domain is stopped.
+branches, bytes and persistence progress from its owner's typed summary, and a unit whose owner
+cannot answer reports the same typed refusal in place of each of them, as in
+`branches: unavailable (owner_unavailable)`. The processor summaries prefix a partitioned unit's
+lines with its partition, as in `partition 1 rows: 1`, and the materialized relay summary with the
+label of its placement line, as in `partition 1: rows: 1`. `DESCRIBE WASM PROCESSOR` reports the
+default generation, the latest reset and the counts of checkpoint stages and recoveries. These
+summaries read no row, tensor, key or guest value. The materialized relay summary uses the owner's
+stored state when the domain is stopped.
 
 ## Concurrency
 

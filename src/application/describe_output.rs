@@ -1001,8 +1001,10 @@ pub(in crate::application) fn format_correlator_describe_output(
             format_correlation_timeout_action(&correlator.timeout_policy.right)
         ),
         "branch-local: true".to_string(),
-        "persistent state: true".to_string(),
-        "replicated state: true".to_string(),
+        // The records a correlator holds live only in its running branch tasks: no snapshot
+        // persists them and no replica copies them.
+        "persistent state: false".to_string(),
+        "replicated state: false".to_string(),
     ]);
     lines.extend(format_processor_output_lines(&correlator.output_routes));
     append_entity_label_lines(&mut lines, &correlator.labels);
@@ -1043,8 +1045,10 @@ pub(in crate::application) fn format_reorderer_describe_output(
             }
         ),
         "branch-local: true".to_string(),
-        "persistent state: true".to_string(),
-        "replicated state: true".to_string(),
+        // The rows a reorderer holds live only in its running branch tasks: no snapshot persists
+        // them and no replica copies them.
+        "persistent state: false".to_string(),
+        "replicated state: false".to_string(),
     ]);
     lines.extend(format_processor_output_lines(&reorderer.output_routes));
     append_entity_label_lines(&mut lines, &reorderer.labels);
@@ -1729,6 +1733,28 @@ mod tests {
             "instance 5: node=- status=idle partitions=none"
         );
         assert_eq!(EmitterInstanceStatus::Stopped.to_string(), "stopped");
+    }
+
+    /// A reorderer's held rows and a correlator's held records live only in their running branch
+    /// tasks, so their descriptions say that no snapshot persists them and no replica copies them.
+    #[test]
+    fn a_reorderer_and_a_correlator_describe_what_they_hold_as_neither_persisted_nor_replicated() {
+        let entropy = [0_u8; 256];
+        let mut arbitrary =
+            nervix_arbitrary::Arbitrary::new(&entropy, nervix_arbitrary::Domain::Plexus);
+        let name = ModelName::parse("held").assured("a literal model name");
+        let reorderer =
+            format_reorderer_describe_output(name.clone(), &arbitrary.create_reorderer(), None);
+        let correlator =
+            format_correlator_describe_output(name, &arbitrary.create_correlator(), None);
+        for description in [reorderer, correlator] {
+            assert!(
+                description.contains(
+                    "branch-local: true\npersistent state: false\nreplicated state: false\n"
+                ),
+                "{description}"
+            );
+        }
     }
 
     #[test]
