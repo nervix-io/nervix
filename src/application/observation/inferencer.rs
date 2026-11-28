@@ -255,9 +255,9 @@ impl InferencerDescription {
 impl InferencerUnitDescription {
     /// The lines `DESCRIBE INFERENCER` reports for this unit. A partition prefixes each line with
     /// its label, as the other stateful processors' `DESCRIBE` labels a unit. A missing owner and a
-    /// missing replica list read as `-`, as every placement line writes them, and a unit whose owner
-    /// cannot answer reports its typed refusal in place of each count and of each scheduled replica's
-    /// progress.
+    /// missing replica list read as `-`, as every placement line writes them. A unit whose owner
+    /// cannot answer reports its typed refusal in place of each count and of each scheduled
+    /// replica's progress.
     fn lines(&self) -> Vec<String> {
         let label = self.unit.label_suffix();
         let prefix = if label.is_empty() {

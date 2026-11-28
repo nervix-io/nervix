@@ -82,8 +82,8 @@ stateful_fault_seconds() {
 # answer in FILE. Most kinds print one `owner:` and `replicas:` pair, or one `partition N:` line per
 # partition. DESCRIBE INFERENCER prints each execution unit's `owner:` and `replicas:` lines, then
 # the state its owner reports: a single unit's unprefixed, as most kinds print them, and a
-# partition's prefixed with its label, as in `partition 2 owner: node-1`. Every kind writes `-` for a
-# unit without an execution node and for one without replicas, and the reader keeps it. A unit
+# partition's prefixed with its label, as in `partition 2 owner: node-1`. Every kind writes `-` for
+# a unit without an execution node and for one without replicas, and the reader keeps it. A unit
 # labelled as anything but a partition leaves the entity without an owner.
 stateful_entity_placement() {
     jq -Rn --rawfile description "$1" '
