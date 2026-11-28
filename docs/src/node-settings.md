@@ -1029,6 +1029,9 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-reconnect-max` | 30s | Maximum reconnect delay for host-owned retry |
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
 | `--runtime-replication-poll` | 1s | Cadence of state replication polls |
+| `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
+| `--runtime-checkpoint-announcement-retry` | 100ms | Delay before a checkpoint owner repeats an offer to lagging replicas |
+| `--runtime-replica-confirmation-recheck` | 100ms | Delay before a WASM checkpoint or reset checks its replica assignment again |
 | `--runtime-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
 | `--runtime-catch-up-pages` | 64 | Catalog pages visited in one catch-up round |
 | `--runtime-retained-removals` | 1024 | Catalog removals retained for incremental replication |
@@ -1043,7 +1046,13 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-wasm-guest-buffer-bytes` | 64MiB | Maximum guest invocation buffer |
 | `--runtime-wasm-optimize` | true | Enable WASM compilation optimisation |
 
-Counts are positive and fit the unsigned 32-bit collection bound; byte capacities are positive
+Each recheck and retry delay is positive and at most `u32::MAX` seconds. The relay hold checks at
+the earlier of its next recheck and the delivery's admission deadline. An active checkpoint offer
+uses its own retry delay. A replica report wakes a waiting WASM checkpoint or reset, and the
+confirmation recheck follows assignment changes between reports. The replication poll schedules
+idle replica catch-up rounds.
+
+Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
 and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum, and a single
 snapshot cannot exceed the concurrent staging quota. Snapshot quotas must fit the volume holding
 the temporary directory, independently of the restore-staging quota on the database volume.
