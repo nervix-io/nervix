@@ -1218,6 +1218,16 @@ public final class Probe {
             require(license.domain() == null && license.entityName() == null, "cluster licensing scope");
             require(license.entityKind().equals("LICENSE") && license.counts().rows() == 2 && license.counts().branches() == 0, "typed licensing observation");
             report("INSPECTION license rows=2");
+            for (var licenseUnit : license.units()) {
+                try (licenseUnit) {
+                    for (var licenseSection : licenseUnit.sections()) {
+                        try (licenseSection; var licenseSchema = licenseSection.schema()) {
+                            String prefix = "INSPECTION license " + licenseSection.name();
+                            for (var field : fields(licenseSchema, Nervix.Part.ROWS)) report(field.line(prefix));
+                        }
+                    }
+                }
+            }
         }
         Nervix.Inspection inspection;
         try (var outcome = session.handle.command(

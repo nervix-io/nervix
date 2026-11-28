@@ -165,109 +165,144 @@ fn summary(
     .summary()
 }
 
-/// Each column of a section: its name, its Row type and whether a cell of it may be null.
-fn columns(batch: &RecordBatch) -> Vec<(String, ParseAsType, bool)> {
-    let mut columns = Vec::new();
-    for field in batch.schema().fields() {
-        let ty = parse_as_type_from_arrow(field.data_type())
-            .assured("licensing columns use the shared scalar types");
-        columns.push((field.name().clone(), ty, field.is_nullable()));
+/// One column of a section: its name, its Row type and whether a cell of it may be null.
+#[derive(Debug, PartialEq)]
+struct Column<'a> {
+    name: &'a str,
+    ty: ParseAsType,
+    optional: bool,
+}
+
+impl<'a> Column<'a> {
+    /// A column that holds a value in every row.
+    const fn required(name: &'a str, ty: ParseAsType) -> Self {
+        Self {
+            name,
+            ty,
+            optional: false,
+        }
+    }
+
+    /// A column whose cell is null in a row that has no value for it.
+    const fn optional(name: &'a str, ty: ParseAsType) -> Self {
+        Self {
+            name,
+            ty,
+            optional: true,
+        }
+    }
+}
+
+/// The columns a section declares, in order.
+fn columns(batch: &RecordBatch) -> Vec<Column<'_>> {
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    for field in batch.schema_ref().fields() {
+        columns.push(Column {
+            name: field.name(),
+            ty: parse_as_type_from_arrow(field.data_type())
+                .assured("licensing columns use the shared scalar types"),
+            optional: field.is_nullable(),
+        });
     }
     columns
 }
 
-fn expected(columns: &[(&str, ParseAsType, bool)]) -> Vec<(String, ParseAsType, bool)> {
-    let mut expected = Vec::with_capacity(columns.len());
-    for (name, ty, optional) in columns {
-        expected.push(((*name).to_owned(), ty.clone(), *optional));
-    }
-    expected
-}
-
-fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &str, row: usize) -> (&'a T, usize) {
+fn cells<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> &'a T {
     let Some(column) = batch.column_by_name(name) else {
         panic!("the section has no `{name}` column: {:?}", columns(batch));
     };
     let Some(typed) = column.as_any().downcast_ref::<T>() else {
         panic!("`{name}` has another type: {:?}", column.data_type());
     };
-    (typed, row)
+    typed
 }
 
+/// The text the first row holds in `name`.
 fn text<'a>(batch: &'a RecordBatch, name: &str) -> &'a str {
-    let (column, row) = column::<StringArray>(batch, name, 0);
-    column.value(row)
+    cells::<StringArray>(batch, name).value(0)
 }
 
-fn count(batch: &RecordBatch, name: &str, row: usize) -> u64 {
-    let (column, row) = column::<UInt64Array>(batch, name, row);
-    column.value(row)
+fn count(batch: &RecordBatch, name: &str) -> u64 {
+    cells::<UInt64Array>(batch, name).value(0)
 }
 
-/// A datetime cell, absent when the cell is null.
-fn time(batch: &RecordBatch, name: &str, row: usize) -> Option<Timestamp> {
-    let (column, row) = column::<TimestampNanosecondArray>(batch, name, row);
-    if column.is_null(row) {
+/// The datetime the first row holds in `name`, or none when its cell is null.
+fn time(batch: &RecordBatch, name: &str) -> Option<Timestamp> {
+    let instants = cells::<TimestampNanosecondArray>(batch, name);
+    if instants.is_null(0) {
         return None;
     }
-    Some(Timestamp::from_unix_nanos(column.value(row)))
+    Some(Timestamp::from_unix_nanos(instants.value(0)))
 }
 
-fn flag(batch: &RecordBatch, name: &str, row: usize) -> bool {
-    let (column, row) = column::<BooleanArray>(batch, name, row);
-    column.value(row)
+fn flag(batch: &RecordBatch, name: &str) -> bool {
+    cells::<BooleanArray>(batch, name).value(0)
 }
 
 fn signed(at: chrono::DateTime<chrono::Utc>) -> Timestamp {
     Timestamp::try_from(at).assured("fixture times fit Timestamp")
 }
 
-const SHARED_SUMMARY: [(&str, ParseAsType, bool); 9] = [
-    ("mode", ParseAsType::String, false),
-    ("transitions_active", ParseAsType::U64, false),
-    ("policy", ParseAsType::String, false),
-    ("cluster_uid", ParseAsType::String, false),
-    ("cluster_key", ParseAsType::String, false),
-    ("cluster_key_generation", ParseAsType::U64, false),
-    ("licensing_time", ParseAsType::Datetime, false),
-    ("processing", ParseAsType::String, false),
-    ("conditions_not_understood", ParseAsType::U64, false),
+const SHARED_SUMMARY: [Column<'static>; 9] = [
+    Column::required("mode", ParseAsType::String),
+    Column::required("transitions_active", ParseAsType::U64),
+    Column::required("policy", ParseAsType::String),
+    Column::required("cluster_uid", ParseAsType::String),
+    Column::required("cluster_key", ParseAsType::String),
+    Column::required("cluster_key_generation", ParseAsType::U64),
+    Column::required("licensing_time", ParseAsType::Datetime),
+    Column::required("processing", ParseAsType::String),
+    Column::required("conditions_not_understood", ParseAsType::U64),
 ];
 
-const ACTIVATION_SUMMARY: [(&str, ParseAsType, bool); 6] = [
-    ("service", ParseAsType::String, false),
-    ("activation_id", ParseAsType::String, false),
-    ("activation_kind", ParseAsType::String, false),
-    ("activation_created_at", ParseAsType::Datetime, false),
-    ("license_key", ParseAsType::String, false),
-    ("verification", ParseAsType::String, false),
+const ACTIVATION_SUMMARY: [Column<'static>; 6] = [
+    Column::required("service", ParseAsType::String),
+    Column::required("activation_id", ParseAsType::String),
+    Column::required("activation_kind", ParseAsType::String),
+    Column::required("activation_created_at", ParseAsType::Datetime),
+    Column::required("license_key", ParseAsType::String),
+    Column::required("verification", ParseAsType::String),
 ];
 
-const VERIFIED_SUMMARY: [(&str, ParseAsType, bool); 11] = [
-    ("signing_key_revoked", ParseAsType::Bool, false),
-    ("status", ParseAsType::String, false),
-    ("license_id", ParseAsType::String, false),
-    ("organization_id", ParseAsType::String, false),
-    ("plan_code", ParseAsType::String, false),
-    ("plan_version", ParseAsType::U64, false),
-    ("term_starts_at", ParseAsType::Datetime, false),
-    ("term_ends_at", ParseAsType::Datetime, false),
-    ("refresh_after", ParseAsType::Datetime, false),
-    ("overdue_at", ParseAsType::Datetime, false),
-    ("valid_until", ParseAsType::Datetime, true),
+const VERIFIED_SUMMARY: [Column<'static>; 11] = [
+    Column::required("signing_key_revoked", ParseAsType::Bool),
+    Column::required("status", ParseAsType::String),
+    Column::required("license_id", ParseAsType::String),
+    Column::required("organization_id", ParseAsType::String),
+    Column::required("plan_code", ParseAsType::String),
+    Column::required("plan_version", ParseAsType::U64),
+    Column::required("term_starts_at", ParseAsType::Datetime),
+    Column::required("term_ends_at", ParseAsType::Datetime),
+    Column::required("refresh_after", ParseAsType::Datetime),
+    Column::required("overdue_at", ParseAsType::Datetime),
+    Column::optional("valid_until", ParseAsType::Datetime),
 ];
 
-const DECISION_SUMMARY: [(&str, ParseAsType, bool); 4] = [
-    ("decision_revision", ParseAsType::U64, false),
-    ("conditions_revision", ParseAsType::U64, false),
-    ("issued_at", ParseAsType::Datetime, false),
-    ("received_at", ParseAsType::Datetime, false),
+const DECISION_SUMMARY: [Column<'static>; 4] = [
+    Column::required("decision_revision", ParseAsType::U64),
+    Column::required("conditions_revision", ParseAsType::U64),
+    Column::required("issued_at", ParseAsType::Datetime),
+    Column::required("received_at", ParseAsType::Datetime),
 ];
 
-const CONNECTIVITY_SUMMARY: [(&str, ParseAsType, bool); 3] = [
-    ("connectivity", ParseAsType::String, false),
-    ("last_success_at", ParseAsType::Datetime, true),
-    ("last_failure_at", ParseAsType::Datetime, true),
+const CONNECTIVITY_SUMMARY: [Column<'static>; 3] = [
+    Column::required("connectivity", ParseAsType::String),
+    Column::optional("last_success_at", ParseAsType::Datetime),
+    Column::optional("last_failure_at", ParseAsType::Datetime),
+];
+
+const TRANSITIONS: [Column<'static>; 11] = [
+    Column::required("transition_id", ParseAsType::String),
+    Column::required("condition", ParseAsType::String),
+    Column::required("started_at", ParseAsType::Datetime),
+    Column::required("deadline", ParseAsType::Datetime),
+    Column::required("effective_until", ParseAsType::Datetime),
+    Column::required("previous_kind", ParseAsType::String),
+    Column::optional("previous_value", ParseAsType::U64),
+    Column::required("target_kind", ParseAsType::String),
+    Column::optional("target_value", ParseAsType::U64),
+    Column::required("usage_at_start", ParseAsType::U64),
+    Column::required("acknowledged", ParseAsType::Bool),
 ];
 
 #[test]
@@ -286,11 +321,11 @@ fn a_verified_activation_reports_each_fact_in_a_typed_column() {
         None,
     );
 
-    let mut schema = expected(&SHARED_SUMMARY);
-    schema.extend(expected(&ACTIVATION_SUMMARY));
-    schema.extend(expected(&VERIFIED_SUMMARY));
-    schema.extend(expected(&DECISION_SUMMARY));
-    schema.extend(expected(&CONNECTIVITY_SUMMARY));
+    let mut schema = Vec::from(SHARED_SUMMARY);
+    schema.extend(ACTIVATION_SUMMARY);
+    schema.extend(VERIFIED_SUMMARY);
+    schema.extend(DECISION_SUMMARY);
+    schema.extend(CONNECTIVITY_SUMMARY);
     assert_eq!(
         columns(&batch),
         schema,
@@ -312,12 +347,12 @@ fn a_verified_activation_reports_each_fact_in_a_typed_column() {
     );
     assert_eq!(text(&batch, "activation_kind"), "persistent");
     assert_eq!(
-        time(&batch, "activation_created_at", 0),
+        time(&batch, "activation_created_at"),
         Some(signed(decision.activation.created_at))
     );
     assert_eq!(text(&batch, "license_key"), "TESTABCD");
     assert_eq!(text(&batch, "verification"), "verified");
-    assert!(!flag(&batch, "signing_key_revoked", 0));
+    assert!(!flag(&batch, "signing_key_revoked"));
     assert_eq!(text(&batch, "status"), "active");
     assert_eq!(
         text(&batch, "license_id"),
@@ -328,42 +363,39 @@ fn a_verified_activation_reports_each_fact_in_a_typed_column() {
         decision.license.organization_id.to_string()
     );
     assert_eq!(text(&batch, "plan_code"), decision.license.plan.plan_code);
+    assert_eq!(count(&batch, "plan_version"), decision.license.plan.version);
     assert_eq!(
-        count(&batch, "plan_version", 0),
-        decision.license.plan.version
-    );
-    assert_eq!(
-        time(&batch, "term_starts_at", 0),
+        time(&batch, "term_starts_at"),
         Some(signed(decision.license.term_starts_at))
     );
     assert_eq!(
-        time(&batch, "term_ends_at", 0),
+        time(&batch, "term_ends_at"),
         Some(signed(decision.license.term_ends_at))
     );
     assert_eq!(
-        time(&batch, "refresh_after", 0),
+        time(&batch, "refresh_after"),
         Some(signed(decision.timing.refresh_after))
     );
     assert_eq!(
-        time(&batch, "overdue_at", 0),
+        time(&batch, "overdue_at"),
         Some(signed(decision.timing.overdue_at))
     );
     assert_eq!(
-        time(&batch, "valid_until", 0),
+        time(&batch, "valid_until"),
         None,
         "a decision without a validity bound reports a null `valid_until`"
     );
     assert_eq!(
-        count(&batch, "decision_revision", 0),
+        count(&batch, "decision_revision"),
         decision.decision_revision
     );
     assert_eq!(
-        count(&batch, "conditions_revision", 0),
+        count(&batch, "conditions_revision"),
         decision.conditions.conditions_revision
     );
     assert_eq!(text(&batch, "connectivity"), "reachable");
-    assert_eq!(time(&batch, "last_success_at", 0), Some(succeeded));
-    assert_eq!(time(&batch, "last_failure_at", 0), None);
+    assert_eq!(time(&batch, "last_success_at"), Some(succeeded));
+    assert_eq!(time(&batch, "last_failure_at"), None);
 }
 
 #[test]
@@ -385,11 +417,11 @@ fn a_revoked_signing_key_and_a_validity_bound_are_typed_facts() {
     let batch = summary(&state, &policy, LicensingConnectivity::default(), None);
 
     assert_eq!(text(&batch, "verification"), "verified");
-    assert!(flag(&batch, "signing_key_revoked", 0));
-    assert_eq!(time(&batch, "valid_until", 0), Some(signed(bounded)));
-    assert_eq!(count(&batch, "conditions_not_understood", 0), 2);
+    assert!(flag(&batch, "signing_key_revoked"));
+    assert_eq!(time(&batch, "valid_until"), Some(signed(bounded)));
+    assert_eq!(count(&batch, "conditions_not_understood"), 2);
     assert_eq!(text(&batch, "connectivity"), "unknown");
-    assert_eq!(time(&batch, "last_success_at", 0), None);
+    assert_eq!(time(&batch, "last_success_at"), None);
 }
 
 #[test]
@@ -399,14 +431,14 @@ fn an_unverifiable_decision_reports_its_rejection_as_free_text_and_no_signed_fac
     let policy = policy_of(&state);
     let batch = summary(&state, &policy, LicensingConnectivity::default(), None);
 
-    let mut schema = expected(&SHARED_SUMMARY);
-    schema.extend(expected(&ACTIVATION_SUMMARY));
-    schema.extend(expected(&[
-        ("warning", ParseAsType::String, false),
-        ("rejection", ParseAsType::String, false),
-    ]));
-    schema.extend(expected(&DECISION_SUMMARY));
-    schema.extend(expected(&CONNECTIVITY_SUMMARY));
+    let mut schema = Vec::from(SHARED_SUMMARY);
+    schema.extend(ACTIVATION_SUMMARY);
+    schema.extend([
+        Column::required("warning", ParseAsType::String),
+        Column::required("rejection", ParseAsType::String),
+    ]);
+    schema.extend(DECISION_SUMMARY);
+    schema.extend(CONNECTIVITY_SUMMARY);
     assert_eq!(columns(&batch), schema);
     assert_eq!(text(&batch, "policy"), "degraded");
     assert_eq!(text(&batch, "verification"), "unverifiable");
@@ -441,24 +473,24 @@ fn connectivity_reports_its_state_cause_since_and_reporter_in_columns_of_their_o
     );
     let connectivity_columns: Vec<_> = columns(&unreachable)
         .into_iter()
-        .skip_while(|(name, _, _)| name != "connectivity")
+        .skip_while(|column| column.name != "connectivity")
         .collect();
     assert_eq!(
         connectivity_columns,
-        expected(&[
-            ("connectivity", ParseAsType::String, false),
-            ("connectivity_since", ParseAsType::Datetime, false),
-            ("connectivity_failure", ParseAsType::String, false),
-            ("last_success_at", ParseAsType::Datetime, true),
-            ("last_failure_at", ParseAsType::Datetime, true),
-            ("connectivity_reported_by", ParseAsType::String, false),
-        ])
+        [
+            Column::required("connectivity", ParseAsType::String),
+            Column::required("connectivity_since", ParseAsType::Datetime),
+            Column::required("connectivity_failure", ParseAsType::String),
+            Column::optional("last_success_at", ParseAsType::Datetime),
+            Column::optional("last_failure_at", ParseAsType::Datetime),
+            Column::required("connectivity_reported_by", ParseAsType::String),
+        ]
     );
     assert_eq!(text(&unreachable, "connectivity"), "unreachable");
-    assert_eq!(time(&unreachable, "connectivity_since", 0), Some(failed));
+    assert_eq!(time(&unreachable, "connectivity_since"), Some(failed));
     assert_eq!(text(&unreachable, "connectivity_failure"), "timeout");
-    assert_eq!(time(&unreachable, "last_success_at", 0), Some(succeeded));
-    assert_eq!(time(&unreachable, "last_failure_at", 0), Some(failed));
+    assert_eq!(time(&unreachable, "last_success_at"), Some(succeeded));
+    assert_eq!(time(&unreachable, "last_failure_at"), Some(failed));
     assert_eq!(text(&unreachable, "connectivity_reported_by"), "node-2");
 
     let refusing = summary(
@@ -475,7 +507,7 @@ fn connectivity_reports_its_state_cause_since_and_reporter_in_columns_of_their_o
         None,
     );
     assert_eq!(text(&refusing, "connectivity"), "refusing");
-    assert_eq!(time(&refusing, "connectivity_since", 0), Some(failed));
+    assert_eq!(time(&refusing, "connectivity_since"), Some(failed));
     assert_eq!(
         text(&refusing, "connectivity_refusal"),
         "license_key_revoked"
@@ -504,17 +536,17 @@ fn an_expired_ephemeral_activation_reports_stopped_processing_and_its_reason_by_
     assert_eq!(text(&batch, "processing_stop_reason"), "ephemeral_expired");
     assert_eq!(text(&batch, "activation_kind"), "ephemeral");
     assert_eq!(
-        time(&batch, "ephemeral_expires_at", 0),
+        time(&batch, "ephemeral_expires_at"),
         Some(expired_at),
         "the instant the stop reason names is the activation's typed expiry"
     );
-    let names: Vec<String> = columns(&batch)
+    let names: Vec<&str> = columns(&batch)
         .into_iter()
-        .map(|(name, _, _)| name)
+        .map(|column| column.name)
         .collect();
     let processing = names
         .iter()
-        .position(|name| name == "processing")
+        .position(|name| *name == "processing")
         .assured("the summary reports processing");
     assert_eq!(names[processing + 1], "processing_stop_reason");
 }
@@ -533,42 +565,27 @@ fn a_release_reports_its_confirmation_by_name_and_each_transition_quota_as_kind_
     assert_eq!(text(&batch, "policy"), "releasing");
     assert_eq!(text(&batch, "release"), "confirmed");
     assert_eq!(
-        time(&batch, "released_at", 0),
+        time(&batch, "released_at"),
         Some(state.record.licensing_time)
     );
 
     let transitions = transitions_batch(&policy);
     assert_eq!(
         columns(&transitions),
-        expected(&[
-            ("transition_id", ParseAsType::String, false),
-            ("condition", ParseAsType::String, false),
-            ("started_at", ParseAsType::Datetime, false),
-            ("deadline", ParseAsType::Datetime, false),
-            ("effective_until", ParseAsType::Datetime, false),
-            ("previous_kind", ParseAsType::String, false),
-            ("previous_value", ParseAsType::U64, true),
-            ("target_kind", ParseAsType::String, false),
-            ("target_value", ParseAsType::U64, true),
-            ("usage_at_start", ParseAsType::U64, false),
-            ("acknowledged", ParseAsType::Bool, false),
-        ]),
+        TRANSITIONS,
         "a quota is a typed kind and value, and the acknowledgement a boolean"
     );
     assert_eq!(transitions.num_rows(), 1);
-    let (previous_value, row) = column::<UInt64Array>(&transitions, "previous_value", 0);
+    assert_eq!(text(&transitions, "previous_kind"), "unlimited");
     assert!(
-        previous_value.is_null(row),
+        cells::<UInt64Array>(&transitions, "previous_value").is_null(0),
         "an unlimited quota has no value"
     );
-    let (previous_kind, row) = column::<StringArray>(&transitions, "previous_kind", 0);
-    assert_eq!(previous_kind.value(row), "unlimited");
-    let (target_kind, row) = column::<StringArray>(&transitions, "target_kind", 0);
-    assert_eq!(target_kind.value(row), "bounded");
-    assert_eq!(count(&transitions, "target_value", 0), 3);
-    assert_eq!(count(&transitions, "usage_at_start", 0), 7);
+    assert_eq!(text(&transitions, "target_kind"), "bounded");
+    assert_eq!(count(&transitions, "target_value"), 3);
+    assert_eq!(count(&transitions, "usage_at_start"), 7);
     assert!(
-        flag(&transitions, "acknowledged", 0),
+        flag(&transitions, "acknowledged"),
         "a released transition is acknowledged"
     );
 }
@@ -586,15 +603,15 @@ fn the_free_policy_reports_only_the_shared_facts() {
     let policy = policy_of(&free);
     let batch = summary(&free, &policy, LicensingConnectivity::default(), None);
 
-    assert_eq!(columns(&batch), expected(&SHARED_SUMMARY));
+    assert_eq!(columns(&batch), SHARED_SUMMARY);
     assert_eq!(text(&batch, "mode"), "free");
     assert_eq!(text(&batch, "policy"), "free");
     assert_eq!(text(&batch, "processing"), "running");
     let transitions = transitions_batch(&policy);
     assert_eq!(transitions.num_rows(), 0);
     assert_eq!(
-        columns(&transitions).len(),
-        11,
+        columns(&transitions),
+        TRANSITIONS,
         "an empty transitions section keeps its typed schema"
     );
 }

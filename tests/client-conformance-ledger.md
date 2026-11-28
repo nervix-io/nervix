@@ -299,7 +299,10 @@ The same host probes read `DESCRIBE LICENSE` as a cluster-license page with two 
 no branches. Its domain and model name are absent, its entity kind is `LICENSE`, and its
 `summary`, `capabilities` and `transitions` sections use the same Row sections. The conformance
 clusters run under the free policy and commit no licensing transition, so the two rows are the
-summary row and the row of the catalog's one capability. The Python probe also checks that its one
+summary row and the row of the catalog's one capability. Each probe reports the three sections'
+columns in order, one typed and nullable or required column per fact, and the scenario states them
+once for every host: an empty `transitions` section keeps its schema, with each quota as a kind and
+a nullable bound and the acknowledgement as a boolean. The Python probe also checks that its one
 unit lists exactly those three sections in that order, and that `transitions` carries no frames
 and omits no rows. Go, Node.js and Bun decode the typed entity
 union in the shared corpus, including a cluster-license `NotReady` refusal.

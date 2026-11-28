@@ -1162,6 +1162,9 @@ def run_inspection(session, report):
     transitions = license.units[0].sections[2]
     assert transitions.frames == [] and transitions.omitted_rows == 0
     report("INSPECTION license rows=2")
+    for section in license.units[0].sections:
+        for field in described(section.schema.fields):
+            report(field_line(f"INSPECTION license {section.name}", field))
     outcome = execute(session, "SHOW RELAY events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;")
     inspection = outcome.state_inspection
     assert inspection is not None
