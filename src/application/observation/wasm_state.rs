@@ -637,13 +637,12 @@ impl SessionServiceImpl {
             let frames = self.native_wasm_state_frames(request, deadline).await?;
             return Ok(frames.map(Ok).boxed());
         }
-        let (mut sender, receiver) = self
+        let receiver = self
             .inner
             .interconnect
-            .open_duplex_stream(&owner, request)
+            .request_response_frames(&owner, request)
             .await
             .map_err(remote_wasm_failure)?;
-        sender.finish().map_err(remote_wasm_failure)?;
         Ok(stream::try_unfold(receiver, |mut receiver| async move {
             let frame = receiver.next().await.map_err(remote_wasm_failure)?;
             Ok(frame.map(|frame| (frame, receiver)))
@@ -770,10 +769,6 @@ impl SessionServiceImpl {
         };
         let records = WasmOwnerRecords {
             service: self.clone(),
-            #[cfg(feature = "testing")]
-            domain: request.domain,
-            #[cfg(feature = "testing")]
-            processor,
             render_plan,
             sources,
             entries: entries.into_iter(),
@@ -785,10 +780,21 @@ impl SessionServiceImpl {
             ended: false,
             wrote_entry: false,
         };
+        // The test stream carries the fault selector alongside the reader.
+        #[cfg(feature = "testing")]
+        let records = stream::unfold(
+            (records, request.domain, processor),
+            |(mut owner, domain, processor)| async move {
+                let record = owner.next(&domain, &processor).await?;
+                Some((record, (owner, domain, processor)))
+            },
+        );
+        #[cfg(not(feature = "testing"))]
+        let records = stream::unfold(records, |mut owner| async move {
+            owner.next().await.map(|record| (record, owner))
+        });
         Ok(stream::once(std::future::ready(header))
-            .chain(stream::unfold(records, |mut owner| async move {
-                owner.next().await.map(|record| (record, owner))
-            }))
+            .chain(records)
             .boxed())
     }
 
@@ -921,10 +927,6 @@ async fn read_wasm_unit_header(
 /// Captured unit facts and the entries that have yet to be delivered.
 struct WasmOwnerRecords {
     service: SessionServiceImpl,
-    #[cfg(feature = "testing")]
-    domain: DomainName,
-    #[cfg(feature = "testing")]
-    processor: ModelName,
     render_plan: Option<WasmDescriptionPlan>,
     sources: Vec<WasmDescriptionSource>,
     entries: std::vec::IntoIter<WasmBranchStateInspection>,
@@ -938,7 +940,11 @@ struct WasmOwnerRecords {
 }
 
 impl WasmOwnerRecords {
-    async fn next(&mut self) -> Option<WasmStatePageFrame> {
+    async fn next(
+        &mut self,
+        #[cfg(feature = "testing")] domain: &DomainName,
+        #[cfg(feature = "testing")] processor: &ModelName,
+    ) -> Option<WasmStatePageFrame> {
         #[cfg(feature = "testing")]
         use crate::WasmStatePageFault;
 
@@ -955,7 +961,7 @@ impl WasmOwnerRecords {
             .inner
             .runtime
             .fault_injection()
-            .wasm_state_page_fault(&self.domain, &self.processor);
+            .wasm_state_page_fault(domain, processor);
         #[cfg(feature = "testing")]
         if fault == Some(WasmStatePageFault::EveryReply) {
             return Some(self.refuse(StateInspectionRejection::ReplyTooLarge));

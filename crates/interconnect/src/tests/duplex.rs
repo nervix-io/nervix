@@ -39,6 +39,58 @@ impl InterconnectDuplexRequest for CountingStream {
     const SETUP_DEADLINE: crate::DuplexSetupDeadline = crate::DuplexSetupDeadline::Liveness;
 }
 
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct ResponseOnlyOpening;
+
+impl InterconnectDuplexRequest for ResponseOnlyOpening {
+    type Item = ();
+    type Response = CountingAnswer;
+
+    const NAME: &'static str = "test_response_only_opening";
+    const CLASS: PoolClass = PoolClass::Commands;
+    const SETUP_DEADLINE: crate::DuplexSetupDeadline = crate::DuplexSetupDeadline::Liveness;
+}
+
+#[nervix_primitives::test]
+async fn a_response_only_opening_ends_input_before_the_owner_replies() {
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_b,
+        ..
+    } = connected_transports().await;
+    transport_b
+        .register_duplex_handler::<ResponseOnlyOpening, _, _>(|_, _, mut items| async move {
+            let input = items
+                .next()
+                .await
+                .assured("the request direction ends cleanly");
+            assert!(input.is_none(), "the opening is the whole request");
+            let answers = futures_util::stream::iter([Ok(CountingAnswer { value: 1 })]);
+            Ok(DuplexResponses::new(answers))
+        })
+        .assured("the peer registers one response-only handler");
+
+    let (first, end) = timeout(Duration::from_secs(10), async {
+        let mut answers = transport_a
+            .request_response_frames(&node_b, ResponseOnlyOpening)
+            .await
+            .assured("the owner accepts the complete request");
+        let first = answers.next().await.assured("the owner sends its answer");
+        let end = answers
+            .next()
+            .await
+            .assured("the owner ends its reply cleanly");
+        (first, end)
+    })
+    .await
+    .assured("the owner can await the input end before sending its reply");
+    assert_eq!(first, Some(CountingAnswer { value: 1 }));
+    assert_eq!(end, None);
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+}
+
 const PIPELINED_ITEMS: u64 = 32;
 
 #[derive(Debug, Archive, Serialize, Deserialize)]

@@ -3174,7 +3174,8 @@ relationship checks applied before publication and at receipt.
 domain, the WASM processor, one execution unit, the committed control revision the coordinator
 planned the read at, the resolved branch selector, the key of the last entry an earlier page
 returned, entry, section and byte limits, the remaining time and the exact owner process. The
-caller finishes its input upon opening. The owner waits until it has applied that
+opening frame also ends the request direction, so the owner can send and finish a reply as soon
+as it has an answer. The owner waits until it has applied that
 control revision and refuses a newer one as a stale continuation, so any change committed between
 two pages, a reset included, ends the read rather than mixing two schedules. It then checks that it executes the unit and
 that the target names its own incarnation, and reads the unit's committed lifetimes, reset and
