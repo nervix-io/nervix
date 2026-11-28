@@ -438,6 +438,11 @@ rows: unavailable (owner_unavailable)
 state bytes: unavailable (owner_unavailable)
 ```
 
+`DESCRIBE REORDERER` also reports `persistent state: false` and `replicated state: false`: the rows
+a reorderer holds live only in its running branch tasks. No snapshot saves them and no replica
+copies them, so they are lost with their owner node, and a node's shutdown cuts them, as [Saving
+What The Node Holds](shutdown.md#saving-what-the-node-holds) describes.
+
 ## Window processor
 
 Windows are set-only. Aggregates appear directly in route `SET`; there is no `AGGREGATE` clause.
@@ -786,11 +791,29 @@ ONNX session memory are outside that count. A stateless inferencer reports zero.
 
 For a running stateful inferencer, the summary reports each execution unit's owner and replicas,
 the branches in its published state and their bytes, and publication, persistence and replica
-progress. These are observations of immutable publications, not a synchronized state cut. Revisions
+progress:
+
+```text
+owner: node-1
+replicas: node-2
+branches: 2
+state bytes: 16
+published revision: 7
+persisted revision: 7
+replica node-2 replicated revision: 7
+```
+
+These are observations of immutable publications, not a synchronized state cut. Revisions
 are branch-local: a unit's revision at each stage is the highest branch revision observed at that
 stage, not a checkpoint covering every branch. Missing observations are shown as unavailable;
-revision zero remains a valid observed baseline. The summary reads no tensor values or branch-key
-values. Any node can serve the command by asking the scheduled unit owners for their typed facts.
+revision zero remains a valid observed baseline. A partitioned inferencer prefixes each line with
+its partition, as in `partition 1 branches: 1`, as [`DESCRIBE REORDERER`](#inspect-held-rows) does.
+A unit whose owner cannot answer, such as a unit whose owner node stopped, reports the typed refusal
+in place of each count and of each replica's progress, as in
+`branches: unavailable (owner_unavailable)`, once failure detection judges that owner gone, and
+every unit whose owner answers still reports its own. The summary reads no tensor values or
+branch-key values. Any node can serve the command by asking the scheduled unit owners for their
+typed facts.
 
 The [inferencer state metrics](metrics-and-observability.md#inferencer-state) measure active state
 bytes, snapshot failures and branch initialization on each execution owner.
@@ -1003,7 +1026,9 @@ alive, so the byte count is the logical Arrow bytes of the batches the held reco
 batch counted once however many of its records are pending.
 
 `DESCRIBE CORRELATOR` reports the same `branches:`, `rows:` and `state bytes:` lines as
-`DESCRIBE REORDERER`, counting the records of both sides.
+`DESCRIBE REORDERER`, counting the records of both sides, and the same `persistent state: false` and
+`replicated state: false` lines: the records a correlator holds live only in its running branch
+tasks too, and no snapshot or replica keeps them.
 
 ## Reingestor
 

@@ -8,18 +8,21 @@
     nervix::layer(control_plane, reason = "composes typed inference descriptions")
 )]
 
-use error_stack::{Report, ResultExt as _};
+use error_stack::Report;
 use nervix_interconnect::{
     DescribeInferencerRequest, RemoteOperationFailure, RemoteOperationSubject, RuntimeState,
 };
 use nervix_models::{
     ClusterNodeName, CreateInferencer, DescribeInferencer, DomainName, DomainNodeRef,
     DomainNodeUnitRef, InferencerExecutionMode, InferencerStateSummary, InferencerWorkingMemory,
-    Model, ModelKind, NodeRef, ScheduledNode, Unit,
+    Model, ModelKind, NodeRef, ScheduledNode, StateInspectionRejection, Unit,
 };
 use nervix_primitives::task::consume_budget;
 
-use super::{CommandResult, ObservationError, SessionServiceImpl, command_error, command_ok};
+use super::{
+    CommandResult, ObservationError, SessionServiceImpl, command_error, command_ok,
+    inspection_pages::inspection_refusal,
+};
 use crate::registry::{InferencerStatePlan, inferencer_model_fingerprint};
 
 /// One typed envelope owns every rendered fact; tensor declarations remain semantic Models.
@@ -30,11 +33,14 @@ struct InferencerDescription {
     units: Vec<InferencerUnitDescription>,
 }
 
+/// One execution unit's placement and what its owner reported of the state the unit carries.
 struct InferencerUnitDescription {
     unit: Unit,
     owner: Option<ClusterNodeName>,
     replicas: Vec<ClusterNodeName>,
-    state: Option<InferencerStateSummary>,
+    /// The owner's typed summary, or the typed refusal that takes the place of its counts when the
+    /// owner cannot answer.
+    state: Result<InferencerStateSummary, StateInspectionRejection>,
 }
 
 fn state_identity(node: &ScheduledNode) -> Option<RuntimeState> {
@@ -95,42 +101,19 @@ impl SessionServiceImpl {
                 consume_budget().await;
                 let owner = placement.execution_node().cloned();
                 let replicas = placement.replica_nodes().into_iter().cloned().collect();
-                let state = if let Some(owner) = &owner {
-                    let request = DescribeInferencerRequest {
-                        domain: domain.clone(),
-                        name: describe.name.clone(),
-                        unit: *unit,
-                        state: expected,
-                    };
-                    let result = if owner == self.inner.consensus.local_node_id() {
-                        self.handle_describe_inferencer_request(request)
-                            .await
-                            .map_err(|failure| {
-                                Report::new(ObservationError::RemoteDescribeFailure { failure })
-                            })
-                    } else {
-                        match self
-                            .inner
-                            .interconnect
-                            .request(owner, request)
-                            .await
-                            .change_context(ObservationError::RemoteDescribeRequest {
-                                domain: domain.clone(),
-                                entity: NodeRef::new(ModelKind::Inferencer, describe.name.clone()),
-                                node: owner.clone(),
-                            }) {
-                            Ok(result) => result.map_err(|failure| {
-                                Report::new(ObservationError::RemoteDescribeFailure { failure })
-                            }),
-                            Err(error) => Err(error),
-                        }
-                    };
-                    match result {
-                        Ok(summary) => Some(summary),
-                        Err(error) => return command_error(format!("{error:#}")),
+                // A unit without an owner has nobody to answer for it, as the other stateful
+                // processors report such a unit.
+                let state = match &owner {
+                    Some(owner) => {
+                        let request = DescribeInferencerRequest {
+                            domain: domain.clone(),
+                            name: describe.name.clone(),
+                            unit: *unit,
+                            state: expected,
+                        };
+                        self.inferencer_unit_state(owner, request).await
                     }
-                } else {
-                    None
+                    None => Err(StateInspectionRejection::OwnerUnavailable),
                 };
                 units.push(InferencerUnitDescription {
                     unit: *unit,
@@ -151,6 +134,41 @@ impl SessionServiceImpl {
             Err(error) => command_error(format!(
                 "failed to render inferencer description: {error:#}"
             )),
+        }
+    }
+
+    /// The typed summary `owner` reports for the unit `request` names, or the typed refusal that
+    /// takes the place of its counts when the owner cannot answer. An owner that cannot be reached,
+    /// or that answers with a failure, never fails the description of the other units; the
+    /// complete failure is recorded where it is projected to the refusal.
+    async fn inferencer_unit_state(
+        &self,
+        owner: &ClusterNodeName,
+        request: DescribeInferencerRequest,
+    ) -> Result<InferencerStateSummary, StateInspectionRejection> {
+        if owner == self.inner.consensus.local_node_id() {
+            return match self.handle_describe_inferencer_request(request).await {
+                Ok(summary) => Ok(summary),
+                Err(failure) => Err(owner_failure_refusal(failure)),
+            };
+        }
+        let context = ObservationError::RemoteDescribeRequest {
+            domain: request.domain.clone(),
+            entity: NodeRef::new(ModelKind::Inferencer, request.name.clone()),
+            node: owner.clone(),
+        };
+        let answer = match self.inner.interconnect.request(owner, request).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                return Err(inspection_refusal(
+                    error.change_context(context),
+                    StateInspectionRejection::OwnerUnavailable,
+                ));
+            }
+        };
+        match answer {
+            Ok(summary) => Ok(summary),
+            Err(failure) => Err(owner_failure_refusal(failure)),
         }
     }
 
@@ -225,43 +243,76 @@ impl InferencerDescription {
                 .map(|line| format!("  {line}")),
         );
         for unit in &self.units {
-            lines.push(format!("unit: {:?}", unit.unit));
-            let owner = match &unit.owner {
-                Some(node) => node.as_str(),
-                None => "unavailable",
-            };
-            lines.push(format!("  owner: {owner}"));
-            lines.push(format!(
-                "  replicas: {}",
-                unit.replicas
-                    .iter()
-                    .map(|node| node.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-            if let Some(state) = &unit.state {
-                lines.push(format!("  branches: {}", state.branches));
-                lines.push(format!("  state bytes: {}", state.state_bytes));
+            lines.extend(unit.lines());
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+impl InferencerUnitDescription {
+    /// The lines `DESCRIBE INFERENCER` reports for this unit. A partition prefixes each line with
+    /// its label, as every other `DESCRIBE` labels a unit, and a unit whose owner cannot answer
+    /// reports its typed refusal in place of each count and of each scheduled replica's progress.
+    fn lines(&self) -> Vec<String> {
+        let label = self.unit.label_suffix();
+        let prefix = if label.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", label.trim_start())
+        };
+        let owner = match &self.owner {
+            Some(node) => node.as_str(),
+            None => "unavailable",
+        };
+        let replicas = self
+            .replicas
+            .iter()
+            .map(|node| node.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut lines = vec![
+            format!("{prefix}owner: {owner}"),
+            format!("{prefix}replicas: {replicas}"),
+        ];
+        match &self.state {
+            Ok(state) => {
+                lines.push(format!("{prefix}branches: {}", state.branches));
+                lines.push(format!("{prefix}state bytes: {}", state.state_bytes));
                 lines.push(format!(
-                    "  published revision: {}",
+                    "{prefix}published revision: {}",
                     revision(state.published_revision)
                 ));
                 lines.push(format!(
-                    "  persisted revision: {}",
+                    "{prefix}persisted revision: {}",
                     revision(state.persisted_revision)
                 ));
                 for replica in &state.replicas {
                     lines.push(format!(
-                        "  replica {} replicated revision: {}",
+                        "{prefix}replica {} replicated revision: {}",
                         replica.node.as_str(),
                         revision(replica.replicated_revision)
                     ));
                 }
-            } else {
-                lines.push("  state: unavailable".to_owned());
+            }
+            Err(reason) => {
+                let refused = format!("unavailable ({})", reason.as_ref());
+                for count in [
+                    "branches",
+                    "state bytes",
+                    "published revision",
+                    "persisted revision",
+                ] {
+                    lines.push(format!("{prefix}{count}: {refused}"));
+                }
+                for replica in &self.replicas {
+                    lines.push(format!(
+                        "{prefix}replica {} replicated revision: {refused}",
+                        replica.as_str()
+                    ));
+                }
             }
         }
-        Ok(lines.join("\n"))
+        lines
     }
 }
 
@@ -271,3 +322,24 @@ fn revision(value: Option<u64>) -> String {
         None => "unavailable".to_owned(),
     }
 }
+
+/// The typed refusal that takes the place of a unit's counts when its owner answered with a
+/// failure. An owner that is not ready yet says so; an owner that does not serve the unit, holds no
+/// such entity or could not read its summary leaves the owner unavailable. The diagnostic records
+/// the complete failure before its projection leaves this boundary.
+fn owner_failure_refusal(failure: RemoteOperationFailure) -> StateInspectionRejection {
+    let reason = match &failure {
+        RemoteOperationFailure::NotReady { .. } => StateInspectionRejection::NotReady,
+        RemoteOperationFailure::Rejected { .. }
+        | RemoteOperationFailure::Unavailable { .. }
+        | RemoteOperationFailure::Failed { .. } => StateInspectionRejection::OwnerUnavailable,
+    };
+    inspection_refusal(
+        Report::new(ObservationError::RemoteDescribeFailure { failure }),
+        reason,
+    )
+}
+
+#[cfg(test)]
+#[path = "inferencer_tests.rs"]
+mod tests;

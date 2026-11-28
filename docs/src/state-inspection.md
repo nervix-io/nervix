@@ -330,9 +330,12 @@ A summary never needs a full read. `DESCRIBE DEDUPLICATOR`, `DESCRIBE REORDERER`
 or key count and `state bytes:` through the same owner routing with a page that asks for no row,
 and a unit whose owner cannot answer reports the typed refusal in place of each count, as in
 `rows: unavailable (owner_unavailable)`. `DESCRIBE INFERENCER` reports each unit's published
-branches, bytes and persistence progress, and `DESCRIBE WASM PROCESSOR` the default generation, the
-latest reset and the counts of checkpoint stages and recoveries. These summaries read no row,
-tensor, key or guest value.
+branches, bytes and persistence progress from its owner's typed summary, and a unit whose owner
+cannot answer reports the same typed refusal in place of each of them, as in
+`branches: unavailable (owner_unavailable)`. Each of these summaries prefixes a partitioned unit's
+lines with its partition, as in `partition 1 rows: 1`. `DESCRIBE WASM PROCESSOR` reports the
+default generation, the latest reset and the counts of checkpoint stages and recoveries. These
+summaries read no row, tensor, key or guest value.
 
 ## Concurrency
 
