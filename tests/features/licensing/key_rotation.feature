@@ -167,7 +167,13 @@ Feature: Cluster licensing key rotation
     And an explicit license refresh is refused by decision verification
     Then node "node-1" eventually describes this license without a selected domain
       """
-      verification: verified (signing key revoked)
+      verification: verified
+      signing key revoked: true
+      """
+    And the last license inspection reports these typed facts
+      """
+      summary verification string verified
+      summary signing_key_revoked bool true
       """
     And the revocation triggers a background refresh before its ordinary deadline
     When the licensing service installs a replacement working key
