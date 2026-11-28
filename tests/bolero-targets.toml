@@ -3822,6 +3822,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connector/src/__fuzz__/backoff_hint__tests__bolero_retry_after_reads_the_delay_every_valid_field_states/corpus"
+domain_version = 1
+features = []
+id = "connector-retry-after-valid-fields"
+invariant = "One Retry-After field in delay-seconds, IMF-fixdate, RFC 850 or asctime form, with or without whitespace around it, states exactly the wait it names from the arrival, nothing for a date already past or a wait of zero, and nothing when the same field is repeated."
+manifest = "Cargo.toml"
+max_input_bytes = 16
+package = "nervix-connector"
+random_iterations = 256
+source = "crates/connector/src/backoff_hint_tests.rs"
+test = "backoff_hint::tests::bolero_retry_after_reads_the_delay_every_valid_field_states"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connector/src/__fuzz__/backoff_hint__tests__bolero_retry_after_states_no_hint_for_a_value_of_neither_form/corpus"
+domain_version = 1
+features = []
+id = "connector-retry-after-field-values"
+invariant = "An arbitrary Retry-After field value states a hint only when, without the whitespace around it, it is whole ASCII digits or an HTTP-date, and then exactly the wait it names; digits that ask for no representable wait state none, and a repeated field states none."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector"
+random_iterations = 256
+source = "crates/connector/src/backoff_hint_tests.rs"
+test = "backoff_hint::tests::bolero_retry_after_states_no_hint_for_a_value_of_neither_form"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connector/src/__fuzz__/row_requests__tests__bolero_divisions_hold_every_member_once_within_both_limits/corpus"
 domain_version = 1
 features = []

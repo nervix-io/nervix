@@ -361,3 +361,57 @@ Feature: Sentry emission
       | 3            | 12345678123456781234567812345678     |
       | 1            | 12345678-1234-5678-1234-567812345678 |
       | 3            | 12345678-1234-5678-1234-567812345678 |
+
+  @sentry_backoff_hints
+  Scenario Outline: A Sentry emitter waits the back-off its answer names, <case>, and only up to MAX
+    Given HTTP receiver "sentry" is running
+    And HTTP receiver "sentry" answers with
+      """
+      <response>
+      """
+    And HTTP receiver "sentry" answers unscripted requests with "respond 200"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA declared_event (message STRING);
+      CREATE JAQ JSON CODEC declared_codec TO SCHEMA declared_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '.';
+      CREATE RELAY errors SCHEMA declared_event UNBRANCHED;
+      CREATE VHOST edge sentry-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT error_ingress ON edge PATH '/errors';
+      CREATE HTTP ENDPOINT INGESTOR error_ingestor
+        FROM error_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
+        TO errors INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE SENTRY CLIENT sentry_main CONFIG {
+        'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
+        'timeout_ms' = 5000
+      };
+      CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
+        TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s
+        ENCODE USING declared_codec INHERIT ALL
+        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      START;
+      """
+    When http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"
+      """
+      {"message":"rate limited"}
+      """
+    Then HTTP receiver "sentry" eventually receives at least 2 requests
+    And HTTP receiver "sentry" request 2 arrived at least "<minimum_gap>" after request 1
+    And Sentry receiver "sentry" recorded 1 distinct event across 2 attempts
+      """
+      {"message":"rate limited"}
+      """
+
+    Examples:
+      | cluster_size | case                                  | response                                                       | minimum_gap |
+      | 1            | from its rate limits                  | respond 429; header X-Sentry-Rate-Limits: 2:error:organization | 2s          |
+      | 3            | from its rate limits                  | respond 429; header X-Sentry-Rate-Limits: 2:error:organization | 2s          |
+      | 1            | when its Retry-After asks for an hour | respond 429; header Retry-After: 3600                          | 3s          |
+      | 3            | when its Retry-After asks for an hour | respond 429; header Retry-After: 3600                          | 3s          |
+      | 1            | never for a fractional Retry-After    | respond 429; header Retry-After: 3600.5                        | 100ms       |
+      | 3            | never for a fractional Retry-After    | respond 429; header Retry-After: 3600.5                        | 100ms       |
