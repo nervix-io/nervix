@@ -13,7 +13,6 @@
 use futures_util::FutureExt as _;
 
 use super::*;
-use crate::runtime::relay_memory_hold::RECHECK_INTERVAL;
 
 /// The process epoch of the receiver run that admits the fixtures' records.
 const RECEIVER_RUN: u64 = 11;
@@ -32,7 +31,10 @@ fn storage_deadline() -> Instant {
 /// position while they wait, and are stored once the memory that filled the budget returns.
 #[nervix_primitives::test(start_paused = true)]
 async fn records_wait_for_room_and_are_stored_once_it_returns() {
-    let owners = RemoteDispatchRegistry::with_capacity(1);
+    let recheck_interval = Duration::from_millis(17);
+    let recheck =
+        Setting::resolve(Some(recheck_interval), &()).assured("the test cadence validates");
+    let owners = RemoteDispatchRegistry::new(Executor::default(), 1, recheck);
     let capacity = owners.executor.snapshot().relay_memory.capacity_bytes;
     let occupied = owners
         .executor
@@ -67,7 +69,13 @@ async fn records_wait_for_room_and_are_stored_once_it_returns() {
     );
 
     drop(occupied);
-    nervix_primitives::time::advance(RECHECK_INTERVAL).await;
+    let before_recheck = Duration::from_millis(16);
+    nervix_primitives::time::advance(before_recheck).await;
+    assert!(
+        storage.as_mut().now_or_never().is_none(),
+        "storage checks again at the configured cadence"
+    );
+    nervix_primitives::time::advance(recheck_interval - before_recheck).await;
     let Some(Ok(RecordStorage::Stored {
         registrations: ids,
         timing,
@@ -220,11 +228,11 @@ fn remote_ack_owner_cost() {
     use nervix_primitives::time::Instant;
     use sorted_vec::SortedVec;
 
+    let settings = nervix_models::DataPlaneSettings::default();
     let owners = RemoteDispatchRegistry::new(
         Executor::default(),
-        nervix_models::DataPlaneSettings::default()
-            .delivery_capacity()
-            .arch_into(),
+        settings.delivery_capacity().arch_into(),
+        settings.relay_memory_recheck,
     );
     for rows in [1, 64] {
         for sample in 0..5 {

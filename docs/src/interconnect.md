@@ -599,7 +599,8 @@ Emitter statements exchanged through the control plane use explicit `KEY` expres
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
 `WIRE_CONTRACT` fingerprint identifies that archived Model layout, including the `parametrizer`
 Model kind, an inferencer's required `WORKING MEMORY` policy, a WASM processor's required
-`MAX TABLE ELEMENTS`, the typed `payload` expression scope,
+`MAX TABLE ELEMENTS`, a codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with
+their rounding words, the typed `payload` expression scope,
 typed materialized relay inspection, ingestor read interactions,
 corridor/domain-wide placement coverage, pace-only domain configuration, exact partition/instance
 relocation selections, ingestor acknowledgement and connector lifecycle observations, and the current
@@ -2196,8 +2197,9 @@ the typed transport cause beneath the target and placement context, so a departe
 distinguished from capacity, connection and framing failures without inspecting checkpoint bytes.
 
 The owner of a placement offers its newest checkpoint to the replicas the committed schedule
-assigns, and repeats the offer every 100 milliseconds to each replica that has not acknowledged
-that revision, until every one of them has, the node stops being the placement's primary, the
+assigns. It repeats the offer to each replica still missing the revision after the node's
+`--runtime-checkpoint-announcement-retry` (100 milliseconds by default), until every replica has
+acknowledged it, the node stops being the placement's primary, the
 placement's state goes away, or the node stops. A newer checkpoint taken meanwhile raises the
 revision on offer instead of starting a second offer. Each announcer retains the installed route
 and reads its primary and replica set from the same assignment slot used by checkpoint execution.

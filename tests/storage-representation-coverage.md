@@ -70,7 +70,7 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`.
-The `NERVIX DUR CODEC` registry signature and `raft_81e54dbb78ab6f1c_`
+The `NERVIX DUR CODEC` registry signature and `raft_460627f5ca43176e_`
 consensus namespace identify the current Model layout before decoding, including the `parametrizer` kind text of the
 declared entity that defines a parametrization, the ordered `RATE LIMIT` clauses an
 ingestor body writes, the `SET RATE LIMIT` and `DROP RATE LIMIT` alterations, the required
@@ -91,7 +91,7 @@ Kafka's and Pulsar's `SET START AT`, a declared quiesce mode and `SET CLIENT` wh
 or writes through a client. They mix them with the shared operations, the in-place construction
 changes of a route or an emitter, and an emitter's envelope clauses and properties. The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_81e54dbb78ab6f1c_` consensus namespace identifies the
+and the `raft_460627f5ca43176e_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -99,11 +99,12 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_81e54dbb78ab6f1c_` namespace and `ClusterState` encoding 61
+`raft_460627f5ca43176e_` namespace and `ClusterState` encoding 62
 identify the current layout, which includes labels on domains, logical resources and users and
 the one label edit, setting and removing keys, that administrative label commands and transaction
 statements store, each node's trace export and web console pacing capabilities, measured database
-volume and both databases' open-file limits in its committed capability claim, interconnect
+volume and both databases' open-file limits in its committed capability claim, node-local relay
+memory and replica check cadences, interconnect
 capabilities that announce only the transport's handshake, queue, window and backoff policy, with
 no request or progress timeout, listener bounds that carry the gRPC listener's HTTP/2 windows, send
 buffer and reset limits, the HTTP/1 header count and the WebSocket write buffer, and a remote

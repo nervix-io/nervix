@@ -569,16 +569,17 @@ Transaction commit plans and step effects hold no lifecycle step.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_81e54dbb78ab6f1c_logs`, `raft_81e54dbb78ab6f1c_meta`, `raft_81e54dbb78ab6f1c_state` and
-`raft_81e54dbb78ab6f1c_snapshots`, named by the stored-shape marker `81e54dbb78ab6f1c` ([Keyspace
+`raft_460627f5ca43176e_logs`, `raft_460627f5ca43176e_meta`, `raft_460627f5ca43176e_state` and
+`raft_460627f5ca43176e_snapshots`, named by the stored-shape marker `460627f5ca43176e` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
 validates their complete pair before returning the record. The parameters also carry the coherent remote acknowledgement
 group, payload unfold policy and UDF compile budget. Their durations use validated, lossless seconds
 and nanoseconds projections so ordinary Raft records keep their inline footprint bound. Admitted node
-capabilities carry runtime capacities, the UDF watchdog among the engine capabilities, local shutdown
-budgets, listener bounds and the size of the volume that holds the node's database directory.
+capabilities carry runtime capacities and the local relay and replica cadences. They also carry
+the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
+size of the volume that holds the node's database directory.
 This namespace also includes durable cluster identity rotation and activation release operations.
 It identifies the current Model and stored transaction statement layouts, including
 `DESCRIBE INFERENCER`, `SHOW WASM PROCESSOR ... STATE`, `SHOW INFERENCER ... STATE`,

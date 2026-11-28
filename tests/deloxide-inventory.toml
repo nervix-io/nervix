@@ -7254,6 +7254,46 @@ scenario = "Materialized metadata above eight MiB captures and restores on <clus
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
+coverage = "The cluster policy commit, committed node capability reads, and teardown reach tracked control-plane and lifecycle locks. Cadence calculation is untracked."
+examples = 2
+feature = "tests/features/cluster/runtime_settings.feature"
+id = "scenario.runtime-settings-independent-cadences"
+invariant = "Changing the delivery deadline and replication poll leaves the independent relay and replica cadences at their defaults."
+invocation = "scenarios"
+scenario = "Relay and replica rechecks have independent defaults on <cluster_size> nodes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: The policy commit, capability reads, and teardown reach tracked control-plane and lifecycle locks. Cadence calculation is untracked."
+examples = 2
+feature = "tests/features/cluster/runtime_settings.feature"
+id = "stress.runtime-settings-independent-cadences"
+invariant = "Changing the delivery deadline and replication poll leaves the independent relay and replica cadences at their defaults."
+invocation = "stress-scenarios"
+scenario = "Relay and replica rechecks have independent defaults on <cluster_size> nodes"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Node capability publication and teardown reach tracked control-plane and lifecycle locks. CLI duration parsing is untracked."
+examples = 2
+feature = "tests/features/cluster/runtime_settings.feature"
+id = "scenario.runtime-settings-cadence-overrides"
+invariant = "A node commits and describes all three explicit relay and replica cadences."
+invocation = "scenarios"
+scenario = "A node publishes its relay and replica cadence overrides on <cluster_size> nodes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: Capability publication and teardown reach tracked control-plane and lifecycle locks. CLI duration parsing is untracked."
+examples = 2
+feature = "tests/features/cluster/runtime_settings.feature"
+id = "stress.runtime-settings-cadence-overrides"
+invariant = "A node commits and describes all three explicit relay and replica cadences."
+invocation = "stress-scenarios"
+scenario = "A node publishes its relay and replica cadence overrides on <cluster_size> nodes"
+selections = ["deloxide-stress"]
+
+[[workload]]
 coverage = "Parameter commit and runtime teardown reach tracked control-plane and lifecycle locks; duration arithmetic is synchronous and untracked."
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
