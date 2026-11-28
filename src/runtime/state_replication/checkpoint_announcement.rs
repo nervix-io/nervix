@@ -22,8 +22,6 @@
 
 use std::future::Future;
 
-use nervix_models::SHORTEST_POSITIVE_DURATION;
-
 use super::*;
 
 /// Announcement tasks retain their exact state until they finish or terminal teardown cancels
@@ -142,10 +140,7 @@ impl Runtime {
                     );
                 }
             }
-            sleep(
-                (self.inner.state_replication_poll_interval / 10).max(SHORTEST_POSITIVE_DURATION),
-            )
-            .await;
+            sleep(*self.inner.checkpoint_announcement_retry.value()).await;
         }
     }
 
