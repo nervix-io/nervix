@@ -385,12 +385,13 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_bfe352c69af44e98_` keyspaces and `ClusterState`
-metadata encoding 61 identify its stored shapes, including the `parametrizer` kind text, endpoint pause response choices,
+Consensus's `raft_39f2b0468233cb16_` keyspaces and `ClusterState`
+metadata encoding 62 identify its stored shapes, including the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
 inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`, the `DURATION` type with the duration literals Models hold, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
 that carry no relay watermark count and no request or progress timeout, runtime capabilities that
-carry no state-snapshot or WASM checkpoint deadline, remote acknowledgement timing that carries only
+carry separate relay memory, checkpoint announcement and replica confirmation cadences and omit
+state-snapshot and WASM checkpoint deadlines, remote acknowledgement timing that carries only
 the alive interval, the sweep interval and the total relay timeout, listener bounds that carry the gRPC listener's HTTP/2 windows, send buffer and reset limits,
 the HTTP/1 header count and the WebSocket write buffer, and the partition
 count of every resolved

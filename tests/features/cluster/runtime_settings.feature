@@ -4,6 +4,45 @@ Feature: Declared data-plane runtime settings
   Runtime bounds have one typed owner. Cross-node acknowledgement policy is committed as one
   validated group, while local capacities are resolved before the node starts.
 
+  @deloxide_stress
+  Scenario Outline: Relay and replica rechecks have independent defaults on <cluster_size> nodes
+    Given node-1 starts with runtime-replication-poll = 5s
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus statements are executed on the leader node
+      """
+      ALTER CLUSTER SET REMOTE_RELAY_TOTAL_TIMEOUT = 1m;
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      runtime-replication-poll=5s runtime-relay-memory-recheck=10ms runtime-checkpoint-announcement-retry=100ms runtime-replica-confirmation-recheck=100ms
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @deloxide_stress
+  Scenario Outline: A node publishes its relay and replica cadence overrides on <cluster_size> nodes
+    Given node-<cluster_size> starts with runtime-relay-memory-recheck = 14ms
+    And node-<cluster_size> starts with runtime-checkpoint-announcement-retry = 130ms
+    And node-<cluster_size> starts with runtime-replica-confirmation-recheck = 160ms
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus statements are executed on the leader node
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      runtime-relay-memory-recheck=14ms runtime-checkpoint-announcement-retry=130ms runtime-replica-confirmation-recheck=160ms
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # Two simultaneous capture/restore examples peaked at 26.7 GiB RSS; keep the shared-pool weight explicit.
   @runtime_materialized_capacity @long_running @slots_6 @deloxide_stress_restore
   Scenario Outline: Materialized metadata above eight MiB captures and restores on <cluster_size> nodes

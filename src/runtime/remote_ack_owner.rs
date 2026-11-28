@@ -24,7 +24,7 @@ use error_stack::ResultExt as _;
 #[cfg(test)]
 use nervix_execution::MemoryClass;
 use nervix_execution::Reservation;
-use nervix_models::RemoteAckTiming;
+use nervix_models::{RemoteAckTiming, RuntimeRelayMemoryRecheck, Setting};
 use nervix_primitives::{
     collections::{ConcurrentQueue, PopError, PushError},
     sync::{
@@ -75,6 +75,7 @@ pub(super) struct RemoteDispatchRegistry {
     next_admission: AtomicUsize,
     delivery_capacity: usize,
     executor: Executor,
+    relay_memory_recheck: Setting<RuntimeRelayMemoryRecheck>,
     timing: SharedRemoteAckTiming,
     changed: Notify,
     sweep_epoch: Instant,
@@ -454,16 +455,15 @@ impl RemoteDispatchRegistry {
         &self.timing
     }
 
-    pub(super) fn new(executor: Executor, capacity: usize) -> Self {
-        Self::build(executor, capacity)
+    pub(super) fn relay_memory_recheck(&self) -> Setting<RuntimeRelayMemoryRecheck> {
+        self.relay_memory_recheck
     }
 
-    #[cfg(test)]
-    pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self::build(Executor::default(), capacity)
-    }
-
-    fn build(executor: Executor, capacity: usize) -> Self {
+    pub(super) fn new(
+        executor: Executor,
+        capacity: usize,
+        relay_memory_recheck: Setting<RuntimeRelayMemoryRecheck>,
+    ) -> Self {
         assert!(
             capacity > 0,
             "a correlation owner has at least one routing position"
@@ -493,7 +493,17 @@ impl RemoteDispatchRegistry {
             next_sweep: Mutex::new(None),
             stopped: CancellationToken::new(),
             executor,
+            relay_memory_recheck,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self::new(
+            Executor::default(),
+            capacity,
+            nervix_models::DataPlaneSettings::default().relay_memory_recheck,
+        )
     }
 
     /// Resolves once the runtime has shut this registry down.
@@ -659,7 +669,7 @@ impl RemoteDispatchRegistry {
             });
         };
         let holding = RelayMemoryHold::new(bytes, deadline)
-            .charge(&self.executor, cancelled)
+            .charge(&self.executor, self.relay_memory_recheck, cancelled)
             .await
             .change_context(RemoteDispatchError::CorrelationMemory)?;
         let RelayMemoryHolding::Charged(memory) = holding else {
