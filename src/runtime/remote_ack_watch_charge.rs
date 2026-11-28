@@ -24,6 +24,7 @@
 use std::future::Future;
 
 use nervix_execution::{AdmissionError, Reservation};
+use nervix_models::{RuntimeRelayMemoryRecheck, Setting};
 
 use super::{
     relay_memory_hold::{RelayMemoryHold, RelayMemoryHolding},
@@ -99,12 +100,13 @@ impl RemoteAckWatchCharge {
         watches: NonZeroUsize,
         cancelled: impl Future<Output = ()>,
         total_timeout: Duration,
+        recheck: Setting<RuntimeRelayMemoryRecheck>,
     ) -> Result<RemoteAckWatchHold, Report<AdmissionError>> {
         let deadline = Instant::now()
             .checked_add(total_timeout)
             .assured("the fixed relay admission bound fits the monotonic clock");
         let holding = RelayMemoryHold::new(Self::bytes(watches), deadline)
-            .charge(executor, cancelled)
+            .charge(executor, recheck, cancelled)
             .await?;
         let RelayMemoryHolding::Charged(reservation) = holding else {
             return Ok(RemoteAckWatchHold::Cancelled);
