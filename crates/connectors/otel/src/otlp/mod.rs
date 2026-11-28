@@ -49,8 +49,8 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_connector::{
-    ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterOpenError,
-    BackoffHint, BackoffHintSource, EmitterRecordId, EmitterRecordPosition, EmitterRowRequest,
+    BackoffHint, BackoffHintSource, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
+    EmitterHost, EmitterOpenError, EmitterRecordId, EmitterRecordPosition, EmitterRowRequest,
     EmitterStartResult, EmitterWriteError, EmitterWriteResult, HttpClientConfig,
     MappedEmitterCarrier, MappedEmitterRows, MeasuredRequest, PerRecordOutcome, PreparedRowRequest,
     RejectedEmitterMember, RowRequest, RowRequestLimits, RowRequestPreparation,
@@ -2906,13 +2906,13 @@ mod tests {
             retried.downcast_ref::<BackoffHint>().is_none(),
             "a status without RetryInfo states no hint"
         );
-        let OtelTransportOutcome::Failed(hinted) = OtelTransport::grpc_failure(
-            GrpcStatus::with_error_details(
+        let OtelTransportOutcome::Failed(hinted) =
+            OtelTransport::grpc_failure(GrpcStatus::with_error_details(
                 GrpcCode::ResourceExhausted,
                 "slow down",
                 otel_tonic_types::ErrorDetails::with_retry_info(Some(Duration::from_secs(2))),
-            ),
-        ) else {
+            ))
+        else {
             panic!("RESOURCE_EXHAUSTED fails the attempt");
         };
         let hint = hinted

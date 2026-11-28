@@ -66,9 +66,9 @@ use meticulous::OptionExt as _;
 use nervix_connector::HttpRequestEmitter as _;
 use nervix_connector::{
     DeclaredProxy, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterHttpRequest,
-    EmitterLifecycle, EmitterOpenError, EmitterRecordId, EmitterStartResult,
-    EmitterWriteError, HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome,
-    RustlsClientConfigProvider, physical_time::actual_utc_now,
+    EmitterLifecycle, EmitterOpenError, EmitterRecordId, EmitterStartResult, EmitterWriteError,
+    HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome, RustlsClientConfigProvider,
+    physical_time::actual_utc_now,
 };
 use nervix_dns::{AddressAttempt, DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{ClientConfigEntry, ExternalErrorCode};

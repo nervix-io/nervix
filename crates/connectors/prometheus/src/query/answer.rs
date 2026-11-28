@@ -512,14 +512,22 @@ mod tests {
                 backoff_hint: hint,
             };
             let failure = failure_of(&limited);
-            assert_eq!(failure.downcast_ref::<BackoffHint>(), hint.as_ref(), "{body}");
+            assert_eq!(
+                failure.downcast_ref::<BackoffHint>(),
+                hint.as_ref(),
+                "{body}"
+            );
         }
         let unhinted = PrometheusQueryResponse {
             status: StatusCode::SERVICE_UNAVAILABLE,
             body: b"{}".to_vec(),
             backoff_hint: None,
         };
-        assert!(failure_of(&unhinted).downcast_ref::<BackoffHint>().is_none());
+        assert!(
+            failure_of(&unhinted)
+                .downcast_ref::<BackoffHint>()
+                .is_none()
+        );
     }
 
     /// Nanosecond Unix time passed the `f64` mantissa in 1970, so these rows hold only if the

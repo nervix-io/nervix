@@ -36,10 +36,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError,
-    BackoffHint, BackoffHintSource, EmitterRecord, EmitterRecordId, EmitterStartResult,
-    EmitterWriteError,
-    HttpClientConfig, OfflineClientConfigError, PerRecordOutcome, RecordEmitter,
+    BackoffHint, BackoffHintSource, EmitterFinish, EmitterFinishResult, EmitterHost,
+    EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult,
+    EmitterWriteError, HttpClientConfig, OfflineClientConfigError, PerRecordOutcome, RecordEmitter,
     client_config_value, physical_time::actual_utc_now,
 };
 use nervix_models::{
@@ -675,14 +674,21 @@ mod tests {
         let received_at = Timestamp::from_unix_nanos(1_785_931_200_000_000_000);
         let hint_of = |value: &'static str| {
             let mut headers = HeaderMap::new();
-            headers.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static(value));
+            headers.insert(
+                reqwest::header::RETRY_AFTER,
+                HeaderValue::from_static(value),
+            );
             SentryEventEmitter::backoff_hint(&headers, received_at)
         };
         let dated = hint_of("Wed, 05 Aug 2026 12:00:20 GMT").expect("an HTTP-date states a wait");
         assert_eq!(dated.delay(), Duration::from_secs(20));
         assert_eq!(dated.source(), BackoffHintSource::RetryAfter);
         for neither_form in ["1.5", "Wed, 05 Aug 2026 12:00:20 +0000"] {
-            assert_eq!(hint_of(neither_form), None, "{neither_form} is no Retry-After value");
+            assert_eq!(
+                hint_of(neither_form),
+                None,
+                "{neither_form} is no Retry-After value"
+            );
         }
     }
 

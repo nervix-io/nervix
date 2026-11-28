@@ -25,12 +25,11 @@ use async_trait::async_trait;
 use error_stack::{FrameKind, Report, ResultExt as _};
 use nervix_connector::{
     BackoffHint, BrokerIngestorConnector, ClientResourceMounts, IngestMetadataRow,
-    IngestorAckPolicy,
-    IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport, IngestorBatch,
-    IngestorBatchAcknowledgement, IngestorBatchRequest, IngestorCapabilities, IngestorConnector,
-    IngestorError, IngestorHost, IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult,
-    IngestorLoopHost, IngestorLoopServices, IngestorMessage, IngestorPlan, IngestorPoll,
-    IngestorReadBudget, IngestorReadHold, IngestorReadOutcome, IngestorResume,
+    IngestorAckPolicy, IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport,
+    IngestorBatch, IngestorBatchAcknowledgement, IngestorBatchRequest, IngestorCapabilities,
+    IngestorConnector, IngestorError, IngestorHost, IngestorIntakeError, IngestorIntakeMessage,
+    IngestorIntakeResult, IngestorLoopHost, IngestorLoopServices, IngestorMessage, IngestorPlan,
+    IngestorPoll, IngestorReadBudget, IngestorReadHold, IngestorReadOutcome, IngestorResume,
     IngestorResumeOutcome, IngestorSettlement, IngestorSettlementOperation,
     IngestorSettlementOutcome, IngestorSuspendCause, PacedIngestorConnector, ParsedRetryPolicy,
     next_retry_delay, physical_time::actual_utc_now,
@@ -2134,23 +2133,33 @@ enum DeferredPoll {
     Stop,
 }
 
+/// The instant a failed poll's answer asked the next poll to wait for: the wait its back-off hint
+/// names, from now. A failure without a hint, and a wait no instant represents, defer nothing.
+fn paced_poll_deferral(hint: Option<BackoffHint>) -> Option<Instant> {
+    let hint = hint?;
+    Instant::now().checked_add(hint.delay())
+}
+
 /// Defers the poll of the beat due at `due_at` to `until`, the physical instant the failed poll
 /// before it was asked to wait for, by at most one beat: when the cadence's next beat comes first,
-/// the deferred beat is dropped and that next beat is polled instead. A poll whose instant has
-/// already passed is not deferred at all. The deferred poll keeps its own beat as its scheduled
-/// instant.
+/// the deferred beat is dropped and that next beat is polled instead. A poll with no such instant,
+/// or one that has already passed, is not deferred at all. The deferred poll keeps its own beat as
+/// its scheduled instant.
 async fn defer_paced_poll<H, D>(
     host: &mut H,
     cadence: &mut D,
     cancellation: &CancellationToken,
     shutdown: &mut watch::Receiver<bool>,
-    until: Instant,
+    until: Option<Instant>,
     due_at: Timestamp,
 ) -> DeferredPoll
 where
     H: PacedIngestorLoopServices,
     D: PacedIngestorCadence,
 {
+    let Some(until) = until else {
+        return DeferredPoll::Poll(due_at);
+    };
     let remaining = until.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return DeferredPoll::Poll(due_at);
@@ -2330,24 +2339,19 @@ async fn run_paced_ingestor<C, H, D>(
                 break;
             }
         };
-        let due_at = match deferral.take() {
-            Some(until) => {
-                let deferred = defer_paced_poll(
-                    &mut host,
-                    &mut cadence,
-                    &cadence_cancellation,
-                    &mut shutdown,
-                    until,
-                    due_at,
-                )
-                .await;
-                match deferred {
-                    DeferredPoll::Poll(due_at) => due_at,
-                    DeferredPoll::Restart => continue,
-                    DeferredPoll::Stop => break,
-                }
-            }
-            None => due_at,
+        let deferred = defer_paced_poll(
+            &mut host,
+            &mut cadence,
+            &cadence_cancellation,
+            &mut shutdown,
+            deferral.take(),
+            due_at,
+        )
+        .await;
+        let due_at = match deferred {
+            DeferredPoll::Poll(due_at) => due_at,
+            DeferredPoll::Restart => continue,
+            DeferredPoll::Stop => break,
         };
         if host.should_skip_poll() {
             continue;
@@ -2385,10 +2389,7 @@ async fn run_paced_ingestor<C, H, D>(
                 // An answer asking to slow down defers the next poll to the instant it named, and
                 // inspection shows the wait and its source until a poll succeeds.
                 let hint = error.downcast_ref::<BackoffHint>().copied();
-                deferral = match hint {
-                    Some(hint) => Instant::now().checked_add(hint.delay()),
-                    None => None,
-                };
+                deferral = paced_poll_deferral(hint);
                 host.record_poll_error(format!("{error:#}"), hint);
                 failed_poll = true;
                 continue;

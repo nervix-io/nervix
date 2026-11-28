@@ -81,7 +81,11 @@ impl BackoffHint {
     /// of a `429 Too Many Requests` or `503 Service Unavailable`, the statuses RFC 6585 and RFC
     /// 9110 give a wait before the same request is sent again, measured from `received_at`. Any
     /// other status states none, whatever its fields say.
-    pub fn slow_down(status: StatusCode, headers: &HeaderMap, received_at: Timestamp) -> Option<Self> {
+    pub fn slow_down(
+        status: StatusCode,
+        headers: &HeaderMap,
+        received_at: Timestamp,
+    ) -> Option<Self> {
         if status != StatusCode::TOO_MANY_REQUESTS && status != StatusCode::SERVICE_UNAVAILABLE {
             return None;
         }

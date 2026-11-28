@@ -40,7 +40,10 @@ fn retry_after_states_whole_seconds_or_one_http_date_in_any_of_its_forms() {
         retry_after("120", received_at),
         Some(Duration::from_secs(120))
     );
-    assert_eq!(retry_after("007", received_at), Some(Duration::from_secs(7)));
+    assert_eq!(
+        retry_after("007", received_at),
+        Some(Duration::from_secs(7))
+    );
     assert_eq!(
         retry_after(" \t120\t ", received_at),
         Some(Duration::from_secs(120)),
@@ -62,7 +65,11 @@ fn retry_after_states_whole_seconds_or_one_http_date_in_any_of_its_forms() {
 #[test]
 fn a_retry_after_that_asks_for_no_wait_states_no_hint() {
     let received_at = unix_seconds(EXAMPLE_DATE_SECONDS);
-    assert_eq!(retry_after("0", received_at), None, "zero seconds ask for none");
+    assert_eq!(
+        retry_after("0", received_at),
+        None,
+        "zero seconds ask for none"
+    );
     assert_eq!(
         retry_after("Sun, 06 Nov 1994 08:49:37 GMT", received_at),
         None,
@@ -110,7 +117,10 @@ fn a_repeated_malformed_or_unrepresentable_retry_after_states_no_hint() {
     assert_eq!(BackoffHint::retry_after(&repeated, received_at), None);
     let mixed = retry_after_fields(&[b"5", b"Sun, 06 Nov 1994 08:49:37 GMT"]);
     assert_eq!(BackoffHint::retry_after(&mixed, received_at), None);
-    assert_eq!(BackoffHint::retry_after(&HeaderMap::new(), received_at), None);
+    assert_eq!(
+        BackoffHint::retry_after(&HeaderMap::new(), received_at),
+        None
+    );
     let non_utf8 = retry_after_fields(&[b"\xff5"]);
     assert_eq!(BackoffHint::retry_after(&non_utf8, received_at), None);
 }
@@ -119,7 +129,10 @@ fn a_repeated_malformed_or_unrepresentable_retry_after_states_no_hint() {
 fn only_an_answer_asking_to_slow_down_states_its_retry_after() {
     let received_at = unix_seconds(EXAMPLE_DATE_SECONDS);
     let headers = retry_after_fields(&[b"30"]);
-    for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::SERVICE_UNAVAILABLE] {
+    for status in [
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
         let hint = BackoffHint::slow_down(status, &headers, received_at)
             .expect("an answer asking to slow down states its Retry-After");
         assert_eq!(hint.delay(), Duration::from_secs(30), "{status}");
@@ -141,7 +154,11 @@ fn only_an_answer_asking_to_slow_down_states_its_retry_after() {
         );
     }
     assert_eq!(
-        BackoffHint::slow_down(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), received_at),
+        BackoffHint::slow_down(
+            StatusCode::TOO_MANY_REQUESTS,
+            &HeaderMap::new(),
+            received_at
+        ),
         None,
         "a 429 without Retry-After states no hint"
     );
@@ -332,7 +349,9 @@ fn bolero_retry_after_states_no_hint_for_a_value_of_neither_form() {
                 .map(|text| text.trim_matches([' ', '\t']))
                 .ok();
             let seconds = match trimmed {
-                Some(text) if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) => {
+                Some(text)
+                    if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
                     text.parse::<u64>().ok()
                 }
                 _ => None,
@@ -365,7 +384,10 @@ fn bolero_retry_after_states_no_hint_for_a_value_of_neither_form() {
                 None => {
                     if let Some(seconds) = seconds {
                         assert!(
-                            seconds == 0 || received_at.checked_add(Duration::from_secs(seconds)).is_err(),
+                            seconds == 0
+                                || received_at
+                                    .checked_add(Duration::from_secs(seconds))
+                                    .is_err(),
                             "{value:?} states {seconds} representable seconds but no hint"
                         );
                     }

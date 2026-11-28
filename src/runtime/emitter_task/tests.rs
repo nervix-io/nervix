@@ -761,7 +761,13 @@ async fn connector_and_task_failures_are_both_described() {
     let connector_reason = "resolving MQTT host 'mqtt.nervix.test' failed: the name does not exist";
     let backoff = Duration::from_secs(1);
 
-    context.record_retry(task_reason, backoff, EmitterRetryKind::Infrastructure, None, None);
+    context.record_retry(
+        task_reason,
+        backoff,
+        EmitterRetryKind::Infrastructure,
+        None,
+        None,
+    );
     host.record_transient_error(connector_reason.to_string(), Duration::from_millis(25));
 
     let observed = transient_error(&context).assured("both failures remain published");

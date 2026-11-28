@@ -44,8 +44,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     BackoffHint, ClientConfigResult, HttpClientConfig, IngestorConnector, IngestorError,
-    IngestorHost,
-    IngestorPoll, IngestorPollMessage, IngestorResult, PacedIngestorConnector,
+    IngestorHost, IngestorPoll, IngestorPollMessage, IngestorResult, PacedIngestorConnector,
     RetainedIngestHeaders, RetainedIngestMetadata, RetainedIngestMetadataValue,
     client_config_value, physical_time::actual_utc_now,
 };

@@ -61,7 +61,10 @@ impl FinalResponse {
     /// The final response `response` is, which hyper delivers once its head is complete, as it
     /// arrived at `received_at`, the actual UTC its `Retry-After` date is compared with. Its body
     /// is neither awaited nor read.
-    pub(super) fn read<B>(response: &Response<B>, received_at: Timestamp) -> ResponseHeadResult<Self> {
+    pub(super) fn read<B>(
+        response: &Response<B>,
+        received_at: Timestamp,
+    ) -> ResponseHeadResult<Self> {
         let status = response.status().as_u16();
         if !(100..=599).contains(&status) {
             return Err(Report::new(ResponseHeadError::StatusOutOfRange { status }));
@@ -193,9 +196,18 @@ mod tests {
     fn a_final_head_keeps_the_hint_its_one_retry_after_states_from_its_arrival() {
         for (retry_after, delay) in [("120", 120), ("Sun, 06 Nov 1994 08:49:37 GMT", 30)] {
             let head = final_response(503, &[("retry-after", retry_after.as_bytes())]);
-            let hint = head.backoff_hint().expect("the head states one valid Retry-After");
-            assert_eq!(hint.delay(), std::time::Duration::from_secs(delay), "{retry_after}");
-            assert_eq!(hint.source(), nervix_connector::BackoffHintSource::RetryAfter);
+            let hint = head
+                .backoff_hint()
+                .expect("the head states one valid Retry-After");
+            assert_eq!(
+                hint.delay(),
+                std::time::Duration::from_secs(delay),
+                "{retry_after}"
+            );
+            assert_eq!(
+                hint.source(),
+                nervix_connector::BackoffHintSource::RetryAfter
+            );
         }
     }
 
@@ -204,7 +216,10 @@ mod tests {
         let repeated = final_response(429, &[("retry-after", b"5"), ("retry-after", b"5")]);
         assert_eq!(repeated.backoff_hint(), None);
         assert_eq!(final_response(503, &[]).backoff_hint(), None);
-        assert_eq!(final_response(503, &[("retry-after", b"3600.5")]).backoff_hint(), None);
+        assert_eq!(
+            final_response(503, &[("retry-after", b"3600.5")]).backoff_hint(),
+            None
+        );
     }
 
     #[test]

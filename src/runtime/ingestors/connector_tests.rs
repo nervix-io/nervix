@@ -520,11 +520,9 @@ impl PacedIngestorCadence for BeatCadence {
 
 /// A failed poll whose answer asked the ingestor to wait `delay`, as a 429 states it.
 fn slowed_down_poll(delay: Duration) -> nervix_connector::IngestorResult<IngestorPoll> {
-    let hint = nervix_connector::BackoffHint::new(
-        delay,
-        nervix_connector::BackoffHintSource::RetryAfter,
-    )
-    .assured("the test delay is positive");
+    let hint =
+        nervix_connector::BackoffHint::new(delay, nervix_connector::BackoffHintSource::RetryAfter)
+            .assured("the test delay is positive");
     Err(Report::new(IngestorError::Read { connector: "fake" }).attach(hint))
 }
 
@@ -543,7 +541,10 @@ fn empty_poll() -> nervix_connector::IngestorResult<IngestorPoll> {
 async fn paced_polls(
     polls: Vec<nervix_connector::IngestorResult<IngestorPoll>>,
     beats: u32,
-) -> (Vec<(Timestamp, Duration)>, Vec<Option<nervix_connector::BackoffHint>>) {
+) -> (
+    Vec<(Timestamp, Duration)>,
+    Vec<Option<nervix_connector::BackoffHint>>,
+) {
     let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
     let mut connector = empty_ingestor(observations.clone());
     connector.polls.extend(polls);
@@ -575,7 +576,11 @@ async fn paced_polls(
 #[nervix_primitives::test(start_paused = true)]
 async fn a_poll_asked_to_slow_down_until_after_the_next_beat_runs_then_as_that_beats_poll() {
     let (polls, hints) = paced_polls(
-        vec![slowed_down_poll(Duration::from_secs(15)), empty_poll(), empty_poll()],
+        vec![
+            slowed_down_poll(Duration::from_secs(15)),
+            empty_poll(),
+            empty_poll(),
+        ],
         3,
     )
     .await;
@@ -603,7 +608,11 @@ async fn a_poll_asked_to_slow_down_until_after_the_next_beat_runs_then_as_that_b
 #[nervix_primitives::test(start_paused = true)]
 async fn a_poll_asked_to_slow_down_past_the_beat_after_it_is_dropped_for_that_beat() {
     let (polls, _) = paced_polls(
-        vec![slowed_down_poll(Duration::from_secs(3_600)), empty_poll(), empty_poll()],
+        vec![
+            slowed_down_poll(Duration::from_secs(3_600)),
+            empty_poll(),
+            empty_poll(),
+        ],
         4,
     )
     .await;
@@ -622,7 +631,11 @@ async fn a_poll_asked_to_slow_down_past_the_beat_after_it_is_dropped_for_that_be
 #[nervix_primitives::test(start_paused = true)]
 async fn a_hint_that_ends_before_the_next_beat_changes_nothing() {
     let (polls, _) = paced_polls(
-        vec![slowed_down_poll(Duration::from_secs(5)), empty_poll(), empty_poll()],
+        vec![
+            slowed_down_poll(Duration::from_secs(5)),
+            empty_poll(),
+            empty_poll(),
+        ],
         3,
     )
     .await;
@@ -650,7 +663,10 @@ async fn a_failed_poll_without_a_hint_defers_nothing() {
     let beat = |seconds: i64| Timestamp::from_unix_nanos(seconds * 1_000_000_000);
     assert_eq!(
         polls,
-        [(beat(0), Duration::ZERO), (beat(10), Duration::from_secs(10))]
+        [
+            (beat(0), Duration::ZERO),
+            (beat(10), Duration::from_secs(10))
+        ]
     );
     assert_eq!(hints, [None]);
 }

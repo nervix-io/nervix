@@ -35413,7 +35413,10 @@ async fn then_subscriptions_passed_different_metric_values(
 /// exactly each of `steps`, a comma-separated list of durations, from one payload to the next: one
 /// more payload than steps arrives within `duration`. A polling ingestor's `polled_at` steps this
 /// way by the beats it polled, whatever load delays each poll.
-#[then(expr = "within {string} the relay subscription receives payloads whose {string} steps by {string}")]
+#[then(
+    expr = "within {string} the relay subscription receives payloads whose {string} steps by \
+            {string}"
+)]
 async fn then_relay_subscription_payload_instants_step_by(
     world: &mut ScenarioWorld,
     duration: String,
@@ -35423,9 +35426,7 @@ async fn then_relay_subscription_payload_instants_step_by(
     let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
     let steps: Vec<Duration> = steps
         .split(',')
-        .map(|step| {
-            parse_duration_text(step.trim()).expect("every step must be a valid duration")
-        })
+        .map(|step| parse_duration_text(step.trim()).expect("every step must be a valid duration"))
         .collect();
     let session = world
         .active_session
@@ -35472,7 +35473,8 @@ async fn then_relay_subscription_payload_instants_step_by(
             .to_std()
             .unwrap_or_else(|_| panic!("'{field}' went back in time across {observed:?}"));
         assert_eq!(
-            actual, *step,
+            actual,
+            *step,
             "'{field}' of payload {} stepped by {actual:?}, not {step:?}, across {observed:?}",
             index + 2
         );

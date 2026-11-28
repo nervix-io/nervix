@@ -966,7 +966,8 @@ mod tests {
         let mut backoff = backoff_with_max(Duration::from_millis(10), Duration::from_millis(100));
         let publish = || Report::new(EmitterWriteError::Publish { connector: "test" });
 
-        let within = emitter_retry_wait(&mut backoff, &hinted(publish(), Duration::from_millis(60)));
+        let within =
+            emitter_retry_wait(&mut backoff, &hinted(publish(), Duration::from_millis(60)));
         assert_eq!(within.wait, Duration::from_millis(60));
         assert_eq!(
             within.hint.map(|hint| hint.delay()),
