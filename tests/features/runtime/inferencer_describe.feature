@@ -342,7 +342,7 @@ Feature: Inferencer configuration and state summaries
       | 1            | 0             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
       | 3            | 1             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
 
-  @inferencer_describe @stateful_inferencer_persistence
+  @inferencer_describe
   Scenario Outline: A partitioned inferencer labels each unit's summary with its partition, as every DESCRIBE does
     # With PARTITIONS 2 the tenant eta lands in partition 0 and acme in partition 1, as
     # relay_partitions.feature documents, so each unit holds one branch of its own.
@@ -422,7 +422,7 @@ Feature: Inferencer configuration and state summaries
       | 1            | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
       | 3            | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
 
-  @inferencer_describe @stateful_inferencer_persistence
+  @inferencer_describe
   Scenario: An inferencer whose unit owner stopped describes every other unit and the typed refusal of that unit
     # The sticky scheduler spreads the two partitions over two owners. DESCRIBE reads the schedule
     # once when it starts, right after the stop, and its request to the stopped owner ends when
