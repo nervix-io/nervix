@@ -1106,7 +1106,7 @@ mod tests {
     #[test]
     fn a_reply_budget_charges_each_returned_entry_and_refuses_an_owner_beyond_it() {
         let limits = SessionLimits::DEFAULT;
-        let entries = vec![entry(Some(2)), entry(None)];
+        let entries = [entry(Some(2)), entry(None)];
         let described_bytes = encoded_wasm_branch_entry_bytes(&entries[0], &limits)
             .assured("a described fixture entry encodes");
         let plain_bytes = encoded_wasm_branch_entry_bytes(&entries[1], &limits)
