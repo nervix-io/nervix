@@ -68,6 +68,12 @@ use read::{
 #[path = "connector_poll.rs"]
 mod poll;
 
+#[path = "connector_paced_wait.rs"]
+mod paced_wait;
+use paced_wait::{
+    DeferredPoll, PacedIngestorCadence, defer_paced_poll, paced_poll_deferral, wait_for_paced_retry,
+};
+
 impl IngestorSpec {
     /// The identity this ingestor's running ingestor is registered under.
     pub(in crate::runtime) fn runtime_key(&self) -> DomainNodeUnitRef {
@@ -2097,91 +2103,11 @@ impl PacedIngestorLoopServices for RuntimeIngestorHost {
     }
 }
 
-#[async_trait]
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        recurring,
-        reason = "the retained cadence selects each paced ingestor poll"
-    )
-)]
-trait PacedIngestorCadence: Send + 'static {
-    async fn next(&mut self, cancellation: &CancellationToken) -> DomainClockWaitResult<Timestamp>;
-}
-
-#[async_trait]
-impl PacedIngestorCadence for DomainCadence {
-    async fn next(&mut self, cancellation: &CancellationToken) -> DomainClockWaitResult<Timestamp> {
-        let occurrence = DomainCadence::next(self, cancellation).await?;
-        Ok(occurrence.due_at())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PacedIngestorAction {
     Poll,
     Restart,
     Stop,
-}
-
-/// What the wait of a poll its predecessor's answer asked to defer ended with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeferredPoll {
-    /// Poll the beat due at this instant.
-    Poll(Timestamp),
-    Restart,
-    Stop,
-}
-
-/// The instant a failed poll's answer asked the next poll to wait for: the wait its back-off hint
-/// names, from now. A failure without a hint, and a wait no instant represents, defer nothing.
-fn paced_poll_deferral(hint: Option<BackoffHint>) -> Option<Instant> {
-    let hint = hint?;
-    Instant::now().checked_add(hint.delay())
-}
-
-/// Defers the poll of the beat due at `due_at` to `until`, the physical instant the failed poll
-/// before it was asked to wait for, by at most one beat: when the cadence's next beat comes first,
-/// the deferred beat is dropped and that next beat is polled instead. A poll with no such instant,
-/// or one that has already passed, is not deferred at all. The deferred poll keeps its own beat as
-/// its scheduled instant.
-async fn defer_paced_poll<H, D>(
-    host: &mut H,
-    cadence: &mut D,
-    cancellation: &CancellationToken,
-    shutdown: &mut watch::Receiver<bool>,
-    until: Option<Instant>,
-    due_at: Timestamp,
-) -> DeferredPoll
-where
-    H: PacedIngestorLoopServices,
-    D: PacedIngestorCadence,
-{
-    let Some(until) = until else {
-        return DeferredPoll::Poll(due_at);
-    };
-    let remaining = until.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return DeferredPoll::Poll(due_at);
-    }
-    nervix_primitives::select! {
-        changed = shutdown.changed() => {
-            if changed.is_err() || *shutdown.borrow() {
-                DeferredPoll::Stop
-            } else {
-                DeferredPoll::Restart
-            }
-        }
-        _ = host.wait_for_quiesce_change() => DeferredPoll::Restart,
-        () = sleep(remaining) => DeferredPoll::Poll(due_at),
-        next = cadence.next(cancellation) => match next {
-            Ok(next) => DeferredPoll::Poll(next),
-            Err(error) => {
-                host.report_error(format!("could not advance ingestor cadence: {error:#}"));
-                DeferredPoll::Stop
-            }
-        },
-    }
 }
 
 async fn prepare_paced_ingestor<C, H>(
@@ -2426,21 +2352,6 @@ where
 {
     if let Err(error) = host.flush().await {
         host.report_error(format!("{error:#}"));
-    }
-}
-
-async fn wait_for_paced_retry<H>(
-    host: &mut H,
-    shutdown: &mut watch::Receiver<bool>,
-    delay: Duration,
-) -> bool
-where
-    H: IngestorLoopServices,
-{
-    nervix_primitives::select! {
-        changed = shutdown.changed() => !(changed.is_err() || *shutdown.borrow()),
-        _ = host.wait_for_quiesce_change() => true,
-        _ = sleep(delay) => true,
     }
 }
 
