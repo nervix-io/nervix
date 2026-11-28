@@ -228,6 +228,8 @@ fn a_tunnel_request_names_the_target_authority_with_its_port_and_the_proxy_crede
     }
 }
 
+/// The final head of a response with `status` and `fields`, as it arrives at a fixed instant: the
+/// heads these tests read state their `Retry-After` in seconds, which no arrival changes.
 fn final_response(status: u16, fields: &[(&'static str, &'static str)]) -> FinalResponse {
     let mut response = Response::new(());
     *response.status_mut() = http::StatusCode::from_u16(status).assured("the test status is valid");
@@ -236,7 +238,8 @@ fn final_response(status: u16, fields: &[(&'static str, &'static str)]) -> Final
             .headers_mut()
             .append(*name, HeaderValue::from_static(value));
     }
-    FinalResponse::read(&response, actual_utc_now()).assured("the test status is in range")
+    let received_at = nervix_models::Timestamp::from_unix_nanos(1_800_000_000_000_000_000);
+    FinalResponse::read(&response, received_at).assured("the test status is in range")
 }
 
 #[test]
