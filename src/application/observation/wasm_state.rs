@@ -85,10 +85,10 @@ impl WasmReplyBudget {
     ) -> Result<(), StateInspectionRejection> {
         let bytes = encoded_wasm_branch_entry_bytes(entry, limits)
             .map_err(|error| inspection_refusal(error, StateInspectionRejection::ReplyTooLarge))?;
-        let sections = entry
-            .description
-            .as_ref()
-            .map_or(0, |description| description.sections().len());
+        let sections = match &entry.description {
+            Some(description) => description.sections().len(),
+            None => 0,
+        };
         self.entries = self
             .entries
             .checked_sub(1)
