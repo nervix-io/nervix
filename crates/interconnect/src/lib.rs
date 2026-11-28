@@ -668,6 +668,9 @@ pub struct IngestorDescribeEnvelope {
     pub transient_error: Option<String>,
     pub reconnect_backoff: Option<String>,
     pub reconnect_wait_millis: Option<u64>,
+    /// The outside system's back-off hint the unit honours for its transient error: the field it
+    /// was stated in and the wait it asked for.
+    pub server_backoff: Option<String>,
     pub kafka_domain_offsets: Option<KafkaDomainOffsetDescribeEnvelope>,
     pub client_producers: Option<ClientProducersDescribeEnvelope>,
     /// What the unit's `RATE LIMIT` allowance held back and rejected on the node that executes it,
@@ -752,6 +755,9 @@ pub struct DataflowNodeStatusEnvelope {
     /// How long until the emitter gives up the oldest unit it retries, absent while no unit's
     /// `GIVE UP AFTER` clock runs.
     pub give_up_wait_millis: Option<u64>,
+    /// The outside system's back-off hint the node honours for the failure: the field it was
+    /// stated in and the wait it asked for.
+    pub server_backoff: Option<String>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

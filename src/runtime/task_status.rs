@@ -11,16 +11,19 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_connector::BackoffHint;
 use nervix_primitives::{
     publication::ArcSwapOption,
     sync::{Arc, StdArc},
 };
 
-/// The safe error and its retry are observed together.
+/// The safe error, its retry and the outside system's back-off hint the host honours for it are
+/// observed together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TaskFailure<R> {
     pub(super) error: String,
     pub(super) retry: Option<R>,
+    pub(super) backoff_hint: Option<BackoffHint>,
 }
 
 #[derive(Clone, Copy)]
@@ -119,15 +122,30 @@ impl<R: Clone + PartialEq> TaskStatus<R> {
     }
 
     pub(super) fn fail(&self, error: String, retry: Option<R>) {
-        self.fail_owned(FailureOwner::Task, error, retry);
+        self.fail_owned(FailureOwner::Task, error, retry, None);
+    }
+
+    /// Publishes this task's failure with the back-off hint the host honours for it.
+    pub(super) fn fail_hinted(&self, error: String, retry: Option<R>, hint: Option<BackoffHint>) {
+        self.fail_owned(FailureOwner::Task, error, retry, hint);
     }
 
     pub(super) fn fail_connector(&self, error: String, retry: Option<R>) {
-        self.fail_owned(FailureOwner::Connector, error, retry);
+        self.fail_owned(FailureOwner::Connector, error, retry, None);
     }
 
-    fn fail_owned(&self, owner: FailureOwner, error: String, retry: Option<R>) {
-        let failure = TaskFailure { error, retry };
+    fn fail_owned(
+        &self,
+        owner: FailureOwner,
+        error: String,
+        retry: Option<R>,
+        backoff_hint: Option<BackoffHint>,
+    ) {
+        let failure = TaskFailure {
+            error,
+            retry,
+            backoff_hint,
+        };
         let unchanged = self
             .failures
             .load()
@@ -151,12 +169,18 @@ impl<R: Clone + PartialEq> TaskStatus<R> {
     }
 
     pub(super) fn record_error(&self, error: String) {
+        self.record_error_hinted(error, None);
+    }
+
+    /// Reports this task's `error` with the back-off hint the host honours for it, keeping the
+    /// task's active retry.
+    pub(super) fn record_error_hinted(&self, error: String, backoff_hint: Option<BackoffHint>) {
         let unchanged = self
             .failures
             .load()
             .as_ref()
             .and_then(|current| current.owned(FailureOwner::Task))
-            .is_some_and(|current| current.error == error);
+            .is_some_and(|current| current.error == error && current.backoff_hint == backoff_hint);
         if unchanged {
             return;
         }
@@ -166,13 +190,14 @@ impl<R: Clone + PartialEq> TaskStatus<R> {
             let task = current
                 .as_ref()
                 .and_then(|current| current.owned(FailureOwner::Task));
-            if task.is_some_and(|task| task.error == error) {
+            if task.is_some_and(|task| task.error == error && task.backoff_hint == backoff_hint) {
                 return current.clone();
             }
             let retry = task.and_then(|task| task.retry.clone());
             let failure = Arc::new(TaskFailure {
                 error: error.clone(),
                 retry,
+                backoff_hint,
             });
             TaskFailures::replace(current.as_deref(), FailureOwner::Task, Some(failure))
         });
@@ -229,6 +254,11 @@ mod tests {
             let mut snapshots = Vec::new();
             for step in steps {
                 let error = format!("failure-{}", step % 4);
+                // A third of the task's failures carry no back-off hint, the rest one of two.
+                let backoff_hint = BackoffHint::new(
+                    std::time::Duration::from_secs(u64::from(step % 3)),
+                    nervix_connector::BackoffHintSource::RetryAfter,
+                );
                 match step % 5 {
                     0 => {
                         status.clear();
@@ -236,18 +266,30 @@ mod tests {
                     }
                     1 => {
                         let retry = Some(step % 8);
-                        status.fail(error.clone(), retry);
-                        task = Some(TaskFailure { error, retry });
+                        status.fail_hinted(error.clone(), retry, backoff_hint);
+                        task = Some(TaskFailure {
+                            error,
+                            retry,
+                            backoff_hint,
+                        });
                     }
                     2 => {
-                        status.record_error(error.clone());
+                        status.record_error_hinted(error.clone(), backoff_hint);
                         let retry = task.as_ref().and_then(|failure| failure.retry);
-                        task = Some(TaskFailure { error, retry });
+                        task = Some(TaskFailure {
+                            error,
+                            retry,
+                            backoff_hint,
+                        });
                     }
                     3 => {
                         let retry = Some(step % 8);
                         status.fail_connector(error.clone(), retry);
-                        connector = Some(TaskFailure { error, retry });
+                        connector = Some(TaskFailure {
+                            error,
+                            retry,
+                            backoff_hint: None,
+                        });
                     }
                     _ => {
                         status.clear_connector();
@@ -426,7 +468,8 @@ mod tests {
             *failure,
             TaskFailure {
                 error: "retry failed".into(),
-                retry: Some(7)
+                retry: Some(7),
+                backoff_hint: None,
             }
         );
         status.clear();

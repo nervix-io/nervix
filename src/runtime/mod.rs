@@ -486,7 +486,8 @@ use emitter_record_writes::{
     PreparedWrite, RowAnswers, RowPreparationViolation, RowRequestBody,
 };
 use emitter_retry::{
-    EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, emitter_retry_delay,
+    EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, EmitterRetryWait,
+    emitter_retry_wait,
 };
 use emitter_supervision::{
     EmitterRetryKind, EmitterRetryStatus, EmitterStartError, EmitterTaskCommand,

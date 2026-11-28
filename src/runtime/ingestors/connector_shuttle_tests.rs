@@ -245,7 +245,7 @@ impl PacedIngestorLoopServices for ChannelHost {
         self.quiesce.should_skip_poll()
     }
 
-    fn record_poll_error(&self, reason: String) {
+    fn record_poll_error(&self, reason: String, _hint: Option<nervix_connector::BackoffHint>) {
         panic!("channel ingestor had an unexpected poll error: {reason}");
     }
 }

@@ -3,8 +3,9 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** HTTP client configuration interpretation, polling and the redirects a poll follows,
-//!   response bodies, response-header semantics, and ingestor-boundary arrival observation for the
-//!   ingestor; sending prepared requests and answering for each of them for the emitter.
+//!   response bodies, response-header semantics, the back-off hint a poll answer asking to slow
+//!   down states, and ingestor-boundary arrival observation for the ingestor; sending prepared
+//!   requests and answering for each of them for the emitter.
 //! - **Depends on.** The connector contract, HTTP client settings, the client transport both
 //!   entities share, the node DNS resolver's operation budget, vocabulary configuration and request
 //!   fields, and `reqwest`.
@@ -42,7 +43,8 @@ pub use emitter::{HttpRequestEmitter, HttpRequestEmitterConfig};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    ClientConfigResult, HttpClientConfig, IngestorConnector, IngestorError, IngestorHost,
+    BackoffHint, ClientConfigResult, HttpClientConfig, IngestorConnector, IngestorError,
+    IngestorHost,
     IngestorPoll, IngestorPollMessage, IngestorResult, PacedIngestorConnector,
     RetainedIngestHeaders, RetainedIngestMetadata, RetainedIngestMetadataValue,
     client_config_value, physical_time::actual_utc_now,
@@ -168,11 +170,18 @@ impl PacedIngestorConnector for HttpRequestIngestor {
                 observed_at: actual_utc_now(),
             });
         }
-        if !response.status().is_success() {
-            return Err(Report::new(HttpRequestIngestorError::ResponseStatus {
-                status: response.status(),
-            })
-            .change_context(IngestorError::Read { connector: HTTP }));
+        let status = response.status();
+        if !status.is_success() {
+            let failure = Report::new(HttpRequestIngestorError::ResponseStatus { status })
+                .change_context(IngestorError::Read { connector: HTTP });
+            // An endpoint asking to slow down states how long in its Retry-After; the host
+            // decides when the next poll runs.
+            return Err(
+                match BackoffHint::slow_down(status, response.headers(), actual_utc_now()) {
+                    Some(hint) => failure.attach(hint),
+                    None => failure,
+                },
+            );
         }
 
         let (headers, dropped_header_values) = Self::retained_response_headers(response.headers());

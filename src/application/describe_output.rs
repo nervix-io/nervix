@@ -104,6 +104,7 @@ pub(in crate::application) fn runtime_ingestor_describe_to_envelope(
         transient_error: summary.transient_error,
         reconnect_backoff: summary.reconnect_backoff,
         reconnect_wait_millis: summary.reconnect_wait_millis,
+        server_backoff: summary.server_backoff,
         kafka_domain_offsets: summary.kafka_domain_offsets.map(|kafka| {
             nervix_interconnect::KafkaDomainOffsetDescribeEnvelope {
                 topic: kafka.topic,
@@ -159,6 +160,7 @@ pub(in crate::application) fn runtime_ingestor_describe_from_envelope(
             transient_error: summary.transient_error,
             reconnect_backoff: summary.reconnect_backoff,
             reconnect_wait_millis: summary.reconnect_wait_millis,
+            server_backoff: summary.server_backoff,
             kafka_domain_offsets: summary.kafka_domain_offsets.map(|kafka| {
                 crate::runtime::KafkaDomainOffsetDescribe {
                     topic: kafka.topic,
@@ -279,6 +281,7 @@ pub(in crate::application) fn dataflow_node_status_to_envelope(
             .reconnect_wait_millis
             .or(transient.reconnect_wait_millis),
         give_up_wait_millis: transient.give_up_wait_millis,
+        server_backoff: transient.server_backoff,
     }
 }
 
@@ -514,6 +517,11 @@ pub(in crate::application) fn format_ingestor_describe_output(
         None => "-".to_string(),
     };
     lines.push(format!("reconnect wait: {reconnect_wait}"));
+    // The wait the outside system asked for, which defers a paced ingestor's next poll.
+    lines.push(format!(
+        "server back-off: {}",
+        summary.server_backoff.as_deref().unwrap_or("-")
+    ));
 
     if let Some(IngestorEntity::Kafka(KafkaIngestor::Topic(KafkaTopicIngestor {
         offset_mode,
@@ -1224,6 +1232,11 @@ pub(in crate::application) fn format_emitter_describe_output(
                     None => "-".to_string(),
                 }
             ),
+            // The wait the outside system asked for, which the retry honours up to its MAX.
+            format!(
+                "server back-off: {}",
+                status.server_backoff.as_deref().unwrap_or("-")
+            ),
             // A refusal of the configured writes and the give-up clock follow the retry delay.
             format!("misconfigured: {}", misconfiguration.unwrap_or("-")),
             format!(
@@ -1890,6 +1903,7 @@ mod tests {
             transient_error: None,
             reconnect_backoff: None,
             reconnect_wait_millis: None,
+            server_backoff: None,
             kafka_domain_offsets: None,
             client_producers: None,
             rate_limit: None,

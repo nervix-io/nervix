@@ -3,8 +3,9 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Prometheus client configuration interpretation, instant queries, the bounded read
-//!   of each response, the metadata of a poll and ingestor-boundary arrival observation. Reading an
-//!   answer into samples belongs to [`answer`].
+//!   of each response, the back-off hint an answer asking to slow down states, the metadata of a
+//!   poll and ingestor-boundary arrival observation. Reading an answer into samples belongs to
+//!   [`answer`].
 //! - **Depends on.** The connector contract, vocabulary configuration and the Prometheus HTTP
 //!   API.
 //! - **Must not know.** Domain clocks, runtime collectors, relays, branches, schedules, registry
@@ -35,7 +36,8 @@ use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    HttpClientConfig, HttpClientConfigError, IngestorConnector, IngestorError, IngestorHost,
+    BackoffHint, HttpClientConfig, HttpClientConfigError, IngestorConnector, IngestorError,
+    IngestorHost,
     IngestorPoll, IngestorPollMessage, IngestorResult, PacedIngestorConnector,
     RetainedIngestHeaders, RetainedIngestMetadata, RetainedIngestMetadataValue,
     physical_time::actual_utc_now,
@@ -226,11 +228,23 @@ impl PrometheusQueryIngestor {
                 .change_context(PrometheusQueryIngestorError::QueryRequest)
         })?;
         let status = response.status();
+        // An API asking to slow down states how long in its Retry-After, read as the answer
+        // arrives; the host decides when the next poll runs.
+        let backoff_hint = BackoffHint::slow_down(status, response.headers(), actual_utc_now());
         match Self::bounded_body(response, self.max_body_size).await {
-            Ok(body) => Ok(PrometheusQueryResponse { status, body }),
+            Ok(body) => Ok(PrometheusQueryResponse {
+                status,
+                body,
+                backoff_hint,
+            }),
             Err(unread) if status.is_success() => Err(unread),
             Err(unread) => {
-                Err(unread.change_context(PrometheusQueryIngestorError::QueryStatus { status }))
+                let failure =
+                    unread.change_context(PrometheusQueryIngestorError::QueryStatus { status });
+                Err(match backoff_hint {
+                    Some(hint) => failure.attach(hint),
+                    None => failure,
+                })
             }
         }
     }

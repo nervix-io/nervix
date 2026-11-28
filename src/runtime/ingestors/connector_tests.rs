@@ -320,8 +320,11 @@ impl PacedIngestorLoopServices for FakeHost {
         self.suspend_intake
     }
 
-    fn record_poll_error(&self, reason: String) {
-        self.observations.lock().poll_errors.push(reason.clone());
+    fn record_poll_error(&self, reason: String, hint: Option<nervix_connector::BackoffHint>) {
+        let mut observations = self.observations.lock();
+        observations.poll_errors.push(reason.clone());
+        observations.poll_error_hints.push(hint);
+        drop(observations);
         self.report_error(reason);
     }
 }
@@ -469,6 +472,187 @@ async fn runtime_report_chain_ingestor_lifecycle() {
             "failed to close fake ingestor: could not finish the connection",
         ]
     );
+}
+
+/// A cadence whose beats fall every `interval` from the instant it was made, handed out up to
+/// `beats` of them. Beat `n` is due at `n` intervals after the Unix epoch, and waiting for it is
+/// cancel-safe: a dropped wait hands the same beat out again.
+struct BeatCadence {
+    start: Instant,
+    interval: Duration,
+    next: u32,
+    beats: u32,
+}
+
+impl BeatCadence {
+    fn every(interval: Duration, beats: u32) -> Self {
+        Self {
+            start: Instant::now(),
+            interval,
+            next: 0,
+            beats,
+        }
+    }
+
+    fn beat(&self, n: u32) -> Timestamp {
+        let nanos = i64::try_from((self.interval * n).as_nanos())
+            .assured("a test beat lies within a day of the epoch");
+        Timestamp::from_unix_nanos(nanos)
+    }
+}
+
+#[async_trait]
+impl PacedIngestorCadence for BeatCadence {
+    async fn next(
+        &mut self,
+        _cancellation: &CancellationToken,
+    ) -> DomainClockWaitResult<Timestamp> {
+        if self.next == self.beats {
+            return std::future::pending().await;
+        }
+        let due = self.start + self.interval * self.next;
+        sleep(due.saturating_duration_since(Instant::now())).await;
+        let beat = self.beat(self.next);
+        self.next += 1;
+        Ok(beat)
+    }
+}
+
+/// A failed poll whose answer asked the ingestor to wait `delay`, as a 429 states it.
+fn slowed_down_poll(delay: Duration) -> nervix_connector::IngestorResult<IngestorPoll> {
+    let hint = nervix_connector::BackoffHint::new(
+        delay,
+        nervix_connector::BackoffHintSource::RetryAfter,
+    )
+    .assured("the test delay is positive");
+    Err(Report::new(IngestorError::Read { connector: "fake" }).attach(hint))
+}
+
+fn empty_poll() -> nervix_connector::IngestorResult<IngestorPoll> {
+    Ok(IngestorPoll {
+        messages: Vec::new(),
+        undecodable: Vec::new(),
+        dropped_header_values: 0,
+        observed_at: Timestamp::from_unix_nanos(1),
+    })
+}
+
+/// Runs the paced loop over `polls` on beats every ten seconds, `beats` of them, until the loop
+/// has nothing left to wait for, and answers each poll's scheduled beat and how long after the
+/// first beat it ran.
+async fn paced_polls(
+    polls: Vec<nervix_connector::IngestorResult<IngestorPoll>>,
+    beats: u32,
+) -> (Vec<(Timestamp, Duration)>, Vec<Option<nervix_connector::BackoffHint>>) {
+    let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
+    let mut connector = empty_ingestor(observations.clone());
+    connector.polls.extend(polls);
+    let cadence = BeatCadence::every(Duration::from_secs(10), beats);
+    let start = cadence.start;
+    let host = FakeHost::running(observations.clone());
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let running = nervix_primitives::task::spawn(run_paced_ingestor(
+        connector,
+        host,
+        cadence,
+        NonZeroUsize::MIN,
+        shutdown,
+        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+    ));
+    // Every beat and every deferral has passed by then; the paused clock jumps between them.
+    sleep(Duration::from_secs(10) * (beats + 10)).await;
+    shutdown_tx.send_replace(true);
+    running.await.assured("the paced loop ends without a panic");
+    let observations = observations.lock();
+    let polls = observations
+        .paced_polls
+        .iter()
+        .map(|(scheduled_at, ran_at)| (*scheduled_at, ran_at.saturating_duration_since(start)))
+        .collect();
+    (polls, observations.poll_error_hints.clone())
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_poll_asked_to_slow_down_until_after_the_next_beat_runs_then_as_that_beats_poll() {
+    let (polls, hints) = paced_polls(
+        vec![slowed_down_poll(Duration::from_secs(15)), empty_poll(), empty_poll()],
+        3,
+    )
+    .await;
+    let beat = |seconds: i64| Timestamp::from_unix_nanos(seconds * 1_000_000_000);
+    assert_eq!(
+        polls,
+        [
+            (beat(0), Duration::ZERO),
+            (beat(10), Duration::from_secs(15)),
+            (beat(20), Duration::from_secs(20)),
+        ],
+        "the 10 s beat's poll waits for the instant 15 s after the first beat, keeping its beat, \
+         and the 20 s beat runs as usual"
+    );
+    assert_eq!(
+        hints,
+        [nervix_connector::BackoffHint::new(
+            Duration::from_secs(15),
+            nervix_connector::BackoffHintSource::RetryAfter,
+        )],
+        "the failed poll publishes the hint it was asked to wait for"
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_poll_asked_to_slow_down_past_the_beat_after_it_is_dropped_for_that_beat() {
+    let (polls, _) = paced_polls(
+        vec![slowed_down_poll(Duration::from_secs(3_600)), empty_poll(), empty_poll()],
+        4,
+    )
+    .await;
+    let beat = |seconds: i64| Timestamp::from_unix_nanos(seconds * 1_000_000_000);
+    assert_eq!(
+        polls,
+        [
+            (beat(0), Duration::ZERO),
+            (beat(20), Duration::from_secs(20)),
+            (beat(30), Duration::from_secs(30)),
+        ],
+        "an hour's hint defers by one beat and no more: the 10 s beat is dropped"
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_hint_that_ends_before_the_next_beat_changes_nothing() {
+    let (polls, _) = paced_polls(
+        vec![slowed_down_poll(Duration::from_secs(5)), empty_poll(), empty_poll()],
+        3,
+    )
+    .await;
+    let beat = |seconds: i64| Timestamp::from_unix_nanos(seconds * 1_000_000_000);
+    assert_eq!(
+        polls,
+        [
+            (beat(0), Duration::ZERO),
+            (beat(10), Duration::from_secs(10)),
+            (beat(20), Duration::from_secs(20)),
+        ]
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_failed_poll_without_a_hint_defers_nothing() {
+    let (polls, hints) = paced_polls(
+        vec![
+            Err(Report::new(IngestorError::Read { connector: "fake" })),
+            empty_poll(),
+        ],
+        2,
+    )
+    .await;
+    let beat = |seconds: i64| Timestamp::from_unix_nanos(seconds * 1_000_000_000);
+    assert_eq!(
+        polls,
+        [(beat(0), Duration::ZERO), (beat(10), Duration::from_secs(10))]
+    );
+    assert_eq!(hints, [None]);
 }
 
 #[async_trait]

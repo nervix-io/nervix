@@ -247,6 +247,11 @@ impl RuntimeReconnectBackoff {
         self.next
     }
 
+    /// The longest delay this backoff waits: its retry policy's `MAX`.
+    pub(in crate::runtime) fn max_delay(&self) -> Duration {
+        self.max
+    }
+
     pub(in crate::runtime) fn take_next_delay(&mut self) -> Duration {
         let delay = self.next;
         self.next = self.settings.next_delay(self.next, self.max);

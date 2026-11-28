@@ -24,7 +24,8 @@ use std::{pin::pin, time::Duration};
 use async_trait::async_trait;
 use error_stack::{FrameKind, Report, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, ClientResourceMounts, IngestMetadataRow, IngestorAckPolicy,
+    BackoffHint, BrokerIngestorConnector, ClientResourceMounts, IngestMetadataRow,
+    IngestorAckPolicy,
     IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport, IngestorBatch,
     IngestorBatchAcknowledgement, IngestorBatchRequest, IngestorCapabilities, IngestorConnector,
     IngestorError, IngestorHost, IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult,
@@ -750,8 +751,12 @@ impl RuntimeIngestorHost {
         }
     }
 
-    fn record_poll_error(&self, reason: String) {
-        self.status.connection.record_error(reason.clone());
+    /// Publishes a failed poll's `reason`, with the back-off hint its answer stated, which defers
+    /// the next poll and inspection shows.
+    fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>) {
+        self.status
+            .connection
+            .record_error_hinted(reason.clone(), hint);
         self.report_error(reason);
     }
 
@@ -2065,7 +2070,9 @@ trait PacedIngestorLoopServices: IngestorLoopServices {
         intake_batch: NonZeroUsize,
     ) -> IngestorIntakeResult<bool>;
     fn should_skip_poll(&self) -> bool;
-    fn record_poll_error(&self, reason: String);
+    /// Publishes a failed poll's or resume's `reason`, with the back-off hint a poll's answer
+    /// stated.
+    fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>);
 }
 
 #[async_trait]
@@ -2086,8 +2093,8 @@ impl PacedIngestorLoopServices for RuntimeIngestorHost {
         self.quiesce.should_skip_poll()
     }
 
-    fn record_poll_error(&self, reason: String) {
-        RuntimeIngestorHost::record_poll_error(self, reason);
+    fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>) {
+        RuntimeIngestorHost::record_poll_error(self, reason, hint);
     }
 }
 
@@ -2116,6 +2123,56 @@ enum PacedIngestorAction {
     Poll,
     Restart,
     Stop,
+}
+
+/// What the wait of a poll its predecessor's answer asked to defer ended with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredPoll {
+    /// Poll the beat due at this instant.
+    Poll(Timestamp),
+    Restart,
+    Stop,
+}
+
+/// Defers the poll of the beat due at `due_at` to `until`, the physical instant the failed poll
+/// before it was asked to wait for, by at most one beat: when the cadence's next beat comes first,
+/// the deferred beat is dropped and that next beat is polled instead. A poll whose instant has
+/// already passed is not deferred at all. The deferred poll keeps its own beat as its scheduled
+/// instant.
+async fn defer_paced_poll<H, D>(
+    host: &mut H,
+    cadence: &mut D,
+    cancellation: &CancellationToken,
+    shutdown: &mut watch::Receiver<bool>,
+    until: Instant,
+    due_at: Timestamp,
+) -> DeferredPoll
+where
+    H: PacedIngestorLoopServices,
+    D: PacedIngestorCadence,
+{
+    let remaining = until.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return DeferredPoll::Poll(due_at);
+    }
+    nervix_primitives::select! {
+        changed = shutdown.changed() => {
+            if changed.is_err() || *shutdown.borrow() {
+                DeferredPoll::Stop
+            } else {
+                DeferredPoll::Restart
+            }
+        }
+        _ = host.wait_for_quiesce_change() => DeferredPoll::Restart,
+        () = sleep(remaining) => DeferredPoll::Poll(due_at),
+        next = cadence.next(cancellation) => match next {
+            Ok(next) => DeferredPoll::Poll(next),
+            Err(error) => {
+                host.report_error(format!("could not advance ingestor cadence: {error:#}"));
+                DeferredPoll::Stop
+            }
+        },
+    }
 }
 
 async fn prepare_paced_ingestor<C, H>(
@@ -2182,7 +2239,7 @@ where
             Err(error) => {
                 *ready = false;
                 host.mark_unready();
-                host.record_poll_error(format!("{error:#}"));
+                host.record_poll_error(format!("{error:#}"), None);
                 return if wait_for_paced_retry(host, shutdown, error_retry).await {
                     PacedIngestorAction::Restart
                 } else {
@@ -2223,6 +2280,9 @@ async fn run_paced_ingestor<C, H, D>(
     );
     let mut ready = false;
     let mut failed_poll = false;
+    // The instant the last failed poll's answer asked the next poll to wait for, until that next
+    // poll's beat takes it.
+    let mut deferral: Option<Instant> = None;
 
     loop {
         nervix_primitives::task::consume_budget().await;
@@ -2270,6 +2330,25 @@ async fn run_paced_ingestor<C, H, D>(
                 break;
             }
         };
+        let due_at = match deferral.take() {
+            Some(until) => {
+                let deferred = defer_paced_poll(
+                    &mut host,
+                    &mut cadence,
+                    &cadence_cancellation,
+                    &mut shutdown,
+                    until,
+                    due_at,
+                )
+                .await;
+                match deferred {
+                    DeferredPoll::Poll(due_at) => due_at,
+                    DeferredPoll::Restart => continue,
+                    DeferredPoll::Stop => break,
+                }
+            }
+            None => due_at,
+        };
         if host.should_skip_poll() {
             continue;
         }
@@ -2303,7 +2382,14 @@ async fn run_paced_ingestor<C, H, D>(
             }
             Err(error) => {
                 host.record_poll(IngestorReadOutcome::Failed, elapsed);
-                host.record_poll_error(format!("{error:#}"));
+                // An answer asking to slow down defers the next poll to the instant it named, and
+                // inspection shows the wait and its source until a poll succeeds.
+                let hint = error.downcast_ref::<BackoffHint>().copied();
+                deferral = match hint {
+                    Some(hint) => Instant::now().checked_add(hint.delay()),
+                    None => None,
+                };
+                host.record_poll_error(format!("{error:#}"), hint);
                 failed_poll = true;
                 continue;
             }

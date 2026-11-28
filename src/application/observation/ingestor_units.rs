@@ -77,6 +77,7 @@ impl SessionServiceImpl {
                 transient_error: None,
                 reconnect_backoff: None,
                 reconnect_wait_millis: None,
+                server_backoff: None,
                 kafka_domain_offsets: None,
                 client_producers: None,
                 rate_limit: None,

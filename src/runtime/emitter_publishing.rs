@@ -656,7 +656,7 @@ impl EmitterConnectorState {
             && let Self::Open(open) = self
         {
             open.resume_error = Some(emitter_error_message(error));
-            open.resume_retry_after = super::emitter_retry::emitter_minimum_retry_delay(error);
+            open.resume_retry_after = super::emitter_retry::emitter_resume_wait(error);
         }
         resumed
     }
@@ -681,7 +681,7 @@ impl EmitterConnectorState {
             Ok(nervix_connector::EmitterResume::Ready) => Ok(()),
             Ok(nervix_connector::EmitterResume::Waiting { retry_after }) => {
                 Err(Report::new(EmitterRuntimeError::ConnectorWaiting)
-                    .attach(nervix_connector::EmitterRetryDelay(retry_after)))
+                    .attach(super::emitter_retry::EmitterResumeWait(retry_after)))
             }
             Err(error) => Err(error),
         };
@@ -693,7 +693,7 @@ impl EmitterConnectorState {
         open.resume_error = resumed.as_ref().err().map(emitter_error_message);
         open.resume_retry_after = match &resumed {
             Ok(()) => Duration::ZERO,
-            Err(error) => super::emitter_retry::emitter_minimum_retry_delay(error),
+            Err(error) => super::emitter_retry::emitter_resume_wait(error),
         };
         resumed
     }
@@ -858,13 +858,15 @@ impl EmitterConnectorState {
                         break;
                     }
                     let reason = emitter_error_message(&error);
-                    let wait = emitter_retry_delay(control.backoff, &error);
+                    let EmitterRetryWait { wait, hint } =
+                        emitter_retry_wait(control.backoff, &error);
                     let give_up_at = control.give_up.next_deadline(buffer);
                     context.record_retry(
                         reason.clone(),
                         wait,
                         EmitterRetryKind::publish(&error),
                         give_up_at,
+                        hint,
                     );
                     context.report_flush_error(label, &reason);
                     let cause = error.current_context().retry_cause();
@@ -1173,6 +1175,7 @@ impl EmitterConnectorState {
             wait,
             EmitterRetryKind::commit(error),
             give_up_at,
+            None,
         );
         context.report_flush_error(connector, &reason);
         let retry_wait = async {

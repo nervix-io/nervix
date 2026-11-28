@@ -431,14 +431,17 @@ impl EmitterConnectorContext {
                       external Into contract"
         )
     )]
+    /// Publishes the retry the emitter waits `backoff` for after `error`, with the outside
+    /// system's back-off hint the wait honours.
     pub(super) fn record_retry(
         &self,
         error: impl Into<String>,
         backoff: Duration,
         kind: EmitterRetryKind,
         give_up_at: Option<PhysicalDeadline>,
+        hint: Option<nervix_connector::BackoffHint>,
     ) {
-        self.status.fail(
+        self.status.fail_hinted(
             error.into(),
             Some(EmitterRetryStatus {
                 kind,
@@ -448,6 +451,7 @@ impl EmitterConnectorContext {
                 },
                 give_up_at,
             }),
+            hint,
         );
     }
 
@@ -923,6 +927,7 @@ impl EmitterTaskState {
                     reason: Some(reason),
                     kind: EmitterRetryKind::Infrastructure,
                     give_up_at: None,
+                    hint: None,
                 },
             );
         } else {
@@ -1065,7 +1070,7 @@ impl EmitterTaskState {
             Err(failure) if emitter_publish_error_is_retryable(failure.error()) => {
                 let cause = failure.retry_cause();
                 let (error, batch_owner) = failure.into_parts();
-                let wait = emitter_retry_delay(&mut self.backoff, &error);
+                let EmitterRetryWait { wait, hint } = emitter_retry_wait(&mut self.backoff, &error);
                 if let EmitterPublishBatchOwner::Caller = batch_owner {
                     let batch = pending_batch.take().verified(
                         "a caller-owned publish failure retains the batch passed to the attempt",
@@ -1113,6 +1118,7 @@ impl EmitterTaskState {
                             reason: Some(&reason),
                             kind,
                             give_up_at: self.next_give_up(),
+                            hint,
                         },
                     );
                 }
@@ -1780,6 +1786,7 @@ impl EmitterTaskLoop<'_> {
                                 self.state.backoff.next_delay(),
                                 EmitterRetryKind::Infrastructure,
                                 self.state.next_give_up(),
+                                None,
                             );
                         } else {
                             self.state.retry.defer(
@@ -1794,6 +1801,7 @@ impl EmitterTaskLoop<'_> {
                                     reason: Some(&reason),
                                     kind: EmitterRetryKind::Infrastructure,
                                     give_up_at: self.state.next_give_up(),
+                                    hint: None,
                                 },
                             );
                         }
@@ -2034,6 +2042,7 @@ impl EmitterTaskLoop<'_> {
                                     reason: Some(&reason),
                                     kind: EmitterRetryKind::Infrastructure,
                                     give_up_at: self.state.next_give_up(),
+                                    hint: None,
                                 },
                             );
                             self.state.reconnect_on_wake = true;
@@ -2164,6 +2173,7 @@ impl EmitterTaskLoop<'_> {
                                     reason: unavailable.as_deref(),
                                     kind: EmitterRetryKind::Infrastructure,
                                     give_up_at: self.state.next_give_up(),
+                                    hint: None,
                                 },
                             );
                             if let Some(reason) = unavailable.as_deref() {

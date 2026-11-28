@@ -50,7 +50,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_connector::{
     ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterOpenError,
-    EmitterRecordId, EmitterRecordPosition, EmitterRetryDelay, EmitterRowRequest,
+    BackoffHint, BackoffHintSource, EmitterRecordId, EmitterRecordPosition, EmitterRowRequest,
     EmitterStartResult, EmitterWriteError, EmitterWriteResult, HttpClientConfig,
     MappedEmitterCarrier, MappedEmitterRows, MeasuredRequest, PerRecordOutcome, PreparedRowRequest,
     RejectedEmitterMember, RowRequest, RowRequestLimits, RowRequestPreparation,
@@ -95,7 +95,7 @@ use otel_tonic::{
 use otel_tonic_types::StatusExt;
 use reqwest::{
     Client as HttpClient, StatusCode,
-    header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER},
+    header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -538,12 +538,17 @@ fn publish_failure(reason: impl std::fmt::Display) -> Report<EmitterWriteError> 
     Report::new(EmitterWriteError::Publish { connector: OTEL }).attach_printable(reason.to_string())
 }
 
-/// A failed export the host retries no sooner than the receiver asked it to.
+/// A failed export the host retries, carrying the back-off hint the receiver stated with it, if
+/// any.
 fn publish_failure_after(
     reason: impl std::fmt::Display,
-    delay: Duration,
+    hint: Option<BackoffHint>,
 ) -> Report<EmitterWriteError> {
-    publish_failure(reason).attach(EmitterRetryDelay(delay))
+    let failure = publish_failure(reason);
+    match hint {
+        Some(hint) => failure.attach(hint),
+        None => failure,
+    }
 }
 
 /// A refused export that no retry would change, such as a receiver that rejects this endpoint.
@@ -1240,10 +1245,11 @@ impl OtelTransport {
                 let retry_delay = status
                     .get_details_retry_info()
                     .and_then(|info| info.retry_delay);
-                let failure = match retry_delay {
-                    Some(delay) => publish_failure_after(message, delay),
-                    None => publish_failure(message),
+                let hint = match retry_delay {
+                    Some(delay) => BackoffHint::new(delay, BackoffHintSource::GrpcRetryInfo),
+                    None => None,
                 };
+                let failure = publish_failure_after(message, hint);
                 OtelTransportOutcome::Failed(answered(failure, code))
             }
             _ => {
@@ -1294,18 +1300,12 @@ impl OtelTransport {
             };
         }
         if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-            let delay = Self::http_retry_after(
-                response
-                    .headers()
-                    .get(RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok()),
-                nervix_connector::physical_time::actual_utc_now().into_datetime(),
+            let hint = BackoffHint::retry_after(
+                response.headers(),
+                nervix_connector::physical_time::actual_utc_now(),
             );
             let message = format!("OTEL HTTP export returned status {status}");
-            let failure = match delay {
-                Some(delay) => publish_failure_after(message, delay),
-                None => publish_failure(message),
-            };
+            let failure = publish_failure_after(message, hint);
             return OtelTransportOutcome::Failed(answered(failure, http_code(status)));
         }
         if !status.is_success() {
@@ -1341,28 +1341,6 @@ impl OtelTransport {
         encoder.finish().map_err(|error| {
             publish_failure(format!("failed to finish OTEL HTTP gzip request: {error}"))
         })
-    }
-
-    fn http_retry_after(
-        value: Option<&str>,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Option<Duration> {
-        let value = value?.trim();
-        if let Ok(seconds) = value.parse::<f64>()
-            && seconds.is_finite()
-            && seconds >= 0.0
-            && let Ok(delay) = Duration::try_from_secs_f64(seconds)
-        {
-            return Some(delay);
-        }
-        let Ok(deadline) = chrono::DateTime::parse_from_rfc2822(value) else {
-            return None;
-        };
-        deadline
-            .with_timezone(&chrono::Utc)
-            .signed_duration_since(now)
-            .to_std()
-            .ok()
     }
 }
 
@@ -2903,7 +2881,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_otlp_statuses_and_extracts_http_retry_after() {
+    fn classifies_otlp_statuses_and_keeps_the_receivers_retry_info() {
         let OtelTransportOutcome::Rejected { code, .. } =
             OtelTransport::grpc_failure(GrpcStatus::invalid_argument("bad record"))
         else {
@@ -2924,13 +2902,24 @@ mod tests {
             ExternalErrorCode::new("14").as_ref(),
             "a retried export keeps the gRPC status code the receiver answered"
         );
-        let now = chrono::DateTime::parse_from_rfc3339("2026-08-24T12:00:00Z")
-            .expect("fixed time")
-            .with_timezone(&chrono::Utc);
-        assert_eq!(
-            OtelTransport::http_retry_after(Some("3.5"), now),
-            Some(Duration::from_millis(3500))
+        assert!(
+            retried.downcast_ref::<BackoffHint>().is_none(),
+            "a status without RetryInfo states no hint"
         );
+        let OtelTransportOutcome::Failed(hinted) = OtelTransport::grpc_failure(
+            GrpcStatus::with_error_details(
+                GrpcCode::ResourceExhausted,
+                "slow down",
+                otel_tonic_types::ErrorDetails::with_retry_info(Some(Duration::from_secs(2))),
+            ),
+        ) else {
+            panic!("RESOURCE_EXHAUSTED fails the attempt");
+        };
+        let hint = hinted
+            .downcast_ref::<BackoffHint>()
+            .expect("the receiver's RetryInfo is the export's back-off hint");
+        assert_eq!(hint.delay(), Duration::from_secs(2));
+        assert_eq!(hint.source(), BackoffHintSource::GrpcRetryInfo);
     }
 
     #[test]

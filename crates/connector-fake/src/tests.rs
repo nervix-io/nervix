@@ -130,13 +130,11 @@ async fn scripts_distinguish_rejection_unanswered_members_and_retry_hints() {
         .into_parts()
         .infrastructure_error
         .assured("the script requests a retry");
-    assert_eq!(
-        retry
-            .downcast_ref::<EmitterRetryDelay>()
-            .assured("the typed delay survives the boundary")
-            .0,
-        Duration::from_secs(3)
-    );
+    let hint = retry
+        .downcast_ref::<BackoffHint>()
+        .assured("the typed hint survives the boundary");
+    assert_eq!(hint.delay(), Duration::from_secs(3));
+    assert_eq!(hint.source(), BackoffHintSource::RetryAfter);
 }
 
 #[nervix_primitives::test]

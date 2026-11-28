@@ -7,8 +7,10 @@
 //!   cross the boundary: a client's resolved configuration entries and the resource
 //!   mounts they read files from, the deadline keys read from them with the one meaning every
 //!   connector gives them, the TLS material and HTTP client settings built from those entries,
-//!   service URL parsing, the parsed retry policy, physical deadlines and the actual-UTC
-//!   read an ingestor stamps arrival with, the transport-header and declared-metadata traits an
+//!   service URL parsing, the parsed retry policy, the back-off hint an outside system states
+//!   with a transient answer and the one reading of an HTTP `Retry-After` field, physical
+//!   deadlines and the actual-UTC read an ingestor stamps arrival with, the transport-header and
+//!   declared-metadata traits an
 //!   ingestor message implements, the ingest metadata row with its retained copy and transport
 //!   position, and the confirmation window a brokered emitter awaits its broker's answers through.
 //! - **Depends on.** The vocabulary, Arrow, `error-stack` and Tokio, the node's bounded executor a
@@ -44,6 +46,7 @@
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
 
+mod backoff_hint;
 mod client_config;
 mod client_deadline;
 mod confirmation_window;
@@ -64,6 +67,7 @@ mod row_requests;
 mod service_url;
 mod tls;
 
+pub use backoff_hint::{BackoffHint, BackoffHintSource};
 pub use client_config::{
     ClientConfigError, ClientConfigResult, ClientResourceMounts, ClientTlsPaths,
     OfflineClientConfigError, ParsedRetryPolicy, ResolvedClientConfig, client_config_value,
@@ -88,7 +92,7 @@ pub use emitter::{
     EmitterLifecycle, EmitterLifecycleError, EmitterLifecycleResult, EmitterLifecycleStep,
     EmitterNameResolution, EmitterOpenError, EmitterOutwardTls, EmitterReadiness, EmitterRecord,
     EmitterRecordAcknowledgementServices, EmitterRecordAcknowledgements, EmitterRecordId,
-    EmitterRecordPosition, EmitterResume, EmitterRetryDelay, EmitterRowRequest,
+    EmitterRecordPosition, EmitterResume, EmitterRowRequest,
     EmitterStagedCommit, EmitterStagingDirectory, EmitterStartResult, EmitterTaskEnd,
     EmitterTransientErrorStatus, EmitterWriteError, EmitterWriteResult, HttpRequestEmitter,
     MappedEmitterCarrier, MappedEmitterMember, MappedEmitterRows, PerRecordOutcome,

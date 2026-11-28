@@ -35409,6 +35409,76 @@ async fn then_subscriptions_passed_different_metric_values(
     );
 }
 
+/// Asserts that the next subscription payloads carry an RFC 3339 instant in `field` that steps by
+/// exactly each of `steps`, a comma-separated list of durations, from one payload to the next: one
+/// more payload than steps arrives within `duration`. A polling ingestor's `polled_at` steps this
+/// way by the beats it polled, whatever load delays each poll.
+#[then(expr = "within {string} the relay subscription receives payloads whose {string} steps by {string}")]
+async fn then_relay_subscription_payload_instants_step_by(
+    world: &mut ScenarioWorld,
+    duration: String,
+    field: String,
+    steps: String,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let steps: Vec<Duration> = steps
+        .split(',')
+        .map(|step| {
+            parse_duration_text(step.trim()).expect("every step must be a valid duration")
+        })
+        .collect();
+    let session = world
+        .active_session
+        .as_mut()
+        .expect("an active session with subscription must exist");
+    let deadline = Instant::now() + duration;
+    let mut instants = Vec::with_capacity(steps.len() + 1);
+    let mut observed = Vec::with_capacity(steps.len() + 1);
+    while instants.len() <= steps.len() {
+        nervix_primitives::task::consume_budget().await;
+        let now = Instant::now();
+        assert!(
+            now < deadline,
+            "timed out after receiving {} of {} subscription payloads; observed {observed:?}",
+            instants.len(),
+            steps.len() + 1
+        );
+        let event = session
+            .try_next_subscription(deadline.saturating_duration_since(now))
+            .await
+            .expect("failed while waiting for subscription payloads")
+            .unwrap_or_else(|| {
+                panic!(
+                    "timed out after receiving {} of {} subscription payloads; observed \
+                     {observed:?}",
+                    instants.len(),
+                    steps.len() + 1
+                )
+            });
+        let payload = event.payload;
+        let value = serde_json::from_str::<serde_json::Value>(&payload)
+            .unwrap_or_else(|error| panic!("subscription payload is not valid JSON: {error}"));
+        let Some(text) = value.get(&field).and_then(serde_json::Value::as_str) else {
+            panic!("subscription payload {value} has no text field '{field}'");
+        };
+        let instant = chrono::DateTime::parse_from_rfc3339(text)
+            .unwrap_or_else(|error| panic!("'{field}' of {value} is not RFC 3339: {error}"));
+        instants.push(instant);
+        observed.push(payload.clone());
+        world.last_subscription_payload = Some(payload);
+    }
+    for (index, step) in steps.iter().enumerate() {
+        let actual = (instants[index + 1] - instants[index])
+            .to_std()
+            .unwrap_or_else(|_| panic!("'{field}' went back in time across {observed:?}"));
+        assert_eq!(
+            actual, *step,
+            "'{field}' of payload {} stepped by {actual:?}, not {step:?}, across {observed:?}",
+            index + 2
+        );
+    }
+}
+
 #[then(expr = "within {string} {int} relay subscription payloads share field {string}")]
 async fn then_relay_subscription_payloads_share_field(
     world: &mut ScenarioWorld,
