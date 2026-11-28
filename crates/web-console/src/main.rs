@@ -46,7 +46,7 @@ use nervix_client_wire::{
     SubscriptionRefusal, SubscriptionRows, SubscriptionType, SuggestRequest,
     Suggestion as WireSuggestion, SuggestionKind, SuggestionStatus, TextEdit, TransferAssembly,
     TransferError, TransferPart, UnsubscribeDisposition, UnsubscribeOutcome, UnsubscribeRequest,
-    VerifiedFrame, WasmStateReadSequence, WasmStateRecord,
+    VerifiedFrame, WasmStateReadSequence, WasmStateRecord, WireDecodeError,
     websocket::{CONSOLE_SESSION_PATH, ClientWebSocketCodec, WebSocketData},
 };
 use nervix_dataflow_graph::{
@@ -871,6 +871,13 @@ struct ConsoleWasmRead {
     displayed: bool,
 }
 
+impl ConsoleWasmRead {
+    fn finish(self, outcome: &mut CommandOutcome) -> Result<(), Report<WireDecodeError>> {
+        self.sequence.finish(outcome)?;
+        self.text.finish(outcome)
+    }
+}
+
 /// A request and the terminal reply that answers it.
 struct AnsweredRequest {
     request: IssuedRequest,
@@ -1356,21 +1363,22 @@ impl SessionRequests {
     fn route_reply(&mut self, mut reply: nervix_client_wire::Reply) -> Routed {
         let request_id = reply.request_id;
         if matches!(reply.body, ReplyBody::WasmStateRecord(_))
-            && self
-                .in_flight
-                .get(&request_id)
-                .and_then(|sent| sent.awaited.as_ref())
-                .is_some_and(|issued| matches!(issued.request, ConsoleRequest::Command { .. }))
+            && matches!(
+                self.in_flight.get(&request_id),
+                Some(SentRequest {
+                    awaited: Some(IssuedRequest {
+                        request: ConsoleRequest::Command { .. },
+                        ..
+                    }),
+                })
+            )
             && let ReplyBody::WasmStateRecord(record) = reply.body
         {
             return self.route_wasm_record(request_id, *record);
         }
         if let Some(read) = self.wasm_reads.remove(&request_id)
             && let ReplyBody::Command(outcome) = &mut reply.body
-            && let Err(error) = read
-                .sequence
-                .finish(outcome)
-                .and_then(|()| read.text.finish(outcome))
+            && let Err(error) = read.finish(outcome)
         {
             return Routed::Unreadable(error.change_context(TransferError::InvalidReply));
         }

@@ -934,9 +934,10 @@ async fn run_wasm_state_json_lines(
             if output.lock().is_ok() {
                 let line = record.json_line();
                 let mut stdout = std::io::stdout().lock();
-                let result = writeln!(stdout, "{line}")
-                    .and_then(|()| stdout.flush())
-                    .map(|()| true);
+                let result = match writeln!(stdout, "{line}") {
+                    Ok(()) => stdout.flush().map(|()| true),
+                    Err(error) => Err(error),
+                };
                 drop(stdout);
                 *output.lock() = result;
             }

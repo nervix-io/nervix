@@ -151,16 +151,15 @@ impl WasmStateRecord {
                         kind: "a unit without row sections",
                     }));
                 }
-                let state = unit
-                    .wasm
-                    .as_ref()
-                    .filter(|state| state.branches.is_empty())
-                    .ok_or_else(|| {
-                        Report::new(WireEncodeError::InvalidValue {
+                let state = match &unit.wasm {
+                    Some(state) if state.branches.is_empty() => state,
+                    _ => {
+                        return Err(Report::new(WireEncodeError::InvalidValue {
                             field: "WasmStateUnitRecord.state",
                             kind: "WASM unit facts without branch entries",
-                        })
-                    })?;
+                        }));
+                    }
+                };
                 let state = encode_unit(state, encoder)?;
                 let unit = unit.encode(encoder)?;
                 EncodedUnion::new(
@@ -352,12 +351,15 @@ impl WasmStateReadSequence {
             ..
         } = record
         {
-            let statement = usize::try_from(*statement)
-                .ok()
-                .filter(|statement| *statement < limits.collection_entries())
-                .ok_or_else(|| {
-                    invalid_record("WasmStateRecord.statement", "a bounded statement index")
-                })?;
+            let statement = match usize::try_from(*statement) {
+                Ok(statement) if statement < limits.collection_entries() => statement,
+                _ => {
+                    return Err(invalid_record(
+                        "WasmStateRecord.statement",
+                        "a bounded statement index",
+                    ));
+                }
+            };
             if self
                 .0
                 .as_ref()
@@ -387,11 +389,10 @@ impl WasmStateReadSequence {
             });
             return Ok(*format);
         }
-        let read = self
-            .0
-            .as_mut()
-            .filter(|read| !read.complete)
-            .ok_or_else(|| invalid_record("WasmStateRecord", "an unfinished read"))?;
+        let read = match &mut self.0 {
+            Some(read) if !read.complete => read,
+            _ => return Err(invalid_record("WasmStateRecord", "an unfinished read")),
+        };
         match record {
             WasmStateRecord::Started { .. } => {}
             WasmStateRecord::Unit(unit) => read.unit(unit)?,
@@ -470,13 +471,15 @@ impl ReadSequence {
         key: WasmStateEntryKey,
         limits: &SessionLimits,
     ) -> Result<(), Report<WireDecodeError>> {
-        let current = self
-            .current_unit
-            .as_mut()
-            .filter(|current| current.unit == unit)
-            .ok_or_else(|| {
-                invalid_record("WasmStateRecord.branch", "a branch of the current unit")
-            })?;
+        let current = match &mut self.current_unit {
+            Some(current) if current.unit == unit => current,
+            _ => {
+                return Err(invalid_record(
+                    "WasmStateRecord.branch",
+                    "a branch of the current unit",
+                ));
+            }
+        };
         if current.entries_left == 0
             || self.returned_branches >= limits.collection_entries()
             || current.last.is_some_and(|last| last >= key)
@@ -645,11 +648,13 @@ fn checked_presentation_size(
     next: usize,
     limits: &SessionLimits,
 ) -> Result<usize, Report<WireDecodeError>> {
-    present
-        .checked_add(next)
-        .and_then(|bytes| bytes.checked_add(1))
-        .filter(|bytes| *bytes <= limits.transfer_bytes())
-        .ok_or_else(|| invalid_record("WasmStateRecord", "a bounded command presentation"))
+    match present.checked_add(next) {
+        Some(bytes) if bytes < limits.transfer_bytes() => Ok(bytes + 1),
+        _ => Err(invalid_record(
+            "WasmStateRecord",
+            "a bounded command presentation",
+        )),
+    }
 }
 
 impl BufferedRead {
@@ -664,13 +669,22 @@ impl BufferedRead {
             .last_mut()
             .and_then(|header| header.wasm.as_mut())
             .assured("the sequence checked that the branch belongs to the current WASM unit");
-        let bytes = super::wasm::encoded_wasm_branch_entry_bytes(&entry, limits)
-            .map_err(|_| invalid_record("WasmStateRecord.branch", "a bounded branch record"))?;
-        self.branch_bytes = self
-            .branch_bytes
-            .checked_add(bytes)
-            .filter(|bytes| *bytes <= limits.transfer_bytes())
-            .ok_or_else(|| invalid_record("WasmStateRecord.branch", "a bounded command reply"))?;
+        let bytes =
+            super::wasm::encoded_wasm_branch_entry_bytes(&entry, limits).map_err(|error| {
+                error.change_context(WireDecodeError::InvalidValue {
+                    field: "WasmStateRecord.branch",
+                    kind: "a bounded branch record",
+                })
+            })?;
+        self.branch_bytes = match self.branch_bytes.checked_add(bytes) {
+            Some(total) if total <= limits.transfer_bytes() => total,
+            _ => {
+                return Err(invalid_record(
+                    "WasmStateRecord.branch",
+                    "a bounded command reply",
+                ));
+            }
+        };
         state.branches.push(entry);
         Ok(())
     }

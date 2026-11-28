@@ -321,10 +321,17 @@ impl SessionShared {
             request_id,
             body: ReplyBody::WasmStateRecord(Box::new(record)),
         };
-        let delivery = self
-            .encode_reply(reply, None)
-            .await
-            .map_err(|_| StateInspectionRejection::ReplyTooLarge)?;
+        let delivery = match self.encode_reply(reply, None).await {
+            Ok(delivery) => delivery,
+            Err(ReplyEncodingFailure::Encoding(error)) => {
+                debug!(%request_id, error = %format_args!("{error:#}"), "could not encode a WASM state record");
+                return Err(StateInspectionRejection::ReplyTooLarge);
+            }
+            Err(ReplyEncodingFailure::Workers(error)) => {
+                debug!(%request_id, error = %format_args!("{error:#}"), "could not prepare a WASM state record");
+                return Err(StateInspectionRejection::NotReady);
+            }
+        };
         match delivery {
             ReplyDelivery::Frame(frame) => self.send_wasm_state_frame(frame, deadline).await,
             ReplyDelivery::Transfer(parts) => {
