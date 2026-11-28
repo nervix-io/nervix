@@ -56,7 +56,9 @@ Core create statements:
 
 The `<json_type>` in a declared JSON wire schema is one of `string`, `number`, `integer`, `boolean`,
 or `array`. `DATETIME` uses `string` with an `RFC3339` codec rule, and `BYTES` uses `string` with a
-`BASE64` codec rule. No wire type binds a `DURATION`, so a codec whose schema holds one is refused.
+`BASE64` codec rule. A `DURATION` uses `string` with an `ISO8601` rule, or `integer` or `number`
+with `NANOS`, `MICROS`, `MILLIS` or `SECONDS`, the three coarse units optionally followed by `ROUND`,
+`CEIL` or `FLOOR` ([Duration Rules](schemas-and-codecs.md#duration-rules)).
 
 The `<avro_type>` in a declared AVRO wire schema is one of `boolean`, `int`, `long`, `float`,
 `double`, `string`, `bytes`, or `array<avro_type>`, which names its item type at every depth. A JSON

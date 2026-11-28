@@ -7101,6 +7101,7 @@ dependencies = [
  "error-stack",
  "itoa",
  "meticulous",
+ "nervix-duration-interchange",
  "nervix-primitives",
  "nervix-simd-kernels",
  "ryu",
@@ -7859,6 +7860,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-duration-interchange"
+version = "0.1.0-dev"
+dependencies = [
+ "bolero",
+ "error-stack",
+ "jiff",
+ "meticulous",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nervix-execution"
 version = "0.1.0-dev"
 dependencies = [
@@ -8434,6 +8446,7 @@ dependencies = [
  "nervix-dataflow-graph",
  "nervix-deadlock",
  "nervix-dns",
+ "nervix-duration-interchange",
  "nervix-execution",
  "nervix-expiry-map",
  "nervix-interconnect",

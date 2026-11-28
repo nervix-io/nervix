@@ -733,18 +733,22 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 
 - A wire type names a representation its format actually has, never a Nervix type, and a format
   declares no wire type that no internal type can bind.
-- A wire type binds exactly the internal types whose every value its representation carries and
-  returns unchanged. The exact-type rule above admits no other binding: AVRO `int` binds only `I32`
-  and `long` only `I64`.
-- A text interchange of a non-text internal type, a `DATETIME` as RFC 3339 text or `BYTES` as
-  base64 text, is an explicit `ENCODE` rule on the codec. The rule declares the representation its
-  pair of wire type and internal type already fixes and selects no alternative; a value the format
-  carries natively takes no rule.
+- A wire type binds an internal type only through a representation that returns every value it
+  carries unchanged. The exact-type rule above admits no widening or narrowing binding: AVRO `int`
+  binds only `I32` and `long` only `I64`.
+- An interchange of a non-text internal type, as text or as a number of a unit, is an explicit
+  `ENCODE` rule on the codec, and a value the format carries natively takes no rule. A rule may
+  select among the representations its internal type declares: `DATETIME` and `BYTES` keep their
+  single rules, RFC 3339 text and base64 text, while a `DURATION` travels as ISO 8601 text under
+  `ISO8601` or as a number of a unit under `NANOS`, `MICROS`, `MILLIS` or `SECONDS`. A
+  representation that cannot carry every value refuses the values it cannot carry, or rounds them
+  only under a rounding word the rule writes, `ROUND`, `CEIL` or `FLOOR`; nothing is changed
+  silently.
 - An AVRO array declares its item type, `array<item>`, nested exactly as deep as the internal
   `ARRAY` and `VEC` levels, while JSON and CBOR arrays stay bare. Every element binds by the scalar
   rule of its innermost type, under the list field's `ENCODE` rule.
-- A format's decoder and encoder work from the validated pair of wire type and internal type, and
-  never read or write a Nervix type name in a payload.
+- A format's decoder and encoder work from the validated pair of wire type and internal type, with
+  the rule where the pair leaves a choice, and never read or write a Nervix type name in a payload.
 - A change to a wire type enum or to the encoding rules changes the registry's Model archive header
   and the consensus keyspace namespace in the same change. A new wire type or rule lands with its
   binding-matrix entry, a public scenario and its generator, as the checklist in [Wire Schema
