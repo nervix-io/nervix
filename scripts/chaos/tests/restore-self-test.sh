@@ -225,7 +225,10 @@ jq -n '{outcome: "page", continuation: null, units: [{wasm: {
         checkpoint: {stage: "replica_confirmed", committed_revision: 4, latest_revision: 4, required_replicas: 1, confirmed_replicas: 1}}]}}]}' \
     >"${tmp_dir}/padded-confirmed.json"
 cp "${tmp_dir}/padded-confirmed.json" "${tmp_dir}/padded-current.json"
-domain_cli_command() { cat "${tmp_dir}/padded-current.json"; }
+domain_cli_command() {
+    [[ "$1" == 'SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSONL;' ]] || return 1
+    jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" "${tmp_dir}/padded-current.json"
+}
 restore_guest_checkpoints_committed "${tmp_dir}/padded-evidence.json" \
     || fail 'the padded checkpoint wait refused three confirmed branches'
 jq '.units[0].wasm.branches[1].checkpoint.latest_revision = 5' "${tmp_dir}/padded-confirmed.json" \

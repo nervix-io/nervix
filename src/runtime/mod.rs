@@ -769,7 +769,9 @@ use wasm_state::{
     CapturedWasmCheckpoint, CompletedWasmCheckpoint, LocallyDurableWasmCheckpoint,
     ReplicatedWasmProcessorState, RestorableGuestState, WasmCheckpointBoundary, WasmGuestState,
 };
-pub(crate) use wasm_state_description::{WasmDescriptionSize, WasmDescriptionSource};
+pub(crate) use wasm_state_description::{
+    WasmDescriptionPlan, WasmDescriptionSize, WasmDescriptionSource,
+};
 use wasm_state_recovery::RaisedWasmStateRecoveries;
 pub(crate) use wasm_state_recovery::WasmStateRecoveryRequest;
 pub(crate) use wasm_state_reset::WasmStateResetPreparation;

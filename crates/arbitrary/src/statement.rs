@@ -33,8 +33,8 @@ use nervix_models::{
     ShowWasmProcessorState, SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
     StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
     SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
-    TransactionOperationNumber, UncordonNode, UploadResource, WebsocketsIngestorEntity,
-    ZeroMqIngestorEntity,
+    TransactionOperationNumber, UncordonNode, UploadResource, WasmStateInspectionFormat,
+    WebsocketsIngestorEntity, ZeroMqIngestorEntity,
 };
 use strum::IntoEnumIterator as _;
 
@@ -848,7 +848,10 @@ impl Arbitrary<'_> {
                     processor,
                     selection: clauses.selection,
                     page: clauses.page,
-                    format: clauses.format,
+                    format: match clauses.format {
+                        InspectionFormat::Text => WasmStateInspectionFormat::Text,
+                        InspectionFormat::Json => WasmStateInspectionFormat::Jsonl,
+                    },
                 })
             }
             StatementVariant::ShowClusterStatus => Statement::ShowClusterStatus(ShowClusterStatus),

@@ -262,7 +262,7 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
         .assured("a corpus upload reply fits the default limits")
         .into_bytes()
     };
-    vec![
+    let mut frames = vec![
         (
             "backup_download_chunk.nxbd",
             download(
@@ -731,20 +731,6 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         (
-            "server_command_wasm_state.nxsm",
-            reply(
-                27,
-                ReplyBody::Command(Box::new({
-                    let mut outcome = command_outcome(CommandDisposition::Completed {
-                        already_existed: false,
-                    });
-                    outcome.state =
-                        Some(Box::new(crate::state_inspection::tests::wasm_inspection()));
-                    outcome
-                })),
-            ),
-        ),
-        (
             "server_domain_clock_already_attached.nxsm",
             clock_attach(
                 11,
@@ -1153,7 +1139,29 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             .assured("a corpus upload start fits the default limits")
             .into_bytes(),
         ),
-    ]
+    ];
+    let records = crate::state_inspection::tests::wasm_records(
+        crate::state_inspection::tests::wasm_inspection(),
+        nervix_models::WasmStateInspectionFormat::Jsonl,
+        0,
+        "branch-position",
+    );
+    let names = [
+        "server_command_wasm_state_started.nxsm",
+        "server_command_wasm_state_unit.nxsm",
+        "server_command_wasm_state_described_branch.nxsm",
+        "server_command_wasm_state_failed_render.nxsm",
+        "server_command_wasm_state_completed.nxsm",
+    ];
+    assert_eq!(records.len(), names.len());
+    frames.extend(names.into_iter().zip(records).map(|(name, record)| {
+        (
+            name,
+            reply(27, ReplyBody::WasmStateRecord(Box::new(record))),
+        )
+    }));
+    frames.sort_by_key(|(name, _)| *name);
+    frames
 }
 
 /// A backup summary at the edges of every field's range: the largest archive, the earliest and
@@ -1472,6 +1480,9 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
             match &reply.body {
                 ReplyBody::Command(outcome) => {
                     render_command(&format!("REPLY {id} COMMAND"), outcome, lines);
+                }
+                ReplyBody::WasmStateRecord(record) => {
+                    lines.push(format!("REPLY {id} WASM_STATE {}", record.json_line()));
                 }
                 ReplyBody::Rejected(rejected) => {
                     let field = rejected.field.as_deref().unwrap_or("none");

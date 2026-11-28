@@ -21342,6 +21342,10 @@ async fn then_last_command_output_is_a_json_document_where(
     let document: serde_json::Value = serde_json::from_str(output).unwrap_or_else(|error| {
         panic!("the last command output is not one JSON document: {error}\n{output}")
     });
+    assert_json_values(&expected, &document);
+}
+
+fn assert_json_values(expected: &str, document: &serde_json::Value) {
     for line in expected.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -21355,7 +21359,7 @@ async fn then_last_command_output_is_a_json_document_where(
             .unwrap_or_else(|error| panic!("'{literal}' is not a JSON literal: {error}"));
         let actual = document
             .pointer(pointer)
-            .unwrap_or_else(|| panic!("the JSON document has no value at {pointer}: {output}"));
+            .unwrap_or_else(|| panic!("the JSON document has no value at {pointer}: {document}"));
         assert_eq!(actual, &expected_value, "JSON value at {pointer}");
     }
 }

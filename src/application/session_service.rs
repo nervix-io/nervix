@@ -1606,9 +1606,11 @@ impl SessionServiceImpl {
         req: CommandRequest,
         subscriptions: &mut SessionSubscriptions,
         admission: &RequestAdmission,
+        output: &mut super::command_result::WasmStateOutput<'_>,
     ) -> Result<CommandResponse, CancelledBeforeAdmission> {
         let response =
-            Box::pin(self.process_command_with_reference(req, subscriptions, admission)).await?;
+            Box::pin(self.process_command_with_reference(req, subscriptions, admission, output))
+                .await?;
         #[cfg(feature = "testing")]
         self.inner
             .runtime
@@ -1622,6 +1624,7 @@ impl SessionServiceImpl {
         req: CommandRequest,
         subscriptions: &mut SessionSubscriptions,
         admission: &RequestAdmission,
+        output: &mut super::command_result::WasmStateOutput<'_>,
     ) -> Result<CommandResponse, CancelledBeforeAdmission> {
         let execution_reference = &req.execution_reference;
         let expected_transaction_position = req
@@ -1907,9 +1910,12 @@ impl SessionServiceImpl {
             },
             None => {
                 admission.admit()?;
-                let result =
-                    Box::pin(self.process_session_command_operations(operations, subscriptions))
-                        .await;
+                let result = Box::pin(self.process_session_command_operations(
+                    operations,
+                    subscriptions,
+                    output,
+                ))
+                .await;
                 CommandResponse::executed(
                     self.command_with_transaction_status(result, subscriptions)
                         .await,

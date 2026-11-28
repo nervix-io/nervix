@@ -1102,7 +1102,7 @@ impl Statement {
                 format!("SHOW RELAY {} MATERIALIZED STATE", show.relay.as_str()),
                 show.selection.as_ref(),
                 show.page.as_ref(),
-                show.format,
+                show.format.as_ref(),
             ),
             Self::ShowProcessorState(show) => {
                 let head = match &show.processor {
@@ -1126,14 +1126,14 @@ impl Statement {
                     head,
                     show.selection.as_ref(),
                     show.page.as_ref(),
-                    show.format,
+                    show.format.as_ref(),
                 )
             }
             Self::ShowWasmProcessorState(show) => state_inspection_text(
                 format!("SHOW WASM PROCESSOR {} STATE", show.processor.as_str()),
                 show.selection.as_ref(),
                 show.page.as_ref(),
-                show.format,
+                show.format.as_ref(),
             ),
             Self::ShowClusterStatus(_) => Ok("SHOW CLUSTER STATUS;".to_string()),
             Self::ShowNodes(show) => {
@@ -1174,7 +1174,7 @@ fn state_inspection_text(
     mut text: String,
     selection: Option<&crate::StateBranchSelection>,
     page: Option<&crate::StateInspectionPageRequest>,
-    format: InspectionFormat,
+    format: &str,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     if let Some(selection) = selection {
         text.push_str(&format!(" FOR {}", selection.to_canonical_plexus()?));
@@ -1185,10 +1185,9 @@ fn state_inspection_text(
             text.push_str(&format!(" AFTER {}", string_literal(after)));
         }
     }
-    text.push_str(match format {
-        InspectionFormat::Text => " FORMAT TEXT;",
-        InspectionFormat::Json => " FORMAT JSON;",
-    });
+    text.push_str(" FORMAT ");
+    text.push_str(format);
+    text.push(';');
     Ok(text)
 }
 

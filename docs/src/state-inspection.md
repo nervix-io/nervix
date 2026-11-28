@@ -6,8 +6,8 @@ A running graph holds state: the latest row of every branch of a materialized re
 deduplicator remembers, the rows a window retains, the rows a reorderer holds back, the records a
 correlator waits to match, the tensors an inferencer carries and the checkpoints of a WASM guest.
 State inspection lets an operator and a program read that state while the graph runs. One family
-of Plexus statements, `SHOW <kind> <name> [MATERIALIZED] STATE`, reads it, and every read returns
-one typed value, the `StateInspection` envelope, beside its text or JSON rendering.
+of Plexus statements, `SHOW <kind> <name> [MATERIALIZED] STATE`, reads it. A complete read has a
+typed `StateInspection` value. WASM state reaches the reader as records while the command runs.
 
 The central rule is that a read is answered by the owner of the state, from what the owner has
 already published or holds at a batch boundary, within bounds the owner enforces before anything
@@ -50,12 +50,14 @@ SHOW REORDERER <reorderer> STATE <clauses>
 SHOW CORRELATOR <correlator> STATE <clauses>
 SHOW WINDOW PROCESSOR <window_processor> STATE <clauses>
 SHOW INFERENCER <inferencer> STATE <clauses>
-SHOW WASM PROCESSOR <wasm_processor> STATE <clauses>
+SHOW WASM PROCESSOR <wasm_processor> STATE <wasm_clauses>
 
 <clauses> :=
   [ FOR ALL BRANCHES | FOR UNBRANCHED | FOR BRANCH KEY { <field> = <literal>, ... } ]
   [ LIMIT <n> [ AFTER '<continuation>' ] ]
   [ FORMAT TEXT | FORMAT JSON ]
+
+<wasm_clauses> uses the same selection and limit, with [ FORMAT TEXT | FORMAT JSONL ].
 ```
 
 The head names the inspected entity by its Model kind, as every addressing statement does; a relay
@@ -98,9 +100,9 @@ values. Selection is the same vocabulary `RESET WASM PROCESSOR ... STATE` uses f
 `LIMIT n` bounds the data rows of one reply and must be positive. Without `LIMIT`, a read returns at
 most the serving node's `inspection-max-rows`, or the session's collection bound when that is
 smaller; a larger `n` is refused as `invalid_limit`. A WASM read counts entries instead of rows. The
-default format is text; `FORMAT JSON` renders the same envelope as one JSON document. The format
-chooses only the command's message: the typed envelope travels with either, and a program reads the
-envelope rather than parsing the message.
+default format is text. Ordinary state reads offer `FORMAT JSON` for one document. WASM state
+offers `FORMAT JSONL` for independently readable lines. Both WASM formats use the same typed
+records, and a client can fold a completed sequence into the usual page.
 
 ## How A Read Is Answered
 
@@ -289,6 +291,11 @@ liveness and by membership, beneath every exchange; a page whose owner liveness 
 `owner_unavailable`. A busy or slow owner costs latency within the read's deadline, never a failure
 of its own. [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) owns the rule.
 
+A WASM read streams the entries the owner finishes under this deadline. When the deadline passes,
+the serving node stops pulling and writing records and sends the typed terminal refusal. Any
+complete branch record the reader already received remains usable, including its continuation.
+Only a complete read reports the totals for the whole selection.
+
 ## Sensitivity
 
 An inspection shows state no more openly than a subscription shows the rows it delivers.
@@ -400,9 +407,9 @@ states what an implementation must do, the [Rust Client Library](./client-librar
 and the host guides show the typed objects, and [Client Host
 Bindings](./client-host-bindings.md#typed-inspection) owns how a binding retains frames and their
 bytes. The CLI's standalone `--command` mode prints exactly one JSON document for a single
-`SHOW ... STATE` statement with `FORMAT JSON`
-([Command Line Client](./client-tools-cli.md#session-and-transaction-statements)). The web console
-shows the text projection.
+`SHOW ... STATE` statement with `FORMAT JSON`. For WASM, `FORMAT JSONL` writes each record as it
+arrives. The web console displays those lines as they arrive too. See
+[Command Line Client](./client-tools-cli.md#session-and-transaction-statements).
 
 ## Evidence
 

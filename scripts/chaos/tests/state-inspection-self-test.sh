@@ -125,6 +125,28 @@ jq -n --slurpfile document "${tmp_dir}/no-answer.document.json" --arg family rel
 jq -e '.status == "unreadable"' "${tmp_dir}/no-answer.json" >/dev/null \
     || fail 'the normalizer did not read a transcript without an answer as unreadable'
 
+# A complete record stream gives the verifier one observation. A cut stream without a terminal
+# document is incomplete, and a typed refusal after a prefix supplies the refusal's own reason.
+cat >"${tmp_dir}/wasm.jsonl" <<'JSONL'
+{"type":"read","statement":0,"entity":{"domain":"tenant","kind":"WasmProcessor","name":"chaos_counter"},"unit_count":1}
+{"type":"unit","unit":{"unit":"Single","wasm":{"branches":[]}}}
+{"type":"branch","unit":"Single","entry":{"checkpoint":{"committed_revision":5}},"continuation":"position"}
+JSONL
+wasm_page() {
+    jq -cs -L "${chaos_dir}" 'include "wasm-state-records"; wasm_state_page'
+}
+[[ -z "$(wasm_page <"${tmp_dir}/wasm.jsonl")" ]] || fail 'a cut record stream became a page'
+{
+    cat "${tmp_dir}/wasm.jsonl"
+    printf '%s\n' '{"scope":"domain_node","outcome":"rejected","rejection":"deadline"}'
+} | wasm_page | jq -e '.outcome == "rejected" and .rejection == "deadline"' >/dev/null \
+    || fail 'the record stream did not keep the typed deadline refusal'
+{
+    cat "${tmp_dir}/wasm.jsonl"
+    printf '%s\n' '{"type":"complete","counts":{"branches":1,"rows":0,"bytes":0},"continuation":null}'
+} | wasm_page | jq -e '.outcome == "page" and .counts.branches == 1 and .units[0].wasm.branches[0].checkpoint.committed_revision == 5' >/dev/null \
+    || fail 'the record stream did not give the verifier the completed checkpoint'
+
 # Passing evidence: node-3 owned the state with node-2 as its replica, was killed, and node-2 took
 # it over. node-3 restarted in incarnation 14 while node-2 kept the state.
 evidence="${tmp_dir}/evidence"

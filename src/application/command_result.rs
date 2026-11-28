@@ -166,6 +166,23 @@ pub(in crate::application) struct RenderedStateInspection {
     pub(in crate::application) format: nervix_models::InspectionFormat,
 }
 
+/// Writes one complete part of a state read while the command is still running.
+pub(in crate::application) type WasmStateOutput<'a> = dyn FnMut(
+        nervix_client_wire::WasmStateRecord,
+        nervix_primitives::time::Instant,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<(), nervix_models::StateInspectionRejection>,
+    > + Send
+    + 'a;
+
+pub(in crate::application) fn discard_wasm_state_record(
+    _record: nervix_client_wire::WasmStateRecord,
+    _deadline: nervix_primitives::time::Instant,
+) -> futures_util::future::BoxFuture<'static, Result<(), nervix_models::StateInspectionRejection>> {
+    Box::pin(std::future::ready(Ok(())))
+}
+
 /// The outcome of one session command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::application) struct CommandResult {

@@ -14,32 +14,42 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
-use std::{cmp::Ordering, collections::BTreeMap, time::Duration};
+use std::{cmp::Ordering, collections::BTreeMap};
 
 use error_stack::ResultExt as _;
+use futures_util::{
+    StreamExt as _,
+    stream::{self, BoxStream},
+};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
-    MAX_ENCODED_WASM_BRANCH_ENTRY_BYTES, SessionLimits, StateInspection, StateInspectionPage,
-    StateInspectionResult, StateInspectionUnit, encoded_wasm_branch_entry_bytes,
+    MAX_ENCODED_WASM_BRANCH_ENTRY_BYTES, SessionLimits, StateInspection, StateInspectionResult,
+    StateInspectionUnit, WasmStateRecord, encoded_wasm_branch_entry_bytes,
 };
 use nervix_consensus::ConsensusRuntimeState;
-use nervix_interconnect::{ReadWasmStatePage, ReadWasmStatePageResponse, WasmStatePage};
+use nervix_interconnect::{DuplexResponses, ReadWasmStatePage, WasmStatePageFrame};
 use nervix_models::{
-    ClusterNodeIdentity, CreateWasmProcessor, DomainName, DomainNodeRef, ModelKind, ModelName,
-    ResolvedBranching, ResolvedStateBranchSelection, ScheduledNode, ShowWasmProcessorState,
-    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
-    StateInspectionRejection, StateInspectionStage, Unit, WasmBranchStateInspection,
-    WasmCheckpointInspection, WasmProcessorName, WasmStateBinding, WasmStateEntryKey,
-    WasmStateInspectionError, WasmUnitStateInspection, WasmUnitStatePage, WasmUnitStateSelection,
+    ClusterNodeIdentity, CreateWasmProcessor, DomainName, DomainNodeRef, InspectionFormat,
+    ModelKind, ModelName, ResolvedBranching, ResolvedStateBranchSelection, ScheduledNode,
+    ShowWasmProcessorState, StateInspectionBranchSelection, StateInspectionCounts,
+    StateInspectionOrigin, StateInspectionRejection, StateInspectionStage, Unit,
+    WasmBranchStateInspection, WasmCheckpointInspection, WasmProcessorName, WasmStateBinding,
+    WasmStateEntryKey, WasmStateInspectionError, WasmStateInspectionFormat,
+    WasmUnitStateInspection, WasmUnitStateSelection,
 };
-use nervix_primitives::time::{Instant, timeout};
+use nervix_primitives::time::{Instant, timeout_at};
 
 use super::inspection_pages::{
     add_counts, inspection_owner, inspection_refusal, rendered_inspection,
 };
 use crate::{
-    application::{AppError, command_result::CommandResult, session_service::SessionServiceImpl},
-    runtime::{WasmDescriptionSize, WasmDescriptionSource},
+    application::{
+        AppError,
+        command_result::{CommandResult, WasmStateOutput},
+        model_mutation::command_ok,
+        session_service::SessionServiceImpl,
+    },
+    runtime::{WasmDescriptionPlan, WasmDescriptionSize, WasmDescriptionSource},
     state_inspection_cursor::WasmStateInspectionCursor,
 };
 
@@ -57,8 +67,6 @@ struct WasmInspectionPlan {
     sections: usize,
     cursor: Option<WasmStateInspectionCursor>,
     limits: SessionLimits,
-    /// The read's complete deadline, which the time each owner may render in derives from.
-    read_timeout: Duration,
 }
 
 /// What a reply still has room for as it visits the units in order.
@@ -69,31 +77,21 @@ struct WasmReplyBudget {
 }
 
 impl WasmReplyBudget {
-    /// Charges the entries one unit returned, measured as their owner measured them. An owner
-    /// that returned more than the reply had room for broke the read, which is refused.
+    /// Charges one streamed entry, measured the same way at its owner and coordinator.
     fn spend(
         &mut self,
-        entries: &[WasmBranchStateInspection],
+        entry: &WasmBranchStateInspection,
         limits: &SessionLimits,
     ) -> Result<(), StateInspectionRejection> {
-        let mut sections = 0_usize;
-        let mut bytes = 0_usize;
-        for entry in entries {
-            let encoded = encoded_wasm_branch_entry_bytes(entry, limits).map_err(|error| {
-                inspection_refusal(error, StateInspectionRejection::ReplyTooLarge)
-            })?;
-            bytes = bytes
-                .checked_add(encoded)
-                .ok_or(StateInspectionRejection::ReplyTooLarge)?;
-            if let Some(description) = &entry.description {
-                sections = sections
-                    .checked_add(description.sections().len())
-                    .assured("every counted section is held in memory, so their count fits usize");
-            }
-        }
+        let bytes = encoded_wasm_branch_entry_bytes(entry, limits)
+            .map_err(|error| inspection_refusal(error, StateInspectionRejection::ReplyTooLarge))?;
+        let sections = entry
+            .description
+            .as_ref()
+            .map_or(0, |description| description.sections().len());
         self.entries = self
             .entries
-            .checked_sub(entries.len())
+            .checked_sub(1)
             .ok_or(StateInspectionRejection::ReplyTooLarge)?;
         self.sections = self
             .sections
@@ -150,7 +148,7 @@ impl WasmEntrySize {
         Self {
             sections,
             session_bytes,
-            archived_bytes: WasmStatePage::archived_entry_bytes(entry),
+            archived_bytes: WasmStatePageFrame::archived_entry_bytes(entry),
         }
     }
 
@@ -223,13 +221,6 @@ impl UnitResume {
             },
         }
     }
-}
-
-/// The last entry a page returned, which a continuation resumes after.
-#[derive(Clone, Copy)]
-struct WasmStatePosition {
-    unit: Unit,
-    after: WasmStateEntryKey,
 }
 
 /// The render source of the entry `key`, among sources in entry order.
@@ -382,24 +373,30 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         show: ShowWasmProcessorState,
+        output: &mut WasmStateOutput<'_>,
     ) -> CommandResult {
         let entity =
             DomainNodeRef::node_in(domain.clone(), ModelKind::WasmProcessor, &show.processor);
         let settings = self.inner.runtime.state_inspection_settings();
-        let result = timeout(
-            *settings.read_timeout.value(),
-            self.inspect_wasm_state(domain, &show),
-        )
-        .await;
+        let deadline = Instant::now()
+            .checked_add(*settings.read_timeout.value())
+            .assured("the inspection read timeout is bounded");
+        let read = self.inspect_wasm_state(&show, &entity, deadline, output);
+        let reason = match timeout_at(deadline, read).await {
+            Ok(Ok(())) => return command_ok(String::new()),
+            Ok(Err(reason)) => reason,
+            Err(_) => StateInspectionRejection::Deadline,
+        };
         let state = StateInspection {
             entity: entity.into(),
-            result: match result {
-                Ok(Ok(page)) => StateInspectionResult::Page(page),
-                Ok(Err(reason)) => StateInspectionResult::Rejected(reason),
-                Err(_) => StateInspectionResult::Rejected(StateInspectionRejection::Deadline),
-            },
+            result: StateInspectionResult::Rejected(reason),
         };
-        rendered_inspection(state, show.format)
+        let mut result = rendered_inspection(state.clone(), InspectionFormat::Text);
+        if show.format == WasmStateInspectionFormat::Jsonl {
+            result.message = serde_json::to_string(&state)
+                .assured("a typed refusal serializes as one JSON line");
+        }
+        result
     }
 
     async fn wasm_inspection_plan(
@@ -491,22 +488,32 @@ impl SessionServiceImpl {
             sections,
             cursor,
             limits,
-            read_timeout: *settings.read_timeout.value(),
         })
     }
 
     async fn inspect_wasm_state(
         &self,
-        domain: &DomainName,
         show: &ShowWasmProcessorState,
-    ) -> Result<StateInspectionPage, StateInspectionRejection> {
-        let started = Instant::now();
-        let plan = self.wasm_inspection_plan(domain, show).await?;
+        entity: &DomainNodeRef,
+        deadline: Instant,
+        output: &mut WasmStateOutput<'_>,
+    ) -> Result<(), StateInspectionRejection> {
+        let plan = self.wasm_inspection_plan(&entity.domain, show).await?;
         let incarnations = self.live_node_incarnations().await;
         let local = self.inner.consensus.local_node_id();
         let mut units = plan.node.units.iter().collect::<Vec<_>>();
         units.sort_by_key(|(unit, _)| **unit);
-        let mut output = Vec::with_capacity(units.len());
+        output(
+            WasmStateRecord::Started {
+                entity: entity.clone(),
+                binding: plan.binding.clone(),
+                unit_count: u64::try_from(units.len()).assured("a bounded unit count fits u64"),
+                statement: 0,
+                format: show.format,
+            },
+            deadline,
+        )
+        .await?;
         let mut counts = StateInspectionCounts::default();
         let mut budget = WasmReplyBudget {
             entries: plan.entries,
@@ -515,43 +522,41 @@ impl SessionServiceImpl {
         };
         let mut more = false;
         let mut position = None;
-        for (unit, placement) in &units {
-            let owner = inspection_owner(&plan.node, **unit, local)?;
+        for (&unit, placement) in units {
+            let owner = inspection_owner(&plan.node, unit, local)?;
             let incarnation = incarnations
                 .get(&owner)
                 .copied()
                 .ok_or(StateInspectionRejection::OwnerUnavailable)?;
-            let resume = UnitResume::of(plan.cursor.as_ref(), **unit);
+            let resume = UnitResume::of(plan.cursor.as_ref(), unit);
             let allowed = if resume.skip { 0 } else { budget.entries };
-            // Half of what remains of the read bounds the renders of one unit's page, so the owner
-            // answers, and later units still have time, before the read's deadline.
-            let remaining = match plan.read_timeout.checked_sub(started.elapsed()) {
-                Some(remaining) => remaining,
-                None => Duration::ZERO,
-            };
+            let target = ClusterNodeIdentity::new(owner.clone(), incarnation);
             let request = ReadWasmStatePage {
                 domain: plan.domain.clone(),
                 processor: plan.processor.clone(),
-                unit: **unit,
+                unit,
                 control_revision: plan.control_revision,
                 selection: plan.selection,
                 after: resume.after,
                 max_entries: u64::try_from(allowed).assured("an entry budget fits u64"),
                 max_sections: u64::try_from(budget.sections).assured("a section budget fits u64"),
                 max_bytes: u64::try_from(budget.bytes).assured("a byte budget fits u64"),
-                render_budget: remaining / 2,
-                target: ClusterNodeIdentity::new(owner.clone(), incarnation),
+                read_remaining: deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or(StateInspectionRejection::Deadline)?,
+                target: target.clone(),
             };
-            let WasmStatePage { origin, page } = self.wasm_state_unit_page(request).await?;
+            let mut frames = self.wasm_state_unit_frames(request, deadline).await?;
+            let (origin, state) = read_wasm_unit_header(&mut frames, &target).await?;
             let replicas = placement
                 .replica_nodes()
                 .into_iter()
                 .filter(|node| **node != owner)
                 .cloned()
-                .collect::<Vec<_>>();
+                .collect();
             let unit_counts = StateInspectionCounts {
                 branches: if plan.branched {
-                    u64::try_from(page.state.entries).assured("a bounded entry count fits u64")
+                    u64::try_from(state.entries).assured("a bounded entry count fits u64")
                 } else {
                     0
                 },
@@ -559,110 +564,91 @@ impl SessionServiceImpl {
                 bytes: 0,
             };
             add_counts(&mut counts, unit_counts)?;
-            let mut state = page.state;
-            if resume.skip {
-                state.branches.clear();
-            } else {
-                budget.spend(&state.branches, &plan.limits)?;
-                if let Some(last) = state.branches.last() {
-                    position = Some(WasmStatePosition {
-                        unit: **unit,
-                        after: last.key(),
-                    });
-                }
-                if page.more {
-                    // An owner that returned none of the entries it was allowed before this reply
-                    // returned any cannot make progress, so a continuation from here would repeat
-                    // this page forever. Once the reply holds entries, one the remaining budget
-                    // cannot hold waits for the continuation.
-                    if allowed > 0 && state.branches.is_empty() && position.is_none() {
-                        return Err(StateInspectionRejection::ReplyTooLarge);
+            output(
+                WasmStateRecord::Unit(Box::new(StateInspectionUnit {
+                    unit,
+                    owner,
+                    replicas,
+                    origin,
+                    counts: unit_counts,
+                    sections: Vec::new(),
+                    wasm: Some(state),
+                })),
+                deadline,
+            )
+            .await?;
+            let mut last = resume.after;
+            let unit_more = loop {
+                match read_wasm_frame(&mut frames).await? {
+                    WasmStatePageFrame::Branch(entry)
+                        if allowed > 0
+                            && entry.has_state()
+                            && last.is_none_or(|key| key < entry.key()) =>
+                    {
+                        budget.spend(&entry, &plan.limits)?;
+                        last = Some(entry.key());
+                        let continuation = plan.continuation(unit, entry.key())?;
+                        output(
+                            WasmStateRecord::Branch {
+                                unit,
+                                entry: Box::new(entry),
+                                continuation: continuation.clone(),
+                            },
+                            deadline,
+                        )
+                        .await?;
+                        position = Some(continuation);
                     }
-                    more = true;
-                    budget.close();
+                    WasmStatePageFrame::End { more } => break more,
+                    WasmStatePageFrame::Refused(reason) => return Err(reason),
+                    _ => return Err(StateInspectionRejection::NotReady),
                 }
+            };
+            if unit_more && !resume.skip {
+                if allowed > 0 && position.is_none() {
+                    return Err(StateInspectionRejection::ReplyTooLarge);
+                }
+                more = true;
+                budget.close();
             }
-            output.push(StateInspectionUnit {
-                unit: **unit,
-                owner,
-                replicas,
-                origin,
-                counts: unit_counts,
-                sections: Vec::new(),
-                wasm: Some(state),
-            });
         }
         let continuation = if more {
-            let Some(position) = position else {
-                return Err(StateInspectionRejection::ReplyTooLarge);
-            };
-            Some(
-                WasmStateInspectionCursor {
-                    domain: plan.domain,
-                    processor: plan.processor,
-                    control_revision: plan.control_revision,
-                    selection: plan.selection,
-                    unit: position.unit,
-                    after: position.after,
-                }
-                .encode(plan.limits.string_bytes())
-                .map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::ReplyTooLarge)
-                })?,
-            )
+            Some(position.ok_or(StateInspectionRejection::ReplyTooLarge)?)
         } else {
             None
         };
-        Ok(StateInspectionPage {
-            counts,
-            unit_count: u64::try_from(units.len()).assured("a bounded unit count fits u64"),
-            units: output,
-            continuation,
-            wasm_binding: Some(plan.binding),
-        })
+        output(
+            WasmStateRecord::Completed {
+                counts,
+                continuation,
+            },
+            deadline,
+        )
+        .await
     }
 
-    async fn wasm_state_unit_page(
+    async fn wasm_state_unit_frames(
         &self,
         request: ReadWasmStatePage,
-    ) -> Result<WasmStatePage, StateInspectionRejection> {
-        if request.target.node_id() == self.inner.consensus.local_node_id() {
-            return self.native_wasm_state_page(request).await;
+        deadline: Instant,
+    ) -> Result<WasmUnitFrames, StateInspectionRejection> {
+        let owner = request.target.node_id().clone();
+        if &owner == self.inner.consensus.local_node_id() {
+            let frames = self.native_wasm_state_frames(request, deadline).await?;
+            return Ok(frames.map(Ok).boxed());
         }
-        // The client's read holds its input and waits on this answer: its read timeout is the
-        // caller's deadline, which it answers with a typed refusal when it passes.
-        let deadline = nervix_interconnect::ExchangeDeadline::Caller(
-            nervix_primitives::time::Instant::now()
-                .checked_add(
-                    *self
-                        .inner
-                        .runtime
-                        .state_inspection_settings()
-                        .read_timeout
-                        .value(),
-                )
-                .assured("the inspection read deadline is a bounded setting"),
-        );
-        let target = request.target.clone();
-        let response = match self
+        let (mut sender, receiver) = self
             .inner
             .interconnect
-            .request_by(target.node_id(), request, deadline)
+            .open_duplex_stream(&owner, request)
             .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                return Err(inspection_refusal(
-                    error,
-                    StateInspectionRejection::OwnerUnavailable,
-                ));
-            }
-        };
-        let page = response.result?;
-        if page.origin.node != target {
-            return Err(StateInspectionRejection::OwnerUnavailable);
-        }
-        Ok(page)
+            .map_err(remote_wasm_failure)?;
+        sender.finish().map_err(remote_wasm_failure)?;
+        Ok(stream::try_unfold(receiver, |mut receiver| async move {
+            let frame = receiver.next().await.map_err(remote_wasm_failure)?;
+            Ok(frame.map(|frame| (frame, receiver)))
+        })
+        .boxed())
     }
 
     /// The runtime state at exactly `revision`, waiting while this node has not applied it yet.
@@ -694,10 +680,11 @@ impl SessionServiceImpl {
 
     /// One unit's page read at its owner from the committed lifetimes at the request's revision
     /// and the checkpoints this node samples for the unit.
-    pub(in crate::application) async fn native_wasm_state_page(
+    async fn native_wasm_state_frames(
         &self,
         request: ReadWasmStatePage,
-    ) -> Result<WasmStatePage, StateInspectionRejection> {
+        deadline: Instant,
+    ) -> Result<BoxStream<'static, WasmStatePageFrame>, StateInspectionRejection> {
         let local = ClusterNodeIdentity::new(
             self.inner.consensus.local_node_id().clone(),
             self.inner.cluster.local_incarnation(),
@@ -753,109 +740,56 @@ impl SessionServiceImpl {
         let limit = usize::try_from(request.max_entries.min(capacity))
             .assured("an entry capacity bounded by one reply fits usize");
         let mut page = selection.page(request.after, limit);
-        self.describe_wasm_page_entries(&request, &processor, &sources, &mut page)
-            .await?;
-        self.fit_wasm_page_to_reply(&request, &processor, &sources, &origin, &mut page)?;
-        Ok(WasmStatePage { origin, page })
-    }
-
-    /// Renders the guest-state description of each of the page's entries with a checkpoint, in
-    /// order, and stops the page before the first entry its section, byte or render-time budget
-    /// no longer holds. A description no read could carry is replaced by its failure, so the first
-    /// entry of a page always fits a read's complete budgets.
-    async fn describe_wasm_page_entries(
-        &self,
-        request: &ReadWasmStatePage,
-        processor: &ModelName,
-        sources: &[WasmDescriptionSource],
-        page: &mut WasmUnitStatePage,
-    ) -> Result<(), StateInspectionRejection> {
         let entries = std::mem::take(&mut page.state.branches);
-        if entries.iter().all(|entry| entry.checkpoint.is_none()) {
-            page.state.branches = entries;
-            return Ok(());
-        }
-        let runtime = &self.inner.runtime;
-        let plan = runtime
-            .wasm_description_plan(&request.domain, processor)
-            .ok_or(StateInspectionRejection::OwnerUnavailable)?;
-        let limits = SessionLimits::DEFAULT;
-        let read = self.wasm_description_read_size(&limits);
-        let entry_room = ReadWasmStatePage::entry_room(runtime.inspection_executor());
-        // The room of a read with nothing else in it, which any description must fit.
+        let read = self.wasm_description_read_size(&SessionLimits::DEFAULT);
+        let read_sections = u64::try_from(read.sections).assured("a section bound fits u64");
         let whole_read = WasmPageRoom {
             sections: read.sections,
             session_bytes: read.bytes,
-            archived_bytes: entry_room,
+            archived_bytes: ReadWasmStatePage::entry_room(executor),
         };
-        let read_sections = u64::try_from(read.sections).assured("a section bound fits u64");
-        let mut room = WasmPageRoom {
+        let room = WasmPageRoom {
             sections: usize::try_from(request.max_sections.min(read_sections))
                 .assured("a section budget bounded by the node's section bound fits usize"),
-            session_bytes: request
-                .max_bytes
-                .min(u64::try_from(limits.transfer_bytes()).assured("a session limit fits u64")),
-            archived_bytes: entry_room,
+            session_bytes: request.max_bytes.min(read.bytes),
+            archived_bytes: whole_read.archived_bytes,
         };
-        let deadline = Instant::now().checked_add(request.render_budget);
-        let mut kept = Vec::with_capacity(entries.len());
-        let mut stopped = false;
-        for mut entry in entries {
-            nervix_primitives::task::consume_budget().await;
-            let mut source = None;
-            if entry.checkpoint.is_some() {
-                let found = wasm_description_source(sources, entry.key()).verified(
-                    "every checkpoint of the selection came from a sample that carried its source",
-                );
-                let left = match deadline {
-                    Some(deadline) => deadline.checked_duration_since(Instant::now()),
-                    None => Some(request.render_budget),
-                };
-                let budget = match left {
-                    Some(left) if !left.is_zero() => left,
-                    // Out of render time: the entries rendered so far are the page. The first
-                    // entry still renders, with no time, so its deadline ends it at its first
-                    // wait unless it finishes before one.
-                    _ if !kept.is_empty() => {
-                        stopped = true;
-                        break;
-                    }
-                    _ => Duration::ZERO,
-                };
-                entry.description = Some(
-                    runtime
-                        .render_wasm_state_description(&plan, found, budget)
-                        .await,
-                );
-                source = Some(found);
-            }
-            let mut size = WasmEntrySize::of(&entry, &limits);
-            if let Some(source) = source
-                && !size.fits(&whole_read)
-            {
-                let measured = WasmDescriptionSize {
-                    sections: size.sections,
-                    bytes: size.bytes(),
-                };
-                entry.description = Some(source.exceeding_read(&plan, measured, read));
-                size = WasmEntrySize::of(&entry, &limits);
-            }
-            if size.session_bytes.is_none() {
-                // Only an entry's own facts and a bounded failure remain, which always encode.
-                return Err(StateInspectionRejection::ReplyTooLarge);
-            }
-            if !size.fits(&room) {
-                stopped = true;
-                break;
-            }
-            room.spend(size);
-            kept.push(entry);
-        }
-        if stopped {
-            page.more = true;
-        }
-        page.state.branches = kept;
-        Ok(())
+        let render_plan = if entries.iter().any(|entry| entry.checkpoint.is_some()) {
+            Some(
+                self.inner
+                    .runtime
+                    .wasm_description_plan(&request.domain, &processor)
+                    .ok_or(StateInspectionRejection::OwnerUnavailable)?,
+            )
+        } else {
+            None
+        };
+        let header = WasmStatePageFrame::Unit {
+            origin,
+            state: page.state,
+        };
+        let records = WasmOwnerRecords {
+            service: self.clone(),
+            #[cfg(feature = "testing")]
+            domain: request.domain,
+            #[cfg(feature = "testing")]
+            processor,
+            render_plan,
+            sources,
+            entries: entries.into_iter(),
+            room,
+            whole_read,
+            read,
+            deadline,
+            more: page.more,
+            ended: false,
+            wrote_entry: false,
+        };
+        Ok(stream::once(std::future::ready(header))
+            .chain(stream::unfold(records, |mut owner| async move {
+                owner.next().await.map(|record| (record, owner))
+            }))
+            .boxed())
     }
 
     /// The most guest-state sections and bytes one entry's description may take in any read this
@@ -876,72 +810,6 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Drops the page's trailing entries until its reply fits the page operation's payload
-    /// limit, which the entries' own measures approach but alignment inside the reply can exceed
-    /// by a few bytes. A page reduced to one entry that still does not fit carries that entry's
-    /// description as its failure instead, so the page makes progress.
-    fn fit_wasm_page_to_reply(
-        &self,
-        request: &ReadWasmStatePage,
-        processor: &ModelName,
-        sources: &[WasmDescriptionSource],
-        origin: &StateInspectionOrigin,
-        page: &mut WasmUnitStatePage,
-    ) -> Result<(), StateInspectionRejection> {
-        let executor = self.inner.runtime.inspection_executor();
-        let mut replaced = false;
-        loop {
-            let reply = ReadWasmStatePageResponse {
-                result: Ok(WasmStatePage {
-                    origin: origin.clone(),
-                    page: page.clone(),
-                }),
-            };
-            // A testing build lets a scenario make the reply overflow, as entries that pad beyond
-            // the payload limit inside one reply would; an ordinary build only measures it.
-            if reply.fits(executor)
-                && !self
-                    .inner
-                    .runtime
-                    .fault_injection()
-                    .overflows_wasm_state_page_reply(&request.domain, processor, page)
-            {
-                return Ok(());
-            }
-            if page.state.branches.len() > 1 {
-                page.state.branches.pop();
-                page.more = true;
-                continue;
-            }
-            let Some(entry) = page.state.branches.first_mut() else {
-                return Err(StateInspectionRejection::ReplyTooLarge);
-            };
-            if replaced || entry.description.is_none() {
-                return Err(StateInspectionRejection::ReplyTooLarge);
-            }
-            let plan = self
-                .inner
-                .runtime
-                .wasm_description_plan(&request.domain, processor)
-                .ok_or(StateInspectionRejection::OwnerUnavailable)?;
-            let source = wasm_description_source(sources, entry.key()).verified(
-                "an entry with a description has a checkpoint, whose sample carried its source",
-            );
-            let limits = SessionLimits::DEFAULT;
-            let size = WasmEntrySize::of(entry, &limits);
-            let measured = WasmDescriptionSize {
-                sections: size.sections,
-                bytes: size.bytes(),
-            };
-            entry.description = Some(source.exceeding_read(
-                &plan,
-                measured,
-                self.wasm_description_read_size(&limits),
-            ));
-            replaced = true;
-        }
-    }
-
     /// Answer the WASM state reads other nodes send this one: state pages, and the checkpoints
     /// of an inherited key's lifetimes.
     pub(in crate::application) fn register_wasm_state_inspection_interconnect_handlers(
@@ -950,12 +818,34 @@ impl SessionServiceImpl {
         let wasm_state_page_service = self.clone();
         self.inner
             .interconnect
-            .register_handler::<nervix_interconnect::ReadWasmStatePage, _, _>(
-                move |_context, request| {
-                    let service = wasm_state_page_service.clone();
-                    async move { service.handle_read_wasm_state_page(request).await }
-                },
-            )
+            .register_duplex_handler::<ReadWasmStatePage, _, _>(move |_context, request, _items| {
+                let service = wasm_state_page_service.clone();
+                async move {
+                    let deadline = Instant::now()
+                        .checked_add(request.read_remaining)
+                        .ok_or_else(|| {
+                            error_stack::Report::new(nervix_interconnect::StreamHandlerError::new(
+                                "WASM state read duration cannot be represented",
+                            ))
+                        })?;
+                    let records = match timeout_at(
+                        deadline,
+                        service.native_wasm_state_frames(request, deadline),
+                    )
+                    .await
+                    {
+                        Ok(Ok(records)) => records,
+                        result => stream::once(std::future::ready(WasmStatePageFrame::Refused(
+                            match result {
+                                Ok(Err(reason)) => reason,
+                                _ => StateInspectionRejection::Deadline,
+                            },
+                        )))
+                        .boxed(),
+                    };
+                    Ok(DuplexResponses::new(records.map(Ok)))
+                }
+            })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
         let inherited_wasm_service = self.clone();
         self.inner
@@ -975,22 +865,178 @@ impl SessionServiceImpl {
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
         Ok(())
     }
+}
 
-    pub(in crate::application) async fn handle_read_wasm_state_page(
+type WasmUnitFrames = BoxStream<'static, Result<WasmStatePageFrame, StateInspectionRejection>>;
+
+impl WasmInspectionPlan {
+    fn continuation(
         &self,
-        request: ReadWasmStatePage,
-    ) -> ReadWasmStatePageResponse {
-        let deadline = *self
+        unit: Unit,
+        after: WasmStateEntryKey,
+    ) -> Result<String, StateInspectionRejection> {
+        WasmStateInspectionCursor {
+            domain: self.domain.clone(),
+            processor: self.processor.clone(),
+            control_revision: self.control_revision,
+            selection: self.selection,
+            unit,
+            after,
+        }
+        .encode(self.limits.string_bytes())
+        .map_err(|error| inspection_refusal(error, StateInspectionRejection::ReplyTooLarge))
+    }
+}
+
+fn remote_wasm_failure(
+    error: error_stack::Report<nervix_interconnect::RequestError>,
+) -> StateInspectionRejection {
+    inspection_refusal(error, StateInspectionRejection::OwnerUnavailable)
+}
+
+async fn read_wasm_frame(
+    stream: &mut WasmUnitFrames,
+) -> Result<WasmStatePageFrame, StateInspectionRejection> {
+    stream
+        .next()
+        .await
+        .ok_or(StateInspectionRejection::OwnerUnavailable)?
+}
+
+async fn read_wasm_unit_header(
+    stream: &mut WasmUnitFrames,
+    target: &ClusterNodeIdentity,
+) -> Result<(StateInspectionOrigin, WasmUnitStateInspection), StateInspectionRejection> {
+    match read_wasm_frame(stream).await? {
+        WasmStatePageFrame::Unit { origin, state }
+            if origin.node == *target && state.branches.is_empty() =>
+        {
+            Ok((origin, state))
+        }
+        WasmStatePageFrame::Refused(reason) => Err(reason),
+        _ => Err(StateInspectionRejection::OwnerUnavailable),
+    }
+}
+
+/// Captured unit facts and the entries that have yet to be delivered.
+struct WasmOwnerRecords {
+    service: SessionServiceImpl,
+    #[cfg(feature = "testing")]
+    domain: DomainName,
+    #[cfg(feature = "testing")]
+    processor: ModelName,
+    render_plan: Option<WasmDescriptionPlan>,
+    sources: Vec<WasmDescriptionSource>,
+    entries: std::vec::IntoIter<WasmBranchStateInspection>,
+    room: WasmPageRoom,
+    whole_read: WasmPageRoom,
+    read: WasmDescriptionSize,
+    deadline: Instant,
+    more: bool,
+    ended: bool,
+    wrote_entry: bool,
+}
+
+impl WasmOwnerRecords {
+    async fn next(&mut self) -> Option<WasmStatePageFrame> {
+        #[cfg(feature = "testing")]
+        use crate::WasmStatePageFault;
+
+        nervix_primitives::task::consume_budget().await;
+        if self.ended {
+            return None;
+        }
+        if Instant::now() >= self.deadline {
+            return Some(self.refuse(StateInspectionRejection::Deadline));
+        }
+        #[cfg(feature = "testing")]
+        let fault = self
+            .service
             .inner
             .runtime
-            .state_inspection_settings()
-            .read_timeout
-            .value();
-        let result = match timeout(deadline, self.native_wasm_state_page(request)).await {
-            Ok(result) => result,
-            Err(_) => Err(StateInspectionRejection::Deadline),
+            .fault_injection()
+            .wasm_state_page_fault(&self.domain, &self.processor);
+        #[cfg(feature = "testing")]
+        if fault == Some(WasmStatePageFault::EveryReply) {
+            return Some(self.refuse(StateInspectionRejection::ReplyTooLarge));
+        }
+        let Some(mut entry) = self.entries.next() else {
+            return Some(self.end(self.more));
         };
-        ReadWasmStatePageResponse { result }
+        #[cfg(feature = "testing")]
+        if self.wrote_entry {
+            match fault {
+                Some(WasmStatePageFault::BeyondOneEntry) => return Some(self.end(true)),
+                Some(WasmStatePageFault::HoldAfterFirstEntry) => {
+                    nervix_primitives::time::sleep_until(self.deadline).await;
+                    return Some(self.refuse(StateInspectionRejection::Deadline));
+                }
+                _ => {}
+            }
+        }
+        let source = if let Some(plan) = &self.render_plan
+            && entry.checkpoint.is_some()
+        {
+            let source = wasm_description_source(&self.sources, entry.key())
+                .verified("a captured entry keeps its checkpoint source");
+            entry.description = Some(
+                self.service
+                    .inner
+                    .runtime
+                    .render_wasm_state_description(plan, source, self.deadline)
+                    .await,
+            );
+            Some((source, plan))
+        } else {
+            None
+        };
+        if Instant::now() >= self.deadline {
+            return Some(self.refuse(StateInspectionRejection::Deadline));
+        }
+        let limits = SessionLimits::DEFAULT;
+        let mut size = WasmEntrySize::of(&entry, &limits);
+        #[cfg(not(feature = "testing"))]
+        let reject_description = false;
+        #[cfg(feature = "testing")]
+        let reject_description = fault == Some(WasmStatePageFault::DescribedEntry)
+            && entry.description.as_ref().is_some_and(|description| {
+                matches!(
+                    description.render,
+                    nervix_models::WasmGuestStateRender::Described { .. }
+                )
+            });
+        if let Some((source, plan)) = source
+            && (!size.fits(&self.whole_read) || reject_description)
+        {
+            if self.wrote_entry && reject_description {
+                return Some(self.end(true));
+            }
+            let measured = WasmDescriptionSize {
+                sections: size.sections,
+                bytes: size.bytes(),
+            };
+            entry.description = Some(source.exceeding_read(plan, measured, self.read));
+            size = WasmEntrySize::of(&entry, &limits);
+        }
+        if size.session_bytes.is_none() {
+            return Some(self.refuse(StateInspectionRejection::ReplyTooLarge));
+        }
+        if !size.fits(&self.room) {
+            return Some(self.end(true));
+        }
+        self.room.spend(size);
+        self.wrote_entry = true;
+        Some(WasmStatePageFrame::Branch(entry))
+    }
+
+    fn end(&mut self, more: bool) -> WasmStatePageFrame {
+        self.ended = true;
+        WasmStatePageFrame::End { more }
+    }
+
+    fn refuse(&mut self, reason: StateInspectionRejection) -> WasmStatePageFrame {
+        self.ended = true;
+        WasmStatePageFrame::Refused(reason)
     }
 }
 
@@ -1074,7 +1120,12 @@ mod tests {
             sections: 5,
             bytes: bytes.checked_add(10).assured("a fixture budget is small"),
         };
-        assert_eq!(budget.spend(&entries, &limits), Ok(()));
+        let spend = |budget: &mut WasmReplyBudget| {
+            entries
+                .iter()
+                .try_for_each(|entry| budget.spend(entry, &limits))
+        };
+        assert_eq!(spend(&mut budget), Ok(()));
         assert_eq!(budget.entries, 1);
         assert_eq!(budget.sections, 3);
         assert_eq!(budget.bytes, 10);
@@ -1085,7 +1136,7 @@ mod tests {
             bytes,
         };
         assert_eq!(
-            few_entries.spend(&entries, &limits),
+            spend(&mut few_entries),
             Err(StateInspectionRejection::ReplyTooLarge)
         );
         let mut few_sections = WasmReplyBudget {
@@ -1094,7 +1145,7 @@ mod tests {
             bytes,
         };
         assert_eq!(
-            few_sections.spend(&entries, &limits),
+            spend(&mut few_sections),
             Err(StateInspectionRejection::ReplyTooLarge)
         );
         let mut few_bytes = WasmReplyBudget {
@@ -1105,7 +1156,7 @@ mod tests {
                 .assured("an encoded entry is not empty"),
         };
         assert_eq!(
-            few_bytes.spend(&entries, &limits),
+            spend(&mut few_bytes),
             Err(StateInspectionRejection::ReplyTooLarge)
         );
     }
@@ -1128,7 +1179,7 @@ mod tests {
         );
         assert_eq!(
             size.archived_bytes,
-            WasmStatePage::archived_entry_bytes(&described)
+            WasmStatePageFrame::archived_entry_bytes(&described)
         );
         assert_eq!(WasmEntrySize::of(&entry(None), &limits).sections, 0);
 

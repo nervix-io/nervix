@@ -99,9 +99,14 @@ impl SessionServiceImpl {
             .licensing
             .refresh(&self.inner.consensus.observer());
         let admission = RequestAdmission::default();
-        self.process_command(request, subscriptions, &admission)
-            .await
-            .verified("no test cancels the admission it created above")
+        self.process_command(
+            request,
+            subscriptions,
+            &admission,
+            &mut super::command_result::discard_wasm_state_record,
+        )
+        .await
+        .verified("no test cancels the admission it created above")
     }
 
     /// Serves `request` as one command of the session `subscriptions` holds.

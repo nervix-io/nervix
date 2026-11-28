@@ -1548,8 +1548,14 @@ retained-row limit or continuation offset. See [Runtime Nodes](./processors.md#i
 for section meanings and
 [State Inspection Envelope](./client-session-protocol.md#state-inspection-envelope).
 
-A `SHOW WASM PROCESSOR ... STATE` page carries typed WASM tables instead of row sections. Clients
-MUST decode the page's `WasmStateBinding` and every unit's `WasmUnitStateFacts` into typed values:
+A `SHOW WASM PROCESSOR ... STATE` read sends `WasmStateRecord` replies before the terminal
+command outcome. Clients MUST keep the request open through those records and apply them in order.
+Each branch belongs to the preceding unit and has a continuation that can be saved as soon as the
+record arrives. A completed read supplies complete counts and may be folded into the typed page.
+On an interruption, keep the records the reader received. Once a streaming caller has received a
+record, it uses the continuation to resume rather than automatically replaying the command.
+
+Clients MUST decode the read's `WasmStateBinding` and every unit's `WasmUnitStateFacts` into typed values:
 the default generation, the latest reset with its request reference, scope union, phase, reason,
 generation and readiness, the complete entry, checkpoint-stage and recovery-outcome counts, and every
 returned branch entry in order with its optional fingerprint, checkpoint, recovery and guest-state
