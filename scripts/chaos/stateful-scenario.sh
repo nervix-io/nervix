@@ -80,35 +80,33 @@ stateful_fault_seconds() {
 
 # Prints one JSON object naming the owner and replicas of a stateful entity, read from its DESCRIBE
 # answer in FILE. Most kinds print one `owner:` and `replicas:` pair, or one `partition N:` line per
-# partition. DESCRIBE INFERENCER prints one block per execution unit instead: `unit: Single` or
-# `unit: Partition(N)`, then that unit's `owner:` and `replicas:` lines and the state its owner
-# reports. A unit block naming any other unit leaves the entity without an owner.
+# partition. DESCRIBE INFERENCER prints each execution unit's `owner:` and `replicas:` lines, then
+# the state its owner reports: a single unit's unprefixed, as most kinds print them, and a
+# partition's prefixed with its label, as in `partition 2 owner: node-1`. An empty replica list
+# reads as `-`. A unit labelled as anything but a partition leaves the entity without an owner.
 stateful_entity_placement() {
     jq -Rn --rawfile description "$1" '
         ($description | split("\n")) as $lines
         | [range(0; $lines | length) as $at
-           | ($lines[$at] | capture("^unit: (?<label>.+)$")?) as $block
-           | {label: $block.label,
-              owner: ((($lines[$at + 1] // "") | capture("^  owner: (?<value>.+)$")? | .value) // "-"),
-              replicas: ((($lines[$at + 2] // "") | capture("^  replicas: (?<value>.+)$")? | .value) // "-")}]
-          as $blocks
-        | ($blocks | map(select(.label | test("^Partition\\([0-9]+\\)$"))
-            | {unit: (.label | capture("^Partition\\((?<index>[0-9]+)\\)$") | .index | tonumber), owner, replicas}))
-          as $partition_blocks
-        | ($blocks | map(select(.label == "Single"))) as $single_blocks
+           | ($lines[$at] | capture("^(?<kind>[a-z]+) (?<index>[0-9]+) owner: (?<owner>.+)$")?) as $unit
+           | ($lines[$at + 1] // "") as $next
+           | {kind: $unit.kind, unit: ($unit.index | tonumber), owner: $unit.owner,
+              replicas: (($next | capture("^\($unit.kind) \($unit.index) replicas: (?<value>.*)$")? | .value)
+                         // "" | if . == "" then "-" else . end)}]
+          as $labelled
+        | ($labelled | map(select(.kind == "partition") | {unit, owner, replicas})) as $partition_units
         | (($lines | map(capture("^partition (?<index>[0-9]+): owner=(?<owner>[^ ]+) replicas=(?<replicas>.*)$")?
-            | {unit: (.index | tonumber), owner, replicas})) + $partition_blocks) as $units
-        | if ($blocks | length) > ($partition_blocks | length) + ($single_blocks | length) then
+            | {unit: (.index | tonumber), owner, replicas})) + $partition_units) as $units
+        | if ($labelled | length) > ($partition_units | length) then
             {units: [], owner: "-", replicas: "-"}
           elif ($units | length) > 0 then
             {units: $units,
              owner: ($units | map(.owner) | unique | if length == 1 then .[0] else "-" end),
              replicas: ($units | map(.replicas) | unique | join(";"))}
-          elif ($single_blocks | length) > 0 then
-            {units: [], owner: $single_blocks[0].owner, replicas: $single_blocks[0].replicas}
           else
             {units: [], owner: ($lines | map(capture("^owner: (?<value>.*)$")? | .value) | first),
-             replicas: ($lines | map(capture("^replicas: (?<value>.*)$")? | .value) | first)}
+             replicas: ($lines | map(capture("^replicas: (?<value>.*)$")? | .value
+                                     | if . == "" then "-" else . end) | first)}
           end'
 }
 
