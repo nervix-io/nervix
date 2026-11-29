@@ -275,6 +275,11 @@ Feature: Inferencer configuration and state summaries
       """
     And within "60s" every node describes inferencer "scoring" with 2 branches and 16 state bytes and <replica_count> replicas
     And the inferencer summary reports published and persisted revisions
+    And the last command output contains
+      """
+      owner: {{inference_owner}}
+      replicas: <described_replicas>
+      """
     And the last command output does not contain
       """
       private_acme
@@ -338,9 +343,9 @@ Feature: Inferencer configuration and state summaries
       """
 
     Examples:
-      | cluster_size | replica_count | tensor_type       | input_type    | output_type   |
-      | 1            | 0             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 3            | 1             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | cluster_size | replica_count | described_replicas | tensor_type       | input_type    | output_type   |
+      | 1            | 0             | -                  | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 3            | 1             | node-              | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
 
   @inferencer_describe
   Scenario Outline: A partitioned inferencer labels each unit's summary with its partition, as every DESCRIBE does
@@ -411,6 +416,16 @@ Feature: Inferencer configuration and state summaries
       """
       partition 1 branches: 1
       partition 1 state bytes: 8
+      """
+    And the last command output contains
+      """
+      partition 0 replicas: -
+      partition 0 branches: 1
+      """
+    And the last command output contains
+      """
+      partition 1 replicas: -
+      partition 1 branches: 1
       """
     And the last command output does not contain
       """
@@ -512,4 +527,56 @@ Feature: Inferencer configuration and state summaries
       """
       partition {{answering_partition}} branches: 1
       partition {{answering_partition}} state bytes: 8
+      """
+
+  @inferencer_describe
+  Scenario: An inferencer placed on no node writes a dash for its owner and its replicas
+    # With both live nodes cordoned, no node can host the inferencer once its owner stops, so the
+    # schedule places it on none, as backup_owners.feature's deduplicator.
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" has ONNX fixture resource directory "onnx_model"
+    Then the current leader node is saved as placeholder "leader"
+    And a node other than placeholder "leader" is saved as placeholder "owner"
+    And a node other than placeholders "leader" and "owner" is saved as placeholder "survivor"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE inference;
+      UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
+      CREATE SCHEMA features ( vector ARRAY<F32, 2> );
+      CREATE SCHEMA scored ( score ARRAY<F32, 1> );
+      CREATE RELAY features SCHEMA features UNBRANCHED;
+      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE INFERENCER scoring FROM features
+        USING RESOURCE inference VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
+        OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
+        UNBRANCHED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      RELOCATE INFERENCER scoring ONTO NODE {{owner}} IGNORE PREFERENCES;
+      START;
+      DESCRIBE INFERENCER scoring;
+      """
+    Then the last command output contains
+      """
+      owner: {{owner}}
+      replicas: -
+      """
+    When these Plexus statements are executed through the client on node "{{leader}}"
+      """
+      CORDON NODE {{leader}};
+      CORDON NODE {{survivor}};
+      """
+    And node "{{owner}}" is stopped
+    Then within "60s" node "{{leader}}" eventually reports status containing "raft member '{{owner}}' is marked unavailable"
+    And within "60s" node "{{leader}}" eventually reports status containing "- domain={{domain}} kind=inferencer name=scoring owner=- replicas=-"
+    And within "60s" DESCRIBE INFERENCER "scoring" on the leader node contains
+      """
+      owner: -
+      replicas: -
+      branches: unavailable (owner_unavailable)
+      state bytes: unavailable (owner_unavailable)
+      published revision: unavailable (owner_unavailable)
+      persisted revision: unavailable (owner_unavailable)
       """
