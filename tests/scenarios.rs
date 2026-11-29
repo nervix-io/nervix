@@ -2956,6 +2956,9 @@ enum OtlpAnswer {
     Reject,
     /// HTTP `503`, or gRPC `UNAVAILABLE`: the receiver asks the client to try again.
     Unavailable,
+    /// HTTP `503` with a `Retry-After`, or gRPC `UNAVAILABLE` with a `RetryInfo` detail: the receiver
+    /// asks the client to wait this long, in whole seconds, before it tries again.
+    SlowDown { wait: Duration },
     /// HTTP `403`, or gRPC `PERMISSION_DENIED`: the receiver refuses this client as it is
     /// configured, which no retry of the same request changes until the receiver is repaired.
     Forbidden,
@@ -2976,24 +2979,43 @@ impl FromStr for OtlpAnswer {
             "forbidden" => Ok(Self::Forbidden),
             "lose response" => Ok(Self::LoseResponse),
             "hold response" => Ok(Self::HoldResponse),
-            other => Err(format!(
-                "unknown OTLP receiver answer '{other}'; expected accept, reject, unavailable, \
-                 forbidden, lose response, or hold response"
-            )),
+            other => match other.strip_prefix("slow down ") {
+                Some(wait) => Self::slow_down(wait),
+                None => Err(format!(
+                    "unknown OTLP receiver answer '{other}'; expected accept, reject, \
+                     unavailable, slow down <wait>, forbidden, lose response, or hold response"
+                )),
+            },
         }
     }
 }
 
 impl OtlpAnswer {
+    /// The answer that asks for `wait`, such as `1h`. Both transports state it in whole seconds.
+    fn slow_down(wait: &str) -> Result<Self, String> {
+        let wait = parse_duration_text(wait).map_err(|error| {
+            format!("'{wait}' is no wait an OTLP receiver can ask for: {error:#}")
+        })?;
+        if wait.subsec_nanos() != 0 {
+            return Err(format!(
+                "an OTLP receiver asks for a wait of whole seconds, not {wait:?}"
+            ));
+        }
+        Ok(Self::SlowDown { wait })
+    }
+
     /// This answer as the HTTP receiver's script spells it.
     fn http_response(self) -> ReceiverResponse {
         let script = match self {
-            Self::Accept => "respond 200",
-            Self::Reject => "respond 400",
-            Self::Unavailable => "respond 503",
-            Self::Forbidden => "respond 403",
-            Self::LoseResponse => "lose response",
-            Self::HoldResponse => "hold response",
+            Self::Accept => "respond 200".to_string(),
+            Self::Reject => "respond 400".to_string(),
+            Self::Unavailable => "respond 503".to_string(),
+            Self::SlowDown { wait } => {
+                format!("respond 503; header Retry-After: {}", wait.as_secs())
+            }
+            Self::Forbidden => "respond 403".to_string(),
+            Self::LoseResponse => "lose response".to_string(),
+            Self::HoldResponse => "hold response".to_string(),
         };
         script
             .parse()
@@ -3006,6 +3028,10 @@ impl OtlpAnswer {
             Self::Accept => GrpcAnswer::Accept,
             Self::Reject => GrpcAnswer::Status(tonic::Code::InvalidArgument),
             Self::Unavailable => GrpcAnswer::Status(tonic::Code::Unavailable),
+            Self::SlowDown { wait } => GrpcAnswer::StatusWithRetryInfo {
+                code: tonic::Code::Unavailable,
+                wait,
+            },
             Self::Forbidden => GrpcAnswer::Status(tonic::Code::PermissionDenied),
             Self::LoseResponse => GrpcAnswer::LoseResponse,
             Self::HoldResponse => GrpcAnswer::HoldResponse,
@@ -3175,8 +3201,8 @@ async fn given_otlp_receiver_is_running(world: &mut ScenarioWorld, name: String,
 }
 
 /// Each line is one answer, taken by the next Export request in order: `accept`, `reject`,
-/// `unavailable`, `forbidden`, `lose response`, or `hold response`. Requests beyond the script are
-/// accepted.
+/// `unavailable`, `slow down <wait>` with a wait of whole seconds such as `1h`, `forbidden`,
+/// `lose response`, or `hold response`. Requests beyond the script are accepted.
 #[given(expr = "OTLP receiver {string} answers with")]
 async fn given_otlp_receiver_answers_with(
     world: &mut ScenarioWorld,
@@ -35498,6 +35524,78 @@ async fn then_subscriptions_passed_different_metric_values(
         "subscriptions on one node take their draws from one sequence, so '{first}' and \
          '{second}' must not pass the same values"
     );
+}
+
+/// Asserts that the next subscription payloads carry an RFC 3339 instant in `field` that steps by
+/// exactly each of `steps`, a comma-separated list of durations, from one payload to the next: one
+/// more payload than steps arrives within `duration`. A polling ingestor's `polled_at` steps this
+/// way by the beats it polled, whatever load delays each poll.
+#[then(
+    expr = "within {string} the relay subscription receives payloads whose {string} steps by \
+            {string}"
+)]
+async fn then_relay_subscription_payload_instants_step_by(
+    world: &mut ScenarioWorld,
+    duration: String,
+    field: String,
+    steps: String,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let steps: Vec<Duration> = steps
+        .split(',')
+        .map(|step| parse_duration_text(step.trim()).expect("every step must be a valid duration"))
+        .collect();
+    let session = world
+        .active_session
+        .as_mut()
+        .expect("an active session with subscription must exist");
+    let deadline = Instant::now() + duration;
+    let mut instants = Vec::with_capacity(steps.len() + 1);
+    let mut observed = Vec::with_capacity(steps.len() + 1);
+    while instants.len() <= steps.len() {
+        nervix_primitives::task::consume_budget().await;
+        let now = Instant::now();
+        assert!(
+            now < deadline,
+            "timed out after receiving {} of {} subscription payloads; observed {observed:?}",
+            instants.len(),
+            steps.len() + 1
+        );
+        let event = session
+            .try_next_subscription(deadline.saturating_duration_since(now))
+            .await
+            .expect("failed while waiting for subscription payloads")
+            .unwrap_or_else(|| {
+                panic!(
+                    "timed out after receiving {} of {} subscription payloads; observed \
+                     {observed:?}",
+                    instants.len(),
+                    steps.len() + 1
+                )
+            });
+        let payload = event.payload;
+        let value = serde_json::from_str::<serde_json::Value>(&payload)
+            .unwrap_or_else(|error| panic!("subscription payload is not valid JSON: {error}"));
+        let Some(text) = value.get(&field).and_then(serde_json::Value::as_str) else {
+            panic!("subscription payload {value} has no text field '{field}'");
+        };
+        let instant = chrono::DateTime::parse_from_rfc3339(text)
+            .unwrap_or_else(|error| panic!("'{field}' of {value} is not RFC 3339: {error}"));
+        instants.push(instant);
+        observed.push(payload.clone());
+        world.last_subscription_payload = Some(payload);
+    }
+    for (index, step) in steps.iter().enumerate() {
+        let actual = (instants[index + 1] - instants[index])
+            .to_std()
+            .unwrap_or_else(|_| panic!("'{field}' went back in time across {observed:?}"));
+        assert_eq!(
+            actual,
+            *step,
+            "'{field}' of payload {} stepped by {actual:?}, not {step:?}, across {observed:?}",
+            index + 2
+        );
+    }
 }
 
 #[then(expr = "within {string} {int} relay subscription payloads share field {string}")]

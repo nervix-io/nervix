@@ -853,7 +853,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   never one from the environment; see
   [HTTP client transport](../../../docs/src/emitters.md#http-client-transport). A retained request holds later records behind it, and an
   `ATTACHED` emitter keeps every unresolved record's upstream acknowledgement open. One valid
-  `Retry-After`, in whole seconds or as an HTTP date, can lengthen the physical wait beyond `MAX`.
+  `Retry-After`, in whole seconds or as an HTTP date, can lengthen the physical wait up to `MAX`.
   A lost response can repeat a request the endpoint applied, so give the endpoint a stable key
   such as `write_header('Idempotency-Key', input.event_id)`; see
   [HTTP retries](../../../docs/src/emitters.md#http-retries-and-acknowledgements). While a request

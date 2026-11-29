@@ -222,6 +222,7 @@ impl<'a> Reports<'a> {
         } else {
             None
         };
+        let server_backoff = self.text();
         let kafka_domain_offsets = self.kafka_domain_offsets();
         let client_producers = self.client_producers();
         let rate_limit = self.rate_limit();
@@ -240,6 +241,7 @@ impl<'a> Reports<'a> {
             transient_error,
             reconnect_backoff,
             reconnect_wait_millis,
+            server_backoff,
             kafka_domain_offsets,
             client_producers,
             rate_limit,

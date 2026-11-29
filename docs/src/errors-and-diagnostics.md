@@ -2474,8 +2474,9 @@ headers, invalid final framing, loss before complete final headers, and a declar
 cannot be reached or refuses its tunnel are infrastructure failures as well. The connector reports
 them without a request URL or sensitive response value. The emitter
 host owns their retry schedule and keeps the prepared request and ACK lease while they are pending.
-A valid `Retry-After` on a retained status can only lengthen that schedule: it never turns a
-delivered or rejected record into a retry, and an invalid one is ignored rather than reported.
+A valid `Retry-After` on a retained status can only lengthen that schedule, and only up to the
+retry policy's `MAX`: it never turns a delivered or rejected record into a retry, and an invalid one
+is ignored rather than reported.
 
 A batch container that cannot be produced keeps its `BatchContainerError` report in the packing
 outcome until the emitter builds the message error of each member. That message error is a fixed

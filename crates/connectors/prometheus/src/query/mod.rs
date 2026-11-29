@@ -3,8 +3,9 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Prometheus client configuration interpretation, instant queries, the bounded read
-//!   of each response, the metadata of a poll and ingestor-boundary arrival observation. Reading an
-//!   answer into samples belongs to [`answer`].
+//!   of each response, the back-off hint an answer asking to slow down states, the metadata of a
+//!   poll and ingestor-boundary arrival observation. Reading an answer into samples belongs to
+//!   [`answer`].
 //! - **Depends on.** The connector contract, vocabulary configuration and the Prometheus HTTP
 //!   API.
 //! - **Must not know.** Domain clocks, runtime collectors, relays, branches, schedules, registry
@@ -35,8 +36,8 @@ use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    HttpClientConfig, HttpClientConfigError, IngestorConnector, IngestorError, IngestorHost,
-    IngestorPoll, IngestorPollMessage, IngestorResult, PacedIngestorConnector,
+    BackoffHint, HttpClientConfig, HttpClientConfigError, IngestorConnector, IngestorError,
+    IngestorHost, IngestorPoll, IngestorPollMessage, IngestorResult, PacedIngestorConnector,
     RetainedIngestHeaders, RetainedIngestMetadata, RetainedIngestMetadataValue,
     physical_time::actual_utc_now,
 };
@@ -226,11 +227,23 @@ impl PrometheusQueryIngestor {
                 .change_context(PrometheusQueryIngestorError::QueryRequest)
         })?;
         let status = response.status();
+        // An API asking to slow down states how long in its Retry-After, read as the answer
+        // arrives; the host decides when the next poll runs.
+        let backoff_hint = BackoffHint::slow_down(status, response.headers(), actual_utc_now());
         match Self::bounded_body(response, self.max_body_size).await {
-            Ok(body) => Ok(PrometheusQueryResponse { status, body }),
+            Ok(body) => Ok(PrometheusQueryResponse {
+                status,
+                body,
+                backoff_hint,
+            }),
             Err(unread) if status.is_success() => Err(unread),
             Err(unread) => {
-                Err(unread.change_context(PrometheusQueryIngestorError::QueryStatus { status }))
+                let failure =
+                    unread.change_context(PrometheusQueryIngestorError::QueryStatus { status });
+                Err(match backoff_hint {
+                    Some(hint) => failure.attach(hint),
+                    None => failure,
+                })
             }
         }
     }
@@ -315,7 +328,7 @@ impl PrometheusQueryIngestor {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::{num::NonZeroU64, time::Duration};
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -451,20 +464,20 @@ mod tests {
     }
 
     impl Framing {
-        /// The whole response, its status line and headers included.
-        fn response(self, status: &str, body: &str) -> String {
+        /// The whole response, its status line and headers, `headers` among them, included.
+        fn response(self, status: &str, headers: &[(&str, &str)], body: &str) -> String {
+            let mut head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\n"
+            );
+            for (name, value) in headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
             match self {
-                Self::Announced => format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: \
-                     {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                ),
+                Self::Announced => {
+                    format!("{head}Content-Length: {}\r\n\r\n{body}", body.len())
+                }
                 Self::Chunked => {
-                    let mut response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: \
-                         application/json\r\nTransfer-Encoding: chunked\r\nConnection: \
-                         close\r\n\r\n"
-                    );
+                    let mut response = format!("{head}Transfer-Encoding: chunked\r\n\r\n");
                     for piece in body.as_bytes().chunks(7) {
                         let piece = std::str::from_utf8(piece).expect("the test bodies are ASCII");
                         response.push_str(&format!("{:x}\r\n{piece}\r\n", piece.len()));
@@ -474,11 +487,7 @@ mod tests {
                 }
                 Self::Truncated => {
                     let sent = &body[..body.len() / 2];
-                    format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: \
-                         {}\r\nConnection: close\r\n\r\n{sent}",
-                        body.len()
-                    )
+                    format!("{head}Content-Length: {}\r\n\r\n{sent}", body.len())
                 }
             }
         }
@@ -490,6 +499,7 @@ mod tests {
     ) -> Result<PrometheusQueryResponse, Report<PrometheusQueryIngestorError>> {
         query_response_within(
             status,
+            &[],
             body,
             Framing::Announced,
             nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE,
@@ -536,9 +546,10 @@ mod tests {
     }
 
     /// What an ingestor bounded by `max_body_size` reads from a server that answers its one query
-    /// with `status` and `body`, framed as `framing` says.
+    /// with `status`, `headers` and `body`, framed as `framing` says.
     async fn query_response_within(
         status: &str,
+        headers: &[(&str, &str)],
         body: &str,
         framing: Framing,
         max_body_size: PayloadSizeLimit,
@@ -549,7 +560,7 @@ mod tests {
         let address = listener
             .local_addr()
             .expect("test Prometheus listener should have an address");
-        let server = answer_once(listener, framing.response(status, body));
+        let server = answer_once(listener, framing.response(status, headers, body));
         let ingestor = ingestor_of(address, "up", max_body_size);
         let result = ingestor.query_at(Timestamp::from_unix_nanos(0)).await;
         server
@@ -579,13 +590,13 @@ mod tests {
         .expect("one byte less is a byte count");
 
         for framing in [Framing::Announced, Framing::Chunked] {
-            let response = match query_response_within("200 OK", body, framing, exact).await {
+            let response = match query_response_within("200 OK", &[], body, framing, exact).await {
                 Ok(response) => response,
                 Err(error) => panic!("{framing:?}: a body of its bound reads: {error:?}"),
             };
             assert_eq!(response.body, body.as_bytes(), "{framing:?}");
 
-            let refused = query_response_within("200 OK", body, framing, short)
+            let refused = query_response_within("200 OK", &[], body, framing, short)
                 .await
                 .expect_err("a body one byte over its bound fails the poll");
             assert!(
@@ -626,6 +637,7 @@ mod tests {
 
         let truncated = query_response_within(
             "200 OK",
+            &[],
             r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#,
             Framing::Truncated,
             nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE,
@@ -661,6 +673,7 @@ mod tests {
         .expect("one byte is a byte count");
         let unread = query_response_within(
             "503 Service Unavailable",
+            &[],
             "<html>a page past the bound</html>",
             Framing::Announced,
             bound,
@@ -688,6 +701,48 @@ mod tests {
         );
     }
 
+    /// An API asking to slow down states its wait whether or not the body of its answer can be
+    /// read; a server error that asks for no slowing down states none.
+    #[nervix_primitives::test]
+    async fn a_refusal_whose_body_cannot_be_read_keeps_the_wait_it_states() {
+        let bound = PayloadSizeLimit::new(
+            NonZeroU64::new(1).expect("one is not zero"),
+            nervix_models::ByteSizeUnit::B,
+        )
+        .expect("one byte is a byte count");
+        let hint = BackoffHint::new(
+            Duration::from_secs(30),
+            nervix_connector::BackoffHintSource::RetryAfter,
+        );
+        for (status, stated) in [
+            ("429 Too Many Requests", hint),
+            ("503 Service Unavailable", hint),
+            ("500 Internal Server Error", None),
+        ] {
+            let unread = query_response_within(
+                status,
+                &[("Retry-After", "30")],
+                "<html>a page past the bound</html>",
+                Framing::Announced,
+                bound,
+            )
+            .await
+            .expect_err("a body past the bound is not read");
+            assert!(
+                matches!(
+                    unread.current_context(),
+                    PrometheusQueryIngestorError::QueryStatus { .. }
+                ),
+                "{status}: {unread:?}"
+            );
+            assert_eq!(
+                unread.downcast_ref::<BackoffHint>(),
+                stated.as_ref(),
+                "{status}"
+            );
+        }
+    }
+
     /// One poll against a loopback endpoint: the instant it was scheduled for is the instant it
     /// asks the API to evaluate, every sample is its declared object, and every message of the poll
     /// carries the entity's declared metadata, sharing one copy of it.
@@ -700,7 +755,7 @@ mod tests {
         let address = listener
             .local_addr()
             .expect("test Prometheus listener should have an address");
-        let server = answer_once(listener, Framing::Announced.response("200 OK", body));
+        let server = answer_once(listener, Framing::Announced.response("200 OK", &[], body));
         let mut ingestor = ingestor_of(
             address,
             "vector(1)",

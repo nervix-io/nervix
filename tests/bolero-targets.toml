@@ -1348,10 +1348,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/dataflow_node_status_properties__bolero_dataflow_node_status_answers_round_trip/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "dataflow-node-status-wire"
-invariant = "A dataflow node status answer keeps its complete value through the production typed-request payload codec: its status, detail, transient error and whether that error is a misconfiguration, its reconnect backoff and wait, and the time left before the node gives up its oldest retried unit, each present or absent."
+invariant = "A dataflow node status answer keeps its complete value through the production typed-request payload codec: its status, detail, transient error and whether that error is a misconfiguration, its reconnect backoff and wait, the time left before the node gives up its oldest retried unit, and the outside system's back-off hint it honours, each present or absent."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -1978,10 +1978,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__task_status__tests__bolero_status_sequences_publish_complete_transitions/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "task-status-transitions"
-invariant = "Each writer retains its own failure and retry, clearing one preserves the other, pending retries stay visible, and retained observations remain immutable."
+invariant = "Each writer retains its own failure, retry and honoured back-off hint, a report without a retry keeps the task's retry and replaces its hint, clearing one writer preserves the other, pending retries stay visible, and retained observations remain immutable."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-server"
@@ -3912,6 +3912,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connector/src/__fuzz__/backoff_hint__tests__bolero_retry_after_reads_the_delay_every_valid_field_states/corpus"
+domain_version = 1
+features = []
+id = "connector-retry-after-valid-fields"
+invariant = "One Retry-After field in delay-seconds, IMF-fixdate, RFC 850 or asctime form, with or without whitespace around it, states exactly the wait it names from the arrival, nothing for a date already past or a wait of zero, and nothing when the same field is repeated."
+manifest = "Cargo.toml"
+max_input_bytes = 16
+package = "nervix-connector"
+random_iterations = 256
+source = "crates/connector/src/backoff_hint_tests.rs"
+test = "backoff_hint::tests::bolero_retry_after_reads_the_delay_every_valid_field_states"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connector/src/__fuzz__/backoff_hint__tests__bolero_retry_after_states_no_hint_for_a_value_of_neither_form/corpus"
+domain_version = 1
+features = []
+id = "connector-retry-after-field-values"
+invariant = "An arbitrary Retry-After field value states a hint only when, without the whitespace around it, it is whole ASCII digits or an HTTP-date, and then exactly the wait it names; digits that ask for no representable wait state none, and a repeated field states none."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector"
+random_iterations = 256
+source = "crates/connector/src/backoff_hint_tests.rs"
+test = "backoff_hint::tests::bolero_retry_after_states_no_hint_for_a_value_of_neither_form"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connector/src/__fuzz__/row_requests__tests__bolero_divisions_hold_every_member_once_within_both_limits/corpus"
 domain_version = 1
 features = []
@@ -4453,10 +4483,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/__fuzz__/application__describe_output__properties__bolero_ingestor_describe_reports_round_trip/corpus"
-domain_version = 30
+domain_version = 31
 features = []
 id = "ingestor-describe-envelope"
-invariant = "A current runtime ingestor report, with its readiness, quiesce state and counters, transport redeliveries, decode rejection count and last decode rejection with its reference, the codec or the connector that refused it, Kafka or IPv4 and IPv6 syslog position, sorted fields, message and instant, oversized payload count, backpressure, transient error, reconnect state, Kafka domain offsets, client producer gauges, rate-limit hold, hold time, rejection and program rejection counters, ordered source interaction lines and ordered edge metric lines, survives the describe envelope conversion and the production command response codec unchanged."
+invariant = "A current runtime ingestor report, with its readiness, quiesce state and counters, transport redeliveries, decode rejection count and last decode rejection with its reference, the codec or the connector that refused it, Kafka or IPv4 and IPv6 syslog position, sorted fields, message and instant, oversized payload count, backpressure, transient error, reconnect state, honoured back-off hint, Kafka domain offsets, client producer gauges, rate-limit hold, hold time, rejection and program rejection counters, ordered source interaction lines and ordered edge metric lines, survives the describe envelope conversion and the production command response codec unchanged."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"

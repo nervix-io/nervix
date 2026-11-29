@@ -66,9 +66,9 @@ use meticulous::OptionExt as _;
 use nervix_connector::HttpRequestEmitter as _;
 use nervix_connector::{
     DeclaredProxy, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterHttpRequest,
-    EmitterLifecycle, EmitterOpenError, EmitterRecordId, EmitterRetryDelay, EmitterStartResult,
-    EmitterWriteError, HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome,
-    RustlsClientConfigProvider, physical_time::actual_utc_now,
+    EmitterLifecycle, EmitterOpenError, EmitterRecordId, EmitterStartResult, EmitterWriteError,
+    HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome, RustlsClientConfigProvider,
+    physical_time::actual_utc_now,
 };
 use nervix_dns::{AddressAttempt, DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{ClientConfigEntry, ExternalErrorCode};
@@ -456,7 +456,7 @@ impl HttpRequestEmitter {
         let answered = Self::answered(sent, driver).await;
         let response = answered
             .map_err(|error| Report::new(error).change_context(HttpAttemptError::Response))?;
-        FinalResponse::read(&response).change_context(HttpAttemptError::Response)
+        FinalResponse::read(&response, actual_utc_now()).change_context(HttpAttemptError::Response)
     }
 
     /// What `sent` resolves with, while `driver` performs the connection's I/O. A connection can
@@ -748,16 +748,15 @@ impl HttpRequestEmitter {
     }
 
     /// The failure of an attempt whose endpoint answered with a status to retry, carrying the
-    /// delay the response's one valid `Retry-After` asks for. Its date is compared with actual UTC
-    /// now, as the response has just arrived, and the host waits for this delay when it is longer
-    /// than its own backoff.
+    /// back-off hint the response's one valid `Retry-After` states, measured from its arrival. The
+    /// host honours it within the emitter's retry policy.
     fn retryable_status_error(
         error: HttpAttemptError,
         response: &FinalResponse,
     ) -> Report<EmitterWriteError> {
         let failure = Self::publish_error(Report::new(error));
-        match response.retry_delay(actual_utc_now()) {
-            Some(delay) => failure.attach(EmitterRetryDelay(delay)),
+        match response.backoff_hint() {
+            Some(hint) => failure.attach(hint),
             None => failure,
         }
     }

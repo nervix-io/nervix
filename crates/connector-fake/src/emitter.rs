@@ -77,12 +77,17 @@ impl PublishScript {
             PublishAnswer::Fail => outcome.fail(Report::new(EmitterWriteError::Publish {
                 connector: "scripted",
             })),
-            PublishAnswer::RetryAfter(delay) => outcome.fail(
-                Report::new(EmitterWriteError::Publish {
+            PublishAnswer::RetryAfter(delay) => {
+                let failure = Report::new(EmitterWriteError::Publish {
                     connector: "scripted",
-                })
-                .attach(EmitterRetryDelay(delay)),
-            ),
+                });
+                outcome.fail(
+                    match BackoffHint::new(delay, BackoffHintSource::RetryAfter) {
+                        Some(hint) => failure.attach(hint),
+                        None => failure,
+                    },
+                );
+            }
             PublishAnswer::DeliverFirstThenFail => {
                 let (id, _) = members
                     .first()
