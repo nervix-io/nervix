@@ -611,9 +611,9 @@ Feature: Coordinated WASM processor state reset
       """
     When client "owner" executes these Plexus commands
       """
-      SHOW WASM PROCESSOR counting_guest STATE FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /wasm_binding/version = 1
       /units/0/unit = "Single"

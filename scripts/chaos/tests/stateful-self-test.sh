@@ -951,7 +951,10 @@ jq -n '{outcome: "page", continuation: null, units: [range(0;4) | . as $unit | {
         checkpoint: {stage: "replica_confirmed", committed_revision: 7, latest_revision: 7, required_replicas: 1, confirmed_replicas: 1}}] else [] end)}}]}' \
     >"${tmp_dir}/checkpoints-confirmed.json"
 cp "${tmp_dir}/checkpoints-confirmed.json" "${tmp_dir}/checkpoints-current.json"
-domain_cli_command() { cat "${tmp_dir}/checkpoints-current.json"; }
+domain_cli_command() {
+    [[ "$1" == 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' ]] || return 1
+    jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" "${tmp_dir}/checkpoints-current.json"
+}
 stateful_checkpoints_committed nervix-1 "${tmp_dir}/checkpoint-evidence.json" \
     || fail 'the partition milestone refused two confirmed active units'
 jq '.units[2].wasm.branches[0].checkpoint.confirmed_replicas = 0' "${tmp_dir}/checkpoints-confirmed.json" \

@@ -13,7 +13,9 @@
 use std::collections::BTreeSet;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{DomainPace, TransactionInspection, TransactionLifecycle};
+use nervix_models::{
+    DomainPace, TransactionInspection, TransactionLifecycle, WasmStateInspectionFormat,
+};
 
 use super::WireValues;
 use crate::{
@@ -282,6 +284,20 @@ impl WireValues<'_> {
             }));
         }
         bodies.extend(self.io_replies());
+        let format = self.arbitrary.entropy().pick([
+            WasmStateInspectionFormat::Text,
+            WasmStateInspectionFormat::Jsonl,
+        ]);
+        bodies.extend(
+            crate::state_inspection::tests::wasm_records(
+                self.wasm_state(),
+                format,
+                self.arbitrary.entropy().any_u64(),
+                &self.arbitrary.string(),
+            )
+            .into_iter()
+            .map(|record| ReplyBody::WasmStateRecord(Box::new(record))),
+        );
         bodies
     }
 }

@@ -1227,6 +1227,7 @@ impl SessionServiceImpl {
         commands: Vec<PendingSessionCommand>,
         session: InspectingSession<'_>,
         explicit_batch: bool,
+        output: &mut super::command_result::WasmStateOutput<'_>,
     ) -> CommandResult {
         let is_batch = explicit_batch || commands.len() > 1;
         let mut results = Vec::new();
@@ -1276,6 +1277,7 @@ impl SessionServiceImpl {
                             &command.source,
                             command.domain.as_ref(),
                             session,
+                            output,
                         )
                         .await;
                     if !result.succeeded() {
@@ -1766,6 +1768,7 @@ impl SessionServiceImpl {
         &self,
         operations: Vec<SessionCommandOperation>,
         subscriptions: &mut SessionSubscriptions,
+        output: &mut super::command_result::WasmStateOutput<'_>,
     ) -> CommandResult {
         let is_batch = operations.len() > 1;
         let mut results = Vec::new();
@@ -1826,10 +1829,20 @@ impl SessionServiceImpl {
                     self.revert_bound_transaction(subscriptions).await
                 }
                 SessionCommandOperation::Execute(command) => {
+                    let slot = u64::try_from(results.len()).assured("a statement index fits u64");
+                    let mut indexed = |mut record, deadline| {
+                        if let nervix_client_wire::WasmStateRecord::Started { statement, .. } =
+                            &mut record
+                        {
+                            *statement = slot;
+                        }
+                        output(record, deadline)
+                    };
                     self.process_pending_session_commands(
                         vec![command],
                         subscriptions.inspecting(),
                         false,
+                        &mut indexed,
                     )
                     .await
                 }

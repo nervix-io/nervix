@@ -25,7 +25,7 @@ use nervix_client_wire::{
     ClientRequest, CommandDisposition, CommandRequest, DetachDomainClockRequest,
     DomainClockAttachOutcome, DomainClockDetachOutcome, DomainInfo, InspectTransactionRequest,
     InspectionOutcome, Leadership, ProgressInterval, ReplyBody, SubscribeRequest, SubscriptionType,
-    UnsubscribeRequest,
+    UnsubscribeRequest, WasmStateRecord,
 };
 use nervix_models::{
     Backup, CommandExecutionReference, CreateSubscription, DomainName, ResourceUploadIdentity,
@@ -53,7 +53,10 @@ use crate::{
     domain_clock::{AttachedDomainClock, ClockReadStep, DomainClockEvent},
     error::{ClientError, EventStreamKind, RequestKind},
     events::{ServerEvent, SubscriptionEvent, SubscriptionRequest},
-    exchange::{EventQueueError, Exchange, ExchangeRequests, RequestSilence, SessionEvents},
+    exchange::{
+        EventQueueError, Exchange, ExchangeRequests, RequestSilence, SessionEvents,
+        WasmRecordObserver,
+    },
     outcome::{CommandOutcome, Routing},
     restoration::Restoration,
     subscriptions::{
@@ -107,6 +110,7 @@ pub struct ExecutionHandle {
     domain: Option<DomainName>,
     expectation: TransactionExpectation,
     upload_identity: ResourceUploadIdentity,
+    wasm_records: Option<Arc<WasmRecordObserver>>,
 }
 
 impl ExecutionHandle {
@@ -489,7 +493,31 @@ impl Client {
         &self,
         query: impl Into<String>,
     ) -> error_stack::Result<CommandOutcome, ClientError> {
-        let query = query.into();
+        self.execute_with_wasm_observer(query.into(), None).await
+    }
+
+    /// Executes a command and passes each complete WASM state record to the caller as it arrives.
+    ///
+    /// The callback runs on the session reader and must return promptly. Once it has received a
+    /// record, a lost session ends the call so that delivered records are never replayed
+    /// transparently. The command still returns its terminal success or typed refusal.
+    pub async fn execute_with_wasm_state_records(
+        &self,
+        query: impl Into<String>,
+        output: impl Fn(WasmStateRecord) + Send + Sync + 'static,
+    ) -> error_stack::Result<CommandOutcome, ClientError> {
+        self.execute_with_wasm_observer(
+            query.into(),
+            Some(Arc::new(WasmRecordObserver::new(output))),
+        )
+        .await
+    }
+
+    async fn execute_with_wasm_observer(
+        &self,
+        query: String,
+        output: Option<Arc<WasmRecordObserver>>,
+    ) -> error_stack::Result<CommandOutcome, ClientError> {
         let route = Self::route(&query);
         let deadline = CallDeadline::starting_now(route.wait_timeout(&self.inner.connector));
         if route.is_subscription() {
@@ -502,7 +530,8 @@ impl Client {
             .bound(self.inner.command_lock.lock())
             .await
             .map_err(|_| Report::new(ClientError::RetryDeadline))?;
-        let execution = self.prepare_execution_with_route(query, route).await;
+        let mut execution = self.prepare_execution_with_route(query, route).await;
+        execution.wasm_records = output;
         self.execute_prepared_after_lock(&execution, &deadline, CallCancellation::NONE)
             .await
     }
@@ -559,6 +588,7 @@ impl Client {
             expectation,
             upload_identity: ResourceUploadIdentity::parse(uuid::Uuid::now_v7().to_string())
                 .assured("a UUID string satisfies the upload identity grammar"),
+            wasm_records: None,
         }
     }
 
@@ -917,6 +947,13 @@ impl Client {
             let recovery = execution.route.recovery_deadline(deadline);
             let result = self.execute_once(execution, deadline, cancellation).await;
             attempts.observe(&result);
+            if execution
+                .wasm_records
+                .as_ref()
+                .is_some_and(|observer| observer.delivered())
+            {
+                return result;
+            }
             let outcome = match result {
                 Ok(outcome) => outcome,
                 Err(report) if report.current_context().retryable_session_failure() => {
@@ -1140,7 +1177,14 @@ impl Client {
                     _ => None,
                 };
                 match self
-                    .request_until(request, None, wait, cancellation, Some(deadline))
+                    .request_until_with_wasm_records(
+                        request,
+                        None,
+                        wait,
+                        cancellation,
+                        Some(deadline),
+                        execution.wasm_records.clone(),
+                    )
                     .await?
                 {
                     ReplyBody::Command(outcome) => Ok(CommandOutcome::from(*outcome)),
@@ -1373,6 +1417,19 @@ impl Client {
         cancellation: CallCancellation<'_>,
         call: Option<&CallDeadline>,
     ) -> error_stack::Result<ReplyBody, ClientError> {
+        self.request_until_with_wasm_records(request, captured, timeout, cancellation, call, None)
+            .await
+    }
+
+    async fn request_until_with_wasm_records(
+        &self,
+        request: ClientRequest,
+        captured: Option<Arc<ExchangeRequests>>,
+        timeout: Option<Duration>,
+        cancellation: CallCancellation<'_>,
+        call: Option<&CallDeadline>,
+        output: Option<Arc<WasmRecordObserver>>,
+    ) -> error_stack::Result<ReplyBody, ClientError> {
         let kind = RequestKind::from(&request);
         let read_only = matches!(
             kind,
@@ -1407,7 +1464,9 @@ impl Client {
             };
             let sent = async {
                 // Register before sending so a prompt reply always finds its waiter.
-                let Some(mut registered) = exchange.register_for(&request) else {
+                let Some(mut registered) =
+                    exchange.register_with_wasm_records(&request, output.clone())
+                else {
                     return Err(Report::new(exchange.pending.lock().failure()));
                 };
                 let message = ClientMessage {

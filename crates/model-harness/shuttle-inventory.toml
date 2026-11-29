@@ -172,6 +172,7 @@ checks = [
   "application::runtime_admission::shuttle_tests::shuttle_an_installation_whose_caller_goes_away_ends_before_the_next_turn_and_the_runtime_stop",
   "application::shutdown::shuttle_tests::shuttle_phases_only_advance_and_every_completion_waiter_observes_the_one_outcome",
   "application::shutdown::shuttle_tests::shuttle_racing_stop_requests_accept_exactly_one",
+  "application::shutdown::shuttle_tests::shuttle_what_the_runtime_stop_relies_on_ends_only_after_it_and_every_step_wait_ends",
   "application::domain_clock::attachments::tests::modeled::shuttle_attachment_replacement_and_stop_wake_the_exact_delivery_lifetime",
   "application::domain_clock::attachments::tests::modeled::shuttle_an_attachment_survives_a_preceding_availability_snapshot",
   "application::domain_clock::attachments::tests::modeled::shuttle_a_duplicate_attachment_survives_a_preceding_availability_snapshot",

@@ -47,6 +47,7 @@ use rcgen::{
 #[cfg(feature = "shuttle")]
 use super::shutdown::{
     ShutdownCoordinator, ShutdownMoveOutcome, ShutdownPhaseOutcome, ShutdownRequest,
+    TerminalTeardownStep,
 };
 use super::{
     Args,
@@ -99,9 +100,14 @@ impl SessionServiceImpl {
             .licensing
             .refresh(&self.inner.consensus.observer());
         let admission = RequestAdmission::default();
-        self.process_command(request, subscriptions, &admission)
-            .await
-            .verified("no test cancels the admission it created above")
+        self.process_command(
+            request,
+            subscriptions,
+            &admission,
+            &mut super::command_result::discard_wasm_state_record,
+        )
+        .await
+        .verified("no test cancels the admission it created above")
     }
 
     /// Serves `request` as one command of the session `subscriptions` holds.
@@ -1005,6 +1011,18 @@ pub(in crate::application) async fn shut_down_in_phase_order(
     shutdown.begin_save(ShutdownPhaseOutcome::Completed);
     shutdown.begin_moves(ShutdownPhaseOutcome::Completed);
     shutdown.begin_terminal_teardown(ShutdownMoveOutcome::NowhereToMove);
+    for step in [
+        TerminalTeardownStep::ServiceTasks,
+        TerminalTeardownStep::Installations,
+        TerminalTeardownStep::Runtime,
+        TerminalTeardownStep::FailureDetection,
+        TerminalTeardownStep::Consensus,
+        TerminalTeardownStep::Membership,
+        TerminalTeardownStep::Interconnect,
+        TerminalTeardownStep::Storage,
+    ] {
+        shutdown.enter_teardown_step(step);
+    }
     shutdown.finish(ShutdownPhaseOutcome::Completed);
     request
 }

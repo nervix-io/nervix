@@ -495,7 +495,11 @@ counts, row limits and stale-token handling,
 [State Inspection](./state-inspection.md) describes how every state read is answered. Standalone JSON
 mode accepts `DESCRIBE TRANSACTION`, `SHOW NODES`, `SHOW RELAY ... MATERIALIZED STATE`,
 `SHOW REORDERER ... STATE`, `SHOW CORRELATOR ... STATE`, `SHOW DEDUPLICATOR ... STATE`,
-`SHOW WINDOW PROCESSOR ... STATE`, `SHOW INFERENCER ... STATE` and `SHOW WASM PROCESSOR ... STATE` with `FORMAT JSON`.
+`SHOW WINDOW PROCESSOR ... STATE` and `SHOW INFERENCER ... STATE` with `FORMAT JSON`.
+
+`SHOW WASM PROCESSOR ... STATE FORMAT JSONL` writes each record as a complete line to stdout.
+If the read reaches its deadline, the command exits unsuccessfully and reports the refusal on
+stderr after any records already written. The last completed branch record has a continuation.
 
 Use one `SHOW NODES` command to read the matching node records as a JSON document. See
 [Selecting Nodes](placement.md#selecting-nodes) for the selector and the meaning of the results.

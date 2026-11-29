@@ -262,10 +262,10 @@ stateful_checkpoints_committed() {
     local output="$2"
     cli_host="${host}"
     # A refused read (an owner failing over, a deadline) fails the command and is sampled again.
-    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSON;' >"${output%.json}.txt" 2>&1 \
+    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' >"${output%.json}.txt" 2>&1 \
         || return 1
-    # The answer is the JSON document after the administration container's own progress lines.
-    sed -n '/^{/,$p' "${output%.json}.txt" >"${output}"
+    sed -n '/^{.*}$/p' "${output%.json}.txt" \
+        | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' >"${output}"
     local active_units=1
     if ((stateful_partitions > 1)); then active_units=2; fi
     # One page must list every branch entry, so a continuation means entries were left unread.
@@ -458,7 +458,7 @@ stateful_recover() {
     stateful_recovered_ms="$(( $(epoch_ms) - node_fault_started_ms ))"
     cli_host="${node_hosts[0]}"
     cli_command 'SHOW CLUSTER STATUS;' >"${case_dir}/recovered/cluster-status.txt" 2>&1 || true
-    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSON;' \
+    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' \
         >"${case_dir}/recovered/wasm-checkpoints.txt" 2>&1 || true
     stateful_profiles_at "${stateful_profile_milestone}" "${node_hosts[0]}" "${case_dir}/recovered/profiles" || true
 }

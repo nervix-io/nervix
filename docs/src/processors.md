@@ -920,9 +920,9 @@ checkpoint stages.
 
 ```plexus
 SHOW WASM PROCESSOR normalize_events STATE;
-SHOW WASM PROCESSOR normalize_events STATE FOR BRANCH KEY { tenant = 'acme' } FORMAT JSON;
-SHOW WASM PROCESSOR normalize_events STATE FOR ALL BRANCHES LIMIT 100 FORMAT JSON;
-SHOW WASM PROCESSOR normalize_events STATE LIMIT 100 AFTER '<continuation>' FORMAT JSON;
+SHOW WASM PROCESSOR normalize_events STATE FOR BRANCH KEY { tenant = 'acme' } FORMAT JSONL;
+SHOW WASM PROCESSOR normalize_events STATE FOR ALL BRANCHES LIMIT 100 FORMAT JSONL;
+SHOW WASM PROCESSOR normalize_events STATE LIMIT 100 AFTER '<continuation>' FORMAT JSONL;
 ```
 
 Every unit reports its owner and replicas, its default generation, its latest reset with the reset's
@@ -934,8 +934,9 @@ revision, stage and required and confirmed replica counts, and its recovery's re
 rejection, request and outcome. Required and confirmed replica counts are shown for checkpoints
 captured on the current owner; a restored checkpoint whose earlier boundary is unknown reports those
 counts as unknown. `LIMIT` bounds the entries of one reply, and a reply that stops early carries a
-continuation that `AFTER` resumes under the same committed schedule. `FORMAT JSON` renders the same
-typed envelope the command returns to clients in either format.
+continuation that `AFTER` resumes under the same committed schedule. `FORMAT JSONL` writes each
+typed record on its own line, with complete counts in the last record. The command's deadline
+ends the read and leaves any complete records already written available for use.
 
 Each entry with a checkpoint also carries the guest's own description of that checkpoint: the
 owner restores the committed checkpoint on a scratch instance, asks the guest's
