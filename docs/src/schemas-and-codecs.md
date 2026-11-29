@@ -23,26 +23,27 @@ A schema may name a field with any word, keywords included. An expression writes
 a [reserved word](filter-map-functions.md#reserved-words) between backticks where it stands bare,
 and as it is after a scope such as `input.`.
 
-These types are the values Nervix stores in runtime records and uses for subscription matching and processor logic. `BYTES` may be a deduplication or reordering key, ordered lexicographically by octet, but branch key schemas cannot contain `BYTES`, including nested `ARRAY` or `VEC` elements.
+A field has one of these types, the values Nervix stores in runtime records and uses for
+subscription matching and processor logic:
 
-`DURATION` holds a signed length of time with nanosecond precision, in an Arrow
-`Duration(Nanosecond)` column: up to 106,751 days, 23 hours, 47 minutes and a little over 16
-seconds either side of zero. An expression writes one as a
-[duration literal](filter-map-functions.md#literals) such as `30s`, `250ms` or `1h 30m`, compares
-two of them, and orders them by length; text, the CLI and the web console show one in that same
-literal form. A duration converts to and from no other type: no `AS` or `TRY_CAST` reads one from a
-number, text or `DATETIME`, or turns one into them. A `DURATION` field travels through relays and
-between nodes, into processor and materialized state, branch keys, backups and restores like any
-other field. A WASM guest reads and writes one as an Arrow `Duration(Nanosecond)` column
-([WASM Processor Guests](wasm-processor-guests.md#init-payload)), and a Roto UDF takes and returns
-one as a `DurationColumn` ([User-Defined Functions](udfs.md#declaration)). A codec writes one as
-ISO 8601 text or as a number of a unit its `ENCODE` rule names ([Duration Rules](#duration-rules)),
-and a JAQ or protobuf codec's programs see one as ISO 8601 text. A database emitter that writes one
-into a column is refused when it is created, with the field named.
+| Type | Holds |
+| --- | --- |
+| `U8`, `U16`, `U32`, `U64` | An unsigned integer of that many bits |
+| `I8`, `I16`, `I32`, `I64` | A signed integer of that many bits |
+| `F32`, `F64` | An IEEE 754 floating-point number |
+| `BOOL` | True or false |
+| `STRING` | UTF-8 text |
+| `BYTES` | Arbitrary octets |
+| `DATETIME` | A UTC instant with nanosecond precision |
+| `DURATION` | A signed length of time with nanosecond precision, described under [Durations](#durations) |
+| `ARRAY<T, D1, ..., Dn>` | A fixed rectangular array |
+| `VEC<T>` | A variable-length sequence |
 
 `BYTES` holds arbitrary octets in an Arrow `Binary` column. It is distinct from `STRING`. Use
 `bytes_from_utf8` and `bytes_to_utf8` for explicit text conversion, or `hex_decode` and
-`base64_decode` for encoded text. A `CAST` never converts between `BYTES` and text.
+`base64_decode` for encoded text. A `CAST` never converts between `BYTES` and text. `BYTES` may be a
+deduplication or reordering key, ordered lexicographically by octet, but branch key schemas cannot
+contain `BYTES`, including nested `ARRAY` or `VEC` elements.
 Lookup schemas, materialized-state dependencies, generator source relays, and window aggregate
 arguments cannot contain `BYTES`; their declarations fail validation. `LOOKUP_HASH_MAP` key
 expressions also cannot produce `BYTES`.
@@ -69,6 +70,78 @@ declares the item type of each array level, and Nervix writes exactly that item
 schema; see [List Fields](#list-fields).
 
 Append `OPTIONAL` to either an internal schema field or a wire schema field when the value may be absent. Optional fields are omitted from runtime records and emitted JSON payloads when no value is present.
+
+### Durations
+
+A `DURATION` is a length of time: a signed 64-bit count of nanoseconds, in an Arrow
+`Duration(Nanosecond)` column. It holds up to 106,751 days, 23 hours, 47 minutes and a little over
+16 seconds either side of zero. It is signed because the difference of two instants can be negative.
+Declare a field that holds a wait, a timeout, an age or an elapsed time as a `DURATION`, so that
+nobody who reads it has to know a number's unit:
+
+```plexus
+CREATE SCHEMA attempt (
+  id STRING,
+  started_at DATETIME,
+  finished_at DATETIME,
+  backoff DURATION,
+  retries VEC<DURATION> OPTIONAL
+);
+```
+
+- **Writing one.** An expression writes a
+  [duration literal](filter-map-functions.md#duration-literals), such as `30s`, `250ms` or `1h 30m`,
+  and unary minus makes it negative, `-30s`. The same literal binds a `DURATION` branch key field in
+  a subscription or a `DESCRIBE RELAY`, `WHERE (window = 5m)`, and names one in a
+  [state read](state-inspection.md#selecting-branches), `FOR BRANCH KEY { window = 5m }`. Every unit
+  has a fixed length and a day is 24 hours, so no literal, duration function or codec counts months
+  or years.
+- **Reading one.** Text, the CLI, the web console and the JSON text of a row show a duration as its
+  literal, `1h 30m`, zero as `0s` and a length below zero with a leading `-`, `-250ms`.
+- **Comparing.** Durations order by length, so a shorter one comes before a longer one and a
+  negative one before zero. Comparisons, sets, ranges, `greatest`, `least` and `clamp`, list
+  functions, and the window aggregates `MIN`, `MAX`, `ARG_MIN`, `ARG_MAX`,
+  `APPROX_COUNT_DISTINCT` and `APPROX_TOP_K` take them.
+- **Calculating.** Durations add, subtract and negate, a duration moves a `DATETIME`, and the
+  difference of two `DATETIME` values is a duration
+  ([Duration And Datetime Arithmetic](filter-map-functions.md#duration-and-datetime-arithmetic)).
+  [`date_bin`](filter-map-functions.md#datetime-functions) takes a duration literal as the width of
+  its bins. A duration is not a number: an expression takes no `*`, `/` or `%` of one, and `SUM`,
+  `AVG` and the other numeric aggregates refuse it. A Roto UDF can multiply and divide one by a
+  whole number ([Roto column operations](udfs.md#roto-column-operations)).
+- **Converting.** No implicit conversion, `AS` or `TRY_CAST` reads a duration from a number, text or
+  `DATETIME`, or turns one into them. `duration_floor`, `duration_ceil` and `duration_round` count a
+  duration's whole units, and `to_duration` makes one from a count of them, each with the unit and
+  the rounding written out
+  ([Durations As Whole Units](filter-map-functions.md#durations-as-whole-units)).
+- **Range.** Every calculation is checked: a result longer than a `DURATION` holds fails its own
+  message with an `overflow` error, and is never wrapped or rounded.
+- **Keys and state.** A `DURATION` may be a branch key field, a deduplication or reordering key, a
+  hash map key and an element of an `ARRAY` or `VEC`. It keeps its exact value through relays and
+  between nodes, in processor and materialized state, and through backup and restore.
+
+A `DURATION` crosses each edge of Nervix in one declared form. An edge that cannot carry one refuses
+it when the statement is created, with the field named:
+
+| Edge | A `DURATION` there |
+| --- | --- |
+| `WIRE JSON`, `WIRE CBOR` and `WIRE AVRO` codecs | ISO 8601 text or a number of a unit, as the field's `ENCODE` rule says; a codec without the rule is refused ([Duration Rules](#duration-rules)) |
+| `JAQ` and `PROTOBUF` codecs | ISO 8601 text in the JSON view their programs read and write |
+| Client sessions: subscription rows, state reads and branch keys | A signed 64-bit count of nanoseconds in its own cell, which every [client library](client-libraries.md) reads without conversion ([Sessions](sessions.md)) |
+| Client ingestors and client emitters | An Arrow `Duration(Nanosecond)` column |
+| WASM processors | An Arrow `Duration(Nanosecond)` column the guest reads and returns ([WASM Processor Guests](wasm-processor-guests.md#init-payload)) |
+| Roto UDFs | A `DurationColumn` argument or result ([User-Defined Functions](udfs.md#declaration)) |
+| `VALUES` of database, Iceberg and OTEL emitters | Refused, alone and as a list element: each column declares it rejected, and an OTEL field takes its own exact type ([Emitters](emitters.md#direct-emitter-values)) |
+| Header writes, and the envelope expressions and properties of an emitter | Refused: each takes its own exact type, and none takes a `DURATION` |
+| Inferencer tensors | Refused: a tensor takes `F32` values |
+
+To write a duration where an edge refuses it, convert it to a whole number of a unit and name the
+unit in the destination: `'wait_ms' = duration_round('millisecond', input.wait)`.
+
+A length of time that is a fixed part of a clause, such as `FLUSH EACH 100ms`, `TTL 5m` or
+`DELAY 5s`, is not a `DURATION` value: no expression computes it, and it is never negative. It is
+written in the wider [clause form](domains-and-time.md#duration-literals), which also reads
+spellings such as `5min`.
 
 ## Wire Schemas
 
@@ -140,14 +213,16 @@ definitions print the types in uppercase, such as `ARRAY<ARRAY<DOUBLE>>`.
 
 Integer decoding checks the internal type's range. AVRO bindings are exact at every depth: for
 example, an `int` field binds an `I32` field, and an `array<int>` field binds a `VEC<I32>` or an
-`ARRAY<I32, n>`. Encoding rules declare a text representation explicitly; they do not choose
-between runtime encoding modes.
+`ARRAY<I32, n>`. An encoding rule declares the representation of a value its wire type does not
+carry natively: text, or for a `DURATION` text or a number of a unit
+([Duration Rules](#duration-rules)). It is part of the codec's declaration, never a runtime encoding
+mode.
 
 ### List Fields
 
 A list field's elements are bound the way a scalar field of the innermost element type is, in
-every format. A codec's `ENCODE <field> AS RFC3339` or `ENCODE <field> AS BASE64` rule on a list
-field governs its innermost scalar elements, at any nesting depth, and only those elements:
+every format. A codec's `ENCODE <field> AS <rule>` on a list field governs its innermost scalar
+elements, at any nesting depth, and only those elements:
 
 | Innermost internal element | JSON `array` element | CBOR `array` element | AVRO innermost item |
 | --- | --- | --- | --- |
@@ -188,12 +263,11 @@ paths.
 
 CBOR uses its own six wire types. Its decoder walks `ciborium::Value` directly into typed Arrow
 builders. An integer is range-checked for its internal width; a float is decoded as a CBOR float,
-including non-finite values. `DATETIME` uses RFC 3339 text under an
-explicit codec rule. CBOR byte strings carry `BYTES` directly. A tagged item, non-text map key,
-duplicate map key, or null in a required field is a decode error. `OPTIONAL` permits a missing or
-null field.
-`MODE STRICT` rejects undeclared fields, and `MODE LOOSE`
-ignores them after validating their CBOR structure.
+including non-finite values. `DATETIME` uses RFC 3339 text, and `DURATION` ISO 8601 text or a number
+of a unit, each under an explicit codec rule. CBOR byte strings carry `BYTES` directly. A tagged
+item, non-text map key, duplicate map key, or null in a required field is a decode error. `OPTIONAL`
+permits a missing or null field. `MODE STRICT` rejects undeclared fields, and `MODE LOOSE` ignores
+them after validating their CBOR structure.
 
 The web console's **Create** menu provides structured editors for internal schemas and each of
 these three declared wire formats. Internal collection controls build nested `ARRAY` and `VEC`
@@ -415,22 +489,22 @@ NANOS, MICROS, MILLIS or SECONDS for its DURATION value`. AVRO `int` and `float`
 `DURATION`, since they would narrow it. A JAQ or protobuf codec's programs see a `DURATION` as
 ISO 8601 text in the form a codec writes, whatever its rules say.
 
-Live `WIRE JSON` ingestion copies each connector-owned payload into mutable scratch retained by
-the open ingest group, then parses it with simd-json using parser buffers retained beside that
-scratch. The decoder walks simd-json's borrowed values directly into the batch's typed Arrow
-builders. It resolves schema field hashes and Arrow data types when the codec and batch are built,
-parses each datetime once, and streams base64 output into the binary builder. It does not construct
-a serde JSON tree or a row map. Strict and loose field behavior, optional nulls, exact integer
-ranges, nested sequence shapes, invalid UTF-8 and malformed escape rejection remain the public
-wire-schema contract.
+Live `WIRE JSON` ingestion copies each connector-owned payload into mutable scratch retained by the
+open ingest group, then parses it with simd-json using parser buffers retained beside that scratch.
+The decoder walks simd-json's borrowed values directly into the batch's typed Arrow builders. It
+resolves schema field hashes and Arrow data types when the codec and batch are built, parses each
+datetime and each duration once, and streams base64 output into the binary builder. It does not
+construct a serde JSON tree or a row map. Strict and loose field behavior, optional nulls, exact
+integer ranges, nested sequence shapes, invalid UTF-8 and malformed escape rejection remain the
+public wire-schema contract.
 
-On emission, a compiled `WIRE JSON` codec writes each object in schema field order directly from
-its typed Arrow columns. Field names are escaped when the codec is compiled. A runtime-selected
-SIMD classifier marks quotes, backslashes and control bytes in each string column once per batch;
-clean UTF-8 strings are copied without an escape pass, while marked strings use JSON escaping.
-Optional null fields are omitted, required null fields fail encoding, datetimes use their declared
-wire rule, and bytes use padded base64. Nested arrays retain their declared shape. The encoder
-writes into the caller's output buffer, including a bounded buffer when `MAX SIZE` applies.
+On emission, a compiled `WIRE JSON` codec writes each object in schema field order directly from its
+typed Arrow columns. Field names are escaped when the codec is compiled. A runtime-selected SIMD
+classifier marks quotes, backslashes and control bytes in each string column once per batch; clean
+UTF-8 strings are copied without an escape pass, while marked strings use JSON escaping. Optional
+null fields are omitted, required null fields fail encoding, datetimes and durations use their
+declared wire rules, and bytes use padded base64. Nested arrays retain their declared shape. The
+encoder writes into the caller's output buffer, including a bounded buffer when `MAX SIZE` applies.
 
 JAQ-native codecs parse a transport payload in a jaq-supported format and run explicitly directed
 JAQ transformations. An ingestion transformation turns every value the payload holds into zero
@@ -506,8 +580,9 @@ Current protobuf codec format:
 ### Value Fidelity
 
 A schemaful codec decodes every row it encodes back to the same values: every integer width to its
-extremes, booleans, any Unicode text, bytes, datetimes to the nanosecond, nested `ARRAY` and `VEC`
-values, and nulls of optional fields. The formats themselves set the bounds of that promise:
+extremes, booleans, any Unicode text, bytes, datetimes and durations to the nanosecond, nested
+`ARRAY` and `VEC` values, and nulls of optional fields. The formats themselves set the bounds of
+that promise:
 
 - JSON has no number for a NaN or an infinity. `WIRE JSON` writes a non-finite float as `null`,
   which reads back as a null of an optional field and refuses a required field or a list element.
@@ -524,6 +599,10 @@ values, and nulls of optional fields. The formats themselves set the bounds of t
   writes reads back unchanged.
 - A datetime travels as RFC 3339 text in UTC; text written with another offset reads as the same
   instant.
+- A duration travels as its rule says. ISO 8601 text and a `NANOS` integer carry every value, and
+  another spelling of the same ISO 8601 duration reads as the same length of time. A coarser unit or
+  a float carries the values it can write exactly and refuses the rest, unless the rule writes
+  `ROUND`, `CEIL` or `FLOOR`, the one way a codec changes a value.
 - A `WIRE AVRO` payload is one raw Avro datum, without an object container or a schema registry
   header, and a `WIRE CBOR` payload is one CBOR data item.
 

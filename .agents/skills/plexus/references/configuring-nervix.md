@@ -264,19 +264,21 @@ current connection, retry and deadline limits.
   `integer`, `float`, `boolean`, `text`, `bytes`, or `array`, where `bytes` carries native CBOR byte
   strings; AVRO fields `boolean`, `int`, `long`, `float`, `double`, `string`, `bytes`, or
   `array<item>`. `DATETIME` binds a JSON or AVRO `string` or a CBOR `text` with `ENCODE field AS
-  RFC3339`, and AVRO `int` and `long` bind only `I32` and `I64`. A `DURATION` binds a text field
-  with `ENCODE field AS ISO8601`, or an integer or float field (AVRO `long` or `double`, never
-  `int` or `float`) with `NANOS`, `MICROS`, `MILLIS` or `SECONDS`, the last three with an optional
-  `ROUND`, `CEIL` or `FLOOR`. A JAQ or protobuf codec sees a `DURATION` as ISO 8601 text.
+  RFC3339`, and of the integer types AVRO `int` and `long` bind only `I32` and `I64`. A `DURATION`
+  binds a text field with `ENCODE field AS ISO8601`, or an integer or float field (AVRO `long` or
+  `double`, never `int` or `float`) with `NANOS`, `MICROS`, `MILLIS` or `SECONDS`, the last three
+  with an optional `ROUND`, `CEIL` or `FLOOR`. A JAQ or protobuf codec sees a `DURATION` as ISO 8601
+  text.
 - AVRO arrays declare their item type, `array<item>`, nested exactly as deep as the internal
   `ARRAY`/`VEC` layers, and the item binds the innermost element as a scalar field would. JSON and
   CBOR arrays stay bare; a `DATETIME` element in any format, a `BYTES` element carried as text and
   a `DURATION` element need the list field's `ENCODE` rule.
-- Every codec explicitly declares text interchange with `ENCODE field AS RFC3339` for datetimes
-  and `ENCODE field AS BASE64` for bytes in JSON or AVRO strings. Read `Schemas And Codecs` for
-  the exact binding matrix and native byte representations. Every JAQ-backed
-  codec uses `WITH JAQ TRANSFORMATIONS` and declares `ON INGESTION`, `ON EMITTING`, or both in that
-  order; `ON EMITTING BATCH` may follow `ON EMITTING` and yields exactly one value per batch. Every `ON INGESTION` output is an object that fits the internal schema, and a payload that
+- Every codec explicitly declares text interchange with `ENCODE field AS RFC3339` for datetimes and
+  `ENCODE field AS BASE64` for bytes in JSON or AVRO strings, and a duration rule for durations.
+  Read `Schemas And Codecs` for the exact binding matrix and native byte representations. Every
+  JAQ-backed codec uses `WITH JAQ TRANSFORMATIONS` and declares `ON INGESTION`, `ON EMITTING`, or
+  both in that order; `ON EMITTING BATCH` may follow `ON EMITTING` and yields exactly one value per
+  batch. Every `ON INGESTION` output is an object that fits the internal schema, and a payload that
   unfolds into several messages is decoded, acknowledged, and redelivered as a whole.
 - Every codec using the SYSLOG wire schema uses a `SYSLOG CODEC` head and only the exact fixed fields
   documented in `Common` → `Syslog`; keep the format separate from the `SYSLOG CLIENT` transport,
