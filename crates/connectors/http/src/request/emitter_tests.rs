@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use base64::Engine as _;
 use error_stack::{AttachmentKind, FrameKind};
 use meticulous::ResultExt as _;
+use nervix_connector::{BackoffHint, BackoffHintSource};
 use nervix_models::{
     HttpApplicationHeaders, HttpBodyMode, HttpHeaderName, HttpHeaderValue, HttpMethod, HttpOrigin,
     Timestamp,
@@ -227,6 +228,8 @@ fn a_tunnel_request_names_the_target_authority_with_its_port_and_the_proxy_crede
     }
 }
 
+/// The final head of a response with `status` and `fields`, as it arrives at a fixed instant: the
+/// heads these tests read state their `Retry-After` in seconds, which no arrival changes.
 fn final_response(status: u16, fields: &[(&'static str, &'static str)]) -> FinalResponse {
     let mut response = Response::new(());
     *response.status_mut() = http::StatusCode::from_u16(status).assured("the test status is valid");
@@ -235,7 +238,8 @@ fn final_response(status: u16, fields: &[(&'static str, &'static str)]) -> Final
             .headers_mut()
             .append(*name, HeaderValue::from_static(value));
     }
-    FinalResponse::read(&response).assured("the test status is in range")
+    let received_at = nervix_models::Timestamp::from_unix_nanos(1_800_000_000_000_000_000);
+    FinalResponse::read(&response, received_at).assured("the test status is in range")
 }
 
 #[test]
@@ -246,8 +250,8 @@ fn a_retryable_status_carries_only_the_delay_its_retry_after_asks_for() {
         &limited,
     );
     assert_eq!(
-        error.downcast_ref::<EmitterRetryDelay>(),
-        Some(&EmitterRetryDelay(Duration::from_secs(30)))
+        error.downcast_ref::<BackoffHint>(),
+        BackoffHint::new(Duration::from_secs(30), BackoffHintSource::RetryAfter).as_ref()
     );
     assert_eq!(
         *error.current_context(),
@@ -267,7 +271,7 @@ fn a_retryable_status_carries_only_the_delay_its_retry_after_asks_for() {
         HttpAttemptError::Authentication { status: 401 },
         &unstated,
     );
-    assert!(error.downcast_ref::<EmitterRetryDelay>().is_none());
+    assert!(error.downcast_ref::<BackoffHint>().is_none());
     assert_eq!(
         error.downcast_ref::<ExternalErrorCode>(),
         ExternalErrorCode::new("401").as_ref()

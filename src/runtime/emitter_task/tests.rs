@@ -732,7 +732,7 @@ async fn connector_status_progress_keeps_publish_and_commit_failures() {
         let host = context.emitter_host();
         let reason = "the broker did not answer within ACK TIMEOUT 10s";
         let backoff = Duration::from_secs(1);
-        context.record_retry(reason, backoff, kind, None);
+        context.record_retry(reason, backoff, kind, None, None);
 
         host.clear_transient_error();
 
@@ -761,7 +761,13 @@ async fn connector_and_task_failures_are_both_described() {
     let connector_reason = "resolving MQTT host 'mqtt.nervix.test' failed: the name does not exist";
     let backoff = Duration::from_secs(1);
 
-    context.record_retry(task_reason, backoff, EmitterRetryKind::Infrastructure, None);
+    context.record_retry(
+        task_reason,
+        backoff,
+        EmitterRetryKind::Infrastructure,
+        None,
+        None,
+    );
     host.record_transient_error(connector_reason.to_string(), Duration::from_millis(25));
 
     let observed = transient_error(&context).assured("both failures remain published");
@@ -947,6 +953,7 @@ async fn a_retry_keeps_its_held_acknowledgements_alive_at_the_committed_alive_in
             reason: None,
             kind: EmitterRetryKind::Infrastructure,
             give_up_at: None,
+            hint: None,
         },
     );
 

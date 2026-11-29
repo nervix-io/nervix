@@ -38,6 +38,10 @@ pub struct IngestorObservations {
     pub rejection_notice: Option<Arc<Notify>>,
     pub unconfirmed_stops: Vec<usize>,
     pub poll_errors: Vec<String>,
+    /// The back-off hint each failed poll in `poll_errors` carried, in the same order.
+    pub poll_error_hints: Vec<Option<BackoffHint>>,
+    /// Every paced poll: the beat it was scheduled for and the instant it was performed at.
+    pub paced_polls: Vec<(Timestamp, nervix_primitives::time::Instant)>,
     pub reported_errors: Vec<String>,
     pub ack_waits: usize,
     pub ack_outcomes: VecDeque<IngestorAcknowledgementOutcome>,
@@ -502,11 +506,25 @@ impl FakeIngestor {
 
 #[async_trait]
 impl PacedIngestorConnector for FakeIngestor {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "The test harness records each paced poll's beat and the instant it ran \
+                      before answering it",
+            key = "one scripted ingestor observation log",
+            bound = "one synchronous poll observation; guards end before any await"
+        )
+    )]
     async fn poll(
         &mut self,
         host: &IngestorHost,
         scheduled_at: Timestamp,
     ) -> IngestorResult<IngestorPoll> {
+        self.observations
+            .lock()
+            .paced_polls
+            .push((scheduled_at, nervix_primitives::time::Instant::now()));
         if let Some(shutdown) = &self.stop_after_poll {
             shutdown.send_replace(true);
         }

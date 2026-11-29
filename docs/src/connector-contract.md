@@ -2895,10 +2895,12 @@ again. The host
 applies the answers to the corresponding ACK roots and error policy. The emitter task owns its buffer, maximum batch size, flush cadence,
 the commit cadence of the rows a staging emitter holds, retry schedule, fault injection, stop deadline,
 and metrics. The connector owns the external
-operation and its completion point. A receiver-requested delay, which a connector attaches to the
-attempt's failure, can extend, but cannot shorten, the host's retry backoff; the backoff sequence
-advances as it would without it. The host ignores a delay whose end its monotonic clock cannot
-represent, so the backoff alone decides that wait. Every emitter retains its instance across
+operation and its completion point. A receiver's back-off hint, which a connector attaches to a
+transient failure as described in [Back-off hints](#back-off-hints), can extend, but cannot
+shorten, the host's retry backoff, and extends it only up to the retry policy's `MAX`; the backoff
+sequence advances as it would without it. A connector's own `EmitterResume::Waiting` delay is no
+hint: it bounds the next attempt from below whatever `MAX` says, and one whose end the host's
+monotonic clock cannot represent leaves the backoff alone. Every emitter retains its instance across
 transient failures; lifecycle recovery never discards staged work, a persistent session or the
 transient failure its pending work is still waiting out.
 
@@ -3433,10 +3435,10 @@ connection lost before the answer, or an answer it cannot read as a status carry
 failure as its source, which no status a receiver sends has. An answered status is classified by
 its code: `INVALID_ARGUMENT` refuses the request, `RESOURCE_EXHAUSTED` and the codes the OTLP
 specification lists as retryable — `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`, `OUT_OF_RANGE`,
-`UNAVAILABLE` and `DATA_LOSS` — are retried no sooner than the receiver's `RetryInfo`, and any other
-code fails the attempt as a configuration the endpoint cannot accept. OTLP/HTTP retries a
-connection failure, a timeout, a lost response, and HTTP `429` or `5xx`, refuses on `400`, and fails
-on any other status.
+`UNAVAILABLE` and `DATA_LOSS` — are retried with the receiver's `RetryInfo` as their back-off
+hint, and any other code fails the attempt as a configuration the endpoint cannot accept. OTLP/HTTP
+retries a connection failure, a timeout, a lost response, and HTTP `429` or `5xx`, with the
+response's `Retry-After` as their back-off hint, refuses on `400`, and fails on any other status.
 
 An HTTP emitter's request fields are the host's, not the connector's. When the emitter admits a
 batch, the host evaluates one compiled program over each record's original input, its finalized
@@ -3501,15 +3503,13 @@ request without reopening it, and the failure stays reported until the request r
 host's sent metrics count a delivered request's codec record as payload, or nothing for a request
 without a body; the method, target and headers are request metadata.
 
-When the final head of a retryable or authentication status carries exactly one `Retry-After`
-field, the connector reads it as RFC 9110 `delay-seconds`, whole digits only, or as an HTTP date
-in IMF-fixdate, RFC 850 or asctime form. It compares a date with actual UTC, read through the
-contract's physical-time owner as the response arrives, and a date already past asks for no delay.
-It attaches the resulting delay to the attempt's failure as the receiver-requested delay. Two such
-fields, any other text, a number beyond 64 bits, a date after 2262, or a delay that would end after
-2262 attach nothing, and neither does an interim head or a delivered or rejected request. The host
-waits for the longer of this delay and its backoff on its monotonic clock, so the domain's
-`TIME RATE` never shortens it.
+When the final head of a retryable or authentication status carries a `Retry-After`, the
+connector reads it through the contract's one reading, described in
+[Back-off hints](#back-off-hints), with the actual UTC the contract's physical-time owner reports
+as the response arrives, and attaches the hint to the attempt's failure. An interim head and a
+delivered or rejected request attach nothing. The host waits for the longer of this hint, up to the
+retry policy's `MAX`, and its backoff on its monotonic clock, so the domain's `TIME RATE` never
+shortens it.
 
 For an emitter that stages writes, the lifecycle reports what it holds for its next commit, either rows
 that wait for a domain-logical commit cadence or rows that reached its maximum commit size, together
@@ -3549,6 +3549,48 @@ sequenceDiagram
     end
     Host-->>Graph: Apply completion or failure
 ```
+
+## Back-off hints
+
+An outside system that asks its client to wait before the next attempt states how long in one of
+three fields, and every connector reports what it states as one `BackoffHint`: the wait, and the
+field it was stated in, `BackoffHintSource`.
+
+| Source | Field | Read by |
+| --- | --- | --- |
+| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on a retryable or authentication status, the OTLP/HTTP emitter on `429` and `5xx`, the Sentry emitter on every retried status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
+| `gRPC RetryInfo` | The `google.rpc.RetryInfo` detail of a gRPC status | The OTLP/gRPC emitter on `RESOURCE_EXHAUSTED` and the codes OTLP lists as retryable |
+| `X-Sentry-Rate-Limits` | Sentry's rate-limit field, the longest wait its quotas name | The Sentry emitter, beside `Retry-After`; the longer of the two is the hint |
+
+The contract owns the one reading of `Retry-After`, as RFC 9110 section 10.2.3 defines it:
+exactly one field, whose value, without the whitespace around it, is `delay-seconds` (whole ASCII
+digits) or an `HTTP-date` in IMF-fixdate, RFC 850 or asctime form, which the `httpdate` crate
+reads. Seconds count from the response's arrival; a date counts from the actual UTC its connector
+read as the response arrived. Two such fields state no hint, however valid either one is, and so
+does any other value (fractional seconds, a signed number, a date in a zone other than `GMT`), a
+number beyond 64 bits, a date already past or after 2262, and a delay that would end after 2262.
+A wait of zero states no hint either. `BackoffHint::slow_down` reads the hint of an HTTP answer
+asking its client to slow down, a `429 Too Many Requests` or a `503 Service Unavailable`, and of no
+other status. No connector parses `Retry-After` itself.
+
+A connector attaches the hint to the report of a transient failure, and to nothing else: a refused
+record is final, so a rejection never carries one. The host honours a hint only on a transient
+answer:
+
+- An emitter waits for the longer of its declared backoff and the hint, but never longer than its
+  `RETRY POLICY` `MAX`. A misconfigured destination's hint is not honoured: an operator's repair
+  ends that wait, not the time the destination named.
+- A paced ingestor defers its next poll to the instant the hint names, by at most one `EVERY`
+  interval: a poll whose instant passed before its beat runs at its beat; one whose instant falls
+  before the beat after it runs at that instant and keeps its own beat as its scheduled instant;
+  and one whose instant falls at or after the beat after it is dropped, and that beat polls. The
+  hint is a physical wait and the beat a domain-clock instant, so a paced domain's clock caps it in
+  its own coordinate.
+
+`DESCRIBE EMITTER` and `DESCRIBE INGESTOR` show the hint the node honours on their
+`server back-off:` line, its source and the wait it asked for, such as
+`server back-off: Retry-After 1h`, until the work it delayed succeeds. An emitter's
+`reconnect backoff:` shows the wait it scheduled, so a capped hint reads shorter there.
 
 ## Integration-specific boundaries
 

@@ -18,7 +18,6 @@ shuttle = [
 
 [dependencies]
 async-trait = { workspace = true }
-chrono = { workspace = true }
 error-stack = { workspace = true }
 nervix-connector = { workspace = true }
 nervix-models = { workspace = true }
