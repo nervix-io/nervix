@@ -358,11 +358,12 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX GIVE UP A` archive signature identifies the current Model layout, including
+The registry's `NERVIX DUR CODEC` archive signature identifies the current Model layout, including
 the `parametrizer` kind text of the declared entity that defines a parametrization, that union, a
 placement's colocation or node rule with its `FOR` members or domain-wide scope and its
 `REQUIRE NODES`, `PREFER NODES` or `ANY NODE` policy and selector, the ordered `RATE LIMIT` clauses an ingestor body writes, the endpoint kind and an endpoint pause buffer’s response timing, the separate JSON and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec
-encoding, a Pulsar subscription's required type and an owned subscription's required start position,
+encoding, the `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` duration rules with the `ROUND`,
+`CEIL` or `FLOOR` word of the coarse three, a Pulsar subscription's required type and an owned subscription's required start position,
 a Kafka consumer group's required start position, the direct, automatic inherited or grouped inherited partitions of a parametrizer,
 typed ingestor instancing, Sentry platform, an ingestor's `TIMESTAMP AT metadata.<field>` source,
 an SQS QUEUE emitter's `SEND` request shape,
@@ -385,12 +386,12 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_cc09043916d0323d_` keyspaces and `ClusterState`
+Consensus's `raft_efcdbe8044305698_` keyspaces and `ClusterState`
 metadata encoding 64 identify its stored shapes, including the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
-inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`, the `DURATION` type with the duration literals Models hold, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
+inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
 that carry no relay watermark count and no request or progress timeout, runtime capabilities that
 carry separate relay memory, checkpoint announcement and replica confirmation cadences and omit
 state-snapshot and WASM checkpoint deadlines, remote acknowledgement timing that carries only

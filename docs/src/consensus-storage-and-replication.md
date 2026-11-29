@@ -569,8 +569,8 @@ Transaction commit plans and step effects hold no lifecycle step.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_cc09043916d0323d_logs`, `raft_cc09043916d0323d_meta`, `raft_cc09043916d0323d_state` and
-`raft_cc09043916d0323d_snapshots`, named by the stored-shape marker `cc09043916d0323d` ([Keyspace
+`raft_efcdbe8044305698_logs`, `raft_efcdbe8044305698_meta`, `raft_efcdbe8044305698_state` and
+`raft_efcdbe8044305698_snapshots`, named by the stored-shape marker `efcdbe8044305698` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
