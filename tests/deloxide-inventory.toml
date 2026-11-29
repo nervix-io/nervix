@@ -856,6 +856,7 @@ tags = [
   "@wasm_reset_publication_failure",
   "@client_wire_pause_leadership",
   "@client_wire_pause_lapsed_publication",
+  "@client_wire_pause_adopted_drain_timeout",
   "@client_wire_orphaned_pause",
   "@client_wire_standalone_preparation",
   "@client_wire_tombstone_retention",
