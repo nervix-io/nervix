@@ -92,6 +92,13 @@ fn unit_count(encoding: CodecEncoding) -> Option<UnitCount> {
 /// builds; a value that names no duration is refused with the conversion's reason beneath. A
 /// field reaching here without a form breaks the registry's rule that every `DURATION` field of a
 /// schemaful codec has one.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "each format's decoder supplies its own type mismatch report, built only for a \
+                  value of a kind the form does not read"
+    )
+)]
 pub(super) fn append_duration(
     builder: &mut dyn ArrayBuilder,
     expected: &ArrowDataType,
