@@ -2634,7 +2634,7 @@ impl SessionServiceImpl {
             }
             Statement::RefreshLicense(_) => match self.refresh_license().await {
                 Ok(()) => command_ok("License refreshed".to_owned()),
-                Err(error) => command_error(format!("{error:#}")),
+                Err(error) => self.licensing_failure_response(query, &error).await,
             },
             Statement::ActivateLicense(_) => {
                 command_error("ACTIVATE LICENSE requires durable command admission".to_owned())

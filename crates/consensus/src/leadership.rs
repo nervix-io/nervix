@@ -3,7 +3,8 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The observation a leadership refusal carries, and the classification of a write Raft
-//!   refused from the leader it names and the tenure this node observed around the refusal.
+//!   refused, from the leader it names and the tenure this node observed around the refusal, and of
+//!   a tenure that ended while this node worked under it.
 //! - **Depends on.** The vocabulary's node names and this crate's leader tenure.
 //! - **Must not know.** How a refusal is answered, retried or worded for a client.
 
@@ -69,6 +70,18 @@ impl LeadershipObservation {
             term: proposed_under.term(),
         }
     }
+
+    /// What this node observes once a tenure it worked under as the leader has ended, from its
+    /// current tenure.
+    ///
+    /// Another node that leads now is the one a redirect can name. A node that leads again does so
+    /// in a later tenure, which nothing of the ended one is part of, so it names no leader.
+    pub fn of_ended_tenure(local: &ClusterNodeName, current: Option<&LeaderTenure>) -> Self {
+        match current {
+            Some(tenure) if tenure.leader_id() != local => Self::Leader(tenure.leader_id().clone()),
+            Some(_) | None => Self::NoLeader,
+        }
+    }
 }
 
 impl From<Option<ClusterNodeName>> for LeadershipObservation {
@@ -123,6 +136,23 @@ mod tests {
         );
         assert_eq!(observed, LeadershipObservation::Leader(node("node-2")));
         assert_eq!(observed.leader(), Some(&node("node-2")));
+    }
+
+    #[test]
+    fn an_ended_tenure_names_another_leader_and_never_a_later_tenure_of_its_own() {
+        let local = node("node-1");
+        assert_eq!(
+            LeadershipObservation::of_ended_tenure(&local, Some(&tenure("node-2", 4))),
+            LeadershipObservation::Leader(node("node-2"))
+        );
+        assert_eq!(
+            LeadershipObservation::of_ended_tenure(&local, Some(&tenure("node-1", 5))),
+            LeadershipObservation::NoLeader
+        );
+        assert_eq!(
+            LeadershipObservation::of_ended_tenure(&local, None),
+            LeadershipObservation::NoLeader
+        );
     }
 
     #[test]

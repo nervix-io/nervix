@@ -10,21 +10,33 @@
 use std::time::Duration;
 
 use meticulous::OptionExt as _;
+use nervix_consensus::LicensingWrite;
 use nervix_models::ClusterNodeName;
 
 use super::FaultInjection;
 
 impl FaultInjection {
-    /// Arm the future leader's first activation proposal, before transferring leadership to it.
-    pub async fn refuse_next_license_activation_as_lapsed_lease(&self, node: &ClusterNodeName) {
+    /// Arm `node`'s next licensing `write`, which may also be a future leader's, before leadership
+    /// moves to it.
+    pub async fn refuse_next_licensing_write_as_lapsed_lease(
+        &self,
+        node: &ClusterNodeName,
+        write: LicensingWrite,
+    ) {
         let probe = {
             let state = self.inner.consensus_probes.entry(node.clone()).or_default();
             state.test_probe.clone()
         };
-        probe.refuse_next_license_activation_as_lapsed_lease().await;
+        probe
+            .refuse_next_licensing_write_as_lapsed_lease(write)
+            .await;
     }
 
-    pub async fn license_activation_refused_as_lapsed_lease(&self, node: &ClusterNodeName) -> bool {
+    pub async fn licensing_write_refused_as_lapsed_lease(
+        &self,
+        node: &ClusterNodeName,
+        write: LicensingWrite,
+    ) -> bool {
         let probe = {
             let state = self
                 .inner
@@ -33,7 +45,7 @@ impl FaultInjection {
                 .verified("the harness registered this node before observing consensus");
             state.test_probe.clone()
         };
-        probe.license_activation_refused_as_lapsed_lease().await
+        probe.licensing_write_refused_as_lapsed_lease(write).await
     }
 
     /// Interrupt a promotion on whichever current node leads, after its joint entry applies.

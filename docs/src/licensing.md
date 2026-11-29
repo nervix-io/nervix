@@ -79,6 +79,8 @@ node, a domain or data.
 | `ROTATE LICENSE CLUSTER KEY` | Replaces the key that identifies the cluster to the service. |
 | `DESCRIBE LICENSE` | Shows the mode, the policy, the decision and every capability. |
 
-Every statement runs without a selected domain. [Cluster Licensing](node-settings.md#cluster-licensing)
-describes each in detail, [Licensing Metrics](metrics-and-observability.md#licensing-metrics) the
-metrics, and [Shared Licensing Protocol](licensing-protocol.md) the signed documents.
+Every statement runs without a selected domain. If the cluster's leader changes while a statement
+runs, or cannot confirm that it still leads, the statement does not fail: the client repeats it and
+it completes once. [Cluster Licensing](node-settings.md#cluster-licensing) describes each in
+detail, [Licensing Metrics](metrics-and-observability.md#licensing-metrics) the metrics, and
+[Shared Licensing Protocol](licensing-protocol.md) the signed documents.

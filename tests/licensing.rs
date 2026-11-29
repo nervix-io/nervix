@@ -15,6 +15,7 @@ use std::time::Duration;
 use cucumber::{gherkin::Step, given, then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::Client;
+use nervix_consensus::LicensingWrite;
 use nervix_primitives::time::{sleep, timeout};
 
 use super::{
@@ -62,28 +63,132 @@ async fn activate_production_smoke_license(world: &mut ScenarioWorld) {
     world.last_command_output = Some(outcome.message);
 }
 
+/// The licensing proposal a scenario names.
+fn licensing_write(name: &str) -> LicensingWrite {
+    match name {
+        "license activation" => LicensingWrite::Activation,
+        "refreshed license decision" => LicensingWrite::RefreshedDecision,
+        "trust installation" => LicensingWrite::Trust,
+        "license release" => LicensingWrite::Release,
+        "release confirmation" => LicensingWrite::ReleaseConfirmation,
+        "key rotation start" => LicensingWrite::RotationStart,
+        "key rotation completion" => LicensingWrite::RotationCompletion,
+        "key rotation abandonment" => LicensingWrite::RotationAbandonment,
+        _ => panic!("undeclared licensing proposal {name}"),
+    }
+}
+
 #[given(
-    expr = "node {string} refuses its next license activation because it cannot confirm its lease"
+    expr = "node {string} refuses its next {string} proposal because it cannot confirm its lease"
 )]
-async fn arm_activation_lease_refusal(world: &mut ScenarioWorld, node: String) {
+async fn arm_licensing_lease_refusal(world: &mut ScenarioWorld, node: String, proposal: String) {
     let node = expand_placeholders(world, &node);
     let node = super::common::cluster::node_name(&node);
     world
         .fault_injection
-        .refuse_next_license_activation_as_lapsed_lease(&node)
+        .refuse_next_licensing_write_as_lapsed_lease(&node, licensing_write(&proposal))
         .await;
 }
 
-#[then(expr = "node {string} refused a license activation because it could not confirm its lease")]
-async fn observe_activation_lease_refusal(world: &mut ScenarioWorld, node: String) {
+#[then(expr = "node {string} refused its {string} proposal because it could not confirm its lease")]
+async fn observe_licensing_lease_refusal(
+    world: &mut ScenarioWorld,
+    node: String,
+    proposal: String,
+) {
     let node = expand_placeholders(world, &node);
     let node = super::common::cluster::node_name(&node);
+    let write = licensing_write(&proposal);
+    timeout(STATUS_WAIT_BUDGET, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let refused = world
+                .fault_injection
+                .licensing_write_refused_as_lapsed_lease(&node, write)
+                .await;
+            if refused {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node}' did not attempt the {proposal} at the armed proposal boundary")
+    });
+}
+
+/// The answer of the background request, which sent one command and kept what it was answered, as
+/// an operator's client reads it before it decides what to do next.
+async fn refused_background_request(
+    world: &mut ScenarioWorld,
+) -> nervix_client_wire::CommandOutcome {
+    let request = world
+        .background_command_result
+        .take()
+        .verified("the preceding step started a background command request");
+    timeout(STATUS_WAIT_BUDGET, request)
+        .await
+        .assured("the refused command is answered within the request budget")
+        .assured("the background command task is owned by this scenario")
+        .unwrap_or_else(|error| panic!("background command request transport failed: {error}"))
+}
+
+#[then("the background command request is refused because the leader could not confirm its lease")]
+async fn background_request_refused_for_unconfirmed_lease(world: &mut ScenarioWorld) {
+    let outcome = refused_background_request(world).await;
+    let nervix_client_wire::CommandDisposition::NotLeader(redirect) = &outcome.disposition else {
+        panic!("a leader that could not confirm its lease fails no command: {outcome:?}");
+    };
+    assert_eq!(
+        redirect.leader, None,
+        "a leader that could not confirm its lease names no other leader: {outcome:?}"
+    );
     assert!(
-        world
-            .fault_injection
-            .license_activation_refused_as_lapsed_lease(&node)
-            .await,
-        "node '{node}' did not attempt the activation at the armed proposal boundary"
+        outcome.diagnostics.iter().any(|diagnostic| {
+            diagnostic
+                .message
+                .starts_with("the leader could not confirm its lease in term ")
+        }),
+        "the answer must say that the leader could not confirm its lease: {outcome:?}"
+    );
+}
+
+/// The node answers while its successor may still be unknown to it, so the redirect names the
+/// leader or none.
+#[then("the background command request is refused because leadership moved")]
+async fn background_request_refused_for_moved_leadership(world: &mut ScenarioWorld) {
+    let outcome = refused_background_request(world).await;
+    assert!(
+        matches!(
+            outcome.disposition,
+            nervix_client_wire::CommandDisposition::NotLeader(_)
+        ),
+        "a node that no longer leads fails no command: {outcome:?}"
+    );
+    assert!(
+        !outcome
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("could not confirm its lease")),
+        "a leadership move is not an unconfirmed lease: {outcome:?}"
+    );
+}
+
+#[then(expr = "the last command request failed with {string}")]
+fn last_command_request_failed_with(world: &mut ScenarioWorld, expected: String) {
+    assert_eq!(
+        world.last_command_disposition,
+        Some(nervix_client_wire::CommandDisposition::Failed),
+        "the command must have a definitive failure"
+    );
+    let error = world
+        .last_command_error
+        .as_deref()
+        .verified("a failed command request retains its message");
+    assert!(
+        error.contains(&expected),
+        "expected a failure containing {expected:?}, got: {error}"
     );
 }
 
@@ -1209,6 +1314,52 @@ async fn rotation_replay(world: &mut ScenarioWorld) {
     for request in &rotations {
         assert_eq!(request, &rotations[0]);
     }
+}
+
+/// The distinct request identities the service received for one operation.
+async fn request_identities(
+    world: &ScenarioWorld,
+    operation: nervix_licensing_protocol::requests::Operation,
+) -> std::collections::BTreeSet<uuid::Uuid> {
+    world
+        .licensing_service
+        .as_ref()
+        .verified("fixture started")
+        .requests()
+        .await
+        .into_iter()
+        .filter(|request| request.operation() == operation)
+        .map(|request| request.common().request_id)
+        .collect()
+}
+
+#[then(expr = "the licensing service received one {word} request identity")]
+async fn one_request_identity(world: &mut ScenarioWorld, operation: String) {
+    use nervix_licensing_protocol::requests::Operation;
+
+    let operation = match operation.as_str() {
+        "release" => Operation::Release,
+        "rotation" => Operation::RotateKey,
+        _ => panic!("undeclared licensing operation {operation}"),
+    };
+    let identities = request_identities(world, operation).await;
+    let ledger = service_ledger(world).await;
+    assert_eq!(identities.len(), 1, "{ledger}");
+}
+
+#[then("the repeated license refresh asked the licensing service again")]
+async fn refresh_asked_again(world: &mut ScenarioWorld) {
+    let identities = request_identities(
+        world,
+        nervix_licensing_protocol::requests::Operation::Refresh,
+    )
+    .await;
+    let ledger = service_ledger(world).await;
+    assert_eq!(
+        identities.len(),
+        2,
+        "the refused refresh and its repeat are two requests of their own; {ledger}"
+    );
 }
 
 #[when("the licensing service revokes its working key")]
