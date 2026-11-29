@@ -77,8 +77,6 @@ fn records(
     };
     WasmOwnerRecords {
         service,
-        domain: domain(),
-        processor: processor(),
         render_plan: None,
         sources: Vec::new(),
         entries: entries.into_iter(),
@@ -110,16 +108,21 @@ async fn an_owner_streams_the_prefix_that_fits_its_page() {
         service,
         vec![first.clone(), second.clone(), entry(3, Some(share))],
     );
-    assert_eq!(stream.next().await, Some(WasmStatePageFrame::Branch(first)));
+    let domain = domain();
+    let processor = processor();
     assert_eq!(
-        stream.next().await,
+        stream.next(&domain, &processor).await,
+        Some(WasmStatePageFrame::Branch(first))
+    );
+    assert_eq!(
+        stream.next(&domain, &processor).await,
         Some(WasmStatePageFrame::Branch(second))
     );
     assert_eq!(
-        stream.next().await,
+        stream.next(&domain, &processor).await,
         Some(WasmStatePageFrame::End { more: true })
     );
-    assert_eq!(stream.next().await, None);
+    assert_eq!(stream.next(&domain, &processor).await, None);
     std::fs::remove_dir_all(path).expect("remove the throwaway database");
 }
 
@@ -132,15 +135,17 @@ async fn a_cutoff_leaves_an_emitted_entry_and_stops_the_next_one() {
     } = build_test_service(false).await;
     let first = entry(1, None);
     let mut stream = records(service, vec![first.clone(), entry(2, None)]);
-    let emitted = stream.next().await;
+    let domain = domain();
+    let processor = processor();
+    let emitted = stream.next(&domain, &processor).await;
     stream.deadline = Instant::now();
     assert_eq!(
-        stream.next().await,
+        stream.next(&domain, &processor).await,
         Some(WasmStatePageFrame::Refused(
             StateInspectionRejection::Deadline
         )),
     );
-    assert_eq!(stream.next().await, None);
+    assert_eq!(stream.next(&domain, &processor).await, None);
     assert_eq!(emitted, Some(WasmStatePageFrame::Branch(first)));
     std::fs::remove_dir_all(path).expect("remove the throwaway database");
 }
