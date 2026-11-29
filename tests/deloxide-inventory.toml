@@ -856,6 +856,7 @@ tags = [
   "@wasm_reset_publication_failure",
   "@client_wire_pause_leadership",
   "@client_wire_pause_lapsed_publication",
+  "@client_wire_pause_adopted_drain_timeout",
   "@client_wire_orphaned_pause",
   "@client_wire_standalone_preparation",
   "@client_wire_tombstone_retention",
@@ -4073,6 +4074,26 @@ scenario = "A model command whose publication met a lapsed leader lease releases
 selections = ["deloxide-stress"]
 
 [[workload]]
+coverage = "Transaction model application, tracked impact recording, and the adopted domain pause's drain failure and release after the leader refuses the step's publication and pause release and the adopting drain then times out. Async proposal waits and fault refusals remain untracked."
+examples = 2
+feature = "tests/features/runtime/client_wire_pause_recovery.feature"
+id = "scenario.transaction-pause-adoption-drain-timeout"
+invariant = "A model step that adopts an engaged pause whose drain then times out records the failure, releases the pause under its transaction's lease, records one failed outcome for its command and leaves the domain open for the next mutation."
+invocation = "scenarios"
+scenario = "A model command whose adopted pause does not drain in time releases the pause and records one outcome on <cluster_size> nodes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: transaction model application, tracked impact recording, and the adopted domain pause's drain failure and release after a refused publication and pause release and a timed out adopting drain."
+examples = 2
+feature = "tests/features/runtime/client_wire_pause_recovery.feature"
+id = "stress.transaction-pause-adoption-drain-timeout"
+invariant = "A model step that adopts an engaged pause whose drain then times out records the failure, releases the pause under its transaction's lease, records one failed outcome for its command and leaves the domain open for the next mutation."
+invocation = "stress-scenarios"
+scenario = "A model command whose adopted pause does not drain in time releases the pause and records one outcome on <cluster_size> nodes"
+selections = ["deloxide-stress"]
+
+[[workload]]
 coverage = "A persisted running domain is installed after bounded construction refusals, with no new configuration or lifecycle command."
 examples = 1
 feature = "tests/features/runtime/runtime_installation_retry.feature"
@@ -4580,6 +4601,8 @@ workloads = [
   "stress.standalone-preflight",
   "scenario.transaction-pause-adoption",
   "stress.transaction-pause-adoption",
+  "scenario.transaction-pause-adoption-drain-timeout",
+  "stress.transaction-pause-adoption-drain-timeout",
   "scenario.transaction-pause-release",
   "stress.transaction-pause-release",
   "scenario.diagnostic-nodes",

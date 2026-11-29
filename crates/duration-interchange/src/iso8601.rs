@@ -5,9 +5,9 @@
 //! - **Owns.** Which ISO 8601 durations are a signed count of nanoseconds, and the one form this
 //!   crate writes. jiff's Temporal ISO 8601 grammar reads the text whole: an optional `+` or `-`,
 //!   `P`, date units, then `T` and time units, a fraction of up to nine digits after a `.` or a `,`
-//!   on the last unit, and designators in either case. A day counts as exactly 24 hours, a value
-//!   in years, months or weeks is refused because those have no fixed length, and the result must
-//!   fit 64 bits of nanoseconds. Writing is jiff's printing of a signed duration: hours as the
+//!   on the last unit, and designators in either case. A day counts as exactly 24 hours, a nonzero
+//!   count of years, months or weeks is refused because those have no fixed length, and the result
+//!   must fit 64 bits of nanoseconds. Writing is jiff's printing of a signed duration: hours as the
 //!   largest unit, uppercase designators, a leading `-` below zero and only the fraction digits the
 //!   value needs, such as `PT26H3M4.5S`, `-PT5S` and `PT0S`.
 //! - **Depends on.** jiff's span parser and span printer.
@@ -62,8 +62,9 @@ impl fmt::Display for CalendarUnit {
     )
 )]
 pub enum Iso8601Refusal {
-    /// jiff's grammar does not read the text. jiff's own report quotes the text it stopped at, so
-    /// it is not kept: a payload value never enters a diagnostic.
+    /// jiff does not read the text: its grammar has no such text, or a count is past what jiff
+    /// holds for its unit, such as 20,000 years. jiff's own report quotes the text it stopped at,
+    /// so it is not kept: a payload value never enters a diagnostic.
     #[error("the text is not a readable ISO 8601 duration")]
     Unreadable,
     #[error("an ISO 8601 duration in {unit} has no fixed length")]
