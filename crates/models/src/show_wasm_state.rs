@@ -13,10 +13,31 @@
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
+use strum::AsRefStr;
 
-use crate::{
-    InspectionFormat, StateBranchSelection, StateInspectionPageRequest, WasmProcessorName,
-};
+use crate::{StateBranchSelection, StateInspectionPageRequest, WasmProcessorName};
+
+/// Presentation of the independently delivered records of a WASM state read.
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+    AsRefStr,
+)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+pub enum WasmStateInspectionFormat {
+    #[default]
+    Text,
+    Jsonl,
+}
 
 /// `SHOW WASM PROCESSOR ... STATE`: one bounded read of a WASM processor's committed guest-state
 /// facts, with the inspection clauses every state read shares.
@@ -27,5 +48,5 @@ pub struct ShowWasmProcessorState {
     pub processor: WasmProcessorName,
     pub selection: Option<StateBranchSelection>,
     pub page: Option<StateInspectionPageRequest>,
-    pub format: InspectionFormat,
+    pub format: WasmStateInspectionFormat,
 }

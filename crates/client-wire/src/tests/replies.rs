@@ -79,15 +79,6 @@ fn a_command_outcome_carries_the_inspection_it_read_beside_its_own_binding() {
 }
 
 #[test]
-fn a_wasm_state_read_carries_its_typed_checkpoint_facts_in_the_state_envelope() {
-    let mut outcome = command_outcome(crate::CommandDisposition::Completed {
-        already_existed: false,
-    });
-    outcome.state = Some(Box::new(crate::state_inspection::tests::wasm_inspection()));
-    assert_round_trips(ReplyBody::Command(Box::new(outcome)));
-}
-
-#[test]
 fn every_transaction_state_round_trips() {
     for state in transaction_states() {
         let mut outcome = command_outcome(crate::CommandDisposition::Failed);

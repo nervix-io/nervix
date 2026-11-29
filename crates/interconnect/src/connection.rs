@@ -487,6 +487,7 @@ pub(crate) struct RawDuplexRequest {
     pub(crate) class: PoolClass,
     pub(crate) subquota: RequestSubquota,
     pub(crate) body: ChargedBytes,
+    pub(crate) end_with_opening: bool,
     /// The connection-setup budget that bounds opening the stream, when its link is bound to
     /// dialing; none when only the liveness of its peer bounds it.
     pub(crate) setup: Option<Duration>,

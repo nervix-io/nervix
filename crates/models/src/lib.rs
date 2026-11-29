@@ -447,7 +447,7 @@ pub use settings::{
     ClusterParameters, Prerequisites, SHORTEST_POSITIVE_DURATION, Setting, SettingClass,
     SettingDefinition,
 };
-pub use show_wasm_state::ShowWasmProcessorState;
+pub use show_wasm_state::{ShowWasmProcessorState, WasmStateInspectionFormat};
 pub use state_branch_selection::{
     ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
 };

@@ -1948,10 +1948,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 37
+domain_version = 38
 features = []
 id = "client-replies"
-invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, diagnostics, metadata, typed label owners, the WASM state envelope tables with every checkpoint stage, reset scope, phase, reason and readiness, recovery outcome and rejection, entry counts and pinned binding, guest-state descriptions, and client I/O."
+invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, diagnostics, metadata, typed label owners, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-client-wire"
@@ -5130,10 +5130,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/wasm_state_inspection__tests__bolero_wasm_state_page_messages_round_trip/corpus"
-domain_version = 17
+domain_version = 18
 features = []
 id = "interconnect-wasm-state-inspection"
-invariant = "Every field of the owner WASM state page request and its typed page or refusal survives the production admitted rkyv codec unchanged, including selectors, resume keys, entry limits, section and byte budgets, render budgets, process origins, lifetimes, resets, complete counts and every branch entry's checkpoint, recovery and guest-state description with its sections or failed render, plus inherited diagnostics with their actual units and complete checkpoint facts."
+invariant = "Every field of the owner WASM state page request and each typed stream frame survives the production admitted rkyv codec unchanged, including selectors, resume keys, entry, section and byte budgets, time remaining, process origins, lifetimes, resets, complete counts and each branch's checkpoint, recovery and guest-state description or failed render, typed refusals and whether the page has more entries, plus inherited diagnostics with their actual units and complete checkpoint facts."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-interconnect"

@@ -253,7 +253,7 @@ mod tests {
     use nervix_recovery::NoReceiver as _;
     use nervix_server::application::{
         AppError, ShutdownCoordinator, ShutdownMoveOutcome, ShutdownOutcome, ShutdownPhase,
-        ShutdownPhaseOutcome,
+        ShutdownPhaseOutcome, TerminalTeardownStep,
     };
     use nervix_test_environment::{ContainerTeardownError, TeardownFailures};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
@@ -4080,11 +4080,13 @@ mod tests {
                 StandInTeardownNode::new("node-1", StandInEnding::StopsWhenAsked, &log)
                     .stopping_in(NodeStopProgress {
                         phase: ShutdownPhase::Moving,
+                        teardown_step: None,
                         deadline: ProductShutdownDeadline::Ahead(Duration::from_secs(200)),
                     }),
                 StandInTeardownNode::new("node-2", StandInEnding::OutlastsCleanup, &log)
                     .stopping_in(NodeStopProgress {
                         phase: ShutdownPhase::TerminalTeardown,
+                        teardown_step: Some(TerminalTeardownStep::Runtime),
                         deadline: ProductShutdownDeadline::Passed,
                     }),
                 StandInTeardownNode::new("node-3", StandInEnding::OutlastsCleanup, &log),
@@ -4102,8 +4104,8 @@ mod tests {
         assert_eq!(
             read.to_string(),
             "node \"node-2\" was still stopping at the cleanup deadline, in shutdown phase \
-             TerminalTeardown, past its own shutdown timeout, and keeps its storage and ports \
-             until it ends"
+             TerminalTeardown (stopping the runtime), past its own shutdown timeout, and keeps \
+             its storage and ports until it ends"
         );
         // A node whose shutdown cannot be read is still named as stopping.
         assert_eq!(
@@ -4132,6 +4134,7 @@ mod tests {
             serving,
             NodeStopProgress {
                 phase: ShutdownPhase::Serving,
+                teardown_step: None,
                 deadline: ProductShutdownDeadline::NotStarted,
             }
         );
@@ -4148,6 +4151,7 @@ mod tests {
             stopping,
             NodeStopProgress {
                 phase: ShutdownPhase::StopRequested,
+                teardown_step: None,
                 deadline: ProductShutdownDeadline::NotStarted,
             }
         );
@@ -4201,13 +4205,15 @@ mod tests {
             watchdog: Duration::from_secs(300),
             ending: NodeStopEnding::StillStopping(NodeStopProgress {
                 phase: ShutdownPhase::TerminalTeardown,
+                teardown_step: Some(TerminalTeardownStep::Runtime),
                 deadline: ProductShutdownDeadline::Passed,
             }),
         };
         assert_eq!(
             still_stopping.to_string(),
             "node 'restored-1' stop: still stopping 300s after its stop request, at the end of \
-             its 300s watchdog, in shutdown phase TerminalTeardown, past its own shutdown timeout"
+             its 300s watchdog, in shutdown phase TerminalTeardown (stopping the runtime), past \
+             its own shutdown timeout"
         );
 
         let kept = NodeStopRecord {
@@ -4245,6 +4251,7 @@ mod tests {
             watchdog: Duration::from_secs(300),
             ending: NodeStopEnding::StillStopping(NodeStopProgress {
                 phase: ShutdownPhase::Serving,
+                teardown_step: None,
                 deadline: ProductShutdownDeadline::NotStarted,
             }),
         };

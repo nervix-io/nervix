@@ -681,7 +681,7 @@ class InventoryTests(unittest.TestCase):
         for name, version in (
             ("client-state-inspection", 22),
             ("state-inspection-cursor", 23),
-            ("interconnect-wasm-state-inspection", 17),
+            ("interconnect-wasm-state-inspection", 18),
             ("wasm-state-inspection-cursor", 14),
             ("client-published-processor-sections", 3),
         ):

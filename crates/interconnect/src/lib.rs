@@ -1688,4 +1688,4 @@ pub use state_inspection::{
 };
 
 mod wasm_state_inspection;
-pub use wasm_state_inspection::{ReadWasmStatePage, ReadWasmStatePageResponse, WasmStatePage};
+pub use wasm_state_inspection::{ReadWasmStatePage, WasmStatePageFrame};

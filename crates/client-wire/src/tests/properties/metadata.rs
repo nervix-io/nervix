@@ -228,7 +228,9 @@ impl WireValues<'_> {
             }));
         }
         if self.arbitrary.entropy().flag() {
-            command.state = Some(Box::new(self.wasm_state()));
+            command.state = Some(Box::new(crate::state_inspection::tests::inspection(
+                self.arbitrary.entropy().any_u64(),
+            )));
         }
     }
 }

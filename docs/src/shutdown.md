@@ -70,7 +70,7 @@ Shutdown reports four phases in order. Each logs when it finishes and with what 
 | Stop admission | `shutdown admission phase finished` | Advertising the terminating incarnation, closing the public listeners and the client connections they had accepted, and ending the service work the node runs |
 | Save | `shutdown save phase finished` | Closing intake, letting the work in motion come to rest, cutting the held work that has no saved form yet, and writing the final checkpoints of every domain the node runs |
 | Moves | `shutdown move phase finished` | Moving the node's units to other nodes within the shutdown timeout |
-| Terminal teardown | `shutdown terminal-teardown phase finished` | Stopping the node's tasks, then the runtime, consensus, cluster membership, and interconnect, and releasing its storage |
+| Terminal teardown | `shutdown terminal-teardown phase finished` | Stopping the node's tasks, then the runtime, failure detection, consensus, cluster membership, and the interconnect, and releasing its storage |
 
 ```text
 stop request                                                    exit 0, or exit 1 when
@@ -138,14 +138,17 @@ Every other wait of a shutdown has a bound of its own:
   at least four Raft heartbeats, as [Releasing The Drain Cordon](#releasing-the-drain-cordon)
   describes.
 - Terminal teardown's final stops — the installation of the committed state still under way, the
-  runtime, consensus, cluster membership, and the interconnect — run to completion rather than
-  being cut short, because stopping them is what
-  releases the node's tasks, connections, and storage. The interconnect drains its transport within
-  the task grace period. Closing the node's databases synchronizes their journals and blocks until
-  their background workers have left, so the services that own them are dropped last, as one job on
-  the node's filesystem storage workers; a node that cannot take that job reports teardown
-  `Abandoned`. A background worker whose flush or compaction failed never holds that close open;
-  see [Terminal Teardown](#terminal-teardown).
+  runtime, failure detection, consensus, cluster membership, and the interconnect — run to
+  completion rather than being cut short, because stopping them is what releases the node's tasks,
+  connections, and storage. A wait of the runtime's stop on a peer ends when failure detection judges
+  that peer gone, which is why failure detection stops only after the runtime. A teardown that is
+  still running once the shutdown timeout has passed goes on, and the node reports the step it stays
+  on, as [Observability](#observability) describes. The interconnect drains its transport within the
+  task grace period. Closing the node's databases synchronizes their journals and blocks until their
+  background workers have left, so the services that own them are dropped last, as one job on the
+  node's filesystem storage workers; a node that cannot take that job reports teardown `Abandoned`.
+  A background worker whose flush or compaction failed never holds that close open; see [Terminal
+  Teardown](#terminal-teardown).
 
 Domain pacing never changes the physical length of any of them: a domain running a million times
 slower or faster than real time reaches the same physical limits. The shutdown timeout is a node
@@ -1147,13 +1150,16 @@ Terminal teardown begins once the moves end, whatever they came to.
 
 It stops the node's background tasks, giving each at most the configured cooperative task-stop
 grace; the service work the node ended when it began turning off has already ended before the save.
+Failure detection, the application-health probes and the view of live peers they publish, is the one
+background task that does not stop then: it goes on judging the node's peers until the runtime has
+stopped, because a delivery the runtime's stop ends may wait for it to judge the receiver gone.
 An installation of the committed state that one of those tasks, a service task or a request handler
 had begun is not cut short with it: it runs in a task of the runtime admission that holds the node's
 installation turn. Terminal teardown takes that turn and keeps it before it stops the runtime, so it
 first waits for the installation still under way and no other begins afterwards
 ([Installation And Publication](./execution-plans.md#installation-and-publication)). It then stops
-the runtime, consensus, cluster membership, and the interconnect in that order, and finally releases
-the node's storage.
+the runtime, failure detection, consensus, cluster membership, and the interconnect in that order,
+and finally releases the node's storage.
 
 Gossip is the last of these a node gives up. A node with a live peer keeps gossiping until two
 gossip intervals, 1 second at the default gossip interval, have passed since it advertised that it
@@ -1189,7 +1195,11 @@ writes its final branch snapshot and removes its branches, however long those de
 delivery that waits on a peer ends at that peer's request deadline, or when failure detection judges
 the peer gone. An enforced stop ends the routes at once instead: the delivery of every branch ends,
 every batch a route still holds is refused with a reason, and the route still writes its final
-branch snapshot and removes its branches.
+branch snapshot and removes its branches. A delivery whose batch had already reached its receiver
+asks that receiver first whether it admitted the batch, and the receiver's answer is the batch's
+outcome. A receiver that has stopped never answers, so such a delivery ends once failure detection
+judges the receiver gone, as [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines)
+describes, and reports the batch's outcome as indeterminate.
 
 ### A Domain's Stop
 
@@ -1693,6 +1703,7 @@ The phase records are the primary signal:
 | `info` | `no other node can take this node's units, so they stay saved here and a restart restores them` |
 | `error` | `this node's units did not all move before the shutdown timeout passed or their move failed, so the units left stay saved here and a restart restores them: a cluster disruption` |
 | `info` | `shutdown move phase finished` |
+| `warn` | `terminal teardown is still running past the shutdown timeout` |
 | `info` | `shutdown terminal-teardown phase finished` |
 | `warn` | `repeated termination signal received; abandoning graceful shutdown` |
 
@@ -1721,6 +1732,25 @@ or forced one. The record that the public listeners' connections are cut carries
 `grace_period` they had; it appears only when a client still held a connection open, and the stop
 admission phase still finishes `Completed` when the cut lets the listeners close before the
 deadline.
+
+A terminal teardown still running once the shutdown timeout has passed records `terminal teardown is
+still running past the shutdown timeout` at `warn` for each step it stays on for the task grace
+period, with the `step`, the shutdown `timeout` and, while it stops the runtime, the runtime's own
+step as `runtime`. The record ends nothing and delays nothing: the teardown goes on. A teardown that
+begins only after the moves used the whole timeout, and goes on from step to step, records nothing.
+The steps are, in order:
+
+| `step` | What the teardown waits for |
+| --- | --- |
+| `stopping the background tasks` | The node's background tasks, failure detection excepted, each for at most the task grace period |
+| `ending the service tasks` | The service work the node still tracks |
+| `finishing the installation of the committed state` | The installation of the committed state still under way |
+| `stopping the runtime` | The runtime. Its own step is `ending the client ingestor endpoints`, `stopping the ingestors of domain '<domain>'`, `stopping the execution of domain '<domain>'`, `writing the last snapshots`, `ending the entity gates`, `ending the remote acknowledgement watchers` or `ending the checkpoint announcements` |
+| `stopping failure detection` | The application-health probes and the view of live peers they publish |
+| `stopping consensus` | Consensus |
+| `leaving cluster membership` | The terminating advertisement to propagate, and then gossip |
+| `stopping the interconnect` | The interconnect, which drains its transport within the task grace period |
+| `closing the stores` | The node's databases |
 
 An ingestor instance that stops before its transport confirmed positions it read records
 `ingestor instance stopped before its transport confirmed positions it read; the transport presents
@@ -1775,6 +1805,14 @@ Start from the outcome on each phase record.
   node, and their work stops until it restarts or the cluster gives them other nodes. Raise
   `--shutdown-timeout` together with the deployment grace period if the moves legitimately need
   longer.
+- **`terminal teardown is still running past the shutdown timeout`.** The shutdown timeout bounds
+  only the moves, so the record ends nothing. It names the `step` the node is still on and, while the
+  node stops its runtime, the domain or the service the runtime is on as `runtime`. A later record
+  with another `step` or `runtime`, or `shutdown terminal-teardown phase finished`, says that the
+  teardown went on. A stop of the runtime that waits on a peer ends once failure detection judges the
+  peer gone, within about `NODE_UNAVAILABILITY_TIMEOUT` of the peer's last answer. A step that lasts
+  longer than that waits for something else, such as storage that stopped answering or a peer that
+  is live and does not answer. The supervisor's grace period is what ends it.
 - **`graceful shutdown cut held work that has no saved form yet`.** Expected for work that only a
   timer or further input could move, such as records an emitter holds for a retry because its
   destination is down. An ingestor with external acknowledgements redelivers the cut work after the

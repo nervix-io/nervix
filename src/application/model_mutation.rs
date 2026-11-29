@@ -2203,6 +2203,7 @@ impl SessionServiceImpl {
         query: &str,
         request_domain: Option<&DomainName>,
         session: InspectingSession<'_>,
+        output: &mut super::command_result::WasmStateOutput<'_>,
     ) -> CommandResult {
         let statement = match client_statement {
             ClientStatement::UseDomain(domain) => {
@@ -2560,7 +2561,7 @@ impl SessionServiceImpl {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                self.show_wasm_processor_state(domain, show).await
+                self.show_wasm_processor_state(domain, show, output).await
             }
             Statement::ShowUdfs(_) => {
                 let domain = domain

@@ -779,7 +779,7 @@ inspection envelope](./state-inspection.md) every `SHOW ... STATE` statement sha
 optional clauses:
 `FOR ALL BRANCHES`, `FOR UNBRANCHED` or `FOR BRANCH KEY { ... }` selects branches, `LIMIT n`
 bounds the branch entries of one reply and `AFTER '<continuation>'` resumes after the last entry of
-an earlier reply, and `FORMAT TEXT` (the default) or `FORMAT JSON` picks the rendering. An omitted
+an earlier reply, and `FORMAT TEXT` (the default) or `FORMAT JSONL` picks the rendering. An omitted
 selection reads every branch. The page names the pinned module (`wasm_binding`: resource, version
 and file) and lists every execution unit of the processor with its owner, replicas and read origin
 and these typed facts:
@@ -799,10 +799,12 @@ lines `DESCRIBE WASM PROCESSOR` prints followed, per returned entry, by one
 the guest-state description: a `guest state branch=<fingerprint> generation=<g> revision=<r>` line that
 states `values withheld, guest state is always sensitive` or names the failed stage and its
 diagnostic, and one `guest section branch=<fingerprint> name=<name> rows=<n> fields=<field> <TYPE>`
-line per section, with `OPTIONAL` after an optional field's type. The JSON rendering carries the
-same facts as `wasm` objects of the units, with snake-case stages, phases, reasons, readiness,
-rejections, outcomes and render stages, and each entry's `description` with its `generation`,
-`revision`, `outcome` (`described` or `failed`), and its `sections` or its `failure`.
+line per section, with `OPTIONAL` after an optional field's type. In JSON Lines, each line contains
+one record. A `read` record names the processor, its pinned binding and unit count. Each `unit`
+record carries its facts and counts, followed by one `branch` record per completed entry. Each
+branch has a continuation that resumes after it. The final `complete` record carries the complete
+counts and the page's continuation when more entries remain. Guest descriptions carry the
+restored generation and revision, the `described` or `failed` outcome, and the sections or failure.
 
 Guest state is always sensitive. A WASM guest can hold anything, including private keys it derives
 itself, and Nervix cannot tell which part of its state derives from sensitive data, so no read ever
@@ -817,22 +819,22 @@ discards the instance. The render runs on the node's extension workers under the
 `MAX FUEL`, `MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's
 deadline, and charges the
 size of the checkpoint it restores to the node's state-read memory while it runs. It never touches the instance that
-processes input, takes its execution lane, or advances a checkpoint, and a render that fails, traps,
-exhausts a limit or runs past the deadline fails only that entry's description: nothing is latched,
-no checkpoint fails and `ON GLOBAL ERROR` does not run. A page carries at most the node's
-`inspection-max-sections` guest sections, and an entry whose description alone exceeds that bound
-reports it as a failed render; the page stops before an entry whose description no longer fits the
-reply, so a reply that stops early carries a continuation. Before it answers, the owner checks the
-complete reply against the payload limit of the page operation once more, because entries can take
-a few more bytes together than one by one: it drops trailing entries until the reply fits and
-reports that more remain, and a page reduced to one entry whose reply still does not fit carries
-that entry's description as a failed render instead. A reply that does not fit even then is refused
-as `reply_too_large`. Half of the read's remaining time bounds the renders of one unit's page.
+processes input, takes its execution lane, or advances a checkpoint. A render that fails or traps
+before the deadline reports its failure within that entry. It leaves the live instance, checkpoints
+and error policy alone. A page carries at most the node's `inspection-max-sections` guest sections.
+An entry whose description alone exceeds the complete reply's bounds carries a failed description.
+A page ends before an entry that exceeds its remaining room and supplies a continuation.
+
+The read has one deadline. Owners pass completed entries to the serving node as they finish, and
+the serving node passes them on immediately. The deadline ends unfinished work and the record
+stream. A reader keeps the records it already received and can resume using the last completed
+branch's continuation. An interrupted command reports its typed refusal without claiming complete
+counts.
 
 | Signal | What it shows |
 | --- | --- |
 | `DESCRIBE WASM PROCESSOR <name>` | The pinned `resource`, `resource version`, and `file`, the `rejected state policy`, and per unit `state default generation`, the latest reset as `state reset: <PUBLISHING or READY>, <scope>, generation <n>` with its reason, readiness and request, a `rejected state recoveries` summary when any is recorded, and the checkpoint counts |
-| `SHOW WASM PROCESSOR <name> STATE` | The unit facts above and a bounded, resumable page of branch entries with their guest-state descriptions, in text or JSON |
+| `SHOW WASM PROCESSOR <name> STATE` | The unit facts above and a bounded, resumable read of branch entries with their guest-state descriptions, in text or JSON Lines |
 | Client outcome | `CommandOutcome::state` carries the typed envelope of a state read beside either rendering |
 | `DESCRIBE TRANSACTION` | The planned and actual effect of a transaction's `RESET WASM PROCESSOR` step |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `wasm_processor` component it reset with the cause |
