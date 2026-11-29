@@ -258,6 +258,7 @@ pub enum Identifier {
     Strict,
     Loose,
     Json,
+    Jsonl,
     Yaml,
     Toml,
     Xml,

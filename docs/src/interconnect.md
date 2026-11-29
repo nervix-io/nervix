@@ -592,8 +592,9 @@ the revision, branch incarnation, tensor shapes and float bits. The interconnect
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
 The current fingerprint also covers materialized inspection page requests and their typed
 descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
-covers processor state pages whose sections name every one of their bounded bodies, and the drop
-report request and its answers with the kinds of discarded work.
+covers processor state pages whose sections name every one of their bounded bodies, the drop
+report request and its answers with the kinds of discarded work, and the drop report and the stop
+report a command's replicated result carries.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
@@ -1034,7 +1035,10 @@ the same committed policy, as [Application Health And
 Availability](#application-health-and-availability) describes. A connection that closes fails every
 stream it carried. Membership decides that a peer left: a typed request that requires a live target
 ends as `TargetLeft` when its target leaves the published live set, and a departed or replaced owner
-is replaced by failover, whose route change ends the deliveries and streams that named it.
+is replaced by failover, whose route change ends the deliveries and streams that named it. A
+stopping node goes on judging its peers until its runtime has stopped, so whatever its runtime's
+stop still waits for ends as it would while the node serves
+([Terminal Teardown](./shutdown.md#terminal-teardown)).
 Connection setup, the one exchange that runs before a connection exists to watch, keeps its
 five-second budget covering DNS, TCP, TLS, HTTP/2 and connection binding; refusing a connection
 during binding is part of setting it up and uses the same budget.
@@ -3170,24 +3174,27 @@ relationship checks applied before publication and at receipt.
 
 ## WASM State Page Operation
 
-`read_wasm_state_page` is a process-targeted unary request in the Commands class. It names the
+`stream_wasm_state_page` opens a process-targeted duplex stream in the Commands class. It names the
 domain, the WASM processor, one execution unit, the committed control revision the coordinator
 planned the read at, the resolved branch selector, the key of the last entry an earlier page
-returned, an entry limit and the exact owner process. The owner waits until it has applied that
+returned, entry, section and byte limits, the remaining time and the exact owner process. The
+opening frame also ends the request direction, so the owner can send and finish a reply as soon
+as it has an answer. The owner waits until it has applied that
 control revision and refuses a newer one as a stale continuation, so any change committed between
 two pages, a reset included, ends the read rather than mixing two schedules. It then checks that it executes the unit and
 that the target names its own incarnation, and reads the unit's committed lifetimes, reset and
 recoveries beside the checkpoints its runtime samples for the unit's branches. Selection, counting
 and the entry limit apply on the owner, so only the selected page crosses the interconnect.
 
-The reply is a typed rkyv value. A page carries the read origin (the owner's identity, a SHA-256
-fingerprint of the unit's selected facts, its newest lifetime and committed revision) and the
-unit's page: complete counts over the selection, at most the requested entries in entry order, and
-whether entries remain after the last one. A refusal carries the envelope's typed reason. The owner
+The owner streams typed rkyv records. Its first record carries the unit's summary and read origin
+(the owner's identity, a SHA-256 fingerprint of the unit's selected facts, its newest lifetime and
+committed revision). It then sends each completed branch entry in order. A normal end reports
+whether entries remain after the last one. A refusal carries the inspection's typed reason. The owner
 caps the entries at what one Commands payload holds: every archived entry fits 512 bytes, and room
 for two entries is left for the unit's own facts. A coordinator refuses a page that returned no
 entry while entries remained and it allowed some, instead of issuing a continuation that cannot
-advance. The request runs under the read's deadline, `--inspection-read-timeout` from when the
-page was requested, which it carries as its caller's deadline, like the other state inspection page
-operations. Branches cross the interconnect only as fingerprints, and
-no guest state bytes travel with the facts.
+advance. The coordinator applies `--inspection-read-timeout` once for the whole read and drops
+the owner stream at that cutoff. The owner uses the carried duration on its own clock to bound
+revision waits and scratch renders. Each completed entry can keep flowing to the client while the
+owner renders the next. Branches cross the interconnect only as fingerprints. Guest state values
+stay at the owner.

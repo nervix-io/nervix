@@ -137,6 +137,27 @@ and gives the ordered `names` and full `json` projection of membership and commi
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:node_inspection}}
 ```
 
+### Read Drop And Stop Reports
+
+`outcome.drop_report` holds a `DropReport` after a `DROP`, or the `COMMIT` of a transaction, that
+dropped entities that run on nodes, and is `nil` otherwise. Each `DroppedEntity` has its kind as
+Plexus names it, its name and a `discarded` hash from a `DiscardedWorkKind` constant to the count the
+nodes discarded, which is empty when nothing was. `unreported` names the nodes whose discards are not
+known. The report outlives the outcome.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:drop_report}}
+```
+
+`outcome.stop_report` holds a `StopReport` after a `STOP` whose stop ended, and is `nil` otherwise.
+`ending` is a `StopEnding` constant, and `enforcing_request` is the execution reference of the
+operator's request that enforced the stop. Each `StopNode` has its `cuts`, or `nil` when the node did
+not report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:stop_report}}
+```
+
 ### Inspect Materialized State
 
 `outcome.state_inspection` returns an independently retained inspection, or `nil` when the

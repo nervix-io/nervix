@@ -1515,6 +1515,26 @@ identify a node the selector failed to evaluate. Follow the ordinary reply-trans
 a large result. The native bindings expose an independently retained node inspection with the
 ordered names and a JSON projection of the full verified envelope.
 
+## Reading Drop And Stop Reports
+
+Clients MUST preserve the typed `CommandOutcome.drop_report` and `CommandOutcome.stop_report`
+independently of the command's display message, and MUST NOT parse the message to reconstruct
+either. [Drop And Stop Reports](client-session-protocol.md#drop-and-stop-reports) says which commands
+carry one. Absence is not an empty report: a drop report is absent when the command dropped no entity
+that runs on nodes, while one that lists an entity with nothing discarded says the drop discarded
+nothing.
+
+For a drop report, keep every entity with its kind and name, every discarded kind with its full-width
+count, and the nodes that did not report. For a stop report, keep the domain, the ending with the
+request that enforced it, and every node with every one of its cuts, distinguishing a node that cut
+nothing from one that did not report. A node that did not report leaves its part unknown, never zero.
+Keep repeated cuts of one entity and kind apart: each counts another state of motion, and adding them
+up does not give a number of records.
+
+A retry under the same execution reference returns the report of the recorded outcome. The native
+bindings expose both as views that outlive the outcome, with the same enumeration values in every
+host.
+
 ## Reading Typed Materialized State
 
 Every `SHOW ... STATE` statement and `DESCRIBE LICENSE` return this envelope; [State
@@ -1548,8 +1568,14 @@ retained-row limit or continuation offset. See [Runtime Nodes](./processors.md#i
 for section meanings and
 [State Inspection Envelope](./client-session-protocol.md#state-inspection-envelope).
 
-A `SHOW WASM PROCESSOR ... STATE` page carries typed WASM tables instead of row sections. Clients
-MUST decode the page's `WasmStateBinding` and every unit's `WasmUnitStateFacts` into typed values:
+A `SHOW WASM PROCESSOR ... STATE` read sends `WasmStateRecord` replies before the terminal
+command outcome. Clients MUST keep the request open through those records and apply them in order.
+Each branch belongs to the preceding unit and has a continuation that can be saved as soon as the
+record arrives. A completed read supplies complete counts and may be folded into the typed page.
+On an interruption, keep the records the reader received. Once a streaming caller has received a
+record, it uses the continuation to resume rather than automatically replaying the command.
+
+Clients MUST decode the read's `WasmStateBinding` and every unit's `WasmUnitStateFacts` into typed values:
 the default generation, the latest reset with its request reference, scope union, phase, reason,
 generation and readiness, the complete entry, checkpoint-stage and recovery-outcome counts, and every
 returned branch entry in order with its optional fingerprint, checkpoint, recovery and guest-state

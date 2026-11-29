@@ -1815,3 +1815,62 @@ Feature: Graceful shutdown
     When node "node-1" is stopped while timing shutdown
     Then the last cluster operation completes within "30s"
     When the remote relay admission pause for domain "{{domain}}" is released
+
+  # The owner of a delivery stops just before the node that sends it. The sender's failure detection
+  # has not judged that owner gone yet, so ending the delivery waits for it to, and the sender keeps
+  # judging its peers until its runtime has stopped. Only a cluster has a delivery to another node.
+  Scenario: A stopping node ends a delivery whose owner stopped just before it once failure detection judges that owner gone
+    Given the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 20s;
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA teardown_event ( id I64, tenant STRING );
+      CREATE WIRE JSON SCHEMA teardown_wire MODE STRICT ( id integer, tenant string );
+      CREATE WIRE JSON CODEC teardown_codec
+        FROM WIRE SCHEMA teardown_wire
+        TO SCHEMA teardown_event;
+      CREATE SCHEMA teardown_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m;
+      CREATE RELAY teardown_input SCHEMA teardown_event BRANCHED BY by_tenant;
+      CREATE RELAY teardown_output SCHEMA teardown_event BRANCHED BY by_tenant;
+      CREATE VHOST edge teardown-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT teardown_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR teardown_ingestor
+        FROM teardown_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING teardown_codec
+        TO teardown_input INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        ON GENERAL ERROR LOG;
+      CREATE JUNCTION teardown_route FROM teardown_input BRANCHED BY by_tenant
+        TO teardown_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      START;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY teardown_input ONTO NODE node-2 IGNORE PREFERENCES;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      - domain={{domain}} kind=relay name=teardown_input owner=node-2
+      """
+    Given remote relay admission for domain "{{domain}}" is paused
+    When http payload begins posting in the background to node "node-1" with host "teardown-{{test_id}}.example.com" path "/events"
+      """
+      {"id":1,"tenant":"acme"}
+      """
+    Then the remote relay admission pause for domain "{{domain}}" is reached
+    And node "node-1" eventually reports status containing "node=node-1 node-unavailability-timeout running=20s"
+    # The owner leaves holding node-1's delivery, and node-1 stops at once, long before it can judge
+    # node-2 gone, NODE_UNAVAILABILITY_TIMEOUT after node-2's last answer. Its runtime waits for that.
+    When node "node-2" is stopped
+    And node "node-1" begins stopping
+    Then within "15s" the terminal teardown of node "node-1" is on the step "stopping the runtime"
+    When node "node-1" is stopped while timing shutdown
+    Then the last cluster operation completes within "60s"
+    When the remote relay admission pause for domain "{{domain}}" is released

@@ -165,7 +165,7 @@ use session_backpressure::ArmedSessionBackpressure;
 pub use standalone_transaction::StandaloneTransactionBoundary;
 pub use start_placement::StartPlacementBoundary;
 use wasm_reset_publication::{WasmResetPublicationAuthorityLoss, WasmResetPublicationFailure};
-pub use wasm_state_page_reply::WasmStatePageOverflow;
+pub use wasm_state_page_reply::WasmStatePageFault;
 
 /// How many scenario requests one node's task queues: a WASM state reset or an application
 /// progress query. The scenario awaits each request's answer, so one queued request keeps the
@@ -323,7 +323,7 @@ struct FaultInjectionState {
         DashMap<DomainNodeRef, DelayedMaterializedReads, RandomState>,
     /// WASM processors, keyed by processor, whose owner page replies a scenario made too large for
     /// their request class, with which of their replies overflow.
-    wasm_state_page_overflows: DashMap<DomainNodeRef, WasmStatePageOverflow, RandomState>,
+    wasm_state_page_faults: DashMap<DomainNodeRef, WasmStatePageFault, RandomState>,
     /// Holds, keyed by node, of that node's next materialized snapshot fetch on its first received
     /// chunk until the node's restore checkpoint maintenance asks for bulk memory.
     materialized_snapshot_fetch_holds: DashMap<ClusterNodeName, Arc<TestPause>, RandomState>,
@@ -640,7 +640,7 @@ impl Default for FaultInjection {
                 delayed_ingestor_confirmations: DashMap::default(),
                 delayed_stopped_state_writes: DashMap::default(),
                 delayed_materialized_dependency_reads: DashMap::default(),
-                wasm_state_page_overflows: DashMap::default(),
+                wasm_state_page_faults: DashMap::default(),
                 materialized_snapshot_fetch_holds: DashMap::default(),
                 failed_resource_installations: DashMap::default(),
                 refused_resource_publications: DashMap::default(),

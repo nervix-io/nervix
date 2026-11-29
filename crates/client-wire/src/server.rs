@@ -50,6 +50,7 @@ use crate::{
 )]
 pub enum ReplyBody {
     Command(Box<CommandOutcome>),
+    WasmStateRecord(Box<crate::WasmStateRecord>),
     Attach(AttachOutcome),
     Suggest(SuggestOutcome),
     Choice(ChoiceOutcome),
@@ -95,6 +96,7 @@ impl Reply {
         let mut encoder = Encoder::new(limits.transfer_bytes(), limits);
         let body = match &self.body {
             ReplyBody::Command(outcome) => outcome.encode_body(&mut encoder)?,
+            ReplyBody::WasmStateRecord(record) => record.encode_body(&mut encoder)?,
             ReplyBody::Attach(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::Suggest(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::Choice(outcome) => outcome.encode_body(&mut encoder)?,
@@ -149,6 +151,13 @@ impl Reply {
                     reply_member(reply.body_as_command_outcome()),
                     frame.bytes(),
                     frame.limits(),
+                )?))
+            }
+            wire::ReplyBody::WasmStateRecord => {
+                ReplyBody::WasmStateRecord(Box::new(crate::WasmStateRecord::decode(
+                    frame,
+                    decoder,
+                    reply_member(reply.body_as_wasm_state_record()),
                 )?))
             }
             wire::ReplyBody::AttachOutcome => ReplyBody::Attach(AttachOutcome::decode(

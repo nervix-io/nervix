@@ -1,5 +1,5 @@
-//! Which replies answer which requests: the outcome each request is served with, the rejection that
-//! can refuse any of them, and the cancellation that ends every request a cancellation can reach.
+//! Which replies end requests: their own outcomes, shared refusals and cancellations. A streamed
+//! WASM state record leaves the command open for its terminal reply.
 
 use strum::IntoEnumIterator as _;
 
@@ -72,13 +72,15 @@ fn the_table_names_every_request_and_gives_every_outcome_to_exactly_one_of_them(
                 answered.push(request);
             }
         }
-        let shared = matches!(reply, ReplyBodyKind::Cancelled | ReplyBodyKind::Rejected);
-        let owners = if shared { 0 } else { 1 };
+        let owns_outcome = !matches!(
+            reply,
+            ReplyBodyKind::Cancelled | ReplyBodyKind::Rejected | ReplyBodyKind::WasmStateRecord
+        );
         assert_eq!(
             answered.len(),
-            owners,
-            "a {reply} reply is the outcome of {answered:?}; only a cancellation and a rejection \
-             are no request's own outcome"
+            usize::from(owns_outcome),
+            "a {reply} reply is the terminal outcome of {answered:?}. Cancellation and rejection \
+             are shared and a streamed state record leaves the request open"
         );
     }
 }

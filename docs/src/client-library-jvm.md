@@ -128,6 +128,27 @@ record data. Close the handle when finished.
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:node_inspection}}
 ```
 
+### Read Drop And Stop Reports
+
+`outcome.dropReport()` returns a `DropReport` record after a `DROP`, or the `COMMIT` of a transaction,
+that dropped entities that run on nodes, and `null` otherwise. Each `DroppedEntity` has its kind as
+Plexus names it, its name and a `discarded()` map from `DiscardedWorkKind` to the count the nodes
+discarded, which is empty when nothing was. `unreported()` names the nodes whose discards are not
+known. The records are copies, so they outlive the outcome, and their counts keep unsigned bits.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:drop_report}}
+```
+
+`outcome.stopReport()` returns a `StopReport` record after a `STOP` whose stop ended, and `null`
+otherwise. `ending()` is a `StopEnding`, and `enforcingRequest()` is the execution reference of the
+operator's request that enforced the stop. Each `StopNode` has its `cuts()`, or `null` when the node
+did not report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:stop_report}}
+```
+
 ### Inspect Materialized State
 
 `Outcome.stateInspection()` returns an independently retained inspection, or `null` when the

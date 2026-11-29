@@ -173,7 +173,10 @@ impl SessionServiceImpl {
         if let Some(ending) = state.stop_ending()
             && !ending.resolved.is_empty()
         {
-            lines.push(format!("stop: {}", answer::ending_text(ending, None)));
+            lines.push(format!(
+                "stop: {}",
+                answer::ending_text(&ending.ending, ending.report.as_ref(), None)
+            ));
         }
         lines
     }

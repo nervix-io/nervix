@@ -12,6 +12,7 @@ use crate::{
     },
     codec::UndeclaredEnumValue,
     command::{ALL_EXECUTION_REFERENCE_CONFLICTS, ALL_UNKNOWN_OUTCOME_CAUSES},
+    command_reports::{ALL_DISCARDED_WORK_KINDS, ALL_STOP_CUT_KINDS},
     common::{ALL_MODEL_KINDS, ALL_OUTCOME_ORIGINS},
     consumer::{
         ALL_EMITTER_CLOSE_DISPOSITIONS, ALL_EMITTER_OPEN_REFUSALS, ALL_EMITTER_SETTLEMENTS,
@@ -111,6 +112,11 @@ fn every_enum_maps_exactly_to_its_schema_enum() {
         ALL_EXECUTION_REFERENCE_CONFLICTS,
         wire::ExecutionReferenceConflictKind::ENUM_VALUES,
     );
+    assert_exact_mapping(
+        ALL_DISCARDED_WORK_KINDS,
+        wire::DiscardedWorkKind::ENUM_VALUES,
+    );
+    assert_exact_mapping(ALL_STOP_CUT_KINDS, wire::StopCutKind::ENUM_VALUES);
     assert_exact_mapping(ALL_DOMAIN_STATUSES, wire::DomainStatus::ENUM_VALUES);
     assert_exact_mapping(ALL_NOTICE_LEVELS, wire::NoticeLevel::ENUM_VALUES);
     assert_exact_mapping(ALL_NOTICE_KINDS, wire::NoticeKind::ENUM_VALUES);
@@ -233,6 +239,14 @@ fn every_undeclared_enum_byte_is_refused() {
     assert_undeclared_refused::<crate::ExecutionReferenceConflict, _>(
         wire::ExecutionReferenceConflictKind::ENUM_MAX,
         wire::ExecutionReferenceConflictKind,
+    );
+    assert_undeclared_refused::<nervix_models::DiscardedWorkKind, _>(
+        wire::DiscardedWorkKind::ENUM_MAX,
+        wire::DiscardedWorkKind,
+    );
+    assert_undeclared_refused::<nervix_models::StopCutKind, _>(
+        wire::StopCutKind::ENUM_MAX,
+        wire::StopCutKind,
     );
     assert_undeclared_refused::<nervix_models::DomainStatus, _>(
         wire::DomainStatus::ENUM_MAX,

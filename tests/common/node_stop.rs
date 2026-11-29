@@ -5,8 +5,8 @@
 //! - **Owns.** When a node was first asked to stop and when its task ended, where a node that
 //!   outlived a wait stood in its own shutdown, read from that node's shutdown coordinator, and the
 //!   transition a stop that a scenario waited for prints.
-//! - **Depends on.** The product's shutdown coordinator and its phases, the outcome of the node
-//!   task, and Tokio's monotonic clock.
+//! - **Depends on.** The product's shutdown coordinator, its phases and its teardown steps, the
+//!   outcome of the node task, and Tokio's monotonic clock.
 //! - **Must not know.** Which scenario stopped the node, what the node holds, or why one of its
 //!   phases is slow.
 
@@ -16,7 +16,9 @@ use nervix_primitives::{
     sync::{Arc, watch},
     time::Instant,
 };
-use nervix_server::application::{ShutdownCoordinator, ShutdownOutcome, ShutdownPhase};
+use nervix_server::application::{
+    ShutdownCoordinator, ShutdownOutcome, ShutdownPhase, ShutdownProgress, TerminalTeardownStep,
+};
 
 use super::node_liveness::NodeTaskTerminalOutcome;
 
@@ -33,21 +35,29 @@ pub(crate) enum ProductShutdownDeadline {
 }
 
 /// Where a node's own shutdown stood when the harness read it: the phase its coordinator had
-/// reached, and its shutdown timeout.
+/// reached, the step of terminal teardown it was on, and its shutdown timeout.
 ///
 /// A node that outlives a harness wait is named with this, so a reader can tell a save or a move
-/// that is still going from a terminal teardown that has outlasted them without a debugger.
+/// that is still going from a terminal teardown that has outlasted them, and where that teardown
+/// stands, without a debugger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NodeStopProgress {
     pub(crate) phase: ShutdownPhase,
+    /// The step terminal teardown was on, when the node was in terminal teardown.
+    pub(crate) teardown_step: Option<TerminalTeardownStep>,
     pub(crate) deadline: ProductShutdownDeadline,
 }
 
 impl NodeStopProgress {
-    /// Reads the phase and the shutdown timeout from a node's coordinator. Reading changes nothing
-    /// in the node.
+    /// Reads the phase, the teardown step and the shutdown timeout from a node's coordinator, at one
+    /// moment. Reading changes nothing in the node.
     pub(crate) fn observe(shutdown: &ShutdownCoordinator) -> Self {
-        let deadline = match shutdown.moves_deadline() {
+        let ShutdownProgress {
+            phase,
+            teardown_step,
+            moves_deadline,
+        } = shutdown.progress();
+        let deadline = match moves_deadline {
             None => ProductShutdownDeadline::NotStarted,
             Some(deadline) => {
                 if deadline.has_passed() {
@@ -58,7 +68,8 @@ impl NodeStopProgress {
             }
         };
         Self {
-            phase: shutdown.phase(),
+            phase,
+            teardown_step,
             deadline,
         }
     }
@@ -66,7 +77,11 @@ impl NodeStopProgress {
 
 impl fmt::Display for NodeStopProgress {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "in shutdown phase {:?}, ", self.phase)?;
+        write!(formatter, "in shutdown phase {:?}", self.phase)?;
+        if let Some(step) = self.teardown_step {
+            write!(formatter, " ({step})")?;
+        }
+        formatter.write_str(", ")?;
         match self.deadline {
             ProductShutdownDeadline::NotStarted => {
                 formatter.write_str("before its shutdown timeout began")

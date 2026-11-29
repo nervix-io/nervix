@@ -3,10 +3,10 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Answering the coordinator's drop report request only while it leads, collecting
-//!   every live node's report of a change's runtime revision, and the answer's text for each
-//!   dropped entity.
-//! - **Depends on.** The drop report wire contract, consensus leadership, cluster liveness and the
-//!   runtime's drop ledger.
+//!   every live node's report of a change's runtime revision into the change's drop report, and the
+//!   answer's text for each dropped entity of that report.
+//! - **Depends on.** The drop report vocabulary and its wire contract, consensus leadership, cluster
+//!   liveness and the runtime's drop ledger.
 //! - **Must not know.** How a node destroys an entity or what each kind holds.
 
 #![cfg_attr(
@@ -17,14 +17,14 @@
     )
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use error_stack::Report;
 use nervix_interconnect::{
     HandlerRegistrationError, RemoteOperationFailure, RemoteOperationSubject, Transport,
     entity_drop::{DropReportAnswer, DropReportRequest},
 };
-use nervix_models::{ClusterNodeName, DiscardedWork, DiscardedWorkKind, DomainName, NodeRef};
+use nervix_models::{ClusterNodeName, DomainName, DropReport, NodeRef};
 use nervix_primitives::time::{Instant, sleep};
 
 use crate::application::session_service::SessionServiceImpl;
@@ -36,63 +36,31 @@ fn not_from_the_leader(domain: &DomainName) -> RemoteOperationFailure {
     )
 }
 
-/// What the live nodes discarded for the entities one change dropped, and the nodes whose
-/// discards are not known.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(in crate::application) struct DropReport {
-    /// Every entity's discarded work by kind, summed over the nodes that reported.
-    discarded: BTreeMap<NodeRef, BTreeMap<DiscardedWorkKind, u64>>,
-    /// The nodes that did not report: they left, did not answer in time, or restarted after
-    /// applying the change.
-    unreported: BTreeSet<ClusterNodeName>,
-}
-
-impl DropReport {
-    /// Adds what one node discarded.
-    fn add(&mut self, discarded: Vec<DiscardedWork>) {
-        for work in discarded {
-            let entity = NodeRef::new(work.entity_kind, work.entity);
-            let total = self
-                .discarded
-                .entry(entity)
-                .or_default()
-                .entry(work.kind)
-                .or_default();
-            *total = nervix_primitives::expect_lint!(
-                nervix::clamped_arithmetic,
-                "an operator reads the sum of the counts the nodes reported, and a sum past \
-                 u64::MAX reads as the most the answer can say",
-                total.saturating_add(work.items)
-            );
+/// The answer's clause for `entity`, which `report`'s change dropped.
+pub(in crate::application) fn dropped_entity_text(report: &DropReport, entity: &NodeRef) -> String {
+    let name = format!("{} '{}'", entity.kind.as_str(), entity.identifier.as_str());
+    let mut items = Vec::new();
+    if let Some(kinds) = report.entities.get(entity) {
+        for (kind, count) in kinds {
+            items.push(format!("{} ({count})", kind.describe()));
         }
     }
-
-    /// The answer's clause for `entity`, which the change dropped.
-    pub(in crate::application) fn entity_text(&self, entity: &NodeRef) -> String {
-        let name = format!("{} '{}'", entity.kind.as_str(), entity.identifier.as_str());
-        let mut items = Vec::new();
-        if let Some(kinds) = self.discarded.get(entity) {
-            for (kind, count) in kinds {
-                items.push(format!("{} ({count})", kind.describe()));
-            }
-        }
-        let discarded = if items.is_empty() {
-            "nothing".to_string()
-        } else {
-            items.join(", ")
-        };
-        let mut text = format!("{name} discarded {discarded}, state removed");
-        if !self.unreported.is_empty() {
-            let nodes = self
-                .unreported
-                .iter()
-                .map(ClusterNodeName::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            text.push_str(&format!(" (not reported by {nodes})"));
-        }
-        text
+    let discarded = if items.is_empty() {
+        "nothing".to_string()
+    } else {
+        items.join(", ")
+    };
+    let mut text = format!("{name} discarded {discarded}, state removed");
+    if !report.unreported.is_empty() {
+        let nodes = report
+            .unreported
+            .iter()
+            .map(ClusterNodeName::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(" (not reported by {nodes})"));
     }
+    text
 }
 
 impl SessionServiceImpl {
@@ -125,16 +93,17 @@ impl SessionServiceImpl {
             .drop_report(&request.domain, request.revision))
     }
 
-    /// Collects what every live node discarded for `domain` when it applied the runtime
-    /// `revision` that dropped entities. A node that has not applied it yet is asked again until
-    /// the domain drain timeout passes; one that does not report by then, has left or restarted
-    /// since is named as not reporting.
+    /// Collects what every live node discarded for the entities `dropped` of `domain` when it
+    /// applied the runtime `revision` that dropped them. A node that has not applied it yet is
+    /// asked again until the domain drain timeout passes; one that does not report by then, has
+    /// left or restarted since is named as not reporting.
     pub(in crate::application) async fn collect_drop_report(
         &self,
         domain: &DomainName,
         revision: u64,
+        dropped: &[NodeRef],
     ) -> DropReport {
-        let mut report = DropReport::default();
+        let mut report = DropReport::of(dropped.iter().cloned());
         let Ok(coordination) = self.inner.interconnect.next_coordination_identity() else {
             report.unreported.extend(self.cut_live_nodes().await);
             return report;
@@ -180,7 +149,11 @@ impl SessionServiceImpl {
                     }
                 };
                 match answer {
-                    Ok(DropReportAnswer::Reported(discarded)) => report.add(discarded),
+                    Ok(DropReportAnswer::Reported(discarded)) => {
+                        for work in discarded {
+                            report.add(work);
+                        }
+                    }
                     Ok(DropReportAnswer::Unknown) => {
                         report.unreported.insert(node);
                     }
@@ -209,7 +182,7 @@ impl SessionServiceImpl {
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_models::{ModelKind, ModelName};
+    use nervix_models::{DiscardedWork, DiscardedWorkKind, ModelKind, ModelName};
 
     use super::*;
 
@@ -222,39 +195,30 @@ mod tests {
     }
 
     #[test]
-    fn sums_each_kind_over_the_nodes_and_names_what_did_not_report() {
-        let mut report = DropReport::default();
+    fn the_text_of_a_dropped_entity_is_read_from_its_report() {
         let emitter = NodeRef::new(ModelKind::Emitter, named("published"));
-        report.add(vec![DiscardedWork {
-            entity_kind: ModelKind::Emitter,
-            entity: named("published"),
-            kind: DiscardedWorkKind::UndeliveredRecords,
-            items: 2,
-        }]);
-        report.add(vec![
-            DiscardedWork {
+        let deduplicator = NodeRef::new(ModelKind::Deduplicator, named("dedup_txns"));
+        let mut report = DropReport::of([emitter.clone(), deduplicator.clone()]);
+        for (kind, items) in [
+            (DiscardedWorkKind::UndeliveredRecords, 5),
+            (DiscardedWorkKind::UnprocessedMessages, 1),
+        ] {
+            report.add(DiscardedWork {
                 entity_kind: ModelKind::Emitter,
                 entity: named("published"),
-                kind: DiscardedWorkKind::UndeliveredRecords,
-                items: 3,
-            },
-            DiscardedWork {
-                entity_kind: ModelKind::Emitter,
-                entity: named("published"),
-                kind: DiscardedWorkKind::UnprocessedMessages,
-                items: 1,
-            },
-        ]);
+                kind,
+                items,
+            });
+        }
         assert_eq!(
-            report.entity_text(&emitter),
+            dropped_entity_text(&report, &emitter),
             "emitter 'published' discarded undelivered records (5), unprocessed messages (1), \
              state removed"
         );
 
         report.unreported.insert(node("node-3"));
-        let deduplicator = NodeRef::new(ModelKind::Deduplicator, named("dedup_txns"));
         assert_eq!(
-            report.entity_text(&deduplicator),
+            dropped_entity_text(&report, &deduplicator),
             "deduplicator 'dedup_txns' discarded nothing, state removed (not reported by node-3)"
         );
     }

@@ -73,6 +73,35 @@ public final class Properties {
             require(inspection.json().equals(json), "complete refused JSON");
         }
     }
+    /** Every fact of an outcome's reports, read through the public records, in document order. */
+    public static String reports(Nervix.Outcome outcome) {
+        var text = new StringBuilder();
+        Nervix.DropReport dropped;
+        Nervix.StopReport stopped;
+        try (outcome) {
+            dropped = outcome.dropReport();
+            stopped = outcome.stopReport();
+        }
+        if (dropped != null) {
+            for (var entity : dropped.entities()) {
+                text.append("dropped ").append(entity.kind()).append(' ').append(entity.name());
+                entity.discarded().forEach((kind, items) -> text.append(' ').append(kind.code()).append('=').append(Long.toUnsignedString(items)));
+                text.append('\n');
+            }
+            for (var node : dropped.unreported()) text.append("unreported ").append(node).append('\n');
+        }
+        if (stopped != null) {
+            text.append("stopped ").append(stopped.domain()).append(' ').append(stopped.ending().code()).append(' ').append(stopped.enforcingRequest()).append('\n');
+            for (var node : stopped.nodes()) {
+                text.append("node ").append(node.node()).append(node.cuts() == null ? " unreported\n" : "\n");
+                if (node.cuts() == null) continue;
+                for (var cut : node.cuts()) {
+                    text.append("cut ").append(cut.entityKind()).append(' ').append(cut.entity()).append(' ').append(cut.kind().code()).append(' ').append(cut.reason().code()).append(' ').append(Long.toUnsignedString(cut.items())).append('\n');
+                }
+            }
+        }
+        return text.toString();
+    }
     private static final class Input {
         private final byte[] bytes;
         private int cursor;

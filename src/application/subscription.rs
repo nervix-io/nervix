@@ -91,7 +91,7 @@ use super::{
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult},
     model_mutation::{
         append_command_result, command_batch_result, command_error, command_ok,
-        command_results_message,
+        completed_batch_result,
     },
     session::outbound::{SessionOutbound, SubscriptionWithdrawal},
     session_service::SessionServiceImpl,
@@ -1227,6 +1227,7 @@ impl SessionServiceImpl {
         commands: Vec<PendingSessionCommand>,
         session: InspectingSession<'_>,
         explicit_batch: bool,
+        output: &mut super::command_result::WasmStateOutput<'_>,
     ) -> CommandResult {
         let is_batch = explicit_batch || commands.len() > 1;
         let mut results = Vec::new();
@@ -1276,6 +1277,7 @@ impl SessionServiceImpl {
                             &command.source,
                             command.domain.as_ref(),
                             session,
+                            output,
                         )
                         .await;
                     if !result.succeeded() {
@@ -1295,11 +1297,7 @@ impl SessionServiceImpl {
                 .verified("the empty check above already returned");
         }
 
-        let message = command_results_message(&results);
-        CommandResult {
-            statements: results,
-            ..command_ok(message)
-        }
+        completed_batch_result(results, None)
     }
 
     pub(in crate::application) async fn subscription_target_from_schedule(
@@ -1763,18 +1761,14 @@ impl SessionServiceImpl {
         if results.is_empty() {
             return command_error("empty command".to_string());
         }
-        let message = command_results_message(&results);
-        CommandResult {
-            statements: results,
-            transaction,
-            ..command_ok(message)
-        }
+        completed_batch_result(results, transaction)
     }
 
     pub(in crate::application) async fn process_session_command_operations(
         &self,
         operations: Vec<SessionCommandOperation>,
         subscriptions: &mut SessionSubscriptions,
+        output: &mut super::command_result::WasmStateOutput<'_>,
     ) -> CommandResult {
         let is_batch = operations.len() > 1;
         let mut results = Vec::new();
@@ -1835,10 +1829,20 @@ impl SessionServiceImpl {
                     self.revert_bound_transaction(subscriptions).await
                 }
                 SessionCommandOperation::Execute(command) => {
+                    let slot = u64::try_from(results.len()).assured("a statement index fits u64");
+                    let mut indexed = |mut record, deadline| {
+                        if let nervix_client_wire::WasmStateRecord::Started { statement, .. } =
+                            &mut record
+                        {
+                            *statement = slot;
+                        }
+                        output(record, deadline)
+                    };
                     self.process_pending_session_commands(
                         vec![command],
                         subscriptions.inspecting(),
                         false,
+                        &mut indexed,
                     )
                     .await
                 }
@@ -1863,12 +1867,7 @@ impl SessionServiceImpl {
         if results.is_empty() {
             return command_error("empty command".to_string());
         }
-        let message = command_results_message(&results);
-        CommandResult {
-            statements: results,
-            transaction,
-            ..command_ok(message)
-        }
+        completed_batch_result(results, transaction)
     }
 }
 
