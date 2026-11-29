@@ -28,12 +28,11 @@ use nervix_consensus::{
     TransactionStepEffect, TransactionStepResult,
 };
 use nervix_models::{
-    CanonicalImpactSet, CommandExecutionReference, ConfigurationTransition, DomainLifecycleCommand,
-    DomainName, DomainSchedule, DomainState, DomainStatus, ExecutionStepImpactReport,
-    ImpactNodeCoverage, ImpactPlanningBasis, Model, ModelIndex, NodeRef, OwnershipMoveImpact,
-    ResourceId, ResourceName, ResourceUploads, Statement, TransactionOperationAdmission,
-    TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
-    UserName,
+    CanonicalImpactSet, CommandExecutionReference, DomainLifecycleCommand, DomainName,
+    DomainSchedule, DomainState, DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage,
+    ImpactPlanningBasis, Model, ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName,
+    ResourceUploads, Statement, TransactionOperationAdmission, TransactionOperationNumber,
+    TransactionPosition, TransactionPreviewIdentity, TransactionStatus, UserName,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::sync::{
@@ -636,43 +635,6 @@ fn finished_transaction_attachment(
         ),
         diagnostics,
     })
-}
-
-/// The entities that run on nodes which `statements` drop, in written order. A committed run
-/// reports what the nodes discarded for each of them it dropped, as [`committed_drops`] tells.
-pub(in crate::application) fn dropped_running_entities<'a>(
-    statements: impl IntoIterator<Item = &'a Statement>,
-) -> Vec<NodeRef> {
-    let mut dropped = Vec::new();
-    for statement in statements {
-        if let Statement::Drop(drop) = statement
-            && drop.kind.is_schedulable()
-        {
-            dropped.push(NodeRef::new(drop.kind, drop.name.clone()));
-        }
-    }
-    dropped
-}
-
-/// The entities among `dropped` that a committed step of `transaction` dropped, in the order
-/// `dropped` lists them. A step that drops an entity and creates it again leaves it as it was or
-/// changes it, and does not drop it.
-fn committed_drops(transaction: &ReplicatedTransaction, dropped: &[NodeRef]) -> Vec<NodeRef> {
-    let mut removed = BTreeSet::new();
-    for step in transaction.commit_results() {
-        for impact in &step.impact.planned().effects.changed_configuration {
-            if let ConfigurationTransition::Dropped { node } = &impact.transition {
-                removed.insert(node.clone());
-            }
-        }
-    }
-    let mut committed = Vec::new();
-    for entity in dropped {
-        if removed.contains(entity) {
-            committed.push(entity.clone());
-        }
-    }
-    committed
 }
 
 pub(in crate::application) fn is_queueable_transaction_statement(statement: &Statement) -> bool {
@@ -1715,19 +1677,10 @@ impl SessionServiceImpl {
             },
             TransactionState::Committing(_) => current,
             TransactionState::Finished(_) => {
-                return transaction_commit_result(&current);
+                let result = transaction_commit_result(&current);
+                return Box::pin(self.with_published_drop_report(&current, result)).await;
             }
         };
-        // Every node records what it discarded for the entities the transaction drops under the
-        // runtime revision that dropped them, which comes after this one. A finished transaction
-        // keeps no statements, so the entities they drop are read before the commit.
-        let revision_before_commit = self.inner.consensus.current_runtime_revision().await;
-        let dropped = dropped_running_entities(
-            started
-                .statements
-                .iter()
-                .map(|statement| &statement.request.statement),
-        );
         let finished = if matches!(started.state, TransactionState::Finished(_)) {
             Ok(started)
         } else {
@@ -1767,15 +1720,8 @@ impl SessionServiceImpl {
         }
         match finished {
             Ok(transaction) => {
-                let mut result = transaction_commit_result(&transaction);
-                Box::pin(self.report_transaction_drops(
-                    &transaction,
-                    &dropped,
-                    revision_before_commit,
-                    &mut result,
-                ))
-                .await;
-                result
+                let result = transaction_commit_result(&transaction);
+                Box::pin(self.with_published_drop_report(&transaction, result)).await
             }
             Err(error) => {
                 let proposal_error = error.downcast_ref::<ConsensusError>();
@@ -1794,7 +1740,9 @@ impl SessionServiceImpl {
                         // Another coordinator's recorded outcome owns the reply after this
                         // attempt has released its execution lock, including a recorded failure.
                         drop(result);
-                        return transaction_commit_result(&transaction);
+                        let result = transaction_commit_result(&transaction);
+                        return Box::pin(self.with_published_drop_report(&transaction, result))
+                            .await;
                     }
                     if matches!(transaction.state, TransactionState::Committing(_))
                         && !matches!(proposal_error, Some(ConsensusError::LeadershipLost { .. }))
@@ -1809,37 +1757,43 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Adds to a committed transaction's answer, as text and as its drop report, what the nodes
-    /// discarded for every running entity of `dropped`, which its `DROP` statements name, that it
-    /// did drop. The nodes recorded it under a runtime revision after `revision_before_commit`.
-    async fn report_transaction_drops(
+    /// Collects and renders the drops published by this committed transaction. Each node may
+    /// have applied a newer runtime revision containing the same changes, so the collection
+    /// includes installations up to the transaction's terminal consensus revision.
+    async fn with_published_drop_report(
         &self,
         transaction: &ReplicatedTransaction,
-        dropped: &[NodeRef],
-        revision_before_commit: u64,
-        result: &mut CommandResult,
-    ) {
-        if dropped.is_empty()
-            || !matches!(
-                transaction.finished_outcome(),
-                Some(TransactionOutcome::Committed)
-            )
-        {
-            return;
+        mut result: CommandResult,
+    ) -> CommandResult {
+        let TransactionState::Finished(finished) = &transaction.state else {
+            return result;
+        };
+        if !matches!(finished.outcome, TransactionOutcome::Committed) {
+            return result;
         }
-        let dropped = committed_drops(transaction, dropped);
-        if dropped.is_empty() {
-            return;
+        let mut publications = finished
+            .results
+            .iter()
+            .filter_map(TransactionStepResult::published_drop);
+        let Some(first) = publications.next() else {
+            return result;
+        };
+        let mut dropped = first.entities.clone();
+        for publication in publications {
+            dropped.extend(publication.entities.iter().cloned());
         }
-        let first_revision = revision_before_commit
-            .checked_add(1)
-            .assured("a committed runtime revision stays below u64::MAX");
-        let report =
-            Box::pin(self.collect_drop_report(&transaction.domain, first_revision, &dropped)).await;
+        let report = Box::pin(self.collect_drop_report(
+            &transaction.domain,
+            first.revision,
+            Some(finished.outcome_revision),
+            &dropped,
+        ))
+        .await;
         for entity in &dropped {
             append_command_output(&mut result.message, &dropped_entity_text(&report, entity));
         }
         result.drop_report = Some(Box::new(report));
+        result
     }
 
     pub(in crate::application) async fn execute_replicated_commit(
@@ -2249,10 +2203,7 @@ impl SessionServiceImpl {
                 expected_next_statement: first_statement,
                 next_statement,
                 at: current_timestamp(),
-                result: TransactionStepResult {
-                    impact,
-                    result: replicated_result,
-                },
+                result: TransactionStepResult::new(impact, replicated_result),
                 effect,
                 completion,
             })

@@ -35,9 +35,8 @@ use super::{
         model_mutation::command_error,
         session_service::SessionServiceImpl,
     },
-    PreparedTransactionAdmission, TransactionCommitError, dropped_running_entities,
-    is_queueable_transaction_statement, transaction_commit_error_message,
-    transaction_commit_result, transaction_statement_label,
+    PreparedTransactionAdmission, TransactionCommitError, is_queueable_transaction_statement,
+    transaction_commit_error_message, transaction_commit_result, transaction_statement_label,
 };
 
 fn standalone_transaction_result(transaction: &ReplicatedTransaction) -> CommandResult {
@@ -223,10 +222,6 @@ impl SessionServiceImpl {
             Ok(transaction) => transaction,
             Err(result) => return *result,
         };
-        // Every node records what it discarded for an entity the command drops under the runtime
-        // revision that dropped it, which comes after this one.
-        let revision_before_commit = self.inner.consensus.current_runtime_revision().await;
-        let dropped = dropped_running_entities([&request.statement]);
         let committing = match self.admit_standalone_commit(&command, admitted).await {
             Ok(transaction) => transaction,
             Err(result) => return *result,
@@ -238,15 +233,8 @@ impl SessionServiceImpl {
         };
         let error = match finished {
             Ok(transaction) => {
-                let mut result = standalone_transaction_result(&transaction);
-                Box::pin(self.report_transaction_drops(
-                    &transaction,
-                    &dropped,
-                    revision_before_commit,
-                    &mut result,
-                ))
-                .await;
-                return result;
+                let result = standalone_transaction_result(&transaction);
+                return Box::pin(self.with_published_drop_report(&transaction, result)).await;
             }
             Err(error) => error,
         };
@@ -274,7 +262,10 @@ impl SessionServiceImpl {
             match &attempt.state {
                 // Another coordinator can finish the transaction while this attempt fails.
                 // Its recorded outcome decides the command, rather than this attempt's report.
-                TransactionState::Finished(_) => return standalone_transaction_result(&attempt),
+                TransactionState::Finished(_) => {
+                    let result = standalone_transaction_result(&attempt);
+                    return Box::pin(self.with_published_drop_report(&attempt, result)).await;
+                }
                 TransactionState::Committing(_) => {
                     // The committing transaction holds the command's domain mutation lease, and a
                     // pause its step engaged stays its own until that step's application completes.

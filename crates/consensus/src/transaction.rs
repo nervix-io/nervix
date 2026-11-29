@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use arch_into::ArchInto as _;
 use error_stack::Report;
@@ -6,10 +6,11 @@ use meticulous::OptionExt as _;
 #[cfg(test)]
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ActualExecutionStepImpact, CommandExecutionReference, DomainName, DomainSchedule,
-    ExecutionStepImpactReport, ExecutionStepOutcome, ImpactDiagnostic, ImpactDiagnosticKind,
-    ResourceName, Statement, Timestamp, TransactionOperationAdmission, TransactionOperationNumber,
-    TransactionOperationRange, TransactionPreviewIdentity, UserName,
+    ActualExecutionStepImpact, CommandExecutionReference, ConfigurationTransition, DomainName,
+    DomainSchedule, ExecutionStepImpactReport, ExecutionStepOutcome, ImpactDiagnostic,
+    ImpactDiagnosticKind, NodeRef, ResourceName, Statement, Timestamp,
+    TransactionOperationAdmission, TransactionOperationNumber, TransactionOperationRange,
+    TransactionPreviewIdentity, UserName,
 };
 pub use nervix_models::{
     TransactionCommitPlan, TransactionCommitPlanHeader, TransactionCommitPlanStep,
@@ -224,9 +225,23 @@ pub struct TransactionCommandResult {
 pub struct TransactionStepResult {
     pub impact: ExecutionStepImpactReport,
     pub result: TransactionCommandResult,
+    pub(crate) published_drop: Option<Box<PublishedTransactionDrop>>,
 }
 
 impl TransactionStepResult {
+    pub fn new(impact: ExecutionStepImpactReport, result: TransactionCommandResult) -> Self {
+        Self {
+            impact,
+            result,
+            published_drop: None,
+        }
+    }
+
+    /// The report a coordinator can collect for this step after its application completed.
+    pub fn published_drop(&self) -> Option<&PublishedTransactionDrop> {
+        self.published_drop.as_deref()
+    }
+
     pub fn operation_range(&self) -> TransactionOperationRange {
         self.impact.operations()
     }
@@ -251,6 +266,16 @@ impl TransactionStepResult {
         }
         Some(next)
     }
+}
+
+/// The runtime revision published by a completed model step and its effective DROP statements,
+/// in written order. The finished transaction keeps this after it discards the queued source.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct PublishedTransactionDrop {
+    pub revision: u64,
+    pub entities: Vec<NodeRef>,
 }
 
 #[cfg(test)]
@@ -344,6 +369,54 @@ pub struct TransactionApplyingStep {
     pub result: TransactionStepResult,
     pub effect: Option<TransactionStepEffect>,
     pub completion: Option<TransactionOutcome>,
+}
+
+impl TransactionApplyingStep {
+    fn published_drop(
+        &self,
+        statements: &[TransactionStatement],
+    ) -> Option<PublishedTransactionDrop> {
+        let Some(TransactionStepEffect::ReplaceDomainSchedule { .. }) = &self.effect else {
+            return None;
+        };
+        if !self.result.result.success {
+            return None;
+        }
+
+        let mut removed = BTreeSet::new();
+        for impact in &self.result.impact.planned().effects.changed_configuration {
+            if let ConfigurationTransition::Dropped { node } = &impact.transition
+                && node.kind.is_schedulable()
+            {
+                removed.insert(node.clone());
+            }
+        }
+        if removed.is_empty() {
+            return None;
+        }
+
+        let operations = self.result.operation_range();
+        let applied = statements
+            .get(operations.first_index()..operations.end_index())
+            .verified("the admitted step checked its range against these queued statements");
+        let mut entities = Vec::new();
+        for operation in applied {
+            let Statement::Drop(drop) = &operation.request.statement else {
+                continue;
+            };
+            let entity = NodeRef::new(drop.kind, drop.name.clone());
+            if removed.contains(&entity) {
+                entities.push(entity);
+            }
+        }
+        if entities.is_empty() {
+            return None;
+        }
+        Some(PublishedTransactionDrop {
+            revision: self.effect_revision,
+            entities,
+        })
+    }
 }
 
 #[derive(
@@ -1109,7 +1182,8 @@ impl ReplicatedTransaction {
                 statement_count: self.statements.len(),
             }));
         }
-        if applying.result.first_statement() != expected_next_statement
+        if applying.result.published_drop.is_some()
+            || applying.result.first_statement() != expected_next_statement
             || Some(applying.result.statement_count())
                 != applying.next_statement.checked_sub(expected_next_statement)
         {
@@ -1159,6 +1233,10 @@ impl ReplicatedTransaction {
         }
         applying.result.impact.actual_mut().quiescence = actual.quiescence;
         applying.result.impact.actual_mut().effects = actual.effects;
+        if application_failure.is_none() {
+            let publication = applying.published_drop(&self.statements);
+            applying.result.published_drop = publication.map(Box::new);
+        }
 
         let completion = if let Some(error) = application_failure {
             applying.result.result.success = false;
@@ -1535,6 +1613,7 @@ pub(crate) fn assert_count_archives(count: usize) {
         effect_revision: 1,
         next_statement: count,
         result: TransactionStepResult {
+            published_drop: None,
             impact,
             result: TransactionCommandResult {
                 success: true,
@@ -1688,6 +1767,7 @@ mod tests {
             effect_revision: 4,
             next_statement: 1,
             result: TransactionStepResult {
+                published_drop: None,
                 impact: ExecutionStepImpactReport::new(
                     operations,
                     PlannedExecutionStepImpact {

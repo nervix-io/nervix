@@ -2687,6 +2687,7 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
             next_statement: 1,
             at,
             result: Box::new(TransactionStepResult {
+                published_drop: None,
                 impact: applying_impact,
                 result: TransactionCommandResult {
                     success: true,
