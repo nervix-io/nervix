@@ -40,17 +40,17 @@ use crate::{
     CommandExecutionTransactionOperation, CommandExecutionTransactionRequest,
     CommandExecutionTransactionStatus, CommandExecutionTransactionTarget, DiagnosticSpan,
     DomainMutationOwner, DomainPlanningInputs, DomainResourcePlanningInputs, FinishedTransaction,
-    LeaderTenure, RecordedBackupArchive, ReplicatedTransaction, RestoreExecution,
-    RestoreStepEffect, RestoredResource, ScheduleTopologyInputs, TransactionActivity,
-    TransactionApplicationOutcome, TransactionApplyingStep, TransactionCommandResult,
-    TransactionCommitAdmissionFailure, TransactionCommitAdmissionPlan, TransactionCommitPlanHeader,
-    TransactionCommitProgress, TransactionDiagnostic, TransactionOutcome, TransactionQueueLimits,
-    TransactionReportArchive, TransactionScheduleEligibility, TransactionState,
-    TransactionStatement, TransactionStatementRequest, TransactionStepEffect,
-    TransactionStepResult, UserRecord, command_execution::CommandExecutionRecords,
-    domain_mutation::DomainMutationLease, restore::DomainRestoreInstallation,
-    transaction::AcceptedTransactionStatement, transaction_plan::TransactionCommitPlanRecords,
-    transaction_report::TransactionReportRecords,
+    LeaderTenure, PublishedTransactionDrop, RecordedBackupArchive, ReplicatedTransaction,
+    RestoreExecution, RestoreStepEffect, RestoredResource, ScheduleTopologyInputs,
+    TransactionActivity, TransactionApplicationOutcome, TransactionApplyingStep,
+    TransactionCommandResult, TransactionCommitAdmissionFailure, TransactionCommitAdmissionPlan,
+    TransactionCommitPlanHeader, TransactionCommitProgress, TransactionDiagnostic,
+    TransactionOutcome, TransactionQueueLimits, TransactionReportArchive,
+    TransactionScheduleEligibility, TransactionState, TransactionStatement,
+    TransactionStatementRequest, TransactionStepEffect, TransactionStepResult, UserRecord,
+    command_execution::CommandExecutionRecords, domain_mutation::DomainMutationLease,
+    restore::DomainRestoreInstallation, transaction::AcceptedTransactionStatement,
+    transaction_plan::TransactionCommitPlanRecords, transaction_report::TransactionReportRecords,
 };
 
 /// The most records of one family a generated revision holds, and the most items of one list a
@@ -512,7 +512,7 @@ fn transaction_step_result(
 ) -> TransactionStepResult {
     let impact = arbitrary.execution_step_impact_report(domain, operations);
     let result = transaction_command_result(arbitrary, success, None);
-    TransactionStepResult { impact, result }
+    TransactionStepResult::new(impact, result)
 }
 
 /// The results of `steps` of a transaction of `domain`, every one of which applied successfully.
@@ -523,7 +523,22 @@ fn applied_results(
 ) -> Vec<TransactionStepResult> {
     let mut results = Vec::with_capacity(steps.len());
     for step in steps {
-        results.push(transaction_step_result(arbitrary, domain, *step, true));
+        let mut result = transaction_step_result(arbitrary, domain, *step, true);
+        let mut entities = Vec::new();
+        for config in &result.impact.planned().effects.changed_configuration {
+            if let nervix_models::ConfigurationTransition::Dropped { node } = &config.transition
+                && node.kind.is_schedulable()
+            {
+                entities.push(node.clone());
+            }
+        }
+        if !entities.is_empty() {
+            result.published_drop = Some(Box::new(PublishedTransactionDrop {
+                revision: arbitrary.entropy().any_u64(),
+                entities,
+            }));
+        }
+        results.push(result);
     }
     results
 }

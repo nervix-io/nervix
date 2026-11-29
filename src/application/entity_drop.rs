@@ -77,8 +77,8 @@ impl SessionServiceImpl {
         Ok(())
     }
 
-    /// Answers what this node discarded for the request's domain from its runtime revision on,
-    /// only to the current leader.
+    /// Answers what this node discarded for the requested domain and revisions, only to the
+    /// current leader.
     pub(super) async fn handle_drop_report_request(
         &self,
         peer: &ClusterNodeName,
@@ -87,10 +87,11 @@ impl SessionServiceImpl {
         if self.inner.consensus.current_leader().await.as_ref() != Some(peer) {
             return Err(not_from_the_leader(&request.domain));
         }
-        Ok(self
-            .inner
-            .runtime
-            .drop_report(&request.domain, request.revision))
+        Ok(self.inner.runtime.drop_report(
+            &request.domain,
+            request.revision,
+            request.through_revision,
+        ))
     }
 
     /// Collects what every live node discarded for the entities `dropped` of `domain` when it
@@ -101,6 +102,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         revision: u64,
+        through_revision: Option<u64>,
         dropped: &[NodeRef],
     ) -> DropReport {
         let mut report = DropReport::of(dropped.iter().cloned());
@@ -124,6 +126,7 @@ impl SessionServiceImpl {
                     coordination: coordination.clone(),
                     domain: domain.clone(),
                     revision,
+                    through_revision,
                 };
                 let answer = if &node == self.inner.consensus.local_node_id() {
                     self.handle_drop_report_request(&node, request).await
