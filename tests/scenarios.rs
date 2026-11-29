@@ -2600,6 +2600,57 @@ async fn then_http_receiver_request_carries_cbor_byte_string_elements(
     );
 }
 
+/// Compare a captured CBOR body, as the CBOR data item it decodes to, with the docstring's JSON
+/// object read as a CBOR map: a JSON integer is a CBOR integer, a JSON number with a fraction a
+/// CBOR float and a JSON string CBOR text. CBOR writes a map with a definite or an indefinite length
+/// and a float in the width that holds it; each pair is the same item.
+#[then(expr = "HTTP receiver {string} request {int} carries this CBOR item")]
+async fn then_http_receiver_request_carries_cbor_item(
+    world: &mut ScenarioWorld,
+    name: String,
+    position: usize,
+    #[step] step: &Step,
+) {
+    let payload = expand_placeholders(world, docstring(step));
+    let json: serde_json::Value =
+        serde_json::from_str(&payload).expect("CBOR fixture must be valid JSON");
+    let expected =
+        ciborium::value::Value::serialized(&json).expect("JSON fixture fits a CBOR value");
+    let request = captured_http_request(world, &name, position);
+    let received: ciborium::value::Value = ciborium::from_reader(request.body.as_slice())
+        .unwrap_or_else(|error| {
+            panic!("HTTP receiver '{name}' request {position} must carry one CBOR item: {error}")
+        });
+    assert_eq!(
+        received, expected,
+        "HTTP receiver '{name}' request {position} must carry the complete CBOR item"
+    );
+}
+
+/// Compare a captured JSON body, as the JSON value it parses to, with the docstring's value. A JAQ
+/// program's JSON writer spaces its output as its own formatter does; the value it wrote is what a
+/// reader receives.
+#[then(expr = "HTTP receiver {string} request {int} carries this JSON value")]
+async fn then_http_receiver_request_carries_json_value(
+    world: &mut ScenarioWorld,
+    name: String,
+    position: usize,
+    #[step] step: &Step,
+) {
+    let payload = expand_placeholders(world, docstring(step));
+    let expected: serde_json::Value =
+        serde_json::from_str(&payload).expect("the JSON fixture must be valid JSON");
+    let request = captured_http_request(world, &name, position);
+    let received: serde_json::Value =
+        serde_json::from_slice(&request.body).unwrap_or_else(|error| {
+            panic!("HTTP receiver '{name}' request {position} must carry one JSON value: {error}")
+        });
+    assert_eq!(
+        received, expected,
+        "HTTP receiver '{name}' request {position} must carry the complete JSON value"
+    );
+}
+
 /// Finds the one captured request with the docstring's request line, wherever it arrived, and
 /// compares it with the request the docstring describes. Requests of independent branches or
 /// source relays have no order between them, so a scenario names each by its request line.
@@ -36575,6 +36626,21 @@ async fn then_last_server_error_does_not_contain(world: &mut ScenarioWorld, #[st
 /// The typed error the last captured server error carries beside its text: the error's class and
 /// the graph node that produced it. A client reads these fields, never the text, so the step
 /// compares them exactly. `kind` is the node kind's snake_case name, as `DESCRIBE` writes it.
+/// The server error the last step matched carries the docstring too: one report renders its whole
+/// chain once, so the context and the cause beneath it are fragments of the same message.
+#[then(expr = "the last server error also contains")]
+async fn then_last_server_error_also_contains(world: &mut ScenarioWorld, #[step] step: &Step) {
+    let expected = expand_placeholders(world, docstring(step).trim());
+    let Some(captured) = world.last_server_error.as_ref() else {
+        panic!("server error must be captured before assertion");
+    };
+    assert!(
+        captured.message.contains(&expected),
+        "the last server error must contain {expected:?}: {}",
+        captured.message
+    );
+}
+
 #[then(expr = "the last server error reports the class {string} of the {word} {string}")]
 async fn then_last_server_error_reports_the_class_of_the_node(
     world: &mut ScenarioWorld,

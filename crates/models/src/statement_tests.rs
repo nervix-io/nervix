@@ -6,12 +6,13 @@ use crate::{
     AlterIngestorError, AlterIngestorOperation, AlterPlacement, AlterPlacementError,
     AlterPlacementOperation, AlterRelay, AlterRelayError, AlterRelayOperation,
     AlterTransportIngestorOperation, BranchSelection, ClientIngestMode, ClientIngestorEntity,
-    ClientProducerIngestor, CodecBatchContainer, CodecJaqFormat, CodecJaqTransformations,
-    CodecProtobufConfig, CodecWireFormat, CreateGenerator, CreateIngestor, CreatePlacement,
-    CreateRelay, EndpointIngestMode, Expression, FlushPolicy, GeneralErrorPolicy,
-    HttpEndpointIngestor, HttpIngestorEntity, IngestQuiesceMode, IngestorAlteration,
-    IngestorEntityKind, KafkaIngestorEntity, KafkaTopicIngestor, Literal, MaterializedRelayState,
-    ModelKind, PlacementPolicy, ProcessorOutput, ProcessorOutputs, RelayBranching, RetryPolicy,
+    ClientProducerIngestor, CodecBatchContainer, CodecEncoding, CodecJaqFormat,
+    CodecJaqTransformations, CodecProtobufConfig, CodecWireFormat, CreateGenerator, CreateIngestor,
+    CreatePlacement, CreateRelay, DurationRounding, EndpointIngestMode, Expression, FlushPolicy,
+    GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestorEntity, IngestQuiesceMode,
+    IngestorAlteration, IngestorEntityKind, KafkaIngestorEntity, KafkaTopicIngestor, Literal,
+    MaterializedRelayState, ModelKind, PlacementPolicy, ProcessorOutput, ProcessorOutputs,
+    RelayBranching, RetryPolicy,
 };
 
 fn named<N>(raw: &str) -> N
@@ -1020,4 +1021,47 @@ fn inherited_declarations_keep_discovered_and_declared_counts_distinct() {
         crate::ParametrizerPartitions::ONE.direct_layout(),
         Some(crate::ResolvedParametrizerPartitions::ONE)
     );
+}
+
+/// Only the coarse duration units take a rounding word: each keeps the word it is given, writes it
+/// after its keyword, and every other rule refuses one.
+#[test]
+fn only_a_coarse_duration_unit_takes_a_rounding_word() {
+    use strum::IntoEnumIterator as _;
+
+    for encoding in CodecEncoding::iter() {
+        let coarse = matches!(
+            encoding,
+            CodecEncoding::Micros { .. }
+                | CodecEncoding::Millis { .. }
+                | CodecEncoding::Seconds { .. }
+        );
+        assert_eq!(encoding.takes_rounding(), coarse, "{encoding}");
+        for rounding in [
+            None,
+            Some(DurationRounding::Round),
+            Some(DurationRounding::Floor),
+        ] {
+            let rounded = encoding.with_rounding(rounding);
+            assert_eq!(rounded.is_some(), coarse, "{encoding} {rounding:?}");
+            if let Some(rounded) = rounded {
+                assert_eq!(rounded.rounding(), rounding, "{encoding}");
+                assert_eq!(rounded.as_ref(), encoding.as_ref());
+            }
+        }
+        assert_eq!(
+            encoding.internal_type() == crate::ParseAsType::Duration,
+            encoding != CodecEncoding::Rfc3339 && encoding != CodecEncoding::Base64,
+            "{encoding}"
+        );
+    }
+    assert_eq!(
+        CodecEncoding::Seconds {
+            rounding: Some(DurationRounding::Ceil)
+        }
+        .to_string(),
+        "SECONDS CEIL"
+    );
+    assert_eq!(CodecEncoding::Iso8601.to_string(), "ISO8601");
+    assert!(CodecEncoding::Nanos.counts_units() && !CodecEncoding::Iso8601.counts_units());
 }

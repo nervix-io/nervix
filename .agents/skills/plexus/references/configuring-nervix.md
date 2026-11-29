@@ -264,12 +264,14 @@ current connection, retry and deadline limits.
   `integer`, `float`, `boolean`, `text`, `bytes`, or `array`, where `bytes` carries native CBOR byte
   strings; AVRO fields `boolean`, `int`, `long`, `float`, `double`, `string`, `bytes`, or
   `array<item>`. `DATETIME` binds a JSON or AVRO `string` or a CBOR `text` with `ENCODE field AS
-  RFC3339`, and AVRO `int` and `long` bind only `I32` and `I64`. No wire type binds a `DURATION`:
-  a codec, of any family, whose schema holds one is refused when it is created.
+  RFC3339`, and AVRO `int` and `long` bind only `I32` and `I64`. A `DURATION` binds a text field
+  with `ENCODE field AS ISO8601`, or an integer or float field (AVRO `long` or `double`, never
+  `int` or `float`) with `NANOS`, `MICROS`, `MILLIS` or `SECONDS`, the last three with an optional
+  `ROUND`, `CEIL` or `FLOOR`. A JAQ or protobuf codec sees a `DURATION` as ISO 8601 text.
 - AVRO arrays declare their item type, `array<item>`, nested exactly as deep as the internal
   `ARRAY`/`VEC` layers, and the item binds the innermost element as a scalar field would. JSON and
-  CBOR arrays stay bare; a `DATETIME` element in any format and a `BYTES` element carried as text
-  need the list field's `ENCODE field AS RFC3339|BASE64` rule.
+  CBOR arrays stay bare; a `DATETIME` element in any format, a `BYTES` element carried as text and
+  a `DURATION` element need the list field's `ENCODE` rule.
 - Every codec explicitly declares text interchange with `ENCODE field AS RFC3339` for datetimes
   and `ENCODE field AS BASE64` for bytes in JSON or AVRO strings. Read `Schemas And Codecs` for
   the exact binding matrix and native byte representations. Every JAQ-backed

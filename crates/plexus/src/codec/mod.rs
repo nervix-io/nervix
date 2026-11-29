@@ -17,8 +17,8 @@ mod wire;
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
-    CodecEncoding, CodecEncodingRule, CreateCodec, CreateStatement, RequestedResourceVersion,
-    SchemaName,
+    CodecEncoding, CodecEncodingRule, CreateCodec, CreateStatement, DurationRounding,
+    RequestedResourceVersion, SchemaName,
 };
 
 use crate::{
@@ -36,14 +36,44 @@ fn target_schema<'src>()
         .ignore_then(schema_ref())
 }
 
+/// The word after a coarse duration unit that rounds a value which is not a whole number of it.
+fn duration_rounding<'src>()
+-> impl Parser<'src, &'src [Token], Option<DurationRounding>, extra::Err<ParseError<'src>>> + Clone
+{
+    choice((
+        kw(Identifier::Round).to(DurationRounding::Round),
+        kw(Identifier::Ceil).to(DurationRounding::Ceil),
+        kw(Identifier::Floor).to(DurationRounding::Floor),
+    ))
+    .or_not()
+}
+
+/// One encoding rule after `AS`. `ISO8601` and `NANOS` carry every duration exactly, so only the
+/// coarser units take a rounding word.
+fn encoding<'src>()
+-> impl Parser<'src, &'src [Token], CodecEncoding, extra::Err<ParseError<'src>>> + Clone {
+    choice((
+        kw(Identifier::Rfc3339).to(CodecEncoding::Rfc3339),
+        kw(Identifier::Base64).to(CodecEncoding::Base64),
+        kw(Identifier::Iso8601).to(CodecEncoding::Iso8601),
+        kw(Identifier::Nanos).to(CodecEncoding::Nanos),
+        kw(Identifier::Micros)
+            .ignore_then(duration_rounding())
+            .map(|rounding| CodecEncoding::Micros { rounding }),
+        kw(Identifier::Millis)
+            .ignore_then(duration_rounding())
+            .map(|rounding| CodecEncoding::Millis { rounding }),
+        kw(Identifier::Seconds)
+            .ignore_then(duration_rounding())
+            .map(|rounding| CodecEncoding::Seconds { rounding }),
+    ))
+}
+
 fn encoding_rules<'src>()
 -> impl Parser<'src, &'src [Token], Vec<CodecEncodingRule>, extra::Err<ParseError<'src>>> + Clone {
     let encoding_rule = field_ref()
         .then_ignore(kw(Identifier::As))
-        .then(choice((
-            kw(Identifier::Rfc3339).to(CodecEncoding::Rfc3339),
-            kw(Identifier::Base64).to(CodecEncoding::Base64),
-        )))
+        .then(encoding())
         .map(|(field, encoding)| CodecEncodingRule { field, encoding })
         .boxed();
     kw(Identifier::Encode)

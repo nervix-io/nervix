@@ -1264,7 +1264,7 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_18f132802586753f_*` consensus namespace
+This revision requires the `raft_45e9defea3da12c9_*` consensus namespace
 and `ClusterState` encoding 63. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
