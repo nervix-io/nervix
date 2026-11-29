@@ -3487,16 +3487,17 @@ or more as HTTP/2 counts it,
 and invalid final framing, before the status is classified, and the connector refuses a status
 above `599`. Complete valid final
 `2xx` headers deliver one request, without awaiting or interpreting its body. `408`, `425`, `429`,
-`5xx`, `401`, `403`, `407`, a proxy that cannot be reached or refuses its tunnel, and transport or
-header failures end the attempt with the current and later requests unresolved; the authentication
-statuses retain a distinct infrastructure reason. Other `3xx`/`4xx`, including a redirect the
+`5xx`, `401`, `407`, a proxy that cannot be reached or refuses its tunnel, and transport or
+header failures end the attempt as transient, with the current and later requests unresolved.
+The declared `403` outcome leaves the same work unresolved and reports a misconfiguration. All
+three authentication or authorization statuses retain their code. Other `3xx`/`4xx`, including a redirect the
 client does not follow, and `101` reject their one request with a structured external message
 error, then publication continues with the next request. The host applies delivered and rejected
 members, branches and acknowledgements and keeps unresolved prepared bytes for retry.
 
 A failed attempt keeps its cause beneath the attempt's own error: the resolver's lookup failure,
 or the socket or TLS error. The connector attaches the description of that chain to the attempt's
-publish failure, and the host reports it as the emitter's transient error and runtime event. It
+publish failure, and the host reports the runtime event and the typed status in `DESCRIBE EMITTER`. It
 names the status or the transport cause and never the evaluated target, a header value or a body.
 The connector keeps its client after a failed attempt, so the host's retry sends the pending
 request without reopening it, and the failure stays reported until the request resolves. The
@@ -3507,7 +3508,7 @@ When the final head of a retryable or authentication status carries a `Retry-Aft
 connector reads it through the contract's one reading, described in
 [Back-off hints](#back-off-hints), with the actual UTC the contract's physical-time owner reports
 as the response arrives, and attaches the hint to the attempt's failure. An interim head and a
-delivered or rejected request attach nothing. The host waits for the longer of this hint, up to the
+delivered, rejected or misconfigured request attach nothing. The host waits for the longer of this hint, up to the
 retry policy's `MAX`, and its backoff on its monotonic clock, so the domain's `TIME RATE` never
 shortens it.
 
@@ -4089,6 +4090,24 @@ answer:
 
 ## Failure and observation
 
+A connector keeps the typed cause of an external answer and classifies what it means for the
+affected work.
+
+- A record rejection identifies the record that cannot be accepted. The host resolves that
+  record through its error policy and keeps the outcomes of the other records independent.
+- A transient failure leaves the affected work pending and uses the ordinary retry schedule.
+- A misconfiguration means the external setup prevents the operation, for example because the
+  service refused the credentials or a required external entity is missing. The host retains
+  the affected work, shows the cause in `DESCRIBE` and an event, and waits the configured maximum
+  from the first failed attempt. It still honors an emitter's `GIVE UP AFTER` limit. A paced
+  ingestor and a broker ingestor without a declared retry policy use the node's
+  `runtime-reconnect-max`.
+
+An entity's external-code declaration can map numeric statuses, named codes such as SQLSTATE,
+and identified text matches where a driver provides only text. The capability matrix projects
+these mappings as `External outcomes`. The connector classifies the answer where it still has
+the transport type. Runtime scheduling, inspection and metrics consume that typed classification.
+
 The host records each external interaction it owns through the node's connector-interaction metric
 families. The typed outcome used by the data plane also selects the observation. For example, a
 publish attempt reports its attempt outcome once, and the host counts any settled record rejections
@@ -4199,8 +4218,8 @@ with, which the helper takes beside the message, and a failure that leaves its r
 records that failure held. The connector takes the code from the typed answer it classified, a
 status, a reason code or an error code its driver hands it, never from message text, and gives none
 for a refusal its own client made before the outside system answered; the entity's declaration
-states what the code holds. The host reports transient
-status and events, retries infrastructure failures, and preserves the configured message and
+states what the code holds. The host reports transient and misconfigured status and events,
+retries unresolved work, and preserves the configured message and
 general error policies. The general error policy receives the host's typed report of a failure
 that ended a batch's work and renders its whole chain once: the event and every negative
 acknowledgement carry it after the emitter's name and domain, and the log records it beside them.
@@ -4287,8 +4306,10 @@ and log. A refusal to admit unfolding, which only a stopping node or an unfoldin
 whole memory class leaves, keeps the executor cause in its diagnostic without treating the payload
 as decoded or rejected.
 
-Paced ingestor resume and poll status, ingestor suspend and close events, and cadence failures render
-the full report supplied by their owner. Kafka partition-watch failures similarly name the ingestor
+Paced ingestor resume and poll events, ingestor suspend and close events, and cadence failures render
+the full report supplied by their owner. A misconfigured ingestor displays the specific cause on
+the `misconfigured:` line and the active retry interval on the `reconnect backoff:` line.
+Kafka partition-watch failures similarly name the ingestor
 and domain before the full inspection report, both during its initial inspection and subsequent
 polls. A stopped clock or timestamp arithmetic failure therefore remains visible beneath the
 cadence context. Rendering keeps the ingestor's existing readiness, retry and acknowledgement

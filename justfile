@@ -768,6 +768,14 @@ test-node-prerequisites *args: build-deps build-plexus-format build-test-cli bui
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input "$(pwd)/tests/features/cluster/node_prerequisites.feature" {{ quote(args) }}
 
+# Membership limit scenarios: a node that would exceed the largest membership is refused as it
+# joins, on native nodes and the session client.
+test-membership-limit *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input "$(pwd)/tests/features/cluster/membership_limit.feature" {{ quote(args) }}
+
 # Verify infrastructure capacities and derived liveness through native nodes and public clients.
 test-infrastructure-settings *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
@@ -4396,7 +4404,7 @@ clippy_language_packages_1 := ["nervix-plexus", "nervix-plexus-format", "nervix-
 
 clippy_language_packages_2 := ["nervix-benchmark", "nervix-cli", "nervix-client-ffi", "nervix-client-host", "nervix-client-jvm", "nervix-client-python", "nervix-client-ruby"]
 
-clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery"]
+clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery"]
 
 clippy_foundation_packages_2 := [
     "nervix-arbitrary",

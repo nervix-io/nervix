@@ -668,7 +668,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   writing the body; a WIRE codec and a JAQ codec of the same format have different contracts.
   Declare text interchange explicitly: `ENCODE <field> AS RFC3339` for a
   datetime in a JSON or AVRO `string` or a CBOR `text`, and `ENCODE <field> AS BASE64` for bytes
-  in a JSON or AVRO `string`.
+  in a JSON or AVRO `string`. A `DURATION` always names its rule: `ISO8601` in a text field, or
+  `NANOS`, `MICROS`, `MILLIS` or `SECONDS` in an integer or float field (AVRO `long` or `double`),
+  the coarse three with `ROUND`, `CEIL` or `FLOOR` only when a value may be rounded; read
+  `Codecs` → `Duration Rules`.
   An AVRO array names its item type (`array<long>`, `array<array<double>>`); a JSON or CBOR
   `array` is bare. A list field's `ENCODE` rule governs its innermost elements: read `List Fields`.
   Read `Value Fidelity` before relying on non-finite floats.
@@ -768,8 +771,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   <d>`; then rows still unsent that long after their first failed attempt fail as `unavailable` /
   `publish` through `ON MESSAGE ERROR`, and `GIVE UP AFTER 0s` never retries. Suggest it only when
   the user would rather handle the rows than wait. Never write it on an ingestor's retry policy,
-  where it is a parse error. A destination refusing writes as configured is retried too, shown as
-  `misconfigured:` in `DESCRIBE EMITTER`. Read [Giving up](../../../docs/src/emitters.md#giving-up).
+  where it is a parse error. When an external setup prevents an operation, `DESCRIBE EMITTER`
+  and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the configured
+  maximum from the first failure. Read [Giving up](../../../docs/src/emitters.md#giving-up).
 - When an application receives constructed graph output, use `CREATE CLIENT CONSUMER EMITTER <name> FROM <relays> TO SCHEMA <output_schema>
   MODE ACK SEQUENTIAL|ACK PARALLEL MAX <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d>`.
   Follow route construction with required `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` and an

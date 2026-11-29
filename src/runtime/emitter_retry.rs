@@ -547,17 +547,6 @@ pub(super) fn emitter_resume_wait(error: &Report<EmitterRuntimeError>) -> Durati
     delay
 }
 
-/// The back-off hint the host honours for `error`: the one its outside system stated with a
-/// transient answer. A destination that refuses the writes as it is configured waits for an
-/// operator's repair rather than for the time it named, so its hint is not honoured; a refused
-/// record is a per-record outcome and never reaches a retry.
-fn emitter_honoured_hint(error: &Report<EmitterRuntimeError>) -> Option<BackoffHint> {
-    if error.current_context().is_misconfiguration() {
-        return None;
-    }
-    error.downcast_ref::<BackoffHint>().copied()
-}
-
 /// The wait before an emitter's next attempt, and the outside system's back-off hint it honours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct EmitterRetryWait {
@@ -565,7 +554,8 @@ pub(super) struct EmitterRetryWait {
     pub(super) hint: Option<BackoffHint>,
 }
 
-/// The wait before the next attempt after `error`: the declared backoff's next step, extended to
+/// A misconfiguration waits the maximum from the first failed attempt. A transient failure uses
+/// the declared backoff's next step, extended to
 /// the connector's resume wait and to the honoured back-off hint, the hint only up to the retry
 /// policy's `MAX`. The declared step itself never exceeds `MAX`, so a hint can lengthen a wait to
 /// `MAX` and no further.
@@ -573,9 +563,20 @@ pub(super) fn emitter_retry_wait(
     backoff: &mut RuntimeReconnectBackoff,
     error: &Report<EmitterRuntimeError>,
 ) -> EmitterRetryWait {
-    let declared = backoff.take_next_delay();
+    let misconfigured = error.current_context().is_misconfiguration();
+    let declared = reconnect_backoff::connector_retry_delay(
+        misconfigured,
+        backoff.take_next_delay(),
+        backoff.max_delay(),
+    );
+    if misconfigured {
+        return EmitterRetryWait {
+            wait: declared,
+            hint: None,
+        };
+    }
     let resume = emitter_resume_wait(error);
-    let hint = emitter_honoured_hint(error);
+    let hint = error.downcast_ref::<BackoffHint>().copied();
     let hinted = match hint {
         Some(hint) => hint.delay().min(backoff.max_delay()),
         None => Duration::ZERO,
@@ -1000,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn a_misconfigured_destinations_back_off_hint_is_not_honoured() {
+    fn a_misconfigured_destination_waits_the_maximum_from_the_first_failure() {
         let mut backoff = backoff_with_max(Duration::from_millis(10), Duration::from_millis(100));
         let error = hinted(
             Report::new(EmitterWriteError::Misconfigured { connector: "test" }),
@@ -1008,8 +1009,10 @@ mod tests {
         );
         assert!(error.current_context().is_misconfiguration());
         let wait = emitter_retry_wait(&mut backoff, &error);
-        assert_eq!(wait.wait, Duration::from_millis(10));
+        assert_eq!(wait.wait, Duration::from_millis(100));
         assert_eq!(wait.hint, None);
+        let next = emitter_retry_wait(&mut backoff, &error);
+        assert_eq!(next, wait);
     }
 
     #[test]

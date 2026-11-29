@@ -392,28 +392,6 @@ Feature: Duration values
       | 1            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: A codec that would carry a DURATION is refused when it is applied
-    Given a <cluster_size> node nervix cluster is started
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA timed (id STRING, wait DURATION);
-      CREATE SCHEMA timed_list (id STRING, waits <duration_list>);
-      """
-    When these Plexus commands fail with "<diagnostic>"
-      """
-      <statement>
-      """
-
-    Examples:
-      | cluster_size | statement                                                                                                                                                                    | diagnostic                                                                          | duration_list |
-      | 1            | CREATE WIRE JSON SCHEMA timed_wire MODE STRICT (id string, wait integer); CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed;                    | codec 'timed_codec' in domain '{{domain}}' cannot carry DURATION field 'wait'       | VEC<DURATION> |
-      | 3            | CREATE WIRE JSON SCHEMA timed_wire MODE STRICT (id string, wait string); CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed;                     | codec 'timed_codec' in domain '{{domain}}' cannot carry DURATION field 'wait'       | VEC<DURATION> |
-      | 1            | CREATE WIRE JSON SCHEMA timed_list_wire MODE STRICT (id string, waits array); CREATE WIRE JSON CODEC timed_list_codec FROM WIRE SCHEMA timed_list_wire TO SCHEMA timed_list; | codec 'timed_list_codec' in domain '{{domain}}' cannot carry DURATION field 'waits' | VEC<DURATION> |
-      | 3            | CREATE WIRE CBOR SCHEMA timed_cbor MODE STRICT (id text, wait integer); CREATE WIRE CBOR CODEC timed_cbor_codec FROM WIRE SCHEMA timed_cbor TO SCHEMA timed;                 | codec 'timed_cbor_codec' in domain '{{domain}}' cannot carry DURATION field 'wait'  | VEC<DURATION> |
-      | 1            | CREATE WIRE AVRO SCHEMA timed_avro MODE STRICT (id string, wait long); CREATE WIRE AVRO CODEC timed_avro_codec FROM WIRE SCHEMA timed_avro TO SCHEMA timed;                  | codec 'timed_avro_codec' in domain '{{domain}}' cannot carry DURATION field 'wait'  | VEC<DURATION> |
-      | 3            | CREATE JAQ JSON CODEC timed_jaq TO SCHEMA timed WITH JAQ TRANSFORMATIONS ON INGESTION '.';                                                                                   | codec 'timed_jaq' in domain '{{domain}}' cannot carry DURATION field 'wait'         | VEC<DURATION> |
-
   Scenario Outline: A database emitter declares a DURATION column value rejected when it is applied
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

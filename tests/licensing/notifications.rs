@@ -24,9 +24,8 @@ async fn hold_response(world: &mut ScenarioWorld) {
         .await;
 }
 
-#[then("the licensing refresh response is held after its decision is issued")]
-async fn response_held(world: &mut ScenarioWorld) {
-    let service = world.licensing_service.as_ref().verified("fixture started");
+/// Waits until the service processed the request whose response it holds.
+async fn wait_for_held_response(service: &nervix_licensing_test_service::Service) {
     timeout(STATUS_WAIT_BUDGET, async {
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -38,6 +37,26 @@ async fn response_held(world: &mut ScenarioWorld) {
     })
     .await
     .assured("the peer issued the signed decision before holding its response");
+}
+
+#[then("the licensing activation response is held after its decision is issued")]
+async fn activation_response_held(world: &mut ScenarioWorld) {
+    let service = world.licensing_service.as_ref().verified("fixture started");
+    wait_for_held_response(service).await;
+    let requests = service.requests().await;
+    assert!(
+        matches!(
+            requests.last(),
+            Some(nervix_licensing_protocol::requests::Request::Create { .. })
+        ),
+        "the held request must create an activation: {requests:?}"
+    );
+}
+
+#[then("the licensing refresh response is held after its decision is issued")]
+async fn response_held(world: &mut ScenarioWorld) {
+    let service = world.licensing_service.as_ref().verified("fixture started");
+    wait_for_held_response(service).await;
     let requests = service.requests().await;
     let Some(nervix_licensing_protocol::requests::Request::Refresh {
         state: nervix_licensing_protocol::requests::RefreshState::Committed(applied),

@@ -2131,9 +2131,9 @@ impl SessionServiceImpl {
                 }
             }
             let drops = match listener_revision {
-                Some(revision) if !dropped.is_empty() => {
-                    Some(Box::pin(self.collect_drop_report(&domain, revision, &dropped)).await)
-                }
+                Some(revision) if !dropped.is_empty() => Some(
+                    Box::pin(self.collect_drop_report(&domain, revision, None, &dropped)).await,
+                ),
                 Some(_) | None => None,
             };
             completed_result = Some(model_mutation_success_result(
@@ -2634,7 +2634,7 @@ impl SessionServiceImpl {
             }
             Statement::RefreshLicense(_) => match self.refresh_license().await {
                 Ok(()) => command_ok("License refreshed".to_owned()),
-                Err(error) => command_error(format!("{error:#}")),
+                Err(error) => self.licensing_failure_response(query, &error).await,
             },
             Statement::ActivateLicense(_) => {
                 command_error("ACTIVATE LICENSE requires durable command admission".to_owned())

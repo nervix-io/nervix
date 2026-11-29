@@ -843,7 +843,7 @@ mod tests {
                 .assured("the test relay's assignment stays authoritative");
             let branches = state
                 .read()
-                .restored_branches(Timestamp::from_unix_nanos(1));
+                .restored_branch_instances(Timestamp::from_unix_nanos(1));
             let (commands, _command_rx) = mpsc::channel(1);
             let held = branches.snapshot_entries();
             let moves = MaterializedPartitionMoves::begin(

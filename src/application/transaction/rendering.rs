@@ -15,11 +15,11 @@
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    ActualExecutionStepImpact, BranchCoverage, ExecutionStepImpactReport, ExecutionStepOutcome,
-    ImpactAttribution, ImpactDiagnostic, ImpactEffects, ImpactNodeCoverage, ImpactTopology,
-    InspectionFormat, NodeRef, OperationImpactReason, OperationImpactReport, PauseRequirement,
-    QuiescenceOutcome, TransactionInspection, TransactionLifecycle, TransactionOperation,
-    TransactionOperationRange,
+    ActualExecutionStepImpact, ConcreteBranchCoverage, ExecutionStepImpactReport,
+    ExecutionStepOutcome, ImpactAttribution, ImpactDiagnostic, ImpactEffects, ImpactNodeCoverage,
+    ImpactTopology, InspectionFormat, NodeRef, OperationImpactReason, OperationImpactReport,
+    PauseRequirement, QuiescenceOutcome, TransactionInspection, TransactionLifecycle,
+    TransactionOperation, TransactionOperationRange,
 };
 
 /// Whether an operation's own contribution is rendered beside its identity and reasons.
@@ -455,14 +455,14 @@ fn coverage_text(coverage: &ImpactNodeCoverage) -> String {
 
 /// Which concrete executions are covered. Selected branch keys are fingerprints of possibly
 /// sensitive values, so text reports how many there are rather than what they are.
-fn branches_text(branches: &BranchCoverage) -> String {
+fn branches_text(branches: &ConcreteBranchCoverage) -> String {
     let kind = branches.as_ref();
     match branches {
-        BranchCoverage::All | BranchCoverage::Unbranched => kind.to_string(),
-        BranchCoverage::AllOfParametrizer { parametrizer } => {
+        ConcreteBranchCoverage::All | ConcreteBranchCoverage::Unbranched => kind.to_string(),
+        ConcreteBranchCoverage::AllOfParametrizer { parametrizer } => {
             format!("{kind} parametrizer={}", parametrizer.as_str())
         }
-        BranchCoverage::Selected { parametrizer, keys } => {
+        ConcreteBranchCoverage::Selected { parametrizer, keys } => {
             format!(
                 "{kind} parametrizer={} keys={}",
                 parametrizer.as_str(),

@@ -802,10 +802,21 @@ Held commands retain their issue order, and the selected domain, clock and subsc
 their existing attachments. Only a terminal disposition is rendered as the command's outcome.
 
 When leadership moves or the leader cannot confirm its lease while applying an admitted
-`ACTIVATE LICENSE`, the command stays pending under its original execution reference. The client
-receives `OutcomeUnknown` with the `LeadershipLost` cause while recovery is pending. Nervix resumes
-using the verified decision saved with the command. It preserves the original creation request
-identity recorded by the licensing service.
+`ACTIVATE LICENSE`, `RELEASE LICENSE` or `ROTATE LICENSE CLUSTER KEY`, the command stays pending
+under its original execution reference, whichever of its writes was refused. The client receives
+`OutcomeUnknown` with the `LeadershipLost` cause while recovery is pending, and Nervix resumes the
+command from what it committed. An activation resumes with the verified decision saved with the
+command and preserves the original creation request identity recorded by the licensing service. A
+release and a rotation ask the service under the one request identity their execution reference
+gives them, however often they resume, and record one outcome. A refusal by the service or by the
+cluster remains a `RequestFailed`.
+
+`REFRESH LICENSE` is not recorded under its reference. A node that cannot write as the leader, or
+whose leadership ends while it waits for the licensing service, answers it with `LeaderRedirect`,
+and the client repeats it. The repeat is a new refresh: it asks the licensing service again, from
+the decision the cluster holds by then, and the decision it commits supersedes any the service
+issued to the interrupted refresh. `ACTIVATE LICENSE` is answered with `LeaderRedirect` the same way
+until it is admitted, and its repeat under the same reference keeps its creation request identity.
 
 For a WASM state reset, loss of Raft leadership during generation publication leaves the durable
 step applying under its original reference. The request can wait for recovery or answer
@@ -870,10 +881,11 @@ Every persistent command is recorded under its reference before its first effect
 alteration, and removal (including corridor and domain-wide placement rules), `REBIND RESOURCE`,
 `CREATE DOMAIN`, `CREATE USER`,
 `CREATE RESOURCE`, `START`, `STOP`, `DROP NODE`, `CORDON NODE`, `UNCORDON NODE`, `DRAIN NODE`,
-`RELOCATE`, `RESET WASM PROCESSOR ... STATE`, and `BACKUP`. So is every transaction request: a request that
-begins, commits, or reverts a transaction, one sent while the session is bound to a transaction, and
-one that carries an expected transaction position. An ordinary request carries at most one
-persistent statement; several statements in one request always form a transaction request.
+`RELOCATE`, `RESET WASM PROCESSOR ... STATE`, `ALTER CLUSTER SET`, `ACTIVATE LICENSE`,
+`RELEASE LICENSE`, `ROTATE LICENSE CLUSTER KEY`, and `BACKUP`. So is every transaction request: a
+request that begins, commits, or reverts a transaction, one sent while the session is bound to a
+transaction, and one that carries an expected transaction position. An ordinary request carries at
+most one persistent statement; several statements in one request always form a transaction request.
 
 Reads record nothing. `SHOW`, `DESCRIBE`, `LOOKUP`, `DESCRIBE TRANSACTION`, and `SHOW TRANSACTIONS`
 accept any well-formed reference, and repeating one reads again. Uploads have an identity of their
@@ -2830,13 +2842,19 @@ carries its domain and node reference. A cluster-license entity has neither a do
 name. `DESCRIBE LICENSE` uses the same page, unit, origin and Row-section contract, capturing one
 published policy revision and its committed usage. Its single unit belongs to the answering node,
 its origin's generation and revision are that policy revision and its stage is `stored`, and it
-carries no continuation. Its three sections are `summary`, `capabilities` and `transitions`. The
-`summary` includes the licensing mode, typed decision issue/receipt timestamps and the active
-transition count; `capabilities` reports each catalog capability's `state` (`enabled`, `disabled`
-or `permitted`) with a `permitted_until` deadline only for `permitted`; `transitions` reports one
-row per affected condition of each transition: its identity, the condition, start, deadline,
-effective deadline, previous and target quota, usage at the start and acknowledgement. Its datetime
-cells retain full timestamp precision. Counts include the rows of all three sections, and a client
+carries no continuation. Its three sections are `summary`, `capabilities` and `transitions`.
+Every fact is a typed column of its section: identifiers are strings, versions, revisions and
+counts unsigned integers, times datetimes, flags booleans and states their declared names, and no
+cell packs several facts or holds JSON. The one free-text cell is a rejected decision's rendered
+cause chain, `rejection`. The `summary` is one row holding the licensing mode, the policy, the
+cluster's public identity and, for an activation, its binding, its decision's facts and the
+service's connectivity, with the columns [Cluster Licensing](node-settings.md#cluster-licensing)
+lists; `capabilities` reports each catalog capability's `state` (`enabled`, `disabled` or
+`permitted`) with a `permitted_until` deadline only for `permitted`; `transitions` reports one row
+per affected condition of each transition: its identity, the condition, start, deadline, effective
+deadline, the previous and target quota each as a `bounded` or `unlimited` kind and a bound that is
+null for an unlimited quota, usage at the start and a boolean acknowledgement. Its datetime cells
+retain full timestamp precision. Counts include the rows of all three sections, and a client
 preserves every section through the generic inspection contract.
 
 Stateful processor reads use the same envelope. Deduplicators publish `keys`; windows publish

@@ -279,7 +279,7 @@ impl IngestorLoopServices for ConfirmingHost {
 
     fn mark_ready(&self) {}
     fn mark_unready(&self) {}
-    fn record_transient_error(&self, _reason: String, _retry_after: Duration) {
+    fn record_transport_failure(&self, _error: &Report<IngestorError>, _retry_after: Duration) {
         self.record.lock().events.push(ConfirmationEvent::Transient);
     }
     fn clear_transient_error(&self) {
@@ -502,6 +502,7 @@ async fn individual_settlement_keeps_each_drain_guard_until_its_transport_confir
             BatchSettlement {
                 position_class: PositionClass::BrokerRedelivered,
                 retry_after: Duration::from_millis(1),
+                max_backoff: Duration::from_secs(1),
             },
         )
         .await;

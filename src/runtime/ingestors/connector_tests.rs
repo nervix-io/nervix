@@ -69,6 +69,7 @@ struct LifecycleObservations {
     settlements: Vec<RecordedSettlement>,
     resumes: Vec<IngestorResumeOutcome>,
     suspends: Vec<IngestorSuspendCause>,
+    transport_failures: Vec<(ConnectorOutcome, Duration)>,
 }
 
 #[derive(Default)]
@@ -249,7 +250,12 @@ impl IngestorLoopServices for FakeHost {
         self.observations.lock().unready += 1;
     }
 
-    fn record_transient_error(&self, _reason: String, _retry_after: Duration) {}
+    fn record_transport_failure(&self, error: &Report<IngestorError>, retry_after: Duration) {
+        self.lifecycle
+            .lock()
+            .transport_failures
+            .push((error.current_context().outcome(), retry_after));
+    }
     fn clear_transient_error(&self) {
         self.observations.lock().transient_clears += 1;
     }
@@ -304,6 +310,10 @@ impl IngestorLoopServices for FakeHost {
 
 #[async_trait]
 impl PacedIngestorLoopServices for FakeHost {
+    fn maximum_retry_delay(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+
     fn record_poll(&self, outcome: nervix_connector::IngestorReadOutcome, elapsed: Duration) {
         self.read_observations.lock().polls.push((outcome, elapsed));
     }
@@ -900,6 +910,64 @@ async fn runtime_report_chain_ingestor_resume() {
     assert_eq!(observations.reported_errors, observations.poll_errors);
 }
 
+#[nervix_primitives::test(start_paused = true)]
+async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_ready() {
+    let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
+    let mut connector = empty_ingestor(observations.clone());
+    connector
+        .resume_results
+        .push_back(Err(Report::new(IngestorError::Misconfigured {
+            connector: "fake",
+        })));
+    let mut host = FakeHost::running(observations.clone());
+    let connector_host = host.connector_host();
+    let (_shutdown_tx, mut shutdown) = watch::channel(false);
+    let mut ready = false;
+    let mut failed_poll = false;
+    let ordinary_retry = Duration::from_millis(5);
+    let expected_wait = host.maximum_retry_delay();
+    let started_at = Instant::now();
+    assert_eq!(
+        prepare_paced_ingestor(
+            &mut connector,
+            &mut host,
+            &connector_host,
+            &mut ready,
+            &mut failed_poll,
+            &mut shutdown,
+            ordinary_retry,
+        )
+        .await,
+        PacedIngestorAction::Restart
+    );
+    assert!(!ready);
+    assert_eq!(started_at.elapsed(), expected_wait);
+    assert_eq!(
+        host.lifecycle.lock().transport_failures,
+        [(ConnectorOutcome::Misconfiguration, expected_wait)]
+    );
+    assert_eq!(
+        host.lifecycle.lock().resumes,
+        [IngestorResumeOutcome::Misconfigured]
+    );
+    assert_eq!(observations.lock().transient_clears, 0);
+    assert_eq!(
+        prepare_paced_ingestor(
+            &mut connector,
+            &mut host,
+            &connector_host,
+            &mut ready,
+            &mut failed_poll,
+            &mut shutdown,
+            ordinary_retry,
+        )
+        .await,
+        PacedIngestorAction::Poll
+    );
+    assert!(ready);
+    assert_eq!(observations.lock().transient_clears, 1);
+}
+
 #[nervix_primitives::test]
 async fn ingestor_loop_replays_a_buffer_released_during_resume_before_polling() {
     let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
@@ -1355,10 +1423,17 @@ async fn individual_settlement_confirms_successes_and_requeues_only_the_failed_d
             BatchSettlement {
                 position_class: PositionClass::BrokerRedelivered,
                 retry_after: Duration::from_millis(1),
+                max_backoff: Duration::from_secs(1),
             },
         )
         .await;
-    assert!(matches!(result, BatchDisposition::Retry));
+    assert!(matches!(
+        result,
+        BatchDisposition::Retry(BatchRetry {
+            pending_rejection: None,
+            ..
+        })
+    ));
     let record = observations.lock();
     let mut confirmed = record.acknowledged.clone();
     confirmed.sort();
@@ -1404,10 +1479,15 @@ async fn individual_settlement_retains_each_unsettled_position_once_after_a_tran
             BatchSettlement {
                 position_class: PositionClass::BrokerRedelivered,
                 retry_after: Duration::from_millis(1),
+                max_backoff: Duration::from_secs(1),
             },
         )
         .await;
-    let BatchDisposition::RetryRejection(mut retained) = result else {
+    let BatchDisposition::Retry(BatchRetry {
+        pending_rejection: Some(mut retained),
+        ..
+    }) = result
+    else {
         panic!("the failed rejection retains the unsettled positions for recovery");
     };
     let record = observations.lock();
@@ -1465,10 +1545,17 @@ fn shuttle_individual_settlement_preserves_every_delivery_until_its_own_graph_ou
                     BatchSettlement {
                         position_class: PositionClass::BrokerRedelivered,
                         retry_after: Duration::from_millis(1),
+                        max_backoff: Duration::from_secs(1),
                     },
                 )
                 .await;
-            assert!(matches!(result, BatchDisposition::Retry));
+            assert!(matches!(
+                result,
+                BatchDisposition::Retry(BatchRetry {
+                    pending_rejection: None,
+                    ..
+                })
+            ));
             for completion in completions {
                 completion
                     .await
@@ -1538,10 +1625,17 @@ async fn individual_settlement_confirms_ready_siblings_while_one_graph_wait_rema
             BatchSettlement {
                 position_class: PositionClass::BrokerRedelivered,
                 retry_after: Duration::from_millis(1),
+                max_backoff: Duration::from_secs(1),
             },
         )
         .await;
-    assert!(matches!(result, BatchDisposition::Retry));
+    assert!(matches!(
+        result,
+        BatchDisposition::Retry(BatchRetry {
+            pending_rejection: None,
+            ..
+        })
+    ));
     completion
         .await
         .assured("the completion task's assertion passes");
@@ -1595,13 +1689,18 @@ async fn individual_transport_recovery_keeps_admitted_graph_work() {
             BatchSettlement {
                 position_class: PositionClass::BrokerRedelivered,
                 retry_after: Duration::from_millis(1),
+                max_backoff: Duration::from_secs(1),
             },
         )
         .await;
     completion
         .await
         .assured("every admitted graph delivery completes before recovery");
-    let BatchDisposition::RetryRejection(mut retained) = result else {
+    let BatchDisposition::Retry(BatchRetry {
+        pending_rejection: Some(mut retained),
+        ..
+    }) = result
+    else {
         panic!("the lost transport retains every unconfirmed position");
     };
     assert!(retained.contains(&1));
@@ -1655,6 +1754,7 @@ async fn individual_settlement_leaves_every_delivery_from_a_stopped_intake_on_un
             BatchSettlement {
                 position_class: PositionClass::BrokerRedelivered,
                 retry_after: Duration::from_millis(1),
+                max_backoff: Duration::from_secs(1),
             },
         )
         .await;
@@ -1705,10 +1805,17 @@ async fn individual_settlement_requeues_only_the_delivery_the_host_refused() {
             BatchSettlement {
                 position_class: PositionClass::BrokerRedelivered,
                 retry_after: Duration::from_millis(1),
+                max_backoff: Duration::from_secs(1),
             },
         )
         .await;
-    assert!(matches!(result, BatchDisposition::Retry));
+    assert!(matches!(
+        result,
+        BatchDisposition::Retry(BatchRetry {
+            pending_rejection: None,
+            ..
+        })
+    ));
     let record = observations.lock();
     let mut confirmed = record.acknowledged.clone();
     confirmed.sort();
@@ -1761,6 +1868,7 @@ async fn individual_settlement_counts_every_unconfirmed_position_when_shutdown_e
                 BatchSettlement {
                     position_class: PositionClass::BrokerRedelivered,
                     retry_after: Duration::from_millis(1),
+                    max_backoff: Duration::from_secs(1),
                 },
             )
             .await;
@@ -2043,6 +2151,43 @@ async fn every_acknowledgement_wait_is_recorded_once_before_its_positions_settle
     assert_eq!(observations.rejected, vec![vec![0], vec![0]]);
     assert_eq!(observations.acknowledged, vec![vec![0], vec![1]]);
     assert_eq!(observations.reported_errors, vec!["refused".to_string()]);
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_misconfigured_acknowledgement_retries_at_the_maximum_without_losing_the_position() {
+    let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
+    let mut connector = empty_ingestor(observations.clone());
+    connector.queued().push_back(FakeMessage::new(0, vec![7]));
+    connector.replay_rejected = true;
+    connector
+        .acknowledge_results
+        .push_back(Err(Report::new(IngestorError::Misconfigured {
+            connector: "fake",
+        })));
+
+    let started_at = Instant::now();
+    let lifecycle = run_recording_broker(
+        connector,
+        FakeHost::running(observations.clone()),
+        sequential_policy(),
+    )
+    .await;
+
+    assert_eq!(started_at.elapsed(), retry_policy().max_backoff);
+    use IngestorSettlementOperation::{Acknowledge, Reject};
+    use IngestorSettlementOutcome::{Misconfigured, Succeeded};
+    assert_eq!(
+        lifecycle.lock().settlements,
+        [
+            settlement(Acknowledge, Misconfigured),
+            settlement(Reject, Succeeded),
+            settlement(Acknowledge, Succeeded),
+        ]
+    );
+    let observations = observations.lock();
+    assert_eq!(observations.acknowledged, [vec![0], vec![0]]);
+    assert_eq!(observations.rejected, [vec![0]]);
+    assert_eq!(observations.reported_errors.len(), 1);
 }
 
 #[nervix_primitives::test]

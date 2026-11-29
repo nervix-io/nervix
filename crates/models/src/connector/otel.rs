@@ -281,6 +281,7 @@ const fn otel_capabilities(
             form: "the three-digit HTTP status under the http/protobuf protocol, or the decimal \
                    gRPC status code under grpc",
             example: "400",
+            outcomes: &[],
         }),
         bounds: OTEL_BOUNDS,
     }

@@ -132,6 +132,7 @@ fn report(coordination: &CoordinationIdentity) -> DropReportRequest {
         coordination: coordination.clone(),
         domain: domain(),
         revision: DROP_REVISION,
+        through_revision: Some(DROP_REVISION),
     }
 }
 
@@ -146,6 +147,7 @@ where
             assert_eq!(request.coordination.coordinator(), &node(COORDINATOR));
             assert_eq!(request.domain, domain());
             assert_eq!(request.revision, DROP_REVISION);
+            assert_eq!(request.through_revision, Some(DROP_REVISION));
             let answer = answer();
             async move { Ok(answer) }
         })

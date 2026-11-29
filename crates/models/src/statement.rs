@@ -12,12 +12,14 @@
 )]
 
 mod branching;
+mod codec_encoding;
 
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     ops::{Deref, DerefMut},
 };
 
+pub use codec_encoding::{CodecEncoding, CodecEncodingRule, DurationRounding};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -1833,34 +1835,6 @@ pub struct CodecProtobufConfig<Version = u64> {
     /// field, `repeated <message>`, which holds the members.
     pub batch_message: Option<String>,
     pub transformations: CodecJaqTransformations,
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub struct CodecEncodingRule {
-    pub field: FieldName,
-    pub encoding: CodecEncoding,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
-    AsRefStr,
-    EnumIter,
-)]
-#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum CodecEncoding {
-    Rfc3339,
-    Base64,
 }
 
 #[derive(

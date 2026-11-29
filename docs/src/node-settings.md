@@ -667,10 +667,11 @@ The key value is its RFC 7638 SHA-256 thumbprint in canonical base64url. Every n
 UUID, key and creation instant after it applies the record. Restart, leadership transfer and
 membership changes preserve them. The private key is never included in this description.
 
-`--cluster-id` remains the operator's display name and interconnect/gossip prerequisite. The
-indented `cluster identity` prerequisite names that configured value; the unindented `cluster uid`
-names the permanent generated identity. [Backup And Restore](backup-and-restore.md#what-a-restore-recreates)
-explains why a fresh cluster restored from an archive keeps its own UUID and key.
+`--cluster-id` remains the operator's display name and interconnect/gossip prerequisite, and has 1
+to 128 bytes; a node given another one does not start. The indented `cluster identity` prerequisite
+names that configured value; the unindented `cluster uid` names the permanent generated identity.
+[Backup And Restore](backup-and-restore.md#what-a-restore-recreates) explains why a fresh cluster
+restored from an archive keeps its own UUID and key.
 
 ## Cluster Licensing
 
@@ -698,7 +699,13 @@ creation, Nervix adopts the matching activation through an authenticated refresh
 the newer signed decision commits or the service or cluster returns a typed refusal. The leader
 sends one licensing request at a time, so a refresh waits for a request in flight, an automatic
 refresh that retries an unreachable service included. A release that commits while the refresh
-waits ends it with `the cluster no longer holds the activation this refresh was for`.
+waits ends it with `the cluster no longer holds the activation this refresh was for`. When
+leadership moves, or the leader cannot confirm its authority to write, before the decision or its
+trust documents commit, the refresh decided nothing and is not failed: the node answers that it
+cannot act as the leader, and the client repeats the statement there or on the new leader. The
+repeat asks the licensing service again. The service may have issued a decision the cluster never
+stored; the repeat reports the decision the cluster holds, and the next one the service issues
+supersedes both.
 
 ```plexus
 ROTATE LICENSE CLUSTER KEY;
@@ -711,19 +718,25 @@ the current key authorizes the request and the pending key proves possession. On
 rotation completion installs both the next generation and its decision. A lost response replays
 the retained request identity and bytes, including across leadership changes, and a definitive
 service refusal abandons the pending key. Free and released clusters rotate locally without
-service access or service-issued trust documents.
+service access or service-issued trust documents. If leadership moves or the leader cannot confirm
+its authority while it writes a step of the rotation, the command stays pending under its execution
+reference and the rotation resumes from the step it committed, with the same request identity and
+one outcome.
 
 `RELEASE LICENSE` commits the free target policy before contacting the service. It returns after
 that local commit and waits for no other licensing request, not even an automatic refresh that
 retries an unreachable service; `DESCRIBE LICENSE` reports `mode: released`, `policy: releasing`
-and `release: awaiting service confirmation` while the leader retries notification. A refresh of
+and `release: awaiting_confirmation` while the leader retries notification. A refresh of
 the released activation ends when the release commits, and its answer, should one arrive after
 the commit, applies nothing. Only a key rotation still pending is finished with the service first,
-so a release waits for that rotation. Existing grants
-retain their deadlines, reported as the typed `grants_until` timestamp. Confirmation does not
-restart or extend them. Once confirmation arrives and no grant remains, the mode becomes free.
-An expired ephemeral activation refuses release with `Expired`. Activation in released mode
-first finishes any outstanding notification, then creates a new activation with a new lifetime.
+so a release waits for that rotation. If leadership moves or the leader cannot confirm its authority
+before the release commits, the command stays pending under its execution reference and commits
+once; a confirmation the leader could not record is asked for again under the same request
+identity. Existing grants retain their deadlines, reported as the typed `grants_until` timestamp.
+Confirmation does not restart or extend them. Once confirmation arrives and no grant remains, the
+mode becomes free. An expired ephemeral activation refuses release with `Expired`. Activation in
+released mode first finishes any outstanding notification, then creates a new activation with a new
+lifetime.
 Local rotations remain available during a service outage; the pending release keeps its original
 signing capability until confirmation, even after several rotations and restart.
 
@@ -763,8 +776,9 @@ unacceptable new decision. A supplied root succession authorizes later epochs; a
 that chain is refused without replacing the committed decision.
 
 Licensing time is committed and monotone. The leader proposes physical observations at deadline
-crossings independently of its refresh attempt. The derived refresh state is `licensed fresh`,
-`licensed due`, or `licensed overdue`; a bounded `valid_until` crossing becomes `lapsed freeze`.
+crossings independently of its refresh attempt. The derived refresh state, which
+`DESCRIBE LICENSE` reports as its `policy`, is `licensed_fresh`, `licensed_due` or
+`licensed_overdue`; a bounded `valid_until` crossing becomes `lapsed`, a freeze.
 An outage moves no signed deadline, and restart resets none. Freeze keeps existing work running and
 keeps each capability permitted only for its existing uses; it limits no base feature, so it
 refuses no domain or member. No current capability tracks its uses, so today a freeze refuses
@@ -802,8 +816,9 @@ edited or unverifiable document cannot lift it. A persistent activation never cl
 
 While the gate is closed:
 
-- `DESCRIBE LICENSE` reports `policy: stopped` and
-  `processing: stopped by licensing: ephemeral activation expired at <instant>`.
+- `DESCRIBE LICENSE` reports `policy: stopped`, `processing: stopped` and
+  `processing stop reason: ephemeral_expired`; the instant is the activation's
+  `ephemeral_expires_at`.
 - The cluster never falls back to the free policy. Licensing refuses no domain creation, restore or
   node join; a domain created while the gate is closed stays stopped.
 - The leader stops every running domain through the ordinary graceful stop, which preserves its
@@ -831,7 +846,53 @@ stay stopped until an operator starts them.
 
 Every node answers `DESCRIBE LICENSE` without selecting a domain or redirecting to the leader.
 It reports the mode, policy, public identity, committed time, processing state and capabilities. An activation adds its binding, public credential identifier, decision and conditions
-revisions, verification, signed deadlines, license facts and refresh state.
+revisions, verification, signed deadlines, license facts and the service's connectivity.
+
+Each fact is one typed column of the `summary` section's one row: identifiers as strings, versions,
+revisions and counts as unsigned integers, times as datetimes, flags as booleans and every state
+under its declared name. No cell packs several facts or holds JSON; the text and JSON renderings
+are projections of these columns. A fact the cluster's mode or state does not have is a column the
+row leaves out, and a fact that can lack a value is a column whose cell is null, which the text
+renders as `none`.
+
+| Column | Type | Reported |
+| --- | --- | --- |
+| `mode` | string | Always: `free`, `activated` or `released` |
+| `transitions_active` | u64 | Always: committed transitions whose grant is still active |
+| `policy` | string | Always: `free`, `licensed_fresh`, `licensed_due`, `licensed_overdue`, `lapsed`, `stopped`, `degraded` or `releasing`, the names the licensing metrics use |
+| `cluster_uid`, `cluster_key` | string | Always: the permanent identity and the current key's identifier |
+| `cluster_key_generation` | u64 | Always |
+| `licensing_time` | datetime | Always: committed licensing time |
+| `processing` | string | Always: `running` or `stopped` |
+| `processing_stop_reason` | string | While processing is stopped: `ephemeral_expired` |
+| `conditions_not_understood` | u64 | Always |
+| `release` | string | Released: `awaiting_confirmation` or `confirmed` |
+| `released_at` | datetime | Released |
+| `grants_until` | datetime | Released, while a grant remains |
+| `service` | string | With an activation: the licensing service's URL |
+| `activation_id` | string | With an activation |
+| `activation_kind` | string | With an activation: `persistent` or `ephemeral` |
+| `activation_created_at` | datetime | With an activation |
+| `ephemeral_expires_at` | datetime | With an ephemeral activation |
+| `license_key` | string | With an activation: the public credential identifier |
+| `verification` | string | With an activation: `verified` or `unverifiable` |
+| `signing_key_revoked` | bool | With a verified decision |
+| `status` | string | With a verified decision: the decision's status, such as `active` or `expired` |
+| `license_id`, `organization_id`, `plan_code` | string | With a verified decision |
+| `plan_version` | u64 | With a verified decision |
+| `term_starts_at`, `term_ends_at` | datetime | With a verified decision: the license term |
+| `refresh_after`, `overdue_at` | datetime | With a verified decision |
+| `valid_until` | datetime, null when unbounded | With a verified decision |
+| `warning` | string | With an unverifiable decision: `decision_unverifiable` |
+| `rejection` | string | With a rejected decision: the rejection's rendered cause chain, the one free-text cell |
+| `decision_revision`, `conditions_revision` | u64 | With an activation |
+| `issued_at`, `received_at` | datetime | With an activation: the decision's independent issue and receipt times |
+| `connectivity` | string | With an activation: `unknown`, `reachable`, `unreachable` or `refusing` |
+| `connectivity_since` | datetime | While unreachable or refusing |
+| `connectivity_failure` | string | While unreachable: `transport` or `timeout` |
+| `connectivity_refusal` | string | While refusing: the service's problem code |
+| `last_success_at`, `last_failure_at` | datetime, null when none was observed | With an activation |
+| `connectivity_reported_by` | string | On a follower: the leader whose observation it shows |
 
 A capability is a feature a license switches on. The typed `capabilities` section lists every
 catalog capability with its `state`, `enabled` or `disabled`, and the text form prints one line
@@ -846,7 +907,7 @@ reached the cluster. A follower marks the leader's
 incarnation- and tenure-bound connectivity observation as reported. Connectivity distinguishes
 reachable service, transport outage and non-retryable service refusal, retaining each outage or
 refusal's start and typed cause. Connectivity grants nothing; a failed request renews no deadline.
-A degraded inspection also renders its typed decision-verification rejection.
+A degraded inspection also reports its decision-verification rejection.
 The command carries the same observation in a typed cluster-license state-inspection envelope
 with one unit and shared Row sections, so applications need not parse display text.
 
@@ -859,8 +920,11 @@ leader transfer preserve the transition's identity, start and deadline. The next
 the committed transition, and a service-signed acknowledgement replaces its copy. Only that
 acknowledgement or a signed administrator extension can move a deadline later. Before acknowledgement,
 the signed offline deadline also bounds the temporary permission.
-The typed `transitions` section exposes each identity, condition, original and target values,
-usage at start, start time, signed deadline, effective deadline and acknowledgement. `issued_at`
+The typed `transitions` section has one row per condition a committed transition affects: its
+`transition_id` and `condition`, its `started_at`, signed `deadline` and `effective_until`, the
+quota before and after as `previous_kind` and `target_kind` (`bounded` or `unlimited`) with
+`previous_value` and `target_value` (null for an unlimited quota), its `usage_at_start`, and
+`acknowledged`, a boolean. `issued_at`
 and `received_at` are independent typed decision timestamps; `transitions_active` counts committed
 grants that remain active.
 
@@ -881,7 +945,7 @@ them all, and each has one source:
 
 | Prerequisite | Source | Default | Two nodes run together when the values are |
 | --- | --- | --- | --- |
-| Cluster identity | `--cluster-id`, which the node's certificate must also name | `default` | equal |
+| Cluster identity | `--cluster-id`, 1 to 128 bytes, which the node's certificate must also name | `default` | equal |
 | Trust root | Detected: a SHA-256 fingerprint over the SHA-256 digests of the trust anchors in `--interconnect-tls-ca`, sorted and without repeats, so the order of the file does not change it | none | equal |
 | Wire contract | Fixed by the build: the fingerprint of the one node-to-node contract it speaks | none | equal |
 | Largest command, largest management event | Detected: the executor's operation limits | 1 MiB, 68 KiB | equal |
@@ -1227,29 +1291,32 @@ the node joining, and the node joins through another recorded member or its boot
 certificate that names the recorded member in another cluster is a cluster-identity refusal, and so
 is a certificate of another cluster at a bootstrap host.
 
-The member a joining node happens to reach first does not decide whether the cluster can run
-beside it: timing compatibility is not transitive, so a node can run beside the member it joined
-through and not beside another voter. The leader decides, on every membership reconciliation. It
-judges the runs of the live voters that published a record it reads in the order the runs started:
-a run is accepted when it can run beside every run accepted before it, and refused naming the first
-of those, in name order, that it cannot. The run that started last is the one that changed,
-so a member that returns with a record an older voter cannot run beside is refused, and the voters
-that kept running are not. Refusing a voter's run changes no membership. The leader judges a live
-node outside the membership against the accepted voters' records: it admits one that can run beside
-every one of them, refuses one that cannot, naming the first such voter, and leaves one that has
-published no record it can read outside the membership. The leader keeps its verdict on a refused
-run outside the membership, without judging that run again, until the run is no longer an admission
-candidate: the run stops once it reads the verdict, yet the failure detector keeps it live in gossip
-for several of its heartbeat intervals, about half a minute for a run that lived a second or two,
-and a member admitted after its run stopped would never run. Once the voter it named stops, is
-dropped or returns with a record the node could run beside, the leader therefore admits the node's
-next run, not the refused one.
+The member a joining node happens to reach first does not decide whether the cluster can run beside
+it: timing compatibility is not transitive, so a node can run beside the member it joined through
+and not beside another voter. The leader decides, on every membership reconciliation. It judges the
+runs of the live voters that published a record it reads in the order the runs started: a run is
+accepted when it can run beside every run accepted before it, and refused naming the first of those,
+in name order, that it cannot. The run that started last is the one that changed, so a member that
+returns with a record an older voter cannot run beside is refused, and the voters that kept running
+are not. Refusing a voter's run changes no membership. The leader judges a live node outside the
+membership against the accepted voters' records: it admits one that can run beside every one of
+them, refuses one that cannot, naming the first such voter, and leaves one that has published no
+record it can read outside the membership. It also refuses a node outside the membership once the
+membership has its [largest size](interconnect.md#the-largest-membership), 316 members, naming that
+size, and never refuses a member for it. The leader keeps its verdict on a refused run outside the
+membership, without judging that run again, until the run is no longer an admission candidate: the
+run stops once it reads the verdict, yet the failure detector keeps it live in gossip for several of
+its heartbeat intervals, about half a minute for a run that lived a second or two, and a member
+admitted after its run stopped would never run. Once the voter it named stops, is dropped or returns
+with a record the node could run beside, the leader therefore admits the node's next run, not the
+refused one.
 
 The leader publishes its verdicts in its gossip state under the key `admission_verdicts`, with the
 Raft term it leads. A node that finds another node leading withdraws the verdicts it published, and
 a reader that sees the verdicts of two leaders follows the newer term. A joining node reads the
 verdict on its own run, its name and incarnation, and stops on a refusal, which names the voter and
-the prerequisite with both values seen from the joining node. A member its stored membership names
+the prerequisite with both values seen from the joining node, or the membership's largest size. A
+member its stored membership names
 returns without changing the voters or the quorum, so its join ends once the leader has accepted
 its run and a peer's clock has answered within tolerance. Any other node's join ends once the
 membership it has applied admits it, because from then on the cluster may count it among its
@@ -1269,12 +1336,13 @@ newcomer is logged at `warn`, and the node stays.
 
 A refused node logs `this node was refused at join and stops` at `error`, requests its own stop,
 runs the ordinary shutdown phases, and exits with status `1`. Its report, beneath
-`this node was refused at join`, names the peer, the prerequisite and both values, or the clock it
-judged:
+`this node was refused at join`, names the peer, the prerequisite and both values, the clock it
+judged, or the largest membership the cluster already has:
 
 ```text
 node 'node-1' cannot run beside this node: raft-heartbeat-interval is 1s on this node and 250ms on the peer, not within a factor of 2
 the physical clock of node 'node-1' is beyond this node's clock-skew-tolerance of 500ms: the peer is at least 1.2s ahead
+the cluster already has its largest membership of 316 members
 ```
 
 The trust root follows the credentials a node holds. A credential reload that changes the trust

@@ -620,6 +620,7 @@ impl EmitterDeclaration for SqsQueueEmitter {
             space: "queue service error code",
             form: "the error code the queue service names a refused entry or a failed request with",
             example: "InvalidMessageContents",
+            outcomes: &[],
         }),
         bounds: SQS_EMITTER_BOUNDS,
     };

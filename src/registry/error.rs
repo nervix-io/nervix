@@ -548,17 +548,6 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         ingestor: ModelName,
     },
-    /// No codec family reads or writes a `DURATION`, at the top level or as a list element, so a
-    /// codec whose internal schema holds one is refused before any of it is compiled.
-    #[error(
-        "codec '{codec}' in domain '{domain}' cannot carry DURATION field '{field}': no codec \
-         reads or writes a DURATION"
-    )]
-    CodecDurationField {
-        domain: DomainName,
-        codec: ModelName,
-        field: FieldName,
-    },
     #[error("parametrizer '{parametrizer}' in domain '{domain}' uses BYTES in field '{field}'")]
     BranchFieldContainsBytes {
         domain: DomainName,

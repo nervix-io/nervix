@@ -723,8 +723,9 @@ revision restores the save under the active clock at `START`.
 Before a schemaful codec is accepted, the registry refuses a wire field that cannot carry its
 internal field with `RegistryError::IncompatibleSchema`, naming the codec and the field: a type
 mismatch, an AVRO array nested to another depth than the internal `ARRAY` and `VEC` levels, a
-`DATETIME` or `BYTES` value or list element that travels as text without its `ENCODE` rule, or a
-`BASE64` rule on bytes the format carries natively. A rule whose field's innermost elements are not
+`DATETIME` or `BYTES` value or list element that travels as text without its `ENCODE` rule, a
+`DURATION` value or list element without a duration rule its wire type carries, or a `BASE64` rule
+on bytes the format carries natively. A rule whose field's innermost elements are not
 of the rule's type is the registry's `InvalidModel` refusal of the codec.
 
 Codec compilation, decoding and encoding return `CodecError` reports. The codec context names the
@@ -734,7 +735,11 @@ wire field or `ON INGESTION` program; a `FieldDecodeError` or `FieldEncodeError`
 does not fit its field; a `SyslogDecodeError` or `SyslogEncodeError` for a syslog frame; the Arrow
 builder's `RuntimeSchemaError`; or the CBOR, Avro, simd-json, protobuf or UTF-8 error that failed.
 Schemaful CBOR rejects a tagged item, a non-text map key, and a duplicate map key with a typed
-`FieldDecodeError` beneath the codec and field context. A CBOR value that cannot fit an internal
+`FieldDecodeError` beneath the codec and field context. A `DURATION` its rule cannot read carries
+`RuntimeSchemaError::DurationValue` with the conversion's `Iso8601Refusal` or `ReadRefusal`
+beneath, and one its rule cannot write fails its own row with `FieldEncodeError::DurationWrite`, or
+the JSON writer's `JsonWriteError::Duration`, above the `WriteRefusal` that names the unit; neither
+report holds the value. A CBOR value that cannot fit an internal
 Arrow field carries `RuntimeSchemaError::CborValueTypeMismatch` with its CBOR kind and expected
 internal type. CBOR header inspection retains a typed read, syntax or depth cause if it cannot
 finish on a payload the value decoder otherwise accepts.
@@ -760,7 +765,9 @@ the codec and field when one is known and never attach the rejected payload valu
 
 Registry validation checks each `ENCODE` rule against its internal field and declared wire
 representation. `RFC3339` applies to datetime text, and `BASE64` to byte text in JSON or AVRO
-strings; a CBOR or AVRO native `bytes` field accepts no rule. A refusal names the codec and field,
+strings; a CBOR or AVRO native `bytes` field accepts no rule. `ISO8601` applies to duration text,
+and `NANOS`, `MICROS`, `MILLIS` and `SECONDS` to a duration in each format's integer or float
+type or in a JSON or CBOR array; the grammar takes a rounding word only after a coarse unit. A refusal names the codec and field,
 including unknown fields, duplicate rules and incompatible types. Canonical base64 decoding retains
 the typed binary-builder failure beneath the codec's field context without including the encoded
 input.
@@ -912,13 +919,12 @@ configuration still fails startup, in the startup preflight, as `PreflightError:
 ### Connectors
 
 A connector reports through the contract's own contexts and keeps its integration's error beneath
-them. `IngestorError` names the connector and the operation that failed: opening, reading,
-acknowledging, rejecting, suspending, resuming or closing. `EmitterOpenError` separates an invalid
-configuration and a missing external entity from a failed initialization. `EmitterWriteError`
-separates a failed publish or commit from a destination that refuses the write as the emitter is
-configured; the host retries both on the emitter's retry policy, because neither says anything is
-wrong with the records, and shows the second as the emitter's misconfiguration until an operator
-repairs it or `GIVE UP AFTER` passes. `EmitterFinishError` reports a finish that did not send
+them. `IngestorError` names the connector and the failed operation or reports a setup problem
+through `Misconfigured`. `EmitterOpenError`, `EmitterLifecycleError` and `EmitterWriteError` let
+the host distinguish setup problems from transient failures. The host keeps unresolved work,
+publishes the cause of a setup problem under `misconfigured:` in `DESCRIBE`, and uses the maximum
+retry delay from the first failure. A transient failure uses the ordinary retry schedule.
+`GIVE UP AFTER` still applies to emitters. `EmitterFinishError` reports a finish that did not send
 everything the emitter's client still held when the emitter stopped: `Unsent` when the deadline passed,
 with the count of records the client still held, and `Flush` when the client failed while it sent
 them. The host does not retry a finish; a stop that asked for it fails, and teardown records it as
@@ -2085,6 +2091,12 @@ a `CapacitySettingsError` beneath `AppError::InvalidCapacitySettings`. A
 setting that a test names for a node but that the server's command line does not read keeps clap's
 error beneath `AppError::ReadSettings`.
 
+A node whose gossip server ends while it runs stops with `AppError::GossipStopped` above a
+`GossipStopped`, whose reason is the server's own error, or that its task returned. The node logs it
+at `error` as `stopping this node` when it requests its own stop, and exits with it once the
+shutdown phases have run. A cluster identifier that is empty or longer than 128 bytes is a
+`ClusterIdError` beneath `AppError::InvalidClusterId`, and the node does not start.
+
 The startup preflight runs once the settings have converted and before the node binds a listener
 or opens a store. Each check that fails is a `PreflightError` beneath `AppError::Preflight`, and
 each variant names what it judged with the values involved: `ExecutionLimits` for execution limits
@@ -2101,8 +2113,9 @@ with it. [The Startup Preflight](./node-settings.md#the-startup-preflight) lists
 
 A node that is refused as it joins stops with `AppError::JoinRefused` above a `JoinRefusedError`.
 `Prerequisite` holds the `JoinRefusal` that names the peer and the `PrerequisiteMismatch` from this
-node's side, and `ClockSkew` names the peer whose clock was judged, the skew one probe proved and
-this node's tolerance. The refusal is logged at `error` as
+node's side, `ClockSkew` names the peer whose clock was judged, the skew one probe proved and this
+node's tolerance, and `MembershipFull` names the largest membership the cluster already has. The
+refusal is logged at `error` as
 `this node was refused at join and stops` when the node requests its own stop. Before live policy
 discovery completes, startup cleans up the subsystems it started and returns that typed refusal.
 After startup, it returns the refusal once the shutdown phases have run. The exit renders the
@@ -2431,8 +2444,8 @@ warning instead of inventing per-record rejections. An OTLP/gRPC export the rece
 — a timeout, a lost connection, an unreadable answer — is an infrastructure failure the host
 retries, whatever code tonic reports for it. An answered status other than `INVALID_ARGUMENT`,
 `RESOURCE_EXHAUSTED` or a code the OTLP specification lists as retryable is a misconfiguration
-failure, which the host retries on the emitter's retry policy like an outage while `DESCRIBE
-EMITTER` shows it on its `misconfigured:` line.
+failure. The host retries it at the emitter's retry maximum and `DESCRIBE EMITTER` shows it on its
+`misconfigured:` line.
 
 The shared HTTP client builder adds `HttpClientConfigError::Tls` above the
 `TlsClientConfigError` the common rustls configuration owner returns. HTTP polling, Prometheus,
@@ -2461,13 +2474,13 @@ An HTTP endpoint's complete final `2xx` headers deliver the record. Other `3xx`/
 except `401`, `403`, `407`, `408`, `425` and `429` and a redirect the client follows, reject only
 their record with class `refused` and operation `publish`; `101` has the same outcome. The rejection message includes the numeric
 status but no evaluated destination, headers or body. The exception statuses and `5xx` keep the
-request pending as infrastructure failures; `401`, `403` and `407` name authentication or
-authorization in their typed cause. DNS, connection, TLS, timeout, malformed or oversized response
+request pending. `403` reports the permission refusal as a misconfiguration. `401` and `407`
+report transient authentication failures with their status. DNS, connection, TLS, timeout, malformed or oversized response
 headers, invalid final framing, loss before complete final headers, and a declared proxy that
 cannot be reached or refuses its tunnel are infrastructure failures as well. The connector reports
 them without a request URL or sensitive response value. The emitter
 host owns their retry schedule and keeps the prepared request and ACK lease while they are pending.
-A valid `Retry-After` on a retained status can only lengthen that schedule, and only up to the
+A valid `Retry-After` on a transient status can only lengthen that schedule, and only up to the
 retry policy's `MAX`: it never turns a delivered or rejected record into a retry, and an invalid one
 is ignored rather than reported.
 
@@ -2896,11 +2909,12 @@ evaluated it. The proposer wraps the typed refusal in a new report as
 
 A leader that refuses a run, or leaves a gossip-discovered node outside the membership, records why
 as a typed admission refusal rather than a report: the node has published no prerequisite record the
-leader can read, or it cannot run beside a live voter whose run the leader accepted, which it names
-with the mismatch. The refusal is an outcome of membership reconciliation, logged once while it
-holds, and never fails the reconciliation. The leader publishes a refused run's `AdmissionVerdict`
-in gossip, and the joining node turns its own into the `JoinRefusal` it stops with, the mismatch
-reversed to read from its side.
+leader can read, it cannot run beside a live voter whose run the leader accepted, which it names
+with the mismatch, or the membership already has its largest size, which it names. The refusal is an
+outcome of membership reconciliation, logged once while it holds, and never fails the
+reconciliation. The leader publishes a refused run's `AdmissionVerdict` in gossip, and the joining
+node turns its own into the `JoinRefusedError` it stops with, the mismatch reversed to read from its
+side.
 
 The durable store's own failure is a `StorageFailure`: a write beyond its admitted byte budget, a
 record that does not encode, a failed database write, stored state of an unrecognized shape, a
@@ -4223,10 +4237,17 @@ binding has reached its expiry. A stale admitted command cannot release a later 
 These conflicts change no identity, decision or grant. Service refusals retain their protocol
 problem kind; signature, trust and binding refusals retain the shared verifier's typed cause.
 
-When a leadership refusal interrupts the application of an admitted activation, the session
-classifies it from the typed consensus cause and recovers the command under its original reference.
-Definitive activation proposal failures retain the licensing operation context and record a cluster
-rejection.
+`LicensingOperationError::LeadershipLost` is the one class of an operation that ended because its
+node could not act as the leader: a proposal refused with `ConsensusError::LeadershipLost`, or a
+request to the licensing service whose leadership tenure ended before its answer arrived. It carries
+what the node observed about leadership and decides nothing about the operation. The session answers
+`REFRESH LICENSE`, and an `ACTIVATE LICENSE` not yet admitted, with a redirect; an admitted
+`ACTIVATE LICENSE`, `RELEASE LICENSE` or `ROTATE LICENSE CLUSTER KEY` stays pending and is recovered
+under its original reference. A leadership loss is never reported or counted as the cluster
+rejecting the service's answer, in an operator's command or in the leader's automatic refresh,
+release confirmation and resumed rotation, which log it at debug and are attempted again. Every
+other proposal failure is definitive, retains the licensing operation context and, for an answer the
+cluster refused, records a cluster rejection.
 
 Licensing limits no base feature: it refuses no domain creation, restore or node join, so no
 membership verdict, domain record or Raft response carries a licensing quota refusal.

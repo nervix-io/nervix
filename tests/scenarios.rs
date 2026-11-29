@@ -2600,6 +2600,57 @@ async fn then_http_receiver_request_carries_cbor_byte_string_elements(
     );
 }
 
+/// Compare a captured CBOR body, as the CBOR data item it decodes to, with the docstring's JSON
+/// object read as a CBOR map: a JSON integer is a CBOR integer, a JSON number with a fraction a
+/// CBOR float and a JSON string CBOR text. CBOR writes a map with a definite or an indefinite length
+/// and a float in the width that holds it; each pair is the same item.
+#[then(expr = "HTTP receiver {string} request {int} carries this CBOR item")]
+async fn then_http_receiver_request_carries_cbor_item(
+    world: &mut ScenarioWorld,
+    name: String,
+    position: usize,
+    #[step] step: &Step,
+) {
+    let payload = expand_placeholders(world, docstring(step));
+    let json: serde_json::Value =
+        serde_json::from_str(&payload).expect("CBOR fixture must be valid JSON");
+    let expected =
+        ciborium::value::Value::serialized(&json).expect("JSON fixture fits a CBOR value");
+    let request = captured_http_request(world, &name, position);
+    let received: ciborium::value::Value = ciborium::from_reader(request.body.as_slice())
+        .unwrap_or_else(|error| {
+            panic!("HTTP receiver '{name}' request {position} must carry one CBOR item: {error}")
+        });
+    assert_eq!(
+        received, expected,
+        "HTTP receiver '{name}' request {position} must carry the complete CBOR item"
+    );
+}
+
+/// Compare a captured JSON body, as the JSON value it parses to, with the docstring's value. A JAQ
+/// program's JSON writer spaces its output as its own formatter does; the value it wrote is what a
+/// reader receives.
+#[then(expr = "HTTP receiver {string} request {int} carries this JSON value")]
+async fn then_http_receiver_request_carries_json_value(
+    world: &mut ScenarioWorld,
+    name: String,
+    position: usize,
+    #[step] step: &Step,
+) {
+    let payload = expand_placeholders(world, docstring(step));
+    let expected: serde_json::Value =
+        serde_json::from_str(&payload).expect("the JSON fixture must be valid JSON");
+    let request = captured_http_request(world, &name, position);
+    let received: serde_json::Value =
+        serde_json::from_slice(&request.body).unwrap_or_else(|error| {
+            panic!("HTTP receiver '{name}' request {position} must carry one JSON value: {error}")
+        });
+    assert_eq!(
+        received, expected,
+        "HTTP receiver '{name}' request {position} must carry the complete JSON value"
+    );
+}
+
 /// Finds the one captured request with the docstring's request line, wherever it arrived, and
 /// compares it with the request the docstring describes. Requests of independent branches or
 /// source relays have no order between them, so a scenario names each by its request line.
@@ -11007,6 +11058,22 @@ async fn given_leader_refuses_next_model_publication(
         .refuse_next_model_publication(domain, refusal);
 }
 
+#[given(
+    expr = "the refused pause release in domain {string} also forces the next domain drain to \
+            time out"
+)]
+async fn given_refused_pause_release_forces_next_domain_drain_to_time_out(
+    world: &mut ScenarioWorld,
+    domain: String,
+) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    world
+        .fault_injection
+        .force_drain_timeout_after_pause_release_refusal(&domain);
+}
+
 #[then(
     expr = "the refusal of the model publication in domain {string} and of its pause release was \
             delivered"
@@ -14920,6 +14987,12 @@ fn then_node_joined_the_cluster(world: &mut ScenarioWorld, node_id: String) {
     }
 }
 
+/// Lowers the largest membership of the nodes that start from now on, so a few nodes reach it.
+#[given(expr = "the largest membership is {int} members")]
+fn given_largest_membership(world: &mut ScenarioWorld, members: usize) {
+    world.fault_injection.lower_largest_membership(members);
+}
+
 #[given(expr = "node {string} claims cluster {string}")]
 fn given_node_claims_cluster(world: &mut ScenarioWorld, node_id: String, cluster_id: String) {
     let node_id = expand_placeholders(world, &node_id);
@@ -17576,6 +17649,14 @@ async fn when_ingestor_enters_fault_mode(world: &mut ScenarioWorld, ingestor: St
 async fn when_ingestor_leaves_fault_mode(world: &mut ScenarioWorld, ingestor: String) {
     let ingestor = expand_placeholders(world, &ingestor);
     world.cluster().clear_ingestor_fault_on_all_nodes(&ingestor);
+}
+
+#[when(expr = "ingestor {string} has its credentials refused by the test peer")]
+async fn when_ingestor_credentials_are_refused(world: &mut ScenarioWorld, ingestor: String) {
+    let ingestor = expand_placeholders(world, &ingestor);
+    world
+        .cluster()
+        .refuse_ingestor_credentials_on_all_nodes(&ingestor);
 }
 
 #[given(expr = "node {string} eventually reports leader {string}")]
@@ -22036,6 +22117,14 @@ async fn then_only_open_transaction_id_is_saved_as_placeholder(
     placeholder: String,
 ) {
     save_only_transaction_id(world, placeholder, Some("OPEN"));
+}
+
+#[then(expr = "the only failed transaction id is saved as placeholder {string}")]
+async fn then_only_failed_transaction_id_is_saved_as_placeholder(
+    world: &mut ScenarioWorld,
+    placeholder: String,
+) {
+    save_only_transaction_id(world, placeholder, Some("FAILED"));
 }
 
 fn save_only_transaction_id(
@@ -28506,6 +28595,39 @@ async fn then_within_duration_describe_ingestor_on_leader_contains(
             expected.trim()
         );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(expr = "within {string} DESCRIBE INGESTOR {string} on every node contains")]
+async fn then_within_duration_describe_ingestor_on_every_node_contains(
+    world: &mut ScenarioWorld,
+    duration: String,
+    ingestor: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let ingestor = expand_placeholders(world, &ingestor);
+    let expected = expand_placeholders(world, docstring(step));
+    let command = format!("DESCRIBE INGESTOR {ingestor};");
+    let deadline = Instant::now() + duration;
+
+    for node in world.cluster().node_ids() {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let output = run_plexus_commands_on_node(world, &node, &command)
+                .await
+                .expect("describe ingestor command must succeed");
+            if output.contains(expected.trim()) {
+                world.last_command_output = Some(output);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "DESCRIBE INGESTOR {ingestor} on {node} did not show {}. Last output: {output}",
+                expected.trim()
+            );
+            nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 }
 
@@ -36534,6 +36656,21 @@ async fn then_last_server_error_does_not_contain(world: &mut ScenarioWorld, #[st
 /// The typed error the last captured server error carries beside its text: the error's class and
 /// the graph node that produced it. A client reads these fields, never the text, so the step
 /// compares them exactly. `kind` is the node kind's snake_case name, as `DESCRIBE` writes it.
+/// The server error the last step matched carries the docstring too: one report renders its whole
+/// chain once, so the context and the cause beneath it are fragments of the same message.
+#[then(expr = "the last server error also contains")]
+async fn then_last_server_error_also_contains(world: &mut ScenarioWorld, #[step] step: &Step) {
+    let expected = expand_placeholders(world, docstring(step).trim());
+    let Some(captured) = world.last_server_error.as_ref() else {
+        panic!("server error must be captured before assertion");
+    };
+    assert!(
+        captured.message.contains(&expected),
+        "the last server error must contain {expected:?}: {}",
+        captured.message
+    );
+}
+
 #[then(expr = "the last server error reports the class {string} of the {word} {string}")]
 async fn then_last_server_error_reports_the_class_of_the_node(
     world: &mut ScenarioWorld,

@@ -85,19 +85,23 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// The verdicts one leader holds under any term: none to a handful of runs, each accepted or
-    /// refused naming any voter and any mismatch.
+    /// The verdicts one leader holds under any term: none to a handful of runs, each accepted,
+    /// refused naming any voter and any mismatch, or refused by a full membership of any size.
     pub fn admission_verdicts(&mut self) -> AdmissionVerdicts {
         let leader_term = self.entropy.boundary_biased(0..=u64::MAX);
         let runs = self.entropy.boundary_biased(0..=MAX_JUDGED_RUNS);
         let mut verdicts = BTreeMap::new();
         for _ in 0..runs {
             let run = self.node_identity();
-            let verdict = match self.entropy.byte() % 2 {
+            let verdict = match self.entropy.byte() % 3 {
                 0 => AdmissionVerdict::Accepted,
-                _ => AdmissionVerdict::Refused {
+                1 => AdmissionVerdict::Refused {
                     voter: self.rule_name(),
                     mismatch: self.prerequisite_mismatch(),
+                },
+                _ => AdmissionVerdict::MembershipFull {
+                    limit: usize::try_from(self.entropy.boundary_biased(0..=u64::MAX))
+                        .assured("supported targets address 64 bits"),
                 },
             };
             verdicts.insert(run, verdict);

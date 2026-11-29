@@ -10,8 +10,8 @@ use flatbuffers::{ForwardsUOffset, Vector, WIPOffset};
 use meticulous::OptionExt as _;
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
-    AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchCoverage,
-    BranchKeyFingerprint, CanonicalImpactSet, ClusterNodeName, ConfigurationImpact,
+    AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchKeyFingerprint,
+    CanonicalImpactSet, ClusterNodeName, ConcreteBranchCoverage, ConfigurationImpact,
     ConfigurationTransition, DomainName, ExecutionStepImpactReport, ExecutionStepOutcome,
     ForceFlushImpact, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind,
     ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage, ImpactPlanningBasis,
@@ -1728,18 +1728,18 @@ fn union_member<T>(member: Option<T>) -> T {
 
 fn encode_branch_coverage<D: BranchCoverageUnion>(
     encoder: &mut Encoder<'_>,
-    coverage: &BranchCoverage,
+    coverage: &ConcreteBranchCoverage,
 ) -> Result<EncodedUnion<D>, Report<WireEncodeError>> {
     let union = match coverage {
-        BranchCoverage::All => EncodedUnion::new(
+        ConcreteBranchCoverage::All => EncodedUnion::new(
             D::ALL,
             wire::AllBranchCoverage::create(encoder.fbb(), &wire::AllBranchCoverageArgs {}),
         ),
-        BranchCoverage::Unbranched => EncodedUnion::new(
+        ConcreteBranchCoverage::Unbranched => EncodedUnion::new(
             D::UNBRANCHED,
             wire::UnbranchedCoverage::create(encoder.fbb(), &wire::UnbranchedCoverageArgs {}),
         ),
-        BranchCoverage::AllOfParametrizer { parametrizer } => {
+        ConcreteBranchCoverage::AllOfParametrizer { parametrizer } => {
             let branch = encoder.text(
                 "AllOfParametrizerCoverage.parametrizer",
                 parametrizer.as_str(),
@@ -1752,7 +1752,7 @@ fn encode_branch_coverage<D: BranchCoverageUnion>(
             );
             EncodedUnion::new(D::DECLARED, declared)
         }
-        BranchCoverage::Selected { parametrizer, keys } => {
+        ConcreteBranchCoverage::Selected { parametrizer, keys } => {
             let branch =
                 encoder.text("SelectedBranchCoverage.parametrizer", parametrizer.as_str())?;
             let keys = encoder.table_vector(
@@ -1776,16 +1776,19 @@ fn encode_branch_coverage<D: BranchCoverageUnion>(
 }
 
 impl BranchCoverageMember<'_> {
-    fn decode(self, decoder: Decoder<'_>) -> Result<BranchCoverage, Report<WireDecodeError>> {
+    fn decode(
+        self,
+        decoder: Decoder<'_>,
+    ) -> Result<ConcreteBranchCoverage, Report<WireDecodeError>> {
         match self {
-            Self::All => Ok(BranchCoverage::All),
-            Self::Unbranched => Ok(BranchCoverage::Unbranched),
+            Self::All => Ok(ConcreteBranchCoverage::All),
+            Self::Unbranched => Ok(ConcreteBranchCoverage::Unbranched),
             Self::Declared(declared) => {
                 let parametrizer: ParametrizerName = decoder.name(
                     "AllOfParametrizerCoverage.parametrizer",
                     declared.parametrizer(),
                 )?;
-                Ok(BranchCoverage::AllOfParametrizer { parametrizer })
+                Ok(ConcreteBranchCoverage::AllOfParametrizer { parametrizer })
             }
             Self::Selected(selected) => {
                 let parametrizer: ParametrizerName = decoder.name(
@@ -1802,7 +1805,7 @@ impl BranchCoverageMember<'_> {
                     },
                 )?;
                 ensure_ascending("SelectedBranchCoverage.keys", fingerprints.iter())?;
-                match BranchCoverage::selected(parametrizer, fingerprints) {
+                match ConcreteBranchCoverage::selected(parametrizer, fingerprints) {
                     Ok(coverage) => Ok(coverage),
                     Err(error) => Err(error.change_context(WireDecodeError::EmptyCollection {
                         field: "SelectedBranchCoverage.keys",

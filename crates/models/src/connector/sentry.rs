@@ -130,6 +130,7 @@ impl EmitterDeclaration for SentryEventEmitter {
             space: "HTTP status code",
             form: "three decimal digits",
             example: "400",
+            outcomes: &[],
         }),
         bounds: SENTRY_BOUNDS,
     };

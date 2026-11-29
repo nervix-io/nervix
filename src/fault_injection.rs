@@ -74,6 +74,7 @@ mod forced_recovery;
 mod handoff_gate_link;
 mod health_links;
 mod ingestor_fault;
+pub(crate) use ingestor_fault::IngestorCredentialsRefused;
 mod interest_visibility;
 mod licensing;
 mod listener_accept;
@@ -84,6 +85,7 @@ mod live_view_gap_tests;
 mod materialized_fetch_hold;
 mod materialized_reads;
 mod materialized_row_boundaries;
+mod membership_limit;
 mod model_publication;
 mod node_record_announcement;
 mod orphaned_domain_pause;
@@ -244,9 +246,8 @@ struct FaultInjectionState {
     emitter_faults: DashMap<String, EmitterFaultMode, RandomState>,
     /// Construction counts only for emitters explicitly observed by a scenario.
     observed_emitter_opens: DashMap<EmitterName, usize, RandomState>,
-    /// The ingestors a scenario holds failed, each with how often its task rechecks whether it may
-    /// run again.
-    failed_ingestors: DashMap<String, Duration, RandomState>,
+    /// The failures a scenario holds at the ingestor's intake or resume boundary.
+    failed_ingestors: DashMap<String, ingestor_fault::IngestorFault, RandomState>,
     unavailable_emitter_clients: DashMap<String, (), RandomState>,
     /// One-shot, emitter-scoped emitter stalls: the next write of the emitter keeps the emitter's answers
     /// for this many of its records, and the answers for the rest are lost.
@@ -436,6 +437,8 @@ struct FaultInjectionState {
     ownership_handoff_reconciliations: ownership_handoff_commit::ObservedReconciliationsByNode,
     /// Nodes that hold back the announcement of their record.
     held_node_record_announcements: node_record_announcement::HeldRecordAnnouncements,
+    /// The largest membership a scenario lowered.
+    lowered_membership: membership_limit::LoweredMembership,
     forced_recovery_pauses:
         DashMap<DomainName, Arc<forced_recovery::ForcedRecoveryPause>, RandomState>,
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
@@ -683,6 +686,7 @@ impl Default for FaultInjection {
                 ownership_handoff_prepare_response_pauses: DashMap::default(),
                 ownership_handoff_reconciliations: Default::default(),
                 held_node_record_announcements: Default::default(),
+                lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),
                 domain_clock_authority_proposal_rejections: DashMap::default(),

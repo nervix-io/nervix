@@ -179,6 +179,8 @@ pub(in crate::runtime) enum EmitterRuntimeError {
     InitializeConnector,
     #[error("failed to resume emitter connector")]
     ResumeConnector,
+    #[error("the emitter connector's external configuration prevents resuming it")]
+    ResumeMisconfigured,
     #[error("emitter transport is waiting for readiness")]
     ConnectorWaiting,
     #[error("failed to close emitter connector")]
@@ -276,6 +278,7 @@ impl EmitterRuntimeError {
             Self::ConnectorNotInitialized
             | Self::InitializeConnector
             | Self::ResumeConnector
+            | Self::ResumeMisconfigured
             | Self::ConnectorWaiting => EmitterRetryCause::Connect,
             _ => EmitterRetryCause::Publish,
         }
@@ -284,6 +287,7 @@ impl EmitterRuntimeError {
         match self {
             Self::ConnectorNotInitialized
             | Self::ResumeConnector
+            | Self::ResumeMisconfigured
             | Self::ConnectorWaiting
             | Self::PublishBatch
             | Self::PublishStalled
@@ -335,7 +339,10 @@ impl EmitterRuntimeError {
     /// Whether a retry of this failure waits for the operator to repair the destination's setup,
     /// which status and inspection show as a misconfiguration rather than a transient error.
     pub(super) fn is_misconfiguration(&self) -> bool {
-        matches!(self, Self::DestinationMisconfigured)
+        matches!(
+            self,
+            Self::DestinationMisconfigured | Self::ResumeMisconfigured
+        )
     }
 
     /// The class the rows of a batch this failure ended carry: the destination or its connector
@@ -347,6 +354,7 @@ impl EmitterRuntimeError {
         match self {
             Self::ConnectorNotInitialized
             | Self::ResumeConnector
+            | Self::ResumeMisconfigured
             | Self::ConnectorWaiting
             | Self::PublishBatch
             | Self::PublishStalled
@@ -795,6 +803,11 @@ pub(super) fn emitter_error_message<C: error_stack::Context>(error: &Report<C>) 
         if let Some(unopened) = frame.downcast_ref::<SharedClientError>() {
             return unopened.to_string();
         }
+        if let Some(unopened) = frame.downcast_ref::<nervix_connector::EmitterOpenError>()
+            && unopened.outcome() == nervix_models::ConnectorOutcome::Misconfiguration
+        {
+            return unopened.to_string();
+        }
     }
     error.current_context().to_string()
 }
@@ -925,7 +938,7 @@ impl EmitterTaskState {
                     acks: EmitterAcknowledgements::default(),
                     waiting_for_stall_clear: false,
                     reason: Some(reason),
-                    kind: EmitterRetryKind::Infrastructure,
+                    kind: connector.installation_retry_kind(),
                     give_up_at: None,
                     hint: None,
                 },
@@ -1780,11 +1793,17 @@ impl EmitterTaskLoop<'_> {
                         self.state
                             .give_up_due_work(self.context, &self.batch_context)
                             .await;
+                        let kind = self.state.connector.installation_retry_kind();
                         if self.state.retry.is_active() {
+                            let backoff = if kind == EmitterRetryKind::Misconfigured {
+                                self.state.backoff.max_delay()
+                            } else {
+                                self.state.backoff.next_delay()
+                            };
                             self.context.record_retry(
                                 reason.clone(),
-                                self.state.backoff.next_delay(),
-                                EmitterRetryKind::Infrastructure,
+                                backoff,
+                                kind,
                                 self.state.next_give_up(),
                                 None,
                             );
@@ -1793,13 +1812,16 @@ impl EmitterTaskLoop<'_> {
                                 self.context,
                                 EmitterRetryDeferral {
                                     cause: self.state.connector.retry_cause(),
-                                    wait: self.state.backoff.take_next_delay(),
+                                    wait: self
+                                        .state
+                                        .connector
+                                        .installation_retry_delay(&mut self.state.backoff),
                                     acks: self.state.connector.pending_acks(&self.state.buffer),
                                     waiting_for_stall_clear: self
                                         .fault_injection
                                         .emitter_should_stall(&self.context.emitter),
                                     reason: Some(&reason),
-                                    kind: EmitterRetryKind::Infrastructure,
+                                    kind,
                                     give_up_at: self.state.next_give_up(),
                                     hint: None,
                                 },
@@ -2040,7 +2062,7 @@ impl EmitterTaskLoop<'_> {
                                     acks: self.state.connector.pending_acks(&self.state.buffer),
                                     waiting_for_stall_clear: false,
                                     reason: Some(&reason),
-                                    kind: EmitterRetryKind::Infrastructure,
+                                    kind: self.state.connector.installation_retry_kind(),
                                     give_up_at: self.state.next_give_up(),
                                     hint: None,
                                 },
@@ -2165,13 +2187,16 @@ impl EmitterTaskLoop<'_> {
                                 self.context,
                                 EmitterRetryDeferral {
                                     cause: self.state.connector.retry_cause(),
-                                    wait: self.state.backoff.take_next_delay(),
+                                    wait: self
+                                        .state
+                                        .connector
+                                        .installation_retry_delay(&mut self.state.backoff),
                                     acks: self.state.connector.pending_acks(&self.state.buffer),
                                     waiting_for_stall_clear: self
                                         .fault_injection
                                         .emitter_should_stall(&self.context.emitter),
                                     reason: unavailable.as_deref(),
-                                    kind: EmitterRetryKind::Infrastructure,
+                                    kind: self.state.connector.installation_retry_kind(),
                                     give_up_at: self.state.next_give_up(),
                                     hint: None,
                                 },

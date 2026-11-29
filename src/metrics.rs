@@ -1866,7 +1866,7 @@ struct MetricSeries {
             reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
         )
     )]
-    branch_references: DashMap<LiveBranchMetricKey, BranchReferences>,
+    branch_instance_references: DashMap<LiveBranchMetricKey, BranchReferences>,
     prometheus: PrometheusMetrics,
 }
 
@@ -1994,7 +1994,7 @@ impl Default for RuntimeMetrics {
                 histograms: DashMap::new(),
                 branch_counters: DashMap::new(),
                 branch_histograms: DashMap::new(),
-                branch_references: DashMap::new(),
+                branch_instance_references: DashMap::new(),
                 prometheus,
             }),
         }
@@ -4447,7 +4447,7 @@ impl RuntimeMetrics {
             physical_node_id: physical_node_id.cloned(),
             fingerprint,
         };
-        match self.series.branch_references.entry(metric_key) {
+        match self.series.branch_instance_references.entry(metric_key) {
             Entry::Occupied(mut entry) => {
                 let references = entry.get_mut();
                 references.count = references
@@ -4493,22 +4493,23 @@ impl RuntimeMetrics {
             physical_node_id: physical_node_id.cloned(),
             fingerprint,
         };
-        let (removed_key, record_eviction) = match self.series.branch_references.entry(metric_key) {
-            Entry::Occupied(mut entry) if entry.get().count > 1 => {
-                let references = entry.get_mut();
-                references.count -= 1;
-                let record_eviction = references.eviction_reason.is_none();
-                if record_eviction {
-                    references.eviction_reason = Some(reason);
+        let (removed_key, record_eviction) =
+            match self.series.branch_instance_references.entry(metric_key) {
+                Entry::Occupied(mut entry) if entry.get().count > 1 => {
+                    let references = entry.get_mut();
+                    references.count -= 1;
+                    let record_eviction = references.eviction_reason.is_none();
+                    if record_eviction {
+                        references.eviction_reason = Some(reason);
+                    }
+                    (false, record_eviction)
                 }
-                (false, record_eviction)
-            }
-            Entry::Occupied(entry) => {
-                let references = entry.remove();
-                (true, references.eviction_reason.is_none())
-            }
-            Entry::Vacant(_) => return,
-        };
+                Entry::Occupied(entry) => {
+                    let references = entry.remove();
+                    (true, references.eviction_reason.is_none())
+                }
+                Entry::Vacant(_) => return,
+            };
         if removed_key {
             self.series
                 .prometheus
@@ -4552,7 +4553,7 @@ impl RuntimeMetrics {
             physical_node_id: physical_node_id.cloned(),
             fingerprint,
         };
-        let removed_key = match self.series.branch_references.entry(metric_key) {
+        let removed_key = match self.series.branch_instance_references.entry(metric_key) {
             Entry::Occupied(mut entry) if entry.get().count > 1 => {
                 entry.get_mut().count -= 1;
                 false

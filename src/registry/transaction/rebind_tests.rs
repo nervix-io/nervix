@@ -3,7 +3,7 @@
 //! Test harness outside the product layer order.
 
 use nervix_models::{
-    BranchCoverage, ClusterNodeName, ModelKind, NodeRef, ParseAsType, RebindResource,
+    ClusterNodeName, ConcreteBranchCoverage, ModelKind, NodeRef, ParseAsType, RebindResource,
     RebindResourceMembers, RebindResourceSelection, ResourceId, StatePurge, StateResetImpact,
 };
 
@@ -432,7 +432,7 @@ fn a_wasm_rebinding_reports_a_guest_state_reset_over_every_branch() {
         &[StateResetImpact {
             node: ImpactNodeCoverage::execution(
                 node_ref(ModelKind::WasmProcessor, "filter_events"),
-                BranchCoverage::AllOfParametrizer {
+                ConcreteBranchCoverage::AllOfParametrizer {
                     parametrizer: named("by_tenant"),
                 },
             ),

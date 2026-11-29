@@ -731,10 +731,10 @@ impl SessionServiceImpl {
             PersistentCommandRequestBody::Statement {
                 statement: Statement::ActivateLicense(activate),
                 ..
-            } => self
-                .prepare_license_activation(&reference, activate)
-                .await
-                .map_err(|error| Box::new(command_error(format!("{error:#}"))))?,
+            } => {
+                self.prepare_license_activation(&reference, activate)
+                    .await?
+            }
             PersistentCommandRequestBody::Statement {
                 statement: Statement::AlterCluster(alter),
                 ..

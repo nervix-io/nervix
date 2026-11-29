@@ -35,9 +35,10 @@ number, text or `DATETIME`, or turns one into them. A `DURATION` field travels t
 between nodes, into processor and materialized state, branch keys, backups and restores like any
 other field. A WASM guest reads and writes one as an Arrow `Duration(Nanosecond)` column
 ([WASM Processor Guests](wasm-processor-guests.md#init-payload)), and a Roto UDF takes and returns
-one as a `DurationColumn` ([User-Defined Functions](udfs.md#declaration)). No codec reads or writes
-one: a codec whose schema holds a `DURATION`, in a field or as the element of a list, is refused when
-it is created, with the field named, and so is a database emitter that writes one into a column.
+one as a `DurationColumn` ([User-Defined Functions](udfs.md#declaration)). A codec writes one as
+ISO 8601 text or as a number of a unit its `ENCODE` rule names ([Duration Rules](#duration-rules)),
+and a JAQ or protobuf codec's programs see one as ISO 8601 text. A database emitter that writes one
+into a column is refused when it is created, with the field named.
 
 `BYTES` holds arbitrary octets in an Arrow `Binary` column. It is distinct from `STRING`. Use
 `bytes_from_utf8` and `bytes_to_utf8` for explicit text conversion, or `hex_decode` and
@@ -125,13 +126,14 @@ definitions print the types in uppercase, such as `ARRAY<ARRAY<DOUBLE>>`.
 | CBOR `integer` | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` |
 | CBOR `float` | `F32`, `F64` |
 | JSON, CBOR or AVRO `boolean` | `BOOL` |
-| CBOR `text` | `STRING`; `DATETIME` with `ENCODE field AS RFC3339` |
+| CBOR `text` | `STRING`; `DATETIME` with `ENCODE field AS RFC3339`; `DURATION` with `ENCODE field AS ISO8601` |
 | CBOR `bytes` | `BYTES`, without an encoding rule |
-| JSON or AVRO `string` | `STRING`; `DATETIME` with `ENCODE field AS RFC3339`; `BYTES` with `ENCODE field AS BASE64` |
+| JSON or AVRO `string` | `STRING`; `DATETIME` with `ENCODE field AS RFC3339`; `BYTES` with `ENCODE field AS BASE64`; `DURATION` with `ENCODE field AS ISO8601` |
+| JSON or CBOR `integer`, JSON `number`, CBOR `float` | also `DURATION`, with `ENCODE field AS NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
 | AVRO `int` | `I32` |
-| AVRO `long` | `I64` |
+| AVRO `long` | `I64`; `DURATION` with `ENCODE field AS NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
 | AVRO `float` | `F32` |
-| AVRO `double` | `F64` |
+| AVRO `double` | `F64`; `DURATION` with `ENCODE field AS NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
 | AVRO `bytes` | `BYTES`, without an encoding rule |
 | JSON or CBOR `array` | `ARRAY` or `VEC` of any depth whose innermost elements bind as described in [List Fields](#list-fields) |
 | AVRO `array<item>` | `ARRAY` or `VEC` nested exactly as deep as the declared arrays, whose innermost element type `item` binds as an AVRO field of that type would |
@@ -155,6 +157,7 @@ field governs its innermost scalar elements, at any nesting depth, and only thos
 | `STRING` | string | text | `string` |
 | `DATETIME` | RFC 3339 string, with `ENCODE <field> AS RFC3339` | RFC 3339 text, with `ENCODE <field> AS RFC3339` | `string`, with `ENCODE <field> AS RFC3339` |
 | `BYTES` | base64 string, with `ENCODE <field> AS BASE64` | byte string, without a rule | `bytes` without a rule, or `string` with `ENCODE <field> AS BASE64` |
+| `DURATION` | ISO 8601 string with `ENCODE <field> AS ISO8601`, or a number with a unit rule | ISO 8601 text with `ENCODE <field> AS ISO8601`, or a number with a unit rule | `string` with `ENCODE <field> AS ISO8601`, or `long` or `double` with a unit rule |
 
 ```plexus
 CREATE SCHEMA capture (stamps VEC<DATETIME>, chunks VEC<BYTES>, matrix ARRAY<F64, 2, 3>);
@@ -170,10 +173,15 @@ CREATE WIRE AVRO CODEC capture_avro_codec FROM WIRE SCHEMA capture_avro TO SCHEM
   ENCODE stamps AS RFC3339;
 ```
 
+A `DURATION` element takes any [duration rule](#duration-rules). A JSON or CBOR `array` declares no
+number type, so under a unit rule each element is read from the number it holds and written in the
+form that fits it: a whole number of the unit as an integer, any other value as a float. An AVRO
+`array<long>` or `array<double>` holds its elements as its items say.
+
 Validation refuses a codec, naming the codec and the field, when a list element has no exact
 binding: an AVRO item type other than the element's, an AVRO array nested more or less deeply than
-the internal `ARRAY` and `VEC` layers, a `DATETIME` or `BYTES` element that travels as text without
-its rule, or a `BASE64` rule on elements the format carries as native bytes. The decoder checks
+the internal `ARRAY` and `VEC` layers, a `DATETIME`, `BYTES` or `DURATION` element without the rule
+its wire type needs, or a `BASE64` rule on elements the format carries as native bytes. The decoder checks
 every element against the representation its type and rule require, and the encoder writes each
 element in that representation, so the shapes and fixed lengths of the internal type hold on both
 paths.
@@ -348,6 +356,64 @@ use their formats' native byte sequences and accept no encoding rule. A list of 
 follows the same rules element by element: base64 strings under `ENCODE <field> AS BASE64` in a
 JSON `array` or an AVRO `array<string>`, and native byte sequences, without a rule, in a CBOR
 `array` or an AVRO `array<bytes>`.
+
+### Duration Rules
+
+A codec writes a `DURATION` field the way its rule says, and every value it writes reads back as
+the same duration:
+
+| Rule | 2 seconds is written as | Wire types |
+| --- | --- | --- |
+| `ENCODE wait AS ISO8601` | the text `"PT2S"` | JSON `string`, CBOR `text`, AVRO `string` |
+| `ENCODE wait AS NANOS` | `2000000000` | JSON `integer` or `number`, CBOR `integer` or `float`, AVRO `long` or `double` |
+| `ENCODE wait AS MICROS` | `2000000` | the same |
+| `ENCODE wait AS MILLIS` | `2000` | the same |
+| `ENCODE wait AS SECONDS` | `2` | the same |
+
+```plexus
+CREATE SCHEMA job (id STRING, wait DURATION, budget DURATION, retries VEC<DURATION>);
+CREATE WIRE JSON SCHEMA job_wire MODE STRICT (id string, wait string, budget number, retries array);
+CREATE WIRE JSON CODEC job_codec FROM WIRE SCHEMA job_wire TO SCHEMA job
+  ENCODE wait AS ISO8601, budget AS SECONDS, retries AS MILLIS ROUND;
+```
+
+`ISO8601` text names days, hours, minutes and seconds, with up to nine fraction digits on the last
+unit, a leading `-` for a value below zero, designators in either case and a `.` or `,` before a
+fraction: `PT1M30.5S`, `-PT5S`, `P1DT2H` and `pt1h0,5s` all read, and a day is 24 hours. Years,
+months and weeks have no fixed length, so text that counts any of them is refused, while `P0Y1D` is
+one day. A codec writes one form: hours as the largest unit, such as `PT26H3M4.5S` for one day, two
+hours, three minutes and 4.5 seconds, `-PT5S` and `PT0S`.
+
+`MICROS`, `MILLIS` and `SECONDS` are coarser than a `DURATION`, so a value need not be a whole number
+of their unit. Without a rounding word, a whole-number field refuses such a value for its row, and a
+float field writes the fraction. `ROUND` rounds to the nearest whole number, away from zero from
+halfway as `duration_round` does, `CEIL` rounds up and `FLOOR` down, the same for whole-number and
+float fields. For 1.5 seconds under `SECONDS`:
+
+| Rule | Whole-number field | Float field |
+| --- | --- | --- |
+| `ENCODE wait AS SECONDS ROUND` | `2` | `2.0` |
+| `ENCODE wait AS SECONDS CEIL` | `2` | `2.0` |
+| `ENCODE wait AS SECONDS FLOOR` | `1` | `1.0` |
+| `ENCODE wait AS SECONDS` | refused for that row | `1.5` |
+
+A float field writes the float nearest to the value, and only when it reads back as exactly the
+same nanoseconds: 100 milliseconds under `SECONDS` is `0.1`, while a `NANOS` float refuses a value
+past about 104 days, which no float holds to the nanosecond. `ISO8601` and `NANOS` carry every
+value, so they take no rounding word. A row the rule refuses is an encode failure of that row, which
+the emitter's `ON MESSAGE ERROR` policy handles like any row it cannot encode.
+
+Reading converts exactly or refuses the payload: an integer is that many units, and a float is the
+whole number of nanoseconds it names, so `0.1` under `SECONDS` is 100 milliseconds and
+`0.0000000001` is refused as finer than a nanosecond. A value longer than a `DURATION` can be, a
+float that is not finite and unreadable ISO 8601 text are refused too. A rounding word has no effect
+on reading. AVRO's own `duration` logical type of months, days and milliseconds is not bound.
+
+A `DURATION` field needs its rule: a codec without one, or with a rule its wire type does not carry,
+is refused when it is created, with the field named, such as `json field 'wait' needs ENCODE wait AS
+NANOS, MICROS, MILLIS or SECONDS for its DURATION value`. AVRO `int` and `float` carry no
+`DURATION`, since they would narrow it. A JAQ or protobuf codec's programs see a `DURATION` as
+ISO 8601 text in the form a codec writes, whatever its rules say.
 
 Live `WIRE JSON` ingestion copies each connector-owned payload into mutable scratch retained by
 the open ingest group, then parses it with simd-json using parser buffers retained beside that

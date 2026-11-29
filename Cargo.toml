@@ -182,6 +182,7 @@ nervix-crypto-policy = { workspace = true }
 nervix-dataflow-graph = { workspace = true }
 nervix-deadlock = { workspace = true, optional = true }
 nervix-dns = { workspace = true }
+nervix-duration-interchange = { workspace = true }
 nervix-execution = { workspace = true }
 nervix-expiry-map = { workspace = true }
 nervix-interconnect = { workspace = true }
@@ -386,6 +387,7 @@ members = [
   "crates/dataflow-graph",
   "crates/deadlock",
   "crates/dns",
+  "crates/duration-interchange",
   "crates/execution",
   "crates/expiry-map",
   "crates/interconnect",
@@ -664,6 +666,7 @@ nervix-crypto-policy = { path = "crates/crypto/policy" }
 nervix-dataflow-graph = { package = "nervix-dataflow-graph", path = "crates/dataflow-graph" }
 nervix-deadlock = { package = "nervix-deadlock", path = "crates/deadlock" }
 nervix-dns = { package = "nervix-dns", path = "crates/dns" }
+nervix-duration-interchange = { package = "nervix-duration-interchange", path = "crates/duration-interchange" }
 nervix-execution = { package = "nervix-execution", path = "crates/execution" }
 nervix-expiry-map = { package = "nervix-expiry-map", path = "crates/expiry-map" }
 nervix-interconnect = { package = "nervix-interconnect", path = "crates/interconnect" }
@@ -897,6 +900,11 @@ openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac534
 # parsed from an acknowledgement subject without constructing another client context.
 # The same maintained driver also exposes borrowed credentials for external nonce signers.
 async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "572ef042d3afaeb2eff67896843599cd7ee5c6f7" }
+# Chitchat 0.10.1 lists every run it knows in a digest and fits nothing but the delta after it into
+# one 65,507-byte message: a digest close to that size panics the gossip server task, and a larger
+# one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead
+# runs rather than outgrow the message, until a release bounds them.
+chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "381e6888e128d6d9b4279e2e2daaaba1c1f66c01" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
 # an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
 rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }

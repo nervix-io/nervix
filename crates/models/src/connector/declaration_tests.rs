@@ -13,8 +13,56 @@
 
 use strum::IntoEnumIterator as _;
 
-use super::{EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType, PropertyType};
+use super::{
+    ConnectorOutcome, EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType,
+    ExternalCodeDeclaration, ExternalOutcomeDeclaration, ExternalResponseCode, PropertyType,
+};
 use crate::ParseAsType;
+
+#[test]
+fn external_outcomes_match_borrowed_codes_and_declared_text_fragments() {
+    let declaration = ExternalCodeDeclaration {
+        space: "fixture codes",
+        form: "status or driver diagnosis",
+        example: "23505",
+        outcomes: &[
+            ExternalOutcomeDeclaration {
+                answer: ExternalResponseCode::Code("23505"),
+                outcome: ConnectorOutcome::RecordRejection,
+            },
+            ExternalOutcomeDeclaration {
+                answer: ExternalResponseCode::Text("permission refused"),
+                outcome: ConnectorOutcome::Misconfiguration,
+            },
+            ExternalOutcomeDeclaration {
+                answer: ExternalResponseCode::Number(503),
+                outcome: ConnectorOutcome::Transient,
+            },
+        ],
+    };
+    let code = String::from("23505");
+    assert_eq!(
+        declaration.outcome_of(ExternalResponseCode::Code(&code)),
+        Some(ConnectorOutcome::RecordRejection)
+    );
+    let diagnostic = String::from("request failed: permission refused by the peer");
+    assert_eq!(
+        declaration.outcome_of(ExternalResponseCode::Text(&diagnostic)),
+        Some(ConnectorOutcome::Misconfiguration)
+    );
+    assert_eq!(
+        declaration.outcome_of(ExternalResponseCode::Number(503)),
+        Some(ConnectorOutcome::Transient)
+    );
+    assert_eq!(
+        declaration.outcome_of(ExternalResponseCode::Text(&code)),
+        None
+    );
+    assert_eq!(
+        declaration.outcome_of(ExternalResponseCode::Code(&diagnostic)),
+        None
+    );
+}
 
 #[test]
 fn a_property_value_has_exactly_the_schema_type_its_property_type_names() {

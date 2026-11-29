@@ -160,11 +160,11 @@ pub use domain_mutation::{
 pub use domain_pause_recovery::OrphanedPauseRecovery;
 pub use domain_start::{DomainStart, DomainStartClock, DomainStartControl, DomainStartRefusal};
 pub use leadership::LeadershipObservation;
-#[cfg(any(test, feature = "testing"))]
-pub use lease_refusal::CommandWrite;
 use lease_refusal::LeaseRefusal;
 #[cfg(feature = "testing")]
 use lease_refusal::RefusalTarget;
+#[cfg(any(test, feature = "testing"))]
+pub use lease_refusal::{CommandWrite, LicensingWrite};
 pub use restore::{
     RestoreExecution, RestoreStateInstallationError, RestoreStateRetention, RestoreStepEffect,
     RestoredResource,
@@ -209,14 +209,14 @@ pub use entity_labels::{
 mod wire;
 
 pub use transaction::{
-    FinishedTransaction, ReplicatedTransaction, TransactionActivity, TransactionApplicationOutcome,
-    TransactionApplyingStep, TransactionCommandResult, TransactionCommitAdmissionFailure,
-    TransactionCommitAdvance, TransactionCommitPlan, TransactionCommitPlanHeader,
-    TransactionCommitPlanStep, TransactionCommitProgress, TransactionCommitStepKind,
-    TransactionDiagnostic, TransactionEntityGatePlan, TransactionModelTransition,
-    TransactionMutationError, TransactionMutationResponse, TransactionOutcome,
-    TransactionQueueAdmission, TransactionQueueLimits, TransactionQueueRequest, TransactionState,
-    TransactionStatement, TransactionStatementRequest, TransactionStepEffect,
+    FinishedTransaction, PublishedTransactionDrop, ReplicatedTransaction, TransactionActivity,
+    TransactionApplicationOutcome, TransactionApplyingStep, TransactionCommandResult,
+    TransactionCommitAdmissionFailure, TransactionCommitAdvance, TransactionCommitPlan,
+    TransactionCommitPlanHeader, TransactionCommitPlanStep, TransactionCommitProgress,
+    TransactionCommitStepKind, TransactionDiagnostic, TransactionEntityGatePlan,
+    TransactionModelTransition, TransactionMutationError, TransactionMutationResponse,
+    TransactionOutcome, TransactionQueueAdmission, TransactionQueueLimits, TransactionQueueRequest,
+    TransactionState, TransactionStatement, TransactionStatementRequest, TransactionStepEffect,
     TransactionStepResult,
 };
 pub use transaction_plan::{
@@ -1149,6 +1149,8 @@ pub struct ConsensusSettings {
     pub raft_retention: RaftRetentionSettings,
     pub operations: RaftOperationSettings,
     pub database: nervix_models::DatabaseCapabilities,
+    /// The most members the membership may have.
+    pub largest_membership: usize,
 }
 
 /// One node as cluster discovery currently describes it.
@@ -1416,12 +1418,14 @@ impl MembershipSnapshot {
 
     /// Plans this reconciliation's membership changes. A run outside the membership that
     /// `refused` holds keeps the refusal it received and stays outside, whatever else would
-    /// admit it now.
+    /// admit it now. A newcomer that would take the membership past `largest_membership` members
+    /// stays outside too.
     fn automatic_mutations(
         &self,
         gossip: &GossipState,
         admission_fences: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
         refused: &RefusedRuns,
+        largest_membership: usize,
     ) -> MembershipPlan {
         let candidates = gossip.latest_admission_candidates();
         let voters = self.voter_ids();
@@ -1441,6 +1445,8 @@ impl MembershipSnapshot {
         let mut mutations = Vec::new();
         let mut desired_voters = voters.clone();
         let mut refused_newcomers = BTreeMap::new();
+        // How many members there are, the newcomers this plan admits included.
+        let mut members = self.effective.membership().nodes().count();
         for node in candidates.into_values() {
             let run = node.identity();
             let is_member = self.node(&node.node_id).is_some();
@@ -1470,10 +1476,10 @@ impl MembershipSnapshot {
                     if !is_member {
                         refused_newcomers.insert(
                             node.identity(),
-                            IncompatibleVoter {
+                            NewcomerRefusal::Incompatible(IncompatibleVoter {
                                 voter: voter.clone(),
                                 mismatch: mismatch.clone(),
-                            },
+                            }),
                         );
                     }
                 }
@@ -1492,6 +1498,25 @@ impl MembershipSnapshot {
             };
             if is_fenced {
                 continue;
+            }
+            if !is_member {
+                // A membership that is already larger keeps its members and takes no newcomer.
+                if members >= largest_membership {
+                    // The run stops on this refusal once it reads it, so later reconciliations
+                    // keep it while gossip still shows the run, whatever leaves the membership
+                    // meanwhile.
+                    let refusal = NewcomerRefusal::MembershipFull { largest_membership };
+                    verdicts.insert(run.clone(), refusal.verdict());
+                    refusals.push(AdmissionRefusal {
+                        candidate: run.clone(),
+                        reason: refusal.reported_reason(),
+                    });
+                    refused_newcomers.insert(run, refusal);
+                    continue;
+                }
+                members = members
+                    .checked_add(1)
+                    .verified("a membership smaller than the largest has room for another member");
             }
 
             let advertised = endpoint.to_string();
@@ -1614,10 +1639,9 @@ struct MembershipPlan {
     mutations: Vec<MembershipMutation>,
     refusals: Vec<AdmissionRefusal>,
     verdicts: BTreeMap<ClusterNodeIdentity, AdmissionVerdict>,
-    /// The runs outside the membership that this reconciliation refused because they cannot run
-    /// beside a live voter, with that voter. Later reconciliations keep refusing each of them
-    /// while gossip shows it.
-    refused_newcomers: BTreeMap<ClusterNodeIdentity, IncompatibleVoter>,
+    /// The runs outside the membership that this reconciliation refused, with why. Later
+    /// reconciliations keep refusing each of them while gossip shows it.
+    refused_newcomers: BTreeMap<ClusterNodeIdentity, NewcomerRefusal>,
 }
 
 /// A gossip-discovered node the leader leaves outside the membership.
@@ -1637,6 +1661,8 @@ enum AdmissionRefusalReason {
         voter: ClusterNodeName,
         mismatch: PrerequisiteMismatch,
     },
+    /// The membership already has its largest number of members.
+    MembershipFull { largest_membership: usize },
 }
 
 impl AdmissionRefusalReason {
@@ -1697,6 +1723,38 @@ impl IncompatibleVoter {
     }
 }
 
+/// Why the leader keeps a run outside the membership, where later reconciliations keep it while
+/// gossip shows the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NewcomerRefusal {
+    /// The run cannot run beside a live voter.
+    Incompatible(IncompatibleVoter),
+    /// The membership already has its largest number of members.
+    MembershipFull { largest_membership: usize },
+}
+
+impl NewcomerRefusal {
+    /// The verdict the leader publishes on the run.
+    fn verdict(&self) -> AdmissionVerdict {
+        match self {
+            Self::Incompatible(voter) => voter.verdict(),
+            Self::MembershipFull { largest_membership } => AdmissionVerdict::MembershipFull {
+                limit: *largest_membership,
+            },
+        }
+    }
+
+    /// Why the leader leaves the run outside the membership.
+    fn reported_reason(&self) -> AdmissionRefusalReason {
+        match self {
+            Self::Incompatible(voter) => voter.reported_reason(),
+            Self::MembershipFull { largest_membership } => AdmissionRefusalReason::MembershipFull {
+                largest_membership: *largest_membership,
+            },
+        }
+    }
+}
+
 /// The admission refusals the leader has reported, so each is logged once while it holds.
 #[derive(Debug, Default)]
 struct ReportedAdmissionRefusals(BTreeMap<ClusterNodeIdentity, AdmissionRefusalReason>);
@@ -1722,6 +1780,12 @@ impl ReportedAdmissionRefusals {
                         refusal = %mismatch,
                         "refused a node's run that cannot run beside a voter"
                     ),
+                    AdmissionRefusalReason::MembershipFull { largest_membership } => warn!(
+                        candidate = %refusal.candidate,
+                        largest_membership,
+                        "refused a node's run because the membership already has its largest \
+                         number of members"
+                    ),
                 }
             }
             current.insert(refusal.candidate.clone(), refusal.reason.clone());
@@ -1730,8 +1794,8 @@ impl ReportedAdmissionRefusals {
     }
 }
 
-/// The runs outside the membership that this node, while it led, refused because each cannot run
-/// beside a live voter, with the voter it was refused beside.
+/// The runs outside the membership that this node, while it led, refused, with why: each cannot
+/// run beside a live voter, or the membership was full.
 ///
 /// A refused run stops once it reads its verdict, yet the failure detector keeps it live in gossip
 /// for several of its heartbeat intervals, so later reconciliations still see it as a candidate.
@@ -1740,19 +1804,18 @@ impl ReportedAdmissionRefusals {
 /// run is forgotten once it is no longer the current run of an admission candidate; the node's next
 /// run is judged again.
 #[derive(Debug, Default)]
-struct RefusedRuns(BTreeMap<ClusterNodeIdentity, IncompatibleVoter>);
+struct RefusedRuns(BTreeMap<ClusterNodeIdentity, NewcomerRefusal>);
 
 impl RefusedRuns {
-    /// The voter this node refused `run` beside, if it refused it.
-    fn refusal_of(&self, run: &ClusterNodeIdentity) -> Option<&IncompatibleVoter> {
+    /// Why this node refused `run`, if it refused it.
+    fn refusal_of(&self, run: &ClusterNodeIdentity) -> Option<&NewcomerRefusal> {
         self.0.get(run)
     }
 
-    /// Records that this node refused each run of `refused_newcomers` because it cannot run
-    /// beside the voter named with it.
+    /// Records that this node refused each run of `refused_newcomers`, with why.
     fn record_refused_newcomers(
         &mut self,
-        refused_newcomers: BTreeMap<ClusterNodeIdentity, IncompatibleVoter>,
+        refused_newcomers: BTreeMap<ClusterNodeIdentity, NewcomerRefusal>,
     ) {
         self.0.extend(refused_newcomers);
     }
@@ -2631,11 +2694,12 @@ struct ConsensusState {
     interconnect_advertise_addr: NodeEndpoint,
     interconnect: Transport,
     connectivity: ConnectivityFault,
-    /// A test harness's refusal of one command execution's proposal; inert outside test builds.
+    /// A test harness's refusal of one proposal; inert outside test builds.
     lease_refusal: LeaseRefusal,
     membership_interruption: MembershipInterruption,
     raft_retention: RaftRetentionPolicy,
     operations: RaftOperationSettings,
+    largest_membership: usize,
     /// Serializes membership changes, and holds the admission refusals the leader has reported
     /// and the newcomer runs it refused, for the node quota or for their prerequisites.
     membership_mutation: AsyncMutex<MembershipJudgments>,
@@ -2780,19 +2844,20 @@ impl ConsensusTestProbe {
         self.inner.lease_refusal.delivered(&target).await
     }
 
-    /// Refuse this node's next license activation proposal as an unconfirmed leader lease.
-    pub async fn refuse_next_license_activation_as_lapsed_lease(&self) {
+    /// Refuse this node's next licensing `write` the way a leader whose lease lapsed refuses a
+    /// write; the proposal after it goes ahead.
+    pub async fn refuse_next_licensing_write_as_lapsed_lease(&self, write: LicensingWrite) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::LicenseActivation)
+            .arm(RefusalTarget::Licensing(write))
             .await;
     }
 
-    /// Whether this node's activation proposal reached the armed refusal.
-    pub async fn license_activation_refused_as_lapsed_lease(&self) -> bool {
+    /// Whether this node refused its licensing `write` as the refusal armed for it.
+    pub async fn licensing_write_refused_as_lapsed_lease(&self, write: LicensingWrite) -> bool {
         self.inner
             .lease_refusal
-            .delivered(&RefusalTarget::LicenseActivation)
+            .delivered(&RefusalTarget::Licensing(write))
             .await
     }
 
@@ -3236,6 +3301,7 @@ impl Consensus {
                 membership_interruption,
                 raft_retention: retention,
                 operations: settings.operations,
+                largest_membership: settings.largest_membership,
                 membership_mutation: AsyncMutex::new(MembershipJudgments::default()),
                 admission_verdicts: watch::channel(None).0,
                 incoming_snapshots: Mutex::new(BTreeMap::new()),
@@ -5043,7 +5109,12 @@ impl Administrator {
                 refusals,
                 verdicts,
                 refused_newcomers,
-            } = current.automatic_mutations(&gossip, &admission_fences, &judgments.refused);
+            } = current.automatic_mutations(
+                &gossip,
+                &admission_fences,
+                &judgments.refused,
+                self.inner.largest_membership,
+            );
             judgments.reported.report(&refusals);
             judgments
                 .refused
@@ -8115,6 +8186,7 @@ fn assert_count_command_archives(count: usize) {
         max_open_transactions: count,
     });
     let result = TransactionStepResult {
+        published_drop: None,
         impact: transaction::test_commit_plan(&id, 1).steps.remove(0).impact,
         result: TransactionCommandResult {
             success: true,
@@ -8181,13 +8253,14 @@ mod tests {
         CommandExecutionResult, CommandExecutionState, ConsensusCommand, ConsensusConflict,
         ConsensusResponse, FjallLogReader, FjallStore, GossipNode, GossipState,
         IncomingSnapshotTransfer, IncompatibleVoter, LeaderTenure, MembershipMutation,
-        MembershipSnapshot, ProtocolOriginError, RefusedRuns, ResourceRecords, SnapshotChunkPart,
-        SnapshotMeta, SnapshotTransferError, SnapshotTransferIds, StateMachineData,
-        StoredMembership, TransactionApplicationOutcome, TransactionCommandResult,
-        TransactionCommitAdmissionFailure, TransactionMutationError, TransactionOutcome,
-        TransactionStatement, TransactionStatementRequest, TransactionStepEffect,
-        TransactionStepResult, TypeConfig, UserRecord, apply_consensus_command,
-        apply_consensus_command_at, io_error, storage_decode, validate_protocol_origin,
+        MembershipSnapshot, NewcomerRefusal, ProtocolOriginError, RefusedRuns, ResourceRecords,
+        SnapshotChunkPart, SnapshotMeta, SnapshotTransferError, SnapshotTransferIds,
+        StateMachineData, StoredMembership, TransactionApplicationOutcome,
+        TransactionCommandResult, TransactionCommitAdmissionFailure, TransactionMutationError,
+        TransactionOutcome, TransactionStatement, TransactionStatementRequest,
+        TransactionStepEffect, TransactionStepResult, TypeConfig, UserRecord,
+        apply_consensus_command, apply_consensus_command_at, io_error, storage_decode,
+        validate_protocol_origin,
     };
     use crate::{
         ClusterNodeName, ConsensusError, LeadershipObservation, LogIdOf, ReplicatedTransaction,
@@ -8657,7 +8730,12 @@ mod tests {
 
         assert_eq!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![
                 MembershipMutation::AddLearner {
@@ -8687,7 +8765,12 @@ mod tests {
 
         assert!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations
                 .is_empty()
         );
@@ -8710,7 +8793,12 @@ mod tests {
 
         assert_eq!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![
                 MembershipMutation::AddLearner {
@@ -8749,7 +8837,12 @@ mod tests {
 
         assert_eq!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![
                 MembershipMutation::UpdateAddress {
@@ -8791,7 +8884,12 @@ mod tests {
 
         assert_eq!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![MembershipMutation::UpdateAddress {
                 node_id: restarted.clone(),
@@ -8810,7 +8908,12 @@ mod tests {
         membership = uniform_membership_snapshot(membership.voter_ids(), updated_addresses);
         assert!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations
                 .is_empty()
         );
@@ -8836,7 +8939,12 @@ mod tests {
 
         assert!(
             membership
-                .automatic_mutations(&gossip, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations
                 .is_empty()
         );
@@ -8849,7 +8957,12 @@ mod tests {
             .incarnation = ClusterNodeIncarnation::new(3);
         assert_eq!(
             membership
-                .automatic_mutations(&restarted, &admission_fences, &RefusedRuns::default())
+                .automatic_mutations(
+                    &restarted,
+                    &admission_fences,
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![
                 MembershipMutation::AddLearner {
@@ -9010,8 +9123,12 @@ mod tests {
             BTreeMap::from([(first, "node-1.test:7443".to_string())]),
         );
 
-        let plan =
-            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default());
+        let plan = membership.automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            usize::MAX,
+        );
 
         assert!(plan.mutations.is_empty());
         assert_eq!(
@@ -9048,8 +9165,12 @@ mod tests {
             BTreeMap::from([(first.clone(), "node-1.test:7443".to_string())]),
         );
 
-        let plan =
-            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default());
+        let plan = membership.automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            usize::MAX,
+        );
 
         let mismatch = PrerequisiteMismatch::Timing {
             prerequisite: TimingPrerequisite::RaftHeartbeatInterval,
@@ -9106,8 +9227,12 @@ mod tests {
             BTreeMap::from([(first.clone(), "node-1.test:7443".to_string())]),
         );
 
-        let plan =
-            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default());
+        let plan = membership.automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            usize::MAX,
+        );
 
         assert!(plan.refusals.is_empty());
         assert_eq!(
@@ -9207,7 +9332,12 @@ mod tests {
         };
         assert_eq!(
             joint
-                .automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &BTreeMap::new(),
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![MembershipMutation::CompleteVoterChange]
         );
@@ -9221,7 +9351,12 @@ mod tests {
         let uniform = voters(&target);
         assert_eq!(
             uniform
-                .automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default())
+                .automatic_mutations(
+                    &gossip,
+                    &BTreeMap::new(),
+                    &RefusedRuns::default(),
+                    usize::MAX
+                )
                 .mutations,
             vec![
                 MembershipMutation::AddLearner {
@@ -9253,14 +9388,14 @@ mod tests {
         let fences = BTreeMap::from([(removed, ClusterNodeIncarnation::new(3))]);
         assert_eq!(
             joint
-                .automatic_mutations(&gossip, &fences, &RefusedRuns::default())
+                .automatic_mutations(&gossip, &fences, &RefusedRuns::default(), usize::MAX)
                 .mutations,
             vec![MembershipMutation::CompleteVoterChange]
         );
         assert_eq!(joint.joint_target(), Some(&voters(&target).voter_ids()));
         assert!(
             voters(&target)
-                .automatic_mutations(&gossip, &fences, &RefusedRuns::default())
+                .automatic_mutations(&gossip, &fences, &RefusedRuns::default(), usize::MAX)
                 .mutations
                 .is_empty()
         );
@@ -9550,6 +9685,7 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &RefusedRuns::default(),
+            usize::MAX,
         );
 
         let mismatch = heartbeat_mismatch(Duration::from_millis(250), Duration::from_secs(1));
@@ -9596,6 +9732,7 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &RefusedRuns::default(),
+            usize::MAX,
         );
 
         assert_eq!(
@@ -9635,6 +9772,7 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &RefusedRuns::default(),
+            usize::MAX,
         );
 
         let mismatch = heartbeat_mismatch(Duration::from_millis(100), Duration::from_millis(250));
@@ -9674,6 +9812,7 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &RefusedRuns::default(),
+            usize::MAX,
         );
 
         assert_eq!(
@@ -9725,7 +9864,7 @@ mod tests {
 
         assert_eq!(
             refused.refusal_of(&node_identity("node-2", 2)),
-            Some(&refused_beside_node_4())
+            Some(&NewcomerRefusal::Incompatible(refused_beside_node_4()))
         );
         assert_eq!(refused.refusal_of(&node_identity("node-3", 3)), None);
         assert_eq!(refused.refusal_of(&node_identity("node-3", 5)), None);
@@ -9744,7 +9883,10 @@ mod tests {
     fn prerequisites_refused(runs: &[ClusterNodeIdentity]) -> RefusedRuns {
         let mut newcomers = BTreeMap::new();
         for run in runs {
-            newcomers.insert(run.clone(), refused_beside_node_4());
+            newcomers.insert(
+                run.clone(),
+                NewcomerRefusal::Incompatible(refused_beside_node_4()),
+            );
         }
         let mut refused = RefusedRuns::default();
         refused.record_refused_newcomers(newcomers);
@@ -9784,13 +9926,20 @@ mod tests {
             ]),
         );
 
-        let plan =
-            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default());
+        let plan = membership.automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            usize::MAX,
+        );
 
         assert!(plan.mutations.is_empty());
         assert_eq!(
             plan.refused_newcomers,
-            BTreeMap::from([(node_identity("node-3", 6), refused_beside_node_4())])
+            BTreeMap::from([(
+                node_identity("node-3", 6),
+                NewcomerRefusal::Incompatible(refused_beside_node_4()),
+            )])
         );
         let mut refused_runs = BTreeSet::new();
         for refusal in &plan.refusals {
@@ -9829,9 +9978,14 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &prerequisites_refused(&[node_identity("node-3", 6)]),
+            usize::MAX,
         );
-        let unremembered =
-            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default());
+        let unremembered = membership.automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            usize::MAX,
+        );
 
         let IncompatibleVoter { voter, mismatch } = refused_beside_node_4();
         assert!(remembered.mutations.is_empty());
@@ -9890,6 +10044,7 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &prerequisites_refused(&[node_identity("node-3", 6)]),
+            usize::MAX,
         );
 
         let IncompatibleVoter { voter, mismatch } = refused_beside_node_4();
@@ -9923,6 +10078,7 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &prerequisites_refused(&[node_identity("node-3", 6)]),
+            usize::MAX,
         );
 
         assert!(plan.refusals.is_empty());
@@ -9966,9 +10122,14 @@ mod tests {
             &gossip,
             &BTreeMap::new(),
             &prerequisites_refused(&[node_identity("node-3", 6)]),
+            usize::MAX,
         );
-        let unremembered =
-            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default());
+        let unremembered = membership.automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            usize::MAX,
+        );
 
         assert_eq!(remembered, unremembered);
         assert_eq!(
@@ -10004,6 +10165,7 @@ mod tests {
             &with_node_4,
             &BTreeMap::new(),
             &refused,
+            usize::MAX,
         );
         refused.record_refused_newcomers(first_pass.refused_newcomers);
 
@@ -10021,6 +10183,7 @@ mod tests {
             &without_node_4,
             &BTreeMap::new(),
             &refused,
+            usize::MAX,
         );
 
         let IncompatibleVoter { voter, mismatch } = refused_beside_node_4();
@@ -10030,6 +10193,232 @@ mod tests {
             next_pass.verdicts.get(&node_identity("node-3", 6)),
             Some(&AdmissionVerdict::Refused { voter, mismatch })
         );
+    }
+
+    const HEARTBEAT: Duration = Duration::from_millis(300);
+
+    fn gossip_of(nodes: Vec<GossipNode>) -> GossipState {
+        GossipState {
+            live_nodes: nodes,
+            dead_node_ids: BTreeSet::new(),
+            dead_node_identities: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn a_newcomer_that_would_exceed_the_largest_membership_is_refused_with_the_limit() {
+        let gossip = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-2", 2, HEARTBEAT),
+            live_voter("node-3", 3, HEARTBEAT),
+        ]);
+
+        let plan = voters(&["node-1", "node-2"]).automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            2,
+        );
+
+        let refused = node_identity("node-3", 3);
+        let reason = AdmissionRefusalReason::MembershipFull {
+            largest_membership: 2,
+        };
+        assert!(plan.mutations.is_empty());
+        assert_eq!(
+            plan.refusals,
+            vec![AdmissionRefusal {
+                candidate: refused.clone(),
+                reason,
+            }]
+        );
+        assert_eq!(
+            plan.verdicts.get(&refused),
+            Some(&AdmissionVerdict::MembershipFull { limit: 2 })
+        );
+        assert_eq!(
+            plan.refused_newcomers,
+            BTreeMap::from([(
+                refused,
+                NewcomerRefusal::MembershipFull {
+                    largest_membership: 2,
+                },
+            )])
+        );
+    }
+
+    #[test]
+    fn newcomers_join_until_the_membership_is_full_and_the_rest_are_refused() {
+        let gossip = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-2", 2, HEARTBEAT),
+            live_voter("node-3", 3, HEARTBEAT),
+            live_voter("node-4", 4, HEARTBEAT),
+        ]);
+
+        let plan = voters(&["node-1", "node-2"]).automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            3,
+        );
+
+        // Newcomers join in name order, so node-3 takes the last place.
+        let joined = ClusterNodeName::parse("node-3").assured("the test node name is valid");
+        let members = voters(&["node-1", "node-2", "node-3"]).voter_ids();
+        assert_eq!(
+            plan.mutations,
+            vec![
+                MembershipMutation::AddLearner {
+                    node_id: joined.clone(),
+                    endpoint: node_endpoint("node-3.test:7443"),
+                },
+                MembershipMutation::ChangeVoters { voters: members },
+            ]
+        );
+        assert_eq!(
+            plan.refusals,
+            vec![AdmissionRefusal {
+                candidate: node_identity("node-4", 4),
+                reason: AdmissionRefusalReason::MembershipFull {
+                    largest_membership: 3,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn a_membership_beyond_the_largest_keeps_its_members_and_admits_no_newcomer() {
+        let gossip = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-2", 2, HEARTBEAT),
+            live_voter("node-3", 3, HEARTBEAT),
+            live_voter("node-4", 4, HEARTBEAT),
+        ]);
+
+        let plan = voters(&["node-1", "node-2", "node-3"]).automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            2,
+        );
+
+        assert!(plan.mutations.is_empty());
+        assert_eq!(
+            plan.refusals,
+            vec![AdmissionRefusal {
+                candidate: node_identity("node-4", 4),
+                reason: AdmissionRefusalReason::MembershipFull {
+                    largest_membership: 2,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn a_member_of_a_full_membership_is_never_refused_for_it() {
+        let first = ClusterNodeName::parse("node-1").assured("the test node name is valid");
+        let learner = ClusterNodeName::parse("node-2").assured("the test node name is valid");
+        // node-2 is a learner that has not caught up, and node-1 has moved to another address.
+        let membership = uniform_membership_snapshot(
+            BTreeSet::from([first.clone()]),
+            BTreeMap::from([
+                (first.clone(), "node-1.old.test:7443".to_string()),
+                (learner.clone(), "node-2.test:7443".to_string()),
+            ]),
+        );
+        let gossip = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-2", 2, HEARTBEAT),
+        ]);
+
+        let plan =
+            membership.automatic_mutations(&gossip, &BTreeMap::new(), &RefusedRuns::default(), 1);
+
+        assert!(plan.refusals.is_empty());
+        assert!(plan.refused_newcomers.is_empty());
+        assert_eq!(
+            plan.mutations,
+            vec![
+                MembershipMutation::UpdateAddress {
+                    node_id: first.clone(),
+                    endpoint: node_endpoint("node-1.test:7443"),
+                },
+                MembershipMutation::AddLearner {
+                    node_id: learner.clone(),
+                    endpoint: node_endpoint("node-2.test:7443"),
+                },
+                MembershipMutation::ChangeVoters {
+                    voters: BTreeSet::from([first, learner]),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_incompatible_newcomer_is_refused_for_that_rather_than_for_a_full_membership() {
+        let gossip = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-2", 2, Duration::from_secs(1)),
+        ]);
+
+        let plan = voters(&["node-1"]).automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &RefusedRuns::default(),
+            1,
+        );
+
+        let [refusal] = plan.refusals.as_slice() else {
+            panic!("exactly one run is refused: {:?}", plan.refusals);
+        };
+        assert!(matches!(
+            refusal.reason,
+            AdmissionRefusalReason::Incompatible { .. }
+        ));
+    }
+
+    #[test]
+    fn a_newcomer_refused_for_a_full_membership_stays_refused_while_its_run_shows() {
+        let gossip = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-2", 2, HEARTBEAT),
+            live_voter("node-3", 3, HEARTBEAT),
+        ]);
+        let mut refused = RefusedRuns::default();
+        let first_pass = voters(&["node-1", "node-2"]).automatic_mutations(
+            &gossip,
+            &BTreeMap::new(),
+            &refused,
+            2,
+        );
+        refused.record_refused_newcomers(first_pass.refused_newcomers);
+
+        // node-2 has left the membership and gossip, so there is room again, but the refused run
+        // still shows.
+        let without_node_2 = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-3", 3, HEARTBEAT),
+        ]);
+        refused.retain_candidates(&without_node_2.latest_admission_candidates());
+        let next_pass =
+            voters(&["node-1"]).automatic_mutations(&without_node_2, &BTreeMap::new(), &refused, 2);
+        assert!(next_pass.mutations.is_empty());
+        assert_eq!(
+            next_pass.verdicts.get(&node_identity("node-3", 3)),
+            Some(&AdmissionVerdict::MembershipFull { limit: 2 })
+        );
+
+        // Once the refused run leaves gossip, the next run of its node is judged on its own.
+        let newer = gossip_of(vec![
+            live_voter("node-1", 1, HEARTBEAT),
+            live_voter("node-3", 9, HEARTBEAT),
+        ]);
+        refused.retain_candidates(&newer.latest_admission_candidates());
+        let last_pass =
+            voters(&["node-1"]).automatic_mutations(&newer, &BTreeMap::new(), &refused, 2);
+        assert!(last_pass.refusals.is_empty());
+        assert!(!last_pass.mutations.is_empty());
     }
 
     #[test]
@@ -11437,6 +11826,7 @@ mod tests {
                 next_statement: 1,
                 at: nervix_models::Timestamp::from_unix_nanos(4),
                 result: Box::new(TransactionStepResult {
+                    published_drop: None,
                     impact: step_impact,
                     result: TransactionCommandResult {
                         success: true,
@@ -12217,6 +12607,7 @@ mod tests {
             next_statement: 1,
             at: nervix_models::Timestamp::from_unix_nanos(5),
             result: Box::new(TransactionStepResult {
+                published_drop: None,
                 impact: first_impact,
                 result: TransactionCommandResult {
                     success: true,
@@ -12364,6 +12755,7 @@ mod tests {
                 next_statement: 2,
                 at: nervix_models::Timestamp::from_unix_nanos(7),
                 result: Box::new(TransactionStepResult {
+                    published_drop: None,
                     impact: second_impact,
                     result: TransactionCommandResult {
                         success: false,

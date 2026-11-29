@@ -72,7 +72,10 @@ pub use connection::{
     RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
-pub use identity::{JoinTerms, TlsConfigBundle, TransportIdentity};
+pub use identity::{
+    ClusterIdError, JoinTerms, MAX_CLUSTER_ID_BYTES, TlsConfigBundle, TransportIdentity,
+    validate_cluster_id,
+};
 pub use inferencer_description::DescribeInferencerRequest;
 pub use kafka_start::{KafkaStartAction, KafkaStartRequest, KafkaStartResponse};
 pub use listener::{AcceptRetryDelay, AcceptRetryDelayError, is_connection_accept_failure};
@@ -665,7 +668,8 @@ pub struct IngestorDescribeEnvelope {
     pub last_decode_rejection: Option<DecodeRejectionEnvelope>,
     pub oversized_payloads_total: u64,
     pub memory_backpressure_paused: bool,
-    pub transient_error: Option<String>,
+    pub connection_error: Option<String>,
+    pub misconfigured: bool,
     pub reconnect_backoff: Option<String>,
     pub reconnect_wait_millis: Option<u64>,
     /// The outside system's back-off hint the unit honours for its transient error: the field it

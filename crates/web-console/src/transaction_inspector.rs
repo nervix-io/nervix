@@ -1044,8 +1044,8 @@ mod tests {
     use leptos::prelude::Owner;
     use meticulous::ResultExt as _;
     use nervix_models::{
-        ActivationAction, ActualExecutionStepImpact, AttributedImpactNode, BranchCoverage,
-        CanonicalImpactSet, ClusterNodeName, ConfigurationImpact, ConfigurationTransition,
+        ActivationAction, ActualExecutionStepImpact, AttributedImpactNode, CanonicalImpactSet,
+        ClusterNodeName, ConcreteBranchCoverage, ConfigurationImpact, ConfigurationTransition,
         DomainName, ExecutionStepImpactReport, ImpactAttribution, ImpactDiagnostic,
         ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactNodeCoverage,
         ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology, ModelKind, ModelName,
@@ -1765,7 +1765,7 @@ mod tests {
             ),
             (
                 ImpactRole::Gate {
-                    branches: BranchCoverage::Unbranched,
+                    branches: ConcreteBranchCoverage::Unbranched,
                     engagement: Engagement::Planned,
                 },
                 "GATE",

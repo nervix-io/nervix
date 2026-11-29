@@ -70,6 +70,18 @@ const FAILURE_DETECTOR_MAX_GOSSIP_INTERVALS: u32 = 20;
 )]
 const TERMINATING_PROPAGATION_GOSSIP_INTERVALS: u32 = 2;
 
+/// How long a run the failure detector judged dead stays in gossip before its state is collected. A
+/// digest describes it for half of that.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the Cluster Interconnect chapter keeps a dead peer's state for 24 hours, so a \
+                  node can contact the peer again after a partition heals"
+    )
+)]
+const DEAD_NODE_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
 const _: () = assert!(
     TERMINATING_PROPAGATION_GOSSIP_INTERVALS <= FAILURE_DETECTOR_MAX_GOSSIP_INTERVALS,
     "the gossip interval's validation keeps only the failure detector's largest count of \
@@ -339,6 +351,7 @@ impl MembershipSettings {
         chitchat::FailureDetectorConfig {
             initial_interval: self.failure_detector_initial_interval(),
             max_interval: self.failure_detector_max_interval(),
+            dead_node_grace_period: DEAD_NODE_RETENTION,
             ..chitchat::FailureDetectorConfig::default()
         }
     }
@@ -380,6 +393,13 @@ mod tests {
         );
         assert_eq!(GossipInterval::NAME, "gossip-interval");
         assert_eq!(ClockSkewTolerance::NAME, "clock-skew-tolerance");
+    }
+
+    #[test]
+    fn a_dead_run_stays_in_gossip_for_the_declared_retention() {
+        let failure_detector = MembershipSettings::default().failure_detector_config();
+        assert_eq!(DEAD_NODE_RETENTION, Duration::from_secs(86_400));
+        assert_eq!(failure_detector.dead_node_grace_period, DEAD_NODE_RETENTION);
     }
 
     #[test]

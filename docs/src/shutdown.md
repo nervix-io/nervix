@@ -22,17 +22,20 @@ for the delivery consequences at each emitter.
 
 ## Stop Requests
 
-A node begins shutting down for exactly three reasons:
+A node begins shutting down for exactly four reasons:
 
 - It receives its first `SIGINT` or `SIGTERM`.
 - One of its public listeners stops, whether it failed or returned.
-- It is refused as it joins the cluster: a connection it dials is refused, before any has
-  completed, because the two nodes cannot run together; the leader's verdict refuses its run
-  because it cannot run beside a live voter; a live member of the membership it has applied
-  publishes prerequisites it cannot run beside before it is a member itself; or the clock of a peer
-  it completed a handshake with is beyond its tolerance.
-  [Prerequisites At Join](./node-settings.md#prerequisites-at-join) describes each. The refused
-  node requests its own stop; a node that has joined never stops because of a newcomer.
+- Its gossip server ends while the node is running. The node logs `stopping this node` at `error`
+  with why the server ended, and returns `AppError::GossipStopped`, because without gossip it no
+  longer learns which of its peers are live.
+- It is refused as it joins the cluster: a connection it dials is refused, before any has completed,
+  because the two nodes cannot run together; the leader's verdict refuses its run because it cannot
+  run beside a live voter, or because the membership already has its largest size; a live member of
+  the membership it has applied publishes prerequisites it cannot run beside before it is a member
+  itself; or the clock of a peer it completed a handshake with is beyond its tolerance.
+  [Prerequisites At Join](./node-settings.md#prerequisites-at-join) describes each. The refused node
+  requests its own stop; a node that has joined never stops because of a newcomer.
 
 A public listener stops when the node closes admission or when the server serving it fails. An
 accept that fails never stops it. A connection its client reset or abandoned before the listener

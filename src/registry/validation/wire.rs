@@ -252,7 +252,6 @@ pub(in crate::registry) fn ensure_codec_schema_compatibility(
     schema: &CreateSchema,
     encoding_rules: &[CodecEncodingRule],
 ) -> Result<(), Report<RegistryError>> {
-    ensure_codec_carries_no_duration(domain, identifier, schema)?;
     let field_encodings = if let ResolvedCodecWireFormat::Syslog = wire_format {
         if !encoding_rules.is_empty() {
             return Err(Report::new(RegistryError::InvalidModel {
@@ -316,25 +315,6 @@ pub(in crate::registry) fn ensure_codec_schema_compatibility(
             }
         }
     }
-}
-
-/// Refuses a codec of any family whose internal schema holds a `DURATION`, alone or as the element
-/// of a list, naming the first such field: no codec reads or writes one.
-fn ensure_codec_carries_no_duration(
-    domain: &DomainName,
-    codec: &ModelName,
-    schema: &CreateSchema,
-) -> Result<(), Report<RegistryError>> {
-    for field in &schema.fields {
-        if field.ty.holds_duration() {
-            return Err(Report::new(RegistryError::CodecDurationField {
-                domain: domain.clone(),
-                codec: codec.clone(),
-                field: field.name.clone(),
-            }));
-        }
-    }
-    Ok(())
 }
 
 fn ensure_codec_jaq_programs(
@@ -430,10 +410,7 @@ fn ensure_supported_codec_encoding_rules(
         };
 
         // A rule on a list field governs its innermost scalar elements.
-        let expected = match rule.encoding {
-            CodecEncoding::Rfc3339 => ParseAsType::Datetime,
-            CodecEncoding::Base64 => ParseAsType::Bytes,
-        };
+        let expected = rule.encoding.internal_type();
         if *schema_field.ty.innermost_element() != expected {
             return Err(Report::new(RegistryError::InvalidModel {
                 domain: domain.as_str().to_string(),
@@ -471,9 +448,9 @@ enum WireBindingRefusal {
     Type,
     /// The AVRO arrays nest to another depth than the internal `ARRAY` and `VEC` levels.
     Depth { wire: usize, internal: usize },
-    /// The innermost internal values travel as text only under this rule, which the codec does
-    /// not declare for the field.
-    EncodingRequired(CodecEncoding),
+    /// The innermost internal values travel in the wire type only under one of these rules, none
+    /// of which the codec declares for the field.
+    EncodingRequired(RequiredEncoding),
     /// The codec declares this text rule for bytes the wire type carries natively.
     EncodingRefused(CodecEncoding),
 }
@@ -505,15 +482,15 @@ impl WireBindingRefusal {
                      {wire_depth} array {levels}, internal {internal} has {internal_depth}"
                 )
             }
-            Self::EncodingRequired(encoding) => {
+            Self::EncodingRequired(required) => {
                 let values = if internal.list_depth() == 0 {
                     "value"
                 } else {
                     "elements"
                 };
                 format!(
-                    "{wire_kind} field '{field}' needs ENCODE {field} AS {} for its {} {values}",
-                    encoding.as_ref(),
+                    "{wire_kind} field '{field}' needs ENCODE {field} AS {required} for its {} \
+                     {values}",
                     internal.innermost_element()
                 )
             }
@@ -547,16 +524,23 @@ impl WireTypeBinding for JsonType {
     ) -> Option<WireBindingRefusal> {
         match self {
             Self::String => text_refusal(ty, encoding),
-            Self::Number => refused_unless(ty_is_float(ty)),
-            Self::Integer => refused_unless(ty_is_integer(ty)),
+            Self::Number => number_refusal(ty, encoding, ty_is_float(ty)),
+            Self::Integer => number_refusal(ty, encoding, ty_is_integer(ty)),
             Self::Boolean => refused_unless(*ty == ParseAsType::Bool),
             Self::Array => {
                 if ty.list_depth() == 0 {
                     return Some(WireBindingRefusal::Type);
                 }
                 match ty.innermost_element() {
-                    ParseAsType::Datetime => required_encoding(encoding, CodecEncoding::Rfc3339),
-                    ParseAsType::Bytes => required_encoding(encoding, CodecEncoding::Base64),
+                    ParseAsType::Datetime => {
+                        required_encoding(encoding, RequiredEncoding::Rule(CodecEncoding::Rfc3339))
+                    }
+                    ParseAsType::Bytes => {
+                        required_encoding(encoding, RequiredEncoding::Rule(CodecEncoding::Base64))
+                    }
+                    ParseAsType::Duration => {
+                        required_encoding(encoding, RequiredEncoding::AnyDuration)
+                    }
                     _ => None,
                 }
             }
@@ -575,20 +559,30 @@ impl WireTypeBinding for CborType {
         match self {
             Self::Text => match ty {
                 ParseAsType::String => None,
-                ParseAsType::Datetime => required_encoding(encoding, CodecEncoding::Rfc3339),
+                ParseAsType::Datetime => {
+                    required_encoding(encoding, RequiredEncoding::Rule(CodecEncoding::Rfc3339))
+                }
+                ParseAsType::Duration => {
+                    required_encoding(encoding, RequiredEncoding::Rule(CodecEncoding::Iso8601))
+                }
                 _ => Some(WireBindingRefusal::Type),
             },
             Self::Bytes => native_bytes_refusal(ty, encoding),
-            Self::Float => refused_unless(ty_is_float(ty)),
-            Self::Integer => refused_unless(ty_is_integer(ty)),
+            Self::Float => number_refusal(ty, encoding, ty_is_float(ty)),
+            Self::Integer => number_refusal(ty, encoding, ty_is_integer(ty)),
             Self::Boolean => refused_unless(*ty == ParseAsType::Bool),
             Self::Array => {
                 if ty.list_depth() == 0 {
                     return Some(WireBindingRefusal::Type);
                 }
                 match ty.innermost_element() {
-                    ParseAsType::Datetime => required_encoding(encoding, CodecEncoding::Rfc3339),
+                    ParseAsType::Datetime => {
+                        required_encoding(encoding, RequiredEncoding::Rule(CodecEncoding::Rfc3339))
+                    }
                     element @ ParseAsType::Bytes => native_bytes_refusal(element, encoding),
+                    ParseAsType::Duration => {
+                        required_encoding(encoding, RequiredEncoding::AnyDuration)
+                    }
                     _ => None,
                 }
             }
@@ -630,21 +624,46 @@ fn avro_item_refusal(
         | (AvroType::Long, ParseAsType::I64)
         | (AvroType::Float, ParseAsType::F32)
         | (AvroType::Double, ParseAsType::F64) => None,
+        // A DURATION counts 64 bits of nanoseconds, so of AVRO's numbers only the 64-bit `long`
+        // and `double` carry one; `int` and `float` would narrow it.
+        (AvroType::Long | AvroType::Double, ParseAsType::Duration) => {
+            required_encoding(encoding, RequiredEncoding::DurationCount)
+        }
         (AvroType::String, element) => text_refusal(element, encoding),
         (AvroType::Bytes, element) => native_bytes_refusal(element, encoding),
         _ => Some(WireBindingRefusal::Type),
     }
 }
 
-/// A text wire type carries `STRING` as it is, `DATETIME` under `RFC3339` and `BYTES` under
-/// `BASE64`.
+/// A text wire type carries `STRING` as it is, `DATETIME` under `RFC3339`, `BYTES` under `BASE64`
+/// and `DURATION` under `ISO8601`.
 fn text_refusal(ty: &ParseAsType, encoding: Option<CodecEncoding>) -> Option<WireBindingRefusal> {
     match ty {
         ParseAsType::String => None,
-        ParseAsType::Datetime => required_encoding(encoding, CodecEncoding::Rfc3339),
-        ParseAsType::Bytes => required_encoding(encoding, CodecEncoding::Base64),
+        ParseAsType::Datetime => {
+            required_encoding(encoding, RequiredEncoding::Rule(CodecEncoding::Rfc3339))
+        }
+        ParseAsType::Bytes => {
+            required_encoding(encoding, RequiredEncoding::Rule(CodecEncoding::Base64))
+        }
+        ParseAsType::Duration => {
+            required_encoding(encoding, RequiredEncoding::Rule(CodecEncoding::Iso8601))
+        }
         _ => Some(WireBindingRefusal::Type),
     }
+}
+
+/// A number wire type carries the numbers it binds as they are, and a `DURATION` as a number of
+/// a unit under `NANOS`, `MICROS`, `MILLIS` or `SECONDS`.
+fn number_refusal(
+    ty: &ParseAsType,
+    encoding: Option<CodecEncoding>,
+    binds: bool,
+) -> Option<WireBindingRefusal> {
+    if *ty == ParseAsType::Duration {
+        return required_encoding(encoding, RequiredEncoding::DurationCount);
+    }
+    refused_unless(binds)
 }
 
 /// A native byte type carries `BYTES` as its own octets, under no text rule.
@@ -659,14 +678,44 @@ fn native_bytes_refusal(
     }
 }
 
+/// The rules under which a wire type carries the innermost values of a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequiredEncoding {
+    /// Exactly this rule, which takes no rounding word.
+    Rule(CodecEncoding),
+    /// A number of a unit: `NANOS`, `MICROS`, `MILLIS` or `SECONDS`, with any rounding word.
+    DurationCount,
+    /// Any duration rule, for the elements of an array that declares no item type.
+    AnyDuration,
+}
+
+impl RequiredEncoding {
+    fn admits(self, declared: CodecEncoding) -> bool {
+        match self {
+            Self::Rule(rule) => declared == rule,
+            Self::DurationCount => declared.counts_units(),
+            Self::AnyDuration => declared.internal_type() == ParseAsType::Duration,
+        }
+    }
+}
+
+impl fmt::Display for RequiredEncoding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rule(rule) => write!(formatter, "{rule}"),
+            Self::DurationCount => formatter.write_str("NANOS, MICROS, MILLIS or SECONDS"),
+            Self::AnyDuration => formatter.write_str("ISO8601, NANOS, MICROS, MILLIS or SECONDS"),
+        }
+    }
+}
+
 fn required_encoding(
     declared: Option<CodecEncoding>,
-    required: CodecEncoding,
+    required: RequiredEncoding,
 ) -> Option<WireBindingRefusal> {
-    if declared == Some(required) {
-        None
-    } else {
-        Some(WireBindingRefusal::EncodingRequired(required))
+    match declared {
+        Some(declared) if required.admits(declared) => None,
+        Some(_) | None => Some(WireBindingRefusal::EncodingRequired(required)),
     }
 }
 
@@ -769,8 +818,8 @@ mod tests {
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
-        EmitterEntity, SchemaField, SchemaName, SyslogCollectorEmitter, SyslogEmitter,
-        WireSchemaField,
+        DurationRounding, EmitterEntity, SchemaField, SchemaName, SyslogCollectorEmitter,
+        SyslogEmitter, WireSchemaField,
     };
     use rstest::rstest;
 
@@ -897,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn every_codec_family_refuses_a_duration_field_before_anything_else() {
+    fn a_jaq_codec_takes_a_duration_and_the_syslog_contract_refuses_one() {
         let domain = DomainName::parse("example").assured("example is a valid domain");
         let identifier =
             ModelName::parse("timed_codec").assured("timed_codec is a valid model name");
@@ -929,34 +978,43 @@ mod tests {
                     },
                 ],
             };
-            for format in [
-                ResolvedCodecWireFormat::JaqNative {
-                    format: nervix_models::CodecJaqFormat::Json,
-                    transformations: &transformations,
+            // A JAQ program sees the duration as ISO 8601 text in the row's JSON view, so the
+            // codec needs no rule; a rule it declares is checked against its field all the same.
+            let jaq = ResolvedCodecWireFormat::JaqNative {
+                format: nervix_models::CodecJaqFormat::Json,
+                transformations: &transformations,
+            };
+            ensure_codec_schema_compatibility(&domain, &identifier, jaq, &schema, &[])
+                .assured("a JAQ codec carries a DURATION in its JSON view");
+            let rule = CodecEncodingRule {
+                field: named("wait"),
+                encoding: CodecEncoding::Seconds {
+                    rounding: Some(DurationRounding::Round),
                 },
+            };
+            let jaq = ResolvedCodecWireFormat::JaqNative {
+                format: nervix_models::CodecJaqFormat::Json,
+                transformations: &transformations,
+            };
+            ensure_codec_schema_compatibility(&domain, &identifier, jaq, &schema, &[rule])
+                .assured("a duration rule fits a DURATION field");
+
+            let error = ensure_codec_schema_compatibility(
+                &domain,
+                &identifier,
                 ResolvedCodecWireFormat::Syslog,
-            ] {
-                let error =
-                    ensure_codec_schema_compatibility(&domain, &identifier, format, &schema, &[])
-                        .err()
-                        .verified("no codec carries a DURATION");
-                assert_eq!(
+                &schema,
+                &[],
+            )
+            .err()
+            .verified("SYSLOG's fixed contract holds no DURATION");
+            assert!(
+                matches!(
                     error.current_context(),
-                    &RegistryError::CodecDurationField {
-                        domain: domain.clone(),
-                        codec: identifier.clone(),
-                        field: named("wait"),
-                    },
-                    "{ty}"
-                );
-                assert!(
-                    error.to_string().starts_with(
-                        "codec 'timed_codec' in domain 'example' cannot carry DURATION field \
-                         'wait'"
-                    ),
-                    "{error}"
-                );
-            }
+                    RegistryError::IncompatibleSchema { .. }
+                ),
+                "{ty}: {error:?}"
+            );
         }
     }
 
@@ -1289,16 +1347,16 @@ mod tests {
     }
 
     #[test]
-    fn validates_every_json_and_avro_field_binding() {
+    fn validates_every_json_cbor_and_avro_field_binding() {
         struct BindingRow {
             wire: WireCase,
             types: Vec<ParseAsType>,
-            encoding: Option<CodecEncoding>,
+            encodings: Vec<Option<CodecEncoding>>,
         }
         use ParseAsType::{
-            Bool, Bytes, Datetime, F32, F64, I8, I16, I32, I64, String, U8, U16, U32, U64,
+            Bool, Bytes, Datetime, Duration, F32, F64, I8, I16, I32, I64, String, U8, U16, U32, U64,
         };
-        use WireCase::{Avro, Json};
+        use WireCase::{Avro, Cbor, Json};
         let lists = vec![
             ParseAsType::Vec {
                 element: Box::new(String),
@@ -1307,98 +1365,130 @@ mod tests {
                 element: Box::new(I64),
                 len: std::num::NonZeroU32::MIN,
             },
+            ParseAsType::Vec {
+                element: Box::new(Duration),
+            },
         ];
+        let plain_lists = vec![lists[0].clone(), lists[1].clone()];
+        let duration_list = lists[2].clone();
+        let counts = vec![
+            Some(CodecEncoding::Nanos),
+            Some(CodecEncoding::Micros { rounding: None }),
+            Some(CodecEncoding::Millis {
+                rounding: Some(DurationRounding::Round),
+            }),
+            Some(CodecEncoding::Seconds { rounding: None }),
+            Some(CodecEncoding::Seconds {
+                rounding: Some(DurationRounding::Floor),
+            }),
+        ];
+        let mut any_duration = counts.clone();
+        any_duration.push(Some(CodecEncoding::Iso8601));
+        let iso8601 = vec![Some(CodecEncoding::Iso8601)];
+        let row =
+            |wire: WireCase, types: Vec<ParseAsType>, encodings: Vec<Option<CodecEncoding>>| {
+                BindingRow {
+                    wire,
+                    types,
+                    encodings,
+                }
+            };
         let rows = [
-            BindingRow {
-                wire: Json(JsonType::String),
-                types: vec![String],
-                encoding: None,
-            },
-            BindingRow {
-                wire: Json(JsonType::String),
-                types: vec![Datetime],
-                encoding: Some(CodecEncoding::Rfc3339),
-            },
-            BindingRow {
-                wire: Json(JsonType::String),
-                types: vec![Bytes],
-                encoding: Some(CodecEncoding::Base64),
-            },
-            BindingRow {
-                wire: Json(JsonType::Integer),
-                types: vec![U8, I8, U16, I16, U32, I32, U64, I64],
-                encoding: None,
-            },
-            BindingRow {
-                wire: Json(JsonType::Number),
-                types: vec![F32, F64],
-                encoding: None,
-            },
-            BindingRow {
-                wire: Json(JsonType::Boolean),
-                types: vec![Bool],
-                encoding: None,
-            },
-            BindingRow {
-                wire: Json(JsonType::Array),
-                types: lists.clone(),
-                encoding: None,
-            },
-            BindingRow {
-                wire: Avro(AvroType::Boolean),
-                types: vec![Bool],
-                encoding: None,
-            },
-            BindingRow {
-                wire: Avro(AvroType::Int),
-                types: vec![I32],
-                encoding: None,
-            },
-            BindingRow {
-                wire: Avro(AvroType::Long),
-                types: vec![I64],
-                encoding: None,
-            },
-            BindingRow {
-                wire: Avro(AvroType::Float),
-                types: vec![F32],
-                encoding: None,
-            },
-            BindingRow {
-                wire: Avro(AvroType::Double),
-                types: vec![F64],
-                encoding: None,
-            },
-            BindingRow {
-                wire: Avro(AvroType::String),
-                types: vec![String],
-                encoding: None,
-            },
-            BindingRow {
-                wire: Avro(AvroType::String),
-                types: vec![Datetime],
-                encoding: Some(CodecEncoding::Rfc3339),
-            },
-            BindingRow {
-                wire: Avro(AvroType::String),
-                types: vec![Bytes],
-                encoding: Some(CodecEncoding::Base64),
-            },
-            BindingRow {
-                wire: Avro(AvroType::Bytes),
-                types: vec![Bytes],
-                encoding: None,
-            },
-            BindingRow {
-                wire: Avro(AvroType::array_of(AvroType::String)),
-                types: vec![lists[0].clone()],
-                encoding: None,
-            },
-            BindingRow {
-                wire: Avro(AvroType::array_of(AvroType::Long)),
-                types: vec![lists[1].clone()],
-                encoding: None,
-            },
+            row(Json(JsonType::String), vec![String], vec![None]),
+            row(
+                Json(JsonType::String),
+                vec![Datetime],
+                vec![Some(CodecEncoding::Rfc3339)],
+            ),
+            row(
+                Json(JsonType::String),
+                vec![Bytes],
+                vec![Some(CodecEncoding::Base64)],
+            ),
+            row(Json(JsonType::String), vec![Duration], iso8601.clone()),
+            row(
+                Json(JsonType::Integer),
+                vec![U8, I8, U16, I16, U32, I32, U64, I64],
+                vec![None],
+            ),
+            row(Json(JsonType::Integer), vec![Duration], counts.clone()),
+            row(Json(JsonType::Number), vec![F32, F64], vec![None]),
+            row(Json(JsonType::Number), vec![Duration], counts.clone()),
+            row(Json(JsonType::Boolean), vec![Bool], vec![None]),
+            row(Json(JsonType::Array), plain_lists.clone(), vec![None]),
+            row(
+                Json(JsonType::Array),
+                vec![duration_list.clone()],
+                any_duration.clone(),
+            ),
+            row(Cbor(CborType::Text), vec![String], vec![None]),
+            row(
+                Cbor(CborType::Text),
+                vec![Datetime],
+                vec![Some(CodecEncoding::Rfc3339)],
+            ),
+            row(Cbor(CborType::Text), vec![Duration], iso8601.clone()),
+            row(
+                Cbor(CborType::Integer),
+                vec![U8, I8, U16, I16, U32, I32, U64, I64],
+                vec![None],
+            ),
+            row(Cbor(CborType::Integer), vec![Duration], counts.clone()),
+            row(Cbor(CborType::Float), vec![F32, F64], vec![None]),
+            row(Cbor(CborType::Float), vec![Duration], counts.clone()),
+            row(Cbor(CborType::Boolean), vec![Bool], vec![None]),
+            row(Cbor(CborType::Bytes), vec![Bytes], vec![None]),
+            row(Cbor(CborType::Array), plain_lists.clone(), vec![None]),
+            row(
+                Cbor(CborType::Array),
+                vec![duration_list.clone()],
+                any_duration.clone(),
+            ),
+            row(Avro(AvroType::Boolean), vec![Bool], vec![None]),
+            row(Avro(AvroType::Int), vec![I32], vec![None]),
+            row(Avro(AvroType::Long), vec![I64], vec![None]),
+            row(Avro(AvroType::Long), vec![Duration], counts.clone()),
+            row(Avro(AvroType::Float), vec![F32], vec![None]),
+            row(Avro(AvroType::Double), vec![F64], vec![None]),
+            row(Avro(AvroType::Double), vec![Duration], counts.clone()),
+            row(Avro(AvroType::String), vec![String], vec![None]),
+            row(
+                Avro(AvroType::String),
+                vec![Datetime],
+                vec![Some(CodecEncoding::Rfc3339)],
+            ),
+            row(
+                Avro(AvroType::String),
+                vec![Bytes],
+                vec![Some(CodecEncoding::Base64)],
+            ),
+            row(Avro(AvroType::String), vec![Duration], iso8601.clone()),
+            row(Avro(AvroType::Bytes), vec![Bytes], vec![None]),
+            row(
+                Avro(AvroType::array_of(AvroType::String)),
+                vec![lists[0].clone()],
+                vec![None],
+            ),
+            row(
+                Avro(AvroType::array_of(AvroType::String)),
+                vec![duration_list.clone()],
+                iso8601.clone(),
+            ),
+            row(
+                Avro(AvroType::array_of(AvroType::Long)),
+                vec![lists[1].clone()],
+                vec![None],
+            ),
+            row(
+                Avro(AvroType::array_of(AvroType::Long)),
+                vec![duration_list.clone()],
+                counts.clone(),
+            ),
+            row(
+                Avro(AvroType::array_of(AvroType::Double)),
+                vec![duration_list.clone()],
+                counts.clone(),
+            ),
         ];
         let mut types = ParseAsType::scalar_variants().to_vec();
         types.extend(lists);
@@ -1408,6 +1498,12 @@ mod tests {
             Json(JsonType::Number),
             Json(JsonType::Boolean),
             Json(JsonType::Array),
+            Cbor(CborType::Text),
+            Cbor(CborType::Integer),
+            Cbor(CborType::Float),
+            Cbor(CborType::Boolean),
+            Cbor(CborType::Bytes),
+            Cbor(CborType::Array),
             Avro(AvroType::Boolean),
             Avro(AvroType::Int),
             Avro(AvroType::Long),
@@ -1417,21 +1513,26 @@ mod tests {
             Avro(AvroType::Bytes),
             Avro(AvroType::array_of(AvroType::String)),
             Avro(AvroType::array_of(AvroType::Long)),
+            Avro(AvroType::array_of(AvroType::Double)),
         ];
+        let mut encodings = vec![
+            None,
+            Some(CodecEncoding::Rfc3339),
+            Some(CodecEncoding::Base64),
+            Some(CodecEncoding::Iso8601),
+        ];
+        encodings.extend(counts.iter().copied());
         for wire in &wires {
             for internal in &types {
-                for encoding in [
-                    None,
-                    Some(CodecEncoding::Rfc3339),
-                    Some(CodecEncoding::Base64),
-                ] {
-                    // The oracle is this finite public matrix: 18 rows, each with at most eight types.
+                for encoding in &encodings {
+                    // The oracle is this finite public matrix of rows, each naming at most eight
+                    // types and the rules that bind them.
                     let accepted = rows.iter().any(|row| {
                         row.wire == *wire
-                            && row.encoding == encoding
+                            && row.encodings.contains(encoding)
                             && row.types.contains(internal)
                     });
-                    let case = CodecBindingCase::new(wire.clone(), internal.clone(), encoding);
+                    let case = CodecBindingCase::new(wire.clone(), internal.clone(), *encoding);
                     let result = case.validate();
                     assert_eq!(result.is_ok(), accepted, "{case:?}: {result:?}");
                     if let Err(error) = result {
@@ -1442,6 +1543,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[rstest]
+    #[case::text_needs_iso8601(
+        WireCase::Json(JsonType::String),
+        ParseAsType::Duration,
+        Some(CodecEncoding::Seconds { rounding: None }),
+        "json field 'value' needs ENCODE value AS ISO8601 for its DURATION value"
+    )]
+    #[case::a_number_needs_a_unit(
+        WireCase::Cbor(CborType::Integer),
+        ParseAsType::Duration,
+        Some(CodecEncoding::Iso8601),
+        "cbor field 'value' needs ENCODE value AS NANOS, MICROS, MILLIS or SECONDS for its \
+         DURATION value"
+    )]
+    #[case::a_bare_array_takes_any_duration_rule(
+        WireCase::Json(JsonType::Array),
+        ParseAsType::Vec { element: Box::new(ParseAsType::Duration) },
+        None,
+        "json field 'value' needs ENCODE value AS ISO8601, NANOS, MICROS, MILLIS or SECONDS for \
+         its DURATION elements"
+    )]
+    #[case::avro_int_would_narrow_it(
+        WireCase::Avro(AvroType::Int),
+        ParseAsType::Duration,
+        Some(CodecEncoding::Seconds { rounding: None }),
+        "avro field 'value' type mismatch: wire int, internal DURATION"
+    )]
+    #[case::avro_float_would_narrow_it(
+        WireCase::Avro(AvroType::array_of(AvroType::Float)),
+        ParseAsType::Vec { element: Box::new(ParseAsType::Duration) },
+        Some(CodecEncoding::Millis { rounding: None }),
+        "avro field 'value' type mismatch: wire array<float>, internal VEC<DURATION>"
+    )]
+    fn a_duration_names_the_rules_its_wire_type_takes(
+        #[case] wire: WireCase,
+        #[case] internal: ParseAsType,
+        #[case] encoding: Option<CodecEncoding>,
+        #[case] reason: &str,
+    ) {
+        let case = CodecBindingCase::new(wire, internal, encoding);
+        let error = case.validate().err().verified("the binding is refused");
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains(reason), "{rendered}");
+    }
+
+    #[test]
+    fn a_duration_rule_needs_a_duration_field() {
+        let case = CodecBindingCase::new(
+            WireCase::Json(JsonType::String),
+            ParseAsType::String,
+            Some(CodecEncoding::Seconds {
+                rounding: Some(DurationRounding::Ceil),
+            }),
+        );
+        let error = case
+            .validate()
+            .err()
+            .verified("the rule's field holds no DURATION");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains(
+                "codec encoding rule field 'value' must be DURATION or a list of DURATION \
+                 elements, found STRING"
+            ),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -1588,8 +1757,8 @@ mod tests {
 
     #[test]
     fn list_elements_bind_through_the_fields_encode_rule_in_every_format() {
-        use CodecEncoding::{Base64, Rfc3339};
-        use ParseAsType::{Bytes, Datetime};
+        use CodecEncoding::{Base64, Iso8601, Millis, Nanos, Rfc3339, Seconds};
+        use ParseAsType::{Bytes, Datetime, Duration};
         let nested_bytes = listed(&Bytes, 2);
         let cases = [
             (
@@ -1690,6 +1859,50 @@ mod tests {
                     "avro field 'value' carries BYTES natively, so ENCODE value AS BASE64 does \
                      not apply",
                 ),
+            ),
+            (
+                WireCase::Json(JsonType::Array),
+                listed(&Duration, 2),
+                None,
+                Err(
+                    "json field 'value' needs ENCODE value AS ISO8601, NANOS, MICROS, MILLIS or \
+                     SECONDS for its DURATION elements",
+                ),
+            ),
+            (
+                WireCase::Json(JsonType::Array),
+                listed(&Duration, 2),
+                Some(Millis {
+                    rounding: Some(DurationRounding::Round),
+                }),
+                Ok(()),
+            ),
+            (
+                WireCase::Cbor(CborType::Array),
+                listed(&Duration, 1),
+                Some(Iso8601),
+                Ok(()),
+            ),
+            (
+                WireCase::Avro(avro_array(&AvroType::Long, 1)),
+                listed(&Duration, 1),
+                Some(Iso8601),
+                Err(
+                    "avro field 'value' needs ENCODE value AS NANOS, MICROS, MILLIS or SECONDS \
+                     for its DURATION elements",
+                ),
+            ),
+            (
+                WireCase::Avro(avro_array(&AvroType::Double, 2)),
+                listed(&Duration, 2),
+                Some(Seconds { rounding: None }),
+                Ok(()),
+            ),
+            (
+                WireCase::Avro(avro_array(&AvroType::String, 1)),
+                listed(&Duration, 1),
+                Some(Nanos),
+                Err("avro field 'value' needs ENCODE value AS ISO8601 for its DURATION elements"),
             ),
         ];
         for (wire, internal, encoding, expected) in cases {

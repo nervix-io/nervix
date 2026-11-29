@@ -375,6 +375,7 @@ impl EmitterDeclaration for RedisPubSubEmitter {
             space: "Redis error prefix",
             form: "the upper-case word the server's error reply begins with",
             example: "ERR",
+            outcomes: &[],
         }),
         bounds: REDIS_EMITTER_BOUNDS,
     };

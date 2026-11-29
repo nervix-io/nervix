@@ -425,8 +425,14 @@ fn emitter(kind: EmitterEntityKind) -> Value {
 
 /// What an emitter entity declares its `error.external_code` holds.
 fn external_code_declaration(declared: ExternalCodeDeclaration) -> Value {
+    let outcomes: Vec<_> = declared
+        .outcomes
+        .iter()
+        .map(|rule| json!({"answer": rule.answer.to_string(), "outcome": rule.outcome.as_ref()}))
+        .collect();
     json!({
         "space": declared.space, "form": declared.form, "example": declared.example,
+        "outcomes": outcomes,
     })
 }
 

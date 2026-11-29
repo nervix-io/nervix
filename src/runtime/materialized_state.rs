@@ -636,7 +636,7 @@ impl MaterializedRelayStateRead {
 
     /// Restore the materializer's nonpersisted activity registry at its domain-clock activation
     /// time. Row event watermarks keep their ordering meaning and are never activity timestamps.
-    pub(super) fn restored_branches(
+    pub(super) fn restored_branch_instances(
         &self,
         activated_at: nervix_models::Timestamp,
     ) -> BranchRegistry<Option<BranchKey>, ()> {

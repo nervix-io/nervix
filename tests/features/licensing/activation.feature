@@ -11,10 +11,46 @@ Feature: Signed license activation
     Then node "node-1" eventually describes this license without a selected domain
       """
       mode: activated
-      policy: licensed fresh
+      policy: licensed_fresh
       processing: running
       conditions not understood: 0
+      connectivity: reachable
       capability licensing.dummy: disabled
+      """
+    And the last license inspection reports these typed facts
+      """
+      summary mode string activated
+      summary policy string licensed_fresh
+      summary processing string running
+      summary activation_id string
+      summary activation_kind string persistent
+      summary activation_created_at datetime
+      summary license_key string TESTABCD
+      summary verification string verified
+      summary signing_key_revoked bool false
+      summary status string active
+      summary license_id string
+      summary organization_id string
+      summary plan_code string
+      summary plan_version u64
+      summary term_starts_at datetime
+      summary term_ends_at datetime
+      summary refresh_after datetime
+      summary overdue_at datetime
+      summary valid_until datetime?
+      summary decision_revision u64
+      summary conditions_revision u64
+      summary issued_at datetime
+      summary received_at datetime
+      summary connectivity string reachable
+      summary last_success_at datetime?
+      summary last_failure_at datetime?
+      transitions previous_kind string
+      transitions previous_value u64?
+      transitions target_kind string
+      transitions target_value u64?
+      transitions usage_at_start u64
+      transitions acknowledged bool
       """
 
     Examples:
@@ -32,9 +68,14 @@ Feature: Signed license activation
     Then node "node-1" eventually describes this license without a selected domain
       """
       mode: activated
-      policy: licensed fresh
+      policy: licensed_fresh
       verification: verified
       processing: running
+      """
+    And the last license inspection reports these typed facts
+      """
+      summary activation_kind string ephemeral
+      summary ephemeral_expires_at datetime
       """
     And the licensing service holds one activation and one creation request identity
 
@@ -117,14 +158,40 @@ Feature: Signed license activation
     And a 3 node nervix cluster is started
     Then the current leader node is saved as placeholder "activation_leader"
     And a node other than placeholder "activation_leader" is saved as placeholder "activation_successor"
-    Given node "{{activation_successor}}" refuses its next license activation because it cannot confirm its lease
+    Given node "{{activation_successor}}" refuses its next "license activation" proposal because it cannot confirm its lease
     Given leadership moves from node "{{activation_leader}}" to node "{{activation_successor}}" under its next durably admitted command
     When these Plexus commands are executed on the leader node
       """
       ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
       """
     Then the leadership move under the durably admitted command completed
-    And node "{{activation_successor}}" refused a license activation because it could not confirm its lease
+    And node "{{activation_successor}}" refused its "license activation" proposal because it could not confirm its lease
+    And node "{{activation_successor}}" eventually describes this license without a selected domain
+      """
+      mode: activated
+      verification: verified
+      """
+    And the licensing service holds one activation and one creation request identity
+
+  Scenario: An activation whose leadership moves while the service answers completes once on the new leader
+    Given an HTTPS licensing test service is available
+    And a 3 node nervix cluster is started
+    Then the current leader node is saved as placeholder "activation_leader"
+    And a node other than placeholder "activation_leader" is saved as placeholder "activation_successor"
+    Given the next licensing response is held at the service
+    When this Plexus command request with execution reference "moved-activation-{{test_id}}" begins executing in the background on the leader node
+      """
+      ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      """
+    Then the licensing activation response is held after its decision is issued
+    When leadership is transferred from node "{{activation_leader}}" to node "{{activation_successor}}"
+    Then the background command request is refused because leadership moved
+    When the held licensing response is released
+    And this Plexus command request with execution reference "moved-activation-{{test_id}}" is executed on the leader node
+      """
+      ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      """
+    Then the last command request succeeded
     And node "{{activation_successor}}" eventually describes this license without a selected domain
       """
       mode: activated

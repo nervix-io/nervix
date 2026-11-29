@@ -489,7 +489,7 @@ impl Runtime {
                     return;
                 }
             };
-            let branches = state.read().restored_branches(activated_at);
+            let branches = state.read().restored_branch_instances(activated_at);
             let moves = match (transition, claim_reports) {
                 (Some(transition), Some(reports)) => {
                     let held = branches.snapshot_entries();

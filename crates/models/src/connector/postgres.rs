@@ -390,6 +390,7 @@ impl EmitterDeclaration for PostgresTableEmitter {
             space: "SQLSTATE",
             form: "five characters, as PostgreSQL documents them",
             example: "23505",
+            outcomes: &[],
         }),
         bounds: POSTGRES_BOUNDS,
     };

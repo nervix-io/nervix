@@ -2119,7 +2119,7 @@ fn codec_jaq_transformations_to_plexus(
 }
 
 fn codec_encoding_rule_to_plexus(rule: &CodecEncodingRule) -> String {
-    format!("{} AS {}", rule.field.as_str(), rule.encoding.as_ref())
+    format!("{} AS {}", rule.field.as_str(), rule.encoding)
 }
 
 impl CreateParametrizer {

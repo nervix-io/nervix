@@ -127,6 +127,110 @@ Feature: Cluster licensing key rotation
       | 1            |
       | 3            |
 
+  Scenario Outline: A rotation whose <refused> its leader cannot write stays pending and completes once under its reference on <cluster_size> nodes
+    Given an HTTPS licensing test service is available
+    And a <cluster_size> node nervix cluster is started
+    When a persistent license is activated through the running quorum
+    Then the committed license decision is saved as placeholder "before_rotation"
+    And the current leader node is saved as placeholder "rotation_leader"
+    # A replaced working key makes the rotation install trust documents before it completes.
+    When the licensing service installs a replacement working key
+    # A leader also resumes a pending command on its own. Held on every node, that resumption leaves
+    # the command's outcome to this scenario's requests.
+    Given command reconciliation of execution reference "lapsed-rotation-{{test_id}}" pauses on node "node-1"
+    And command reconciliation of execution reference "lapsed-rotation-{{test_id}}" pauses on node "node-2"
+    And command reconciliation of execution reference "lapsed-rotation-{{test_id}}" pauses on node "node-3"
+    And node "{{rotation_leader}}" refuses its next "<refused>" proposal because it cannot confirm its lease
+    When this Plexus command request with execution reference "lapsed-rotation-{{test_id}}" begins executing in the background on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then the background command request reports an unknown outcome because the leader could not confirm its lease
+    And node "{{rotation_leader}}" refused its "<refused>" proposal because it could not confirm its lease
+    When this Plexus command request with execution reference "lapsed-rotation-{{test_id}}" is executed on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then the last command request succeeded
+    And the rotation preserves identity and every signed deadline from placeholder "before_rotation"
+    And the licensing service received one rotation request identity
+
+    Examples:
+      | cluster_size | refused                 |
+      | 1            | key rotation start      |
+      | 3            | key rotation start      |
+      | 1            | trust installation      |
+      | 3            | trust installation      |
+      | 1            | key rotation completion |
+      | 3            | key rotation completion |
+
+  Scenario Outline: A rotation the service refused reports that refusal once although its leader could not write the abandonment on <cluster_size> nodes
+    Given an HTTPS licensing test service is available
+    And a <cluster_size> node nervix cluster is started
+    When a persistent license is activated through the running quorum
+    Then the committed license decision is saved as placeholder "before_rotation"
+    And the current leader node is saved as placeholder "rotation_leader"
+    When the licensing service refuses with "license_key_revoked"
+    Given command reconciliation of execution reference "lapsed-abandonment-{{test_id}}" pauses on node "node-1"
+    And command reconciliation of execution reference "lapsed-abandonment-{{test_id}}" pauses on node "node-2"
+    And command reconciliation of execution reference "lapsed-abandonment-{{test_id}}" pauses on node "node-3"
+    And node "{{rotation_leader}}" refuses its next "key rotation abandonment" proposal because it cannot confirm its lease
+    When this Plexus command request with execution reference "lapsed-abandonment-{{test_id}}" begins executing in the background on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then the background command request reports an unknown outcome because the leader could not confirm its lease
+    And node "{{rotation_leader}}" refused its "key rotation abandonment" proposal because it could not confirm its lease
+    When this Plexus command request with execution reference "lapsed-abandonment-{{test_id}}" is executed on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then the last command request failed with "license_key_revoked"
+    And the committed license decision matches placeholder "before_rotation"
+    And node "node-1" eventually has cluster key generation 1
+    And the licensing service received one rotation request identity
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A free cluster rotates its key once although its leader could not write the rotation on <cluster_size> nodes
+    Given an HTTPS licensing test service is available
+    And a <cluster_size> node nervix cluster is started
+    Then the current leader node is saved as placeholder "rotation_leader"
+    Given node "{{rotation_leader}}" refuses its next "key rotation start" proposal because it cannot confirm its lease
+    When these Plexus commands are executed on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then node "{{rotation_leader}}" refused its "key rotation start" proposal because it could not confirm its lease
+    And node "node-1" eventually has cluster key generation 2
+    And the licensing service has received no requests
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario: A rotation completes once after leadership moves under it and the new leader cannot confirm its lease
+    Given an HTTPS licensing test service is available
+    And a 3 node nervix cluster is started
+    When a persistent license is activated through the running quorum
+    Then the committed license decision is saved as placeholder "before_rotation"
+    And the current leader node is saved as placeholder "rotation_leader"
+    And a node other than placeholder "rotation_leader" is saved as placeholder "rotation_successor"
+    Given node "{{rotation_successor}}" refuses its next "key rotation start" proposal because it cannot confirm its lease
+    And leadership moves from node "{{rotation_leader}}" to node "{{rotation_successor}}" under its next durably admitted command
+    When these Plexus commands are executed on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then the leadership move under the durably admitted command completed
+    And node "{{rotation_successor}}" refused its "key rotation start" proposal because it could not confirm its lease
+    And the rotation preserves identity and every signed deadline from placeholder "before_rotation"
+    And the licensing service received one rotation request identity
+
   Scenario Outline: Root succession permits a later working key on <cluster_size> nodes
     Given an HTTPS licensing test service is available
     And a <cluster_size> node nervix cluster is started
@@ -167,7 +271,13 @@ Feature: Cluster licensing key rotation
     And an explicit license refresh is refused by decision verification
     Then node "node-1" eventually describes this license without a selected domain
       """
-      verification: verified (signing key revoked)
+      verification: verified
+      signing key revoked: true
+      """
+    And the last license inspection reports these typed facts
+      """
+      summary verification string verified
+      summary signing_key_revoked bool true
       """
     And the revocation triggers a background refresh before its ordinary deadline
     When the licensing service installs a replacement working key

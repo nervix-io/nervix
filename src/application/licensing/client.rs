@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::{ClusterLicensingState, LicensingEnvironment, LicensingMode};
+use nervix_consensus::{
+    ClusterLicensingState, LeadershipObservation, LicensingEnvironment, LicensingMode,
+};
 use nervix_execution::MemoryClass;
 use nervix_licensing_protocol::{
     documents::DecisionResponse,
@@ -54,7 +56,7 @@ pub(super) enum LicensingRequestError {
     #[error("the license key does not have the declared public identifier and secret format")]
     LicenseKey,
     #[error("licensing request ended with its leadership tenure")]
-    Leadership,
+    Leadership { observed: LeadershipObservation },
     #[error("licensing request ended during node shutdown")]
     Shutdown,
     #[error("the pending release yielded to a foreground licensing command")]
@@ -231,10 +233,10 @@ impl<'a> LicensingClient<'a> {
         request_id: Uuid,
     ) -> Result<DecisionResponse, Report<LicensingRequestError>> {
         let Some(tenure) = self.service.inner.consensus.current_leader_tenure() else {
-            return Err(Report::new(LicensingRequestError::Leadership));
+            return Err(self.ended_tenure());
         };
         if tenure.leader_id() != self.service.inner.consensus.local_node_id() {
-            return Err(Report::new(LicensingRequestError::Leadership));
+            return Err(self.ended_tenure());
         }
         let mut topology = self.service.inner.consensus.observer().subscribe_topology();
         let yields_to_foreground = matches!(operation, Operation::Release { .. });
@@ -271,11 +273,21 @@ impl<'a> LicensingClient<'a> {
                 () = &mut superseded => return Err(Report::new(LicensingRequestError::Superseded)),
                 changed = topology.changed() => {
                     if !changed || self.service.inner.consensus.current_leader_tenure().as_ref() != Some(&tenure) {
-                        return Err(Report::new(LicensingRequestError::Leadership));
+                        return Err(self.ended_tenure());
                     }
                 },
             }
         }
+    }
+
+    /// The end of a request this node's leadership does not cover, with what the node observes
+    /// about leadership now.
+    fn ended_tenure(&self) -> Report<LicensingRequestError> {
+        let consensus = &self.service.inner.consensus;
+        let current = consensus.current_leader_tenure();
+        let observed =
+            LeadershipObservation::of_ended_tenure(consensus.local_node_id(), current.as_ref());
+        Report::new(LicensingRequestError::Leadership { observed })
     }
 
     /// Completes once the committed licensing state no longer holds `activation_id` as the
@@ -532,7 +544,7 @@ impl<'a> LicensingClient<'a> {
         last_event: Option<u64>,
     ) -> Result<reqwest::Response, Report<LicensingRequestError>> {
         let LicensingMode::Activated(activation) = &cluster.record.mode else {
-            return Err(Report::new(LicensingRequestError::Leadership));
+            return Err(Report::new(LicensingRequestError::Superseded));
         };
         // The signer and the ticket's charge are the node's own to wait for, so the waits stay
         // outside the licensing service's budget. Finding the signer takes and returns a
@@ -658,7 +670,7 @@ fn failed_attempt(error: &LicensingRequestError) -> (bool, Option<crate::licensi
         | LicensingRequestError::Consensus => (true, None),
         LicensingRequestError::Client
         | LicensingRequestError::LicenseKey
-        | LicensingRequestError::Leadership
+        | LicensingRequestError::Leadership { .. }
         | LicensingRequestError::Shutdown => (false, None),
         LicensingRequestError::Foreground | LicensingRequestError::Superseded => (false, None),
     }

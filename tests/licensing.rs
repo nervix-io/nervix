@@ -15,6 +15,7 @@ use std::time::Duration;
 use cucumber::{gherkin::Step, given, then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::Client;
+use nervix_consensus::LicensingWrite;
 use nervix_primitives::time::{sleep, timeout};
 
 use super::{
@@ -62,28 +63,132 @@ async fn activate_production_smoke_license(world: &mut ScenarioWorld) {
     world.last_command_output = Some(outcome.message);
 }
 
+/// The licensing proposal a scenario names.
+fn licensing_write(name: &str) -> LicensingWrite {
+    match name {
+        "license activation" => LicensingWrite::Activation,
+        "refreshed license decision" => LicensingWrite::RefreshedDecision,
+        "trust installation" => LicensingWrite::Trust,
+        "license release" => LicensingWrite::Release,
+        "release confirmation" => LicensingWrite::ReleaseConfirmation,
+        "key rotation start" => LicensingWrite::RotationStart,
+        "key rotation completion" => LicensingWrite::RotationCompletion,
+        "key rotation abandonment" => LicensingWrite::RotationAbandonment,
+        _ => panic!("undeclared licensing proposal {name}"),
+    }
+}
+
 #[given(
-    expr = "node {string} refuses its next license activation because it cannot confirm its lease"
+    expr = "node {string} refuses its next {string} proposal because it cannot confirm its lease"
 )]
-async fn arm_activation_lease_refusal(world: &mut ScenarioWorld, node: String) {
+async fn arm_licensing_lease_refusal(world: &mut ScenarioWorld, node: String, proposal: String) {
     let node = expand_placeholders(world, &node);
     let node = super::common::cluster::node_name(&node);
     world
         .fault_injection
-        .refuse_next_license_activation_as_lapsed_lease(&node)
+        .refuse_next_licensing_write_as_lapsed_lease(&node, licensing_write(&proposal))
         .await;
 }
 
-#[then(expr = "node {string} refused a license activation because it could not confirm its lease")]
-async fn observe_activation_lease_refusal(world: &mut ScenarioWorld, node: String) {
+#[then(expr = "node {string} refused its {string} proposal because it could not confirm its lease")]
+async fn observe_licensing_lease_refusal(
+    world: &mut ScenarioWorld,
+    node: String,
+    proposal: String,
+) {
     let node = expand_placeholders(world, &node);
     let node = super::common::cluster::node_name(&node);
+    let write = licensing_write(&proposal);
+    timeout(STATUS_WAIT_BUDGET, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let refused = world
+                .fault_injection
+                .licensing_write_refused_as_lapsed_lease(&node, write)
+                .await;
+            if refused {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node}' did not attempt the {proposal} at the armed proposal boundary")
+    });
+}
+
+/// The answer of the background request, which sent one command and kept what it was answered, as
+/// an operator's client reads it before it decides what to do next.
+async fn refused_background_request(
+    world: &mut ScenarioWorld,
+) -> nervix_client_wire::CommandOutcome {
+    let request = world
+        .background_command_result
+        .take()
+        .verified("the preceding step started a background command request");
+    timeout(STATUS_WAIT_BUDGET, request)
+        .await
+        .assured("the refused command is answered within the request budget")
+        .assured("the background command task is owned by this scenario")
+        .unwrap_or_else(|error| panic!("background command request transport failed: {error}"))
+}
+
+#[then("the background command request is refused because the leader could not confirm its lease")]
+async fn background_request_refused_for_unconfirmed_lease(world: &mut ScenarioWorld) {
+    let outcome = refused_background_request(world).await;
+    let nervix_client_wire::CommandDisposition::NotLeader(redirect) = &outcome.disposition else {
+        panic!("a leader that could not confirm its lease fails no command: {outcome:?}");
+    };
+    assert_eq!(
+        redirect.leader, None,
+        "a leader that could not confirm its lease names no other leader: {outcome:?}"
+    );
     assert!(
-        world
-            .fault_injection
-            .license_activation_refused_as_lapsed_lease(&node)
-            .await,
-        "node '{node}' did not attempt the activation at the armed proposal boundary"
+        outcome.diagnostics.iter().any(|diagnostic| {
+            diagnostic
+                .message
+                .starts_with("the leader could not confirm its lease in term ")
+        }),
+        "the answer must say that the leader could not confirm its lease: {outcome:?}"
+    );
+}
+
+/// The node answers while its successor may still be unknown to it, so the redirect names the
+/// leader or none.
+#[then("the background command request is refused because leadership moved")]
+async fn background_request_refused_for_moved_leadership(world: &mut ScenarioWorld) {
+    let outcome = refused_background_request(world).await;
+    assert!(
+        matches!(
+            outcome.disposition,
+            nervix_client_wire::CommandDisposition::NotLeader(_)
+        ),
+        "a node that no longer leads fails no command: {outcome:?}"
+    );
+    assert!(
+        !outcome
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("could not confirm its lease")),
+        "a leadership move is not an unconfirmed lease: {outcome:?}"
+    );
+}
+
+#[then(expr = "the last command request failed with {string}")]
+fn last_command_request_failed_with(world: &mut ScenarioWorld, expected: String) {
+    assert_eq!(
+        world.last_command_disposition,
+        Some(nervix_client_wire::CommandDisposition::Failed),
+        "the command must have a definitive failure"
+    );
+    let error = world
+        .last_command_error
+        .as_deref()
+        .verified("a failed command request retains its message");
+    assert!(
+        error.contains(&expected),
+        "expected a failure containing {expected:?}, got: {error}"
     );
 }
 
@@ -177,6 +282,97 @@ fn typed_scope(world: &mut ScenarioWorld) {
                 .conform(&section.schema)
                 .assured("every typed frame conforms");
         }
+    }
+}
+
+/// Each line names a section of the last license inspection, one of its columns and that column's
+/// Row type, `string`, `u64`, `bool` or `datetime`, ending in `?` when its cells may be null, and
+/// may end with the value the section's first row holds in it, a null cell reading `none`.
+#[then("the last license inspection reports these typed facts")]
+fn typed_license_facts(world: &mut ScenarioWorld, #[step] step: &Step) {
+    use nervix_client_wire::{CellView, StateInspectionResult};
+    let expected = expand_placeholders(world, docstring(step));
+    let outcome = world
+        .last_client_outcome
+        .as_ref()
+        .verified("a native description completed");
+    let state = outcome
+        .state
+        .as_ref()
+        .verified("the server supplied its typed observation");
+    let StateInspectionResult::Page(page) = &state.result else {
+        panic!("the completed licensing observation is a page");
+    };
+    let unit = page
+        .units
+        .first()
+        .verified("a licensing page holds its one unit");
+    for line in expected.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [section_name, column, declared, value @ ..] = words.as_slice() else {
+            if words.is_empty() {
+                continue;
+            }
+            panic!("a typed fact names its section, its column and its type: {line:?}");
+        };
+        let Some(section) = unit
+            .sections
+            .iter()
+            .find(|section| section.name == *section_name)
+        else {
+            panic!("the license inspection has no `{section_name}` section");
+        };
+        let Some((index, field)) = section
+            .schema
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, field)| field.name.as_str() == *column)
+        else {
+            panic!(
+                "the `{section_name}` section has no `{column}` column: {:?}",
+                section.schema.fields
+            );
+        };
+        let (type_name, optional) = match declared.strip_suffix('?') {
+            Some(type_name) => (type_name, true),
+            None => (*declared, false),
+        };
+        let ty = match type_name {
+            "string" => nervix_models::ParseAsType::String,
+            "u64" => nervix_models::ParseAsType::U64,
+            "bool" => nervix_models::ParseAsType::Bool,
+            "datetime" => nervix_models::ParseAsType::Datetime,
+            other => panic!("unknown typed fact type {other:?} in {line:?}"),
+        };
+        assert_eq!(
+            (&field.ty, field.optional),
+            (&ty, optional),
+            "the type of `{section_name}.{column}`"
+        );
+        if value.is_empty() {
+            continue;
+        }
+        let Some(row) = section
+            .frames
+            .first()
+            .and_then(|frame| frame.batch().rows().next())
+        else {
+            panic!("the `{section_name}` section has no row to read `{column}` from");
+        };
+        let rendered = match row.get(index) {
+            Some(CellView::String(text)) => text.to_owned(),
+            Some(CellView::U64(count)) => count.to_string(),
+            Some(CellView::Bool(flag)) => flag.to_string(),
+            Some(CellView::Datetime(at)) => at.to_string(),
+            Some(CellView::Null) => "none".to_owned(),
+            other => panic!("`{section_name}.{column}` holds an unexpected cell {other:?}"),
+        };
+        assert_eq!(
+            rendered,
+            value.join(" "),
+            "the value of `{section_name}.{column}`"
+        );
     }
 }
 
@@ -376,6 +572,10 @@ fn inspected_license_fields(
                             Some(nervix_client_wire::CellView::String(value)) => {
                                 Some(value.to_owned())
                             }
+                            Some(nervix_client_wire::CellView::Bool(value)) => {
+                                Some(value.to_string())
+                            }
+                            Some(nervix_client_wire::CellView::Null) => Some("none".to_owned()),
                             _ => None,
                         };
                         if let Some(value) = value {
@@ -424,10 +624,13 @@ async fn observe_service_refusal(world: &mut ScenarioWorld, node: String, code: 
                 .await
                 .assured("public inspection completes");
             assert!(outcome.succeeded(), "{}", outcome.message);
-            let fields = license_fields(&outcome.message);
-            if fields
-                .get("connectivity")
-                .is_some_and(|value| value.starts_with(&format!("refusing {code} since ")))
+            let fields = inspected_license_fields(
+                &outcome.message,
+                outcome.state.as_ref().verified("typed inspection"),
+            );
+            if fields.get("connectivity").map(String::as_str) == Some("refusing")
+                && fields.get("connectivity refusal") == Some(&code)
+                && fields.contains_key("connectivity since")
             {
                 break;
             }
@@ -619,22 +822,42 @@ async fn service_ledger(world: &ScenarioWorld) -> String {
 )]
 async fn unchanged_decision_with_revoked_key(world: &mut ScenarioWorld, name: String) {
     let mut saved = saved_license(world, &name);
-    let decision = saved
-        .get("decision")
-        .verified("the saved activation has a decision")
-        .strip_suffix(" verified")
-        .verified("the saved decision was verified before revocation");
-    saved.insert(
-        "decision".into(),
-        format!("{decision} verified (signing key revoked)"),
+    assert_eq!(
+        saved.get("signing key revoked").map(String::as_str),
+        Some("false"),
+        "the saved decision was verified before revocation"
     );
-    saved.insert(
-        "verification".into(),
-        "verified (signing key revoked)".into(),
-    );
+    saved.insert("signing key revoked".into(), "true".into());
     let current = current_license(world).await;
     let ledger = service_ledger(world).await;
     assert_same_decision(&current, &saved, &ledger);
+}
+
+/// The typed facts of the decision a cluster holds and of its verification.
+const DECISION_FACTS: [&str; 6] = [
+    "decision revision",
+    "conditions revision",
+    "issued at",
+    "received at",
+    "verification",
+    "signing key revoked",
+];
+
+/// The typed facts of the activation binding a cluster holds.
+const ACTIVATION_FACTS: [&str; 4] = [
+    "activation id",
+    "activation kind",
+    "activation created at",
+    "ephemeral expires at",
+];
+
+fn assert_same_activation(
+    current: &std::collections::BTreeMap<String, String>,
+    saved: &std::collections::BTreeMap<String, String>,
+) {
+    for field in ACTIVATION_FACTS {
+        assert_eq!(current.get(field), saved.get(field), "{field} changed");
+    }
 }
 
 fn assert_same_decision(
@@ -642,13 +865,7 @@ fn assert_same_decision(
     saved: &std::collections::BTreeMap<String, String>,
     ledger: &str,
 ) {
-    for field in [
-        "decision",
-        "verification",
-        "activation",
-        "decision revision",
-        "conditions revision",
-    ] {
+    for field in DECISION_FACTS.into_iter().chain(ACTIVATION_FACTS) {
         assert_eq!(
             current.get(field),
             saved.get(field),
@@ -659,13 +876,9 @@ fn assert_same_decision(
 
 /// The activation id a saved or current public description names.
 fn described_activation(observation: &std::collections::BTreeMap<String, String>) -> uuid::Uuid {
-    let description = observation
-        .get("activation")
+    let activation = observation
+        .get("activation id")
         .verified("an activated description names its activation");
-    let activation = description
-        .split_whitespace()
-        .next()
-        .verified("an activation description starts with its id");
     uuid::Uuid::parse_str(activation).assured("the public activation id is a UUID")
 }
 
@@ -760,7 +973,7 @@ async fn newer_decision(world: &mut ScenarioWorld, name: String) {
     })
     .await
     .assured("newer committed decision reaches public inspection");
-    assert_eq!(current.get("activation"), saved.get("activation"));
+    assert_same_activation(&current, &saved);
     assert_eq!(
         current.get("verification").map(String::as_str),
         Some("verified")
@@ -1159,14 +1372,8 @@ async fn refuse_rotation(world: &mut ScenarioWorld) {
 async fn preserved_rotation(world: &mut ScenarioWorld, name: String) {
     let saved = saved_license(world, &name);
     let current = current_license(world).await;
-    for field in [
-        "cluster uid",
-        "activation",
-        "ephemeral expires at",
-        "refresh after",
-        "overdue at",
-        "valid until",
-    ] {
+    let preserved = ["cluster uid", "refresh after", "overdue at", "valid until"];
+    for field in preserved.into_iter().chain(ACTIVATION_FACTS) {
         assert_eq!(
             current.get(field),
             saved.get(field),
@@ -1209,6 +1416,52 @@ async fn rotation_replay(world: &mut ScenarioWorld) {
     for request in &rotations {
         assert_eq!(request, &rotations[0]);
     }
+}
+
+/// The distinct request identities the service received for one operation.
+async fn request_identities(
+    world: &ScenarioWorld,
+    operation: nervix_licensing_protocol::requests::Operation,
+) -> std::collections::BTreeSet<uuid::Uuid> {
+    world
+        .licensing_service
+        .as_ref()
+        .verified("fixture started")
+        .requests()
+        .await
+        .into_iter()
+        .filter(|request| request.operation() == operation)
+        .map(|request| request.common().request_id)
+        .collect()
+}
+
+#[then(expr = "the licensing service received one {word} request identity")]
+async fn one_request_identity(world: &mut ScenarioWorld, operation: String) {
+    use nervix_licensing_protocol::requests::Operation;
+
+    let operation = match operation.as_str() {
+        "release" => Operation::Release,
+        "rotation" => Operation::RotateKey,
+        _ => panic!("undeclared licensing operation {operation}"),
+    };
+    let identities = request_identities(world, operation).await;
+    let ledger = service_ledger(world).await;
+    assert_eq!(identities.len(), 1, "{ledger}");
+}
+
+#[then("the repeated license refresh asked the licensing service again")]
+async fn refresh_asked_again(world: &mut ScenarioWorld) {
+    let identities = request_identities(
+        world,
+        nervix_licensing_protocol::requests::Operation::Refresh,
+    )
+    .await;
+    let ledger = service_ledger(world).await;
+    assert_eq!(
+        identities.len(),
+        2,
+        "the refused refresh and its repeat are two requests of their own; {ledger}"
+    );
 }
 
 #[when("the licensing service revokes its working key")]
@@ -1500,17 +1753,12 @@ async fn node_license_matches(world: &mut ScenarioWorld, node: String, name: Str
                 &outcome.message,
                 outcome.state.as_ref().verified("typed inspection"),
             );
-            if [
-                "decision",
-                "activation",
-                "verification",
-                "cluster uid",
-                "cluster key",
-                "cluster key generation",
-            ]
-            .iter()
-            .all(|field| current.get(*field) == expected.get(*field))
-            {
+            let identity = ["cluster uid", "cluster key", "cluster key generation"];
+            let mut fields = identity
+                .into_iter()
+                .chain(DECISION_FACTS)
+                .chain(ACTIVATION_FACTS);
+            if fields.all(|field| current.get(field) == expected.get(field)) {
                 break;
             }
             nervix_primitives::time::sleep(Duration::from_millis(100)).await;
@@ -1657,11 +1905,7 @@ async fn edit_signed_expiry(world: &mut ScenarioWorld) {
 async fn binding_matches(world: &mut ScenarioWorld, name: String) {
     let expected = saved_license(world, &name);
     let current = current_license(world).await;
-    assert_eq!(current.get("activation"), expected.get("activation"));
-    assert_eq!(
-        current.get("ephemeral expires at"),
-        expected.get("ephemeral expires at")
-    );
+    assert_same_activation(&current, &expected);
 }
 
 #[then(expr = "the independent activation expiry from placeholder {string} has been reached")]
@@ -1681,11 +1925,7 @@ async fn binding_expiry_reached(world: &mut ScenarioWorld, name: String) {
                     .verified("committed licensing time exists"),
             );
             if time >= expiry {
-                assert_eq!(current.get("activation"), saved.get("activation"));
-                assert_eq!(
-                    current.get("ephemeral expires at"),
-                    saved.get("ephemeral expires at")
-                );
+                assert_same_activation(&current, &saved);
                 break;
             }
             sleep(Duration::from_millis(20)).await;

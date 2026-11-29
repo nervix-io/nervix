@@ -989,6 +989,9 @@ module Probe
       raise 'typed cluster licensing observation'
     end
     report('INSPECTION license rows=2')
+    license.units.fetch(0).sections.each do |section|
+      fields(section.schema, PART_ROWS).each { |field| report(field.line("INSPECTION license #{section.name}")) }
+    end
     execution = session.native.prepare('SHOW RELAY events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;')
     outcome = session.native.execute(execution)
     inspection = outcome.state_inspection

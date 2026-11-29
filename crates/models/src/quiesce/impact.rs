@@ -699,7 +699,7 @@ impl std::fmt::Display for BranchKeyFingerprint {
 )]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum BranchCoverage {
+pub enum ConcreteBranchCoverage {
     /// Every concrete execution of the logical node participates. This is used when the node's
     /// own configuration already carries its declared branch identity.
     All,
@@ -721,7 +721,7 @@ pub enum BranchCoverage {
     },
 }
 
-impl BranchCoverage {
+impl ConcreteBranchCoverage {
     pub fn selected(
         parametrizer: ParametrizerName,
         keys: impl IntoIterator<Item = BranchKeyFingerprint>,
@@ -737,7 +737,7 @@ impl BranchCoverage {
 /// One logical node and the branch executions covered by an impact.
 ///
 /// Configuration-only nodes carry `None`; an execution node always carries an explicit coverage
-/// value, including [`BranchCoverage::Unbranched`].
+/// value, including [`ConcreteBranchCoverage::Unbranched`].
 #[derive(
     Debug,
     Clone,
@@ -754,7 +754,7 @@ impl BranchCoverage {
 )]
 pub struct ImpactNodeCoverage {
     pub node: NodeRef,
-    pub branches: Option<BranchCoverage>,
+    pub branches: Option<ConcreteBranchCoverage>,
 }
 
 impl ImpactNodeCoverage {
@@ -765,7 +765,7 @@ impl ImpactNodeCoverage {
         }
     }
 
-    pub fn execution(node: NodeRef, branches: BranchCoverage) -> Self {
+    pub fn execution(node: NodeRef, branches: ConcreteBranchCoverage) -> Self {
         Self {
             node,
             branches: Some(branches),
@@ -773,7 +773,7 @@ impl ImpactNodeCoverage {
     }
 
     pub fn all_executions(node: NodeRef) -> Self {
-        Self::execution(node, BranchCoverage::All)
+        Self::execution(node, ConcreteBranchCoverage::All)
     }
 }
 
@@ -794,7 +794,7 @@ impl ImpactNodeCoverage {
 )]
 pub struct ImpactGateBoundary {
     pub relay: RelayName,
-    pub branches: BranchCoverage,
+    pub branches: ConcreteBranchCoverage,
 }
 
 #[derive(
@@ -2012,11 +2012,11 @@ mod impact_report_tests {
         let relay = named::<RelayName>("events");
         let boundary = ImpactGateBoundary {
             relay: relay.clone(),
-            branches: BranchCoverage::Unbranched,
+            branches: ConcreteBranchCoverage::Unbranched,
         };
         let relay_node = ImpactNodeCoverage::execution(
             NodeRef::new(ModelKind::Relay, relay),
-            BranchCoverage::Unbranched,
+            ConcreteBranchCoverage::Unbranched,
         );
         PauseRequirement::Subgraph {
             scope: QuiesceSubgraph::new(
@@ -2052,9 +2052,9 @@ mod impact_report_tests {
         let relay = NodeRef::new(ModelKind::Relay, named::<ModelName>("events"));
         let junction = NodeRef::new(ModelKind::Junction, named::<ModelName>("normalize"));
         let relay_coverage =
-            ImpactNodeCoverage::execution(relay.clone(), BranchCoverage::Unbranched);
+            ImpactNodeCoverage::execution(relay.clone(), ConcreteBranchCoverage::Unbranched);
         let junction_coverage =
-            ImpactNodeCoverage::execution(junction.clone(), BranchCoverage::Unbranched);
+            ImpactNodeCoverage::execution(junction.clone(), ConcreteBranchCoverage::Unbranched);
         let before = ImpactTopology {
             nodes: CanonicalImpactSet::new([AttributedImpactNode {
                 coverage: relay_coverage.clone(),

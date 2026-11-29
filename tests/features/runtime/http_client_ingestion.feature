@@ -307,6 +307,67 @@ Feature: HTTP client ingestion
       | 1            | 0             |
       | 3            | 1             |
 
+  @http_ingestor_connection_outcome
+  Scenario Outline: A peer that refuses an ingestor's credentials is shown as misconfigured until it accepts them
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 200; body {"user_id":42}
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And node-1 starts with runtime-reconnect-max = 1s
+    And node-2 starts with runtime-reconnect-max = 1s
+    And node-3 starts with runtime-reconnect-max = 1s
+    And a <cluster_size> node nervix cluster is started
+    When ingestor "polled" has its credentials refused by the test peer
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (user_id I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE HTTP CLIENT source CONFIG {
+        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNBRANCHED
+        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION event_subscription TO events;
+      START;
+      """
+    Then within "20s" DESCRIBE INGESTOR "polled" on every node contains
+      """
+      misconfigured: the test peer refused the ingestor's credentials
+      """
+    And within "20s" DESCRIBE INGESTOR "polled" on every node contains
+      """
+      reconnect backoff: 1s
+      """
+    And the last command output owner is saved as placeholder "poll_owner"
+    And node "{{poll_owner}}" observability metric "nervix_ingestor_resumes_total" with labels eventually reaches at least 1
+      """
+      ingestor="polled"
+      connector="HTTP"
+      entity="REQUEST"
+      outcome="misconfigured"
+      """
+    When ingestor "polled" leaves fault mode
+    Then within "30s" the relay subscription receives a payload
+      """
+      {"user_id":42}
+      """
+    And within "20s" DESCRIBE INGESTOR "polled" on every node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @http_polling_request
   Scenario Outline: HTTP polling sends the method and headers its statement declares on <cluster_size> nodes
     Given HTTP receiver "api" is running
