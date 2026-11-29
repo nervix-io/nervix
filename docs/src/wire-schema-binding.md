@@ -22,7 +22,8 @@ declares, and a representation that cannot carry every value refuses the values 
 rounds them only under a rounding word the rule writes: nothing is changed silently.
 
 [Schemas And Codecs](./schemas-and-codecs.md) owns the statements, their syntax, the public binding
-table and the user-facing fidelity promises; this chapter is the architecture behind them. [Errors
+table and the user-facing fidelity promises, and its [Durations](./schemas-and-codecs.md#durations)
+section the `DURATION` type as a whole; this chapter is the architecture behind them. [Errors
 And Diagnostics](./errors-and-diagnostics.md) owns how codec failures are reported, [Consensus
 Storage And Replication](./consensus-storage-and-replication.md) and [Typed States And Validation
 Boundaries](./typed-states.md) own the stored-shape fences, [Backup And Restore
@@ -314,16 +315,18 @@ Models changes the archived layout, so it changes both fences in the same change
 in another shape then fails to load with `RegistryError::InvalidModelArchive` or as invalid
 consensus record storage and is recreated; nothing reinterprets the discriminants of an earlier
 shape ([Typed States And Validation Boundaries](./typed-states.md),
-[Consensus Storage And Replication](./consensus-storage-and-replication.md)). The same change
+[Consensus Storage And Replication](./consensus-storage-and-replication.md)). Nodes exchange the
+statements a transaction keeps in that archived layout, so the change takes a fresh interconnect
+`WIRE_CONTRACT` fingerprint as well
+([Wire Contract And Payloads](./interconnect.md#wire-contract-and-payloads)). The same change
 advances the domain version of every registered Bolero target whose generated values hold the
 changed type.
 
 A backup archive carries Models as canonical Plexus text, not as stored archives: wire schemas in
 each format's current vocabulary and codecs with their explicit encoding rules, rounding words
-included. A
-restore parses that text through the current language and validates it through the current
-registry, so a vocabulary change needs no archive change, and text that cannot form a current Model
-fails restore preparation ([Records Mirror The
+included. A restore parses that text through the current language and validates it through the
+current registry, so a vocabulary change needs no archive change, and text that cannot form a
+current Model fails restore preparation ([Records Mirror The
 Contract](./backup-and-restore-architecture.md#records-mirror-the-contract)).
 
 ## Failure Semantics
@@ -383,20 +386,20 @@ keeps the report beneath the record it rejects or the encoding it could not star
 The generators live in `crates/arbitrary/src/schema.rs`, which draws every current wire type of
 each format, AVRO arrays to a bounded depth, in `crates/arbitrary/src/codec.rs`, which draws every
 encoding rule with each rounding word, and in `src/runtime_schema/codec_properties.rs` and
-`duration_codec_properties.rs`, which build codecs of the shapes the registry accepts. The codec paths are pure per-payload functions
-with no synchronization, sockets or tracked locks, so Shuttle, Loom, Turmoil and Deloxide evidence
-does not apply to them.
+`duration_codec_properties.rs`, which build codecs of the shapes the registry accepts. The codec
+paths are pure per-payload functions with no synchronization, sockets or tracked locks, so Shuttle,
+Loom, Turmoil and Deloxide evidence does not apply to them.
 
 ## Adding A Wire Type Or An Encoding Rule
 
 1. Name a representation the format has, and at least one internal type whose every value it
    carries exactly. A type no internal type binds is not declared.
 2. Add the variant to the format's enum in `crates/models/src/schema.rs`, or to `CodecEncoding`, and
-   to the canonical renderer; change `MODEL_ARCHIVE_HEADER` and the consensus keyspace namespace
-   (its [stored-shape
-   marker](./consensus-storage-and-replication.md#keyspace-names-and-the-stored-shape-marker)) in
-   the same change, and advance the domain version of every Bolero target whose values hold it,
-   with the register and its pins.
+   to the canonical renderer; change `MODEL_ARCHIVE_HEADER`, the consensus keyspace namespace (its
+   [stored-shape
+   marker](./consensus-storage-and-replication.md#keyspace-names-and-the-stored-shape-marker)) and
+   the interconnect's `WIRE_CONTRACT` fingerprint in the same change, and advance the domain version
+   of every Bolero target whose values hold it, with the register and its pins.
 3. Add it to that format's type parser only, as a case-insensitive token of the shared lexer, with
    positive, negative and completion-context tests beside the grammar and a passing
    `just plexus-completion-walk`.
