@@ -6969,9 +6969,10 @@ mod grpc_receiver_tests {
     };
 
     use bytes::Bytes;
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_primitives::net::TcpStream;
     use nervix_recovery::Discarded as _;
+    use otel_tonic_types::StatusExt as _;
 
     use crate::{
         grpc_receiver::{GrpcAnswer, GrpcReceiver, MAX_REQUEST_MESSAGE_BYTES},
@@ -7022,8 +7023,11 @@ mod grpc_receiver_tests {
         NoAnswer,
     }
 
-    /// Makes one call whose whole request is `body` and reads how the receiver ended it.
-    async fn call(send_request: &mut h2::client::SendRequest<Bytes>, body: Bytes) -> CallEnd {
+    /// Makes one call whose whole request is `body` and waits for the head of its answer.
+    async fn answer_head(
+        send_request: &mut h2::client::SendRequest<Bytes>,
+        body: Bytes,
+    ) -> Result<http::Response<h2::RecvStream>, h2::Error> {
         let request = http::Request::builder()
             .method("POST")
             .uri(format!("http://127.0.0.1{METHOD}"))
@@ -7042,10 +7046,25 @@ mod grpc_receiver_tests {
         stream
             .send_data(body, true)
             .assured("an open call accepts its request");
-        let response = nervix_primitives::time::timeout(WITHIN, response)
+        nervix_primitives::time::timeout(WITHIN, response)
             .await
-            .assured("the receiver ends every call it does not hold");
-        let Ok(response) = response else {
+            .assured("the receiver ends every call it does not hold")
+    }
+
+    /// The header fields the receiver answers one call with, whose whole request is `body`.
+    async fn answered_headers(
+        send_request: &mut h2::client::SendRequest<Bytes>,
+        body: Bytes,
+    ) -> http::HeaderMap {
+        let response = answer_head(send_request, body)
+            .await
+            .assured("the receiver answers the call");
+        response.headers().clone()
+    }
+
+    /// Makes one call whose whole request is `body` and reads how the receiver ended it.
+    async fn call(send_request: &mut h2::client::SendRequest<Bytes>, body: Bytes) -> CallEnd {
+        let Ok(response) = answer_head(send_request, body).await else {
             return CallEnd::NoAnswer;
         };
         if let Some(status) = response.headers().get("grpc-status") {
@@ -7117,6 +7136,33 @@ mod grpc_receiver_tests {
         let stop = receiver.stop().await;
         assert!(!stop.was_forced(), "{stop}");
         assert_eq!((stop.captured, stop.faults), (3, 0));
+    }
+
+    #[nervix_primitives::test]
+    async fn a_grpc_status_with_retry_info_carries_the_wait_it_was_scripted_with() {
+        let receiver = start().await;
+        let wait = Duration::from_secs(3_600);
+        receiver.script([GrpcAnswer::StatusWithRetryInfo {
+            code: tonic::Code::Unavailable,
+            wait,
+        }]);
+        let mut connection = connect(&receiver).await;
+
+        let headers = answered_headers(&mut connection, message(0, b"slow down")).await;
+
+        let status = otel_tonic::Status::from_header_map(&headers)
+            .assured("a trailers-only answer carries its status in its headers");
+        assert_eq!(status.code(), otel_tonic::Code::Unavailable);
+        assert_eq!(
+            status
+                .get_details_retry_info()
+                .and_then(|retry| retry.retry_delay),
+            Some(wait),
+            "the maintained reader finds the wait in the status details"
+        );
+        let stop = receiver.stop().await;
+        assert!(!stop.was_forced(), "{stop}");
+        assert_eq!((stop.captured, stop.faults), (1, 0));
     }
 
     #[nervix_primitives::test]

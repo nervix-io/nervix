@@ -2,10 +2,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
   A request whose outcome is unresolved stays with the emitter host, which resends exactly that
   prepared request on the declared physical backoff, or later, up to the declared MAX, when a
   retryable response names a valid Retry-After delay. Delivered and definitively rejected requests
-  leave every retry, later
-  work waits behind the unresolved request, and attached upstream acknowledgements stay open until
-  the request resolves. A definitive rejection routes its record's message error and later records
-  continue.
+  leave every retry, later work waits behind the unresolved request, and attached upstream
+  acknowledgements stay open until the request resolves. A definitive rejection routes its record's
+  message error and later records continue.
 
   @http_emitter_retries
   Scenario Outline: A retry resends only the unresolved requests of a flush, ahead of later work

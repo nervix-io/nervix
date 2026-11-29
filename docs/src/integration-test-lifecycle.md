@@ -3658,7 +3658,8 @@ A scenario about a node calling an external gRPC service, such as an OTLP/gRPC c
 in-process receiver that serves HTTP/2 without TLS in its place. It reads each unary call to the end
 of its request and captures the method, the header fields, the compressed flag, and the one request
 message exactly as it arrived. It then answers the call with the next scripted answer: an empty
-response message with `grpc-status: 0`, a trailers-only status, no answer at all while the receiver
+response message with `grpc-status: 0`, a trailers-only status, such a status with a
+`google.rpc.RetryInfo` detail that asks the client to wait, no answer at all while the receiver
 closes the whole connection, or no answer until the client resets the call. Once the script is
 empty, calls are accepted. The receiver never interprets a message, so a scenario step decodes what
 it captured.
@@ -3666,7 +3667,9 @@ it captured.
 An OTLP receiver is the protocol-neutral name a scenario uses for either transport:
 `Given OTLP receiver "<name>" is running for "<protocol>"` starts a gRPC receiver for `grpc` and an
 HTTP receiver for `http/protobuf`, and one script vocabulary — `accept`, `reject`, `unavailable`,
-`lose response`, `hold response` — maps to the answer each transport gives for it.
+`slow down <wait>`, `forbidden`, `lose response`, `hold response` — maps to the answer each
+transport gives for it. A `slow down` states its wait, which is whole seconds such as `1h`, in a
+`Retry-After` field over HTTP and in a `RetryInfo` detail over gRPC.
 
 A gRPC receiver has the HTTP receiver's bounds on its message, its captured calls, and its kept
 faults. A call whose length prefix already declares more than 16 MiB is refused as a fault before

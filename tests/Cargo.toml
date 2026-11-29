@@ -140,6 +140,10 @@ ort = { workspace = true, features = [
   "webgpu",
 ] }
 otel-prost = { workspace = true }
+# The scripted gRPC receiver writes a status with a RetryInfo detail through the crates the OTEL
+# connector reads one with.
+otel-tonic = { workspace = true }
+otel-tonic-types = { workspace = true }
 playwright-rs = { workspace = true }
 prost = { workspace = true }
 pulsar = { workspace = true }

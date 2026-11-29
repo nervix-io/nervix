@@ -2904,6 +2904,9 @@ enum OtlpAnswer {
     Reject,
     /// HTTP `503`, or gRPC `UNAVAILABLE`: the receiver asks the client to try again.
     Unavailable,
+    /// HTTP `503` with a `Retry-After`, or gRPC `UNAVAILABLE` with a `RetryInfo` detail: the receiver
+    /// asks the client to wait this long, in whole seconds, before it tries again.
+    SlowDown { wait: Duration },
     /// HTTP `403`, or gRPC `PERMISSION_DENIED`: the receiver refuses this client as it is
     /// configured, which no retry of the same request changes until the receiver is repaired.
     Forbidden,
@@ -2924,24 +2927,43 @@ impl FromStr for OtlpAnswer {
             "forbidden" => Ok(Self::Forbidden),
             "lose response" => Ok(Self::LoseResponse),
             "hold response" => Ok(Self::HoldResponse),
-            other => Err(format!(
-                "unknown OTLP receiver answer '{other}'; expected accept, reject, unavailable, \
-                 forbidden, lose response, or hold response"
-            )),
+            other => match other.strip_prefix("slow down ") {
+                Some(wait) => Self::slow_down(wait),
+                None => Err(format!(
+                    "unknown OTLP receiver answer '{other}'; expected accept, reject, \
+                     unavailable, slow down <wait>, forbidden, lose response, or hold response"
+                )),
+            },
         }
     }
 }
 
 impl OtlpAnswer {
+    /// The answer that asks for `wait`, such as `1h`. Both transports state it in whole seconds.
+    fn slow_down(wait: &str) -> Result<Self, String> {
+        let wait = humantime::parse_duration(wait).map_err(|error| {
+            format!("'{wait}' is no wait an OTLP receiver can ask for: {error}")
+        })?;
+        if wait.subsec_nanos() != 0 {
+            return Err(format!(
+                "an OTLP receiver asks for a wait of whole seconds, not {wait:?}"
+            ));
+        }
+        Ok(Self::SlowDown { wait })
+    }
+
     /// This answer as the HTTP receiver's script spells it.
     fn http_response(self) -> ReceiverResponse {
         let script = match self {
-            Self::Accept => "respond 200",
-            Self::Reject => "respond 400",
-            Self::Unavailable => "respond 503",
-            Self::Forbidden => "respond 403",
-            Self::LoseResponse => "lose response",
-            Self::HoldResponse => "hold response",
+            Self::Accept => "respond 200".to_string(),
+            Self::Reject => "respond 400".to_string(),
+            Self::Unavailable => "respond 503".to_string(),
+            Self::SlowDown { wait } => {
+                format!("respond 503; header Retry-After: {}", wait.as_secs())
+            }
+            Self::Forbidden => "respond 403".to_string(),
+            Self::LoseResponse => "lose response".to_string(),
+            Self::HoldResponse => "hold response".to_string(),
         };
         script
             .parse()
@@ -2954,6 +2976,10 @@ impl OtlpAnswer {
             Self::Accept => GrpcAnswer::Accept,
             Self::Reject => GrpcAnswer::Status(tonic::Code::InvalidArgument),
             Self::Unavailable => GrpcAnswer::Status(tonic::Code::Unavailable),
+            Self::SlowDown { wait } => GrpcAnswer::StatusWithRetryInfo {
+                code: tonic::Code::Unavailable,
+                wait,
+            },
             Self::Forbidden => GrpcAnswer::Status(tonic::Code::PermissionDenied),
             Self::LoseResponse => GrpcAnswer::LoseResponse,
             Self::HoldResponse => GrpcAnswer::HoldResponse,
@@ -3123,8 +3149,8 @@ async fn given_otlp_receiver_is_running(world: &mut ScenarioWorld, name: String,
 }
 
 /// Each line is one answer, taken by the next Export request in order: `accept`, `reject`,
-/// `unavailable`, `forbidden`, `lose response`, or `hold response`. Requests beyond the script are
-/// accepted.
+/// `unavailable`, `slow down <wait>` with a wait of whole seconds such as `1h`, `forbidden`,
+/// `lose response`, or `hold response`. Requests beyond the script are accepted.
 #[given(expr = "OTLP receiver {string} answers with")]
 async fn given_otlp_receiver_answers_with(
     world: &mut ScenarioWorld,

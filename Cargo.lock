@@ -8335,6 +8335,8 @@ dependencies = [
  "tokio-util",
  "toml 0.8.2",
  "tonic 0.13.1",
+ "tonic 0.14.9",
+ "tonic-types",
  "tower-service",
  "tracing",
  "ubyte",

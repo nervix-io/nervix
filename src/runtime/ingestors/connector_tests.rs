@@ -713,6 +713,112 @@ async fn a_shutdown_ends_a_deferred_polls_wait_at_once() {
     );
 }
 
+#[nervix_primitives::test(start_paused = true)]
+async fn a_quiesce_change_ends_a_deferred_polls_wait_at_once() {
+    let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
+    let mut connector = empty_ingestor(observations.clone());
+    connector
+        .polls
+        .extend([slowed_down_poll(Duration::from_secs(3_600)), empty_poll()]);
+    let cadence = BeatCadence::every(Duration::from_secs(10), 3);
+    let start = cadence.start;
+    let quiesce_change = Arc::new(Notify::new());
+    let mut host = FakeHost::running(observations.clone());
+    host.quiesce_change = Some(quiesce_change.clone());
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let running = nervix_primitives::task::spawn(run_paced_ingestor(
+        connector,
+        host,
+        cadence,
+        NonZeroUsize::MIN,
+        shutdown,
+        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+    ));
+    // At 12 s the 10 s beat's poll is deferred. The change wakes only a wait that observes it now.
+    sleep(Duration::from_secs(12)).await;
+    quiesce_change.notify_waiters();
+    sleep(Duration::from_millis(1)).await;
+    assert_eq!(
+        observations.lock().quiesce_waits,
+        1,
+        "the deferral's wait ends when the quiesce changes, not at the next beat"
+    );
+    sleep(Duration::from_secs(30)).await;
+    shutdown_tx.send_replace(true);
+    running.await.assured("the paced loop ends without a panic");
+    let polls: Vec<(Timestamp, Duration)> = observations
+        .lock()
+        .paced_polls
+        .iter()
+        .map(|(scheduled_at, ran_at)| (*scheduled_at, ran_at.saturating_duration_since(start)))
+        .collect();
+    let beat = |seconds: i64| Timestamp::from_unix_nanos(seconds * 1_000_000_000);
+    assert_eq!(
+        polls,
+        [
+            (beat(0), Duration::ZERO),
+            (beat(20), Duration::from_secs(20)),
+        ],
+        "the loop takes the quiesce change first, and then polls the next beat"
+    );
+}
+
+/// A cadence that fails once its beats are handed out, as one whose domain clock stops does.
+struct StoppingCadence {
+    beats: BeatCadence,
+}
+
+#[async_trait]
+impl PacedIngestorCadence for StoppingCadence {
+    async fn next(&mut self, cancellation: &CancellationToken) -> DomainClockWaitResult<Timestamp> {
+        if self.beats.next == self.beats.beats {
+            return FailedCadence.next(cancellation).await;
+        }
+        self.beats.next(cancellation).await
+    }
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_cadence_that_fails_during_a_deferral_ends_the_loop_and_is_reported() {
+    let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
+    let mut connector = empty_ingestor(observations.clone());
+    connector
+        .polls
+        .extend([slowed_down_poll(Duration::from_secs(3_600)), empty_poll()]);
+    let beats = BeatCadence::every(Duration::from_secs(10), 2);
+    let start = beats.start;
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    run_paced_ingestor(
+        connector,
+        FakeHost::running(observations.clone()),
+        StoppingCadence { beats },
+        NonZeroUsize::MIN,
+        shutdown,
+        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+    )
+    .await;
+    assert_eq!(
+        Instant::now().saturating_duration_since(start),
+        Duration::from_secs(10),
+        "the loop ends when the cadence the deferral waits on fails, at the 10 s beat"
+    );
+    let observations = observations.lock();
+    let scheduled: Vec<Timestamp> = observations
+        .paced_polls
+        .iter()
+        .map(|(scheduled_at, _)| *scheduled_at)
+        .collect();
+    assert_eq!(scheduled, [Timestamp::from_unix_nanos(0)]);
+    assert_eq!(
+        observations.reported_errors.last().map(String::as_str),
+        Some(
+            "could not advance ingestor cadence: domain 'orders' clock became unavailable while \
+             waiting for a logical deadline: domain 'orders' clock generation 3 is stopped"
+        )
+    );
+    assert_eq!(observations.closes, 1);
+}
+
 #[async_trait]
 impl PacedIngestorCadence for FailedCadence {
     async fn next(
