@@ -106,11 +106,11 @@ fn a_unit_whose_owner_cannot_answer_reports_the_refusal_in_place_of_each_count()
     );
 }
 
-/// A unit that has no execution node has nobody to answer for it: its owner reads `unavailable`
-/// and the typed refusal takes the place of each count, as the other stateful processors report
-/// such a unit.
+/// A unit that has no execution node has nobody to answer for it: its owner reads `-`, as every
+/// `DESCRIBE` placement line writes a missing owner, and the typed refusal takes the place of each
+/// count, as the other stateful processors report such a unit.
 #[test]
-fn a_unit_without_an_owner_reports_its_owner_and_counts_as_unavailable() {
+fn a_unit_without_an_owner_writes_a_dash_and_reports_its_counts_as_unavailable() {
     let unit = InferencerUnitDescription {
         unit: Unit::SINGLE,
         owner: None,
@@ -120,13 +120,80 @@ fn a_unit_without_an_owner_reports_its_owner_and_counts_as_unavailable() {
     assert_eq!(
         unit.lines(),
         [
-            "owner: unavailable",
+            "owner: -",
             "replicas: node-2",
             "branches: unavailable (owner_unavailable)",
             "state bytes: unavailable (owner_unavailable)",
             "published revision: unavailable (owner_unavailable)",
             "persisted revision: unavailable (owner_unavailable)",
             "replica node-2 replicated revision: unavailable (owner_unavailable)",
+        ]
+    );
+}
+
+/// A unit that has no replicas writes `-` in place of their list, as every `DESCRIBE` placement
+/// line does, and a partition keeps its label in front of it.
+#[test]
+fn a_unit_without_replicas_writes_a_dash_in_place_of_their_list() {
+    let state = InferencerStateSummary {
+        replicas: Vec::new(),
+        ..summary()
+    };
+    let single = InferencerUnitDescription {
+        unit: Unit::SINGLE,
+        owner: Some(node("node-1")),
+        replicas: Vec::new(),
+        state: Ok(state.clone()),
+    };
+    assert_eq!(
+        single.lines(),
+        [
+            "owner: node-1",
+            "replicas: -",
+            "branches: 2",
+            "state bytes: 16",
+            "published revision: 7",
+            "persisted revision: 6",
+        ]
+    );
+    let partition = InferencerUnitDescription {
+        unit: Unit::partition(0),
+        owner: Some(node("node-1")),
+        replicas: Vec::new(),
+        state: Ok(state),
+    };
+    assert_eq!(
+        partition.lines(),
+        [
+            "partition 0 owner: node-1",
+            "partition 0 replicas: -",
+            "partition 0 branches: 2",
+            "partition 0 state bytes: 16",
+            "partition 0 published revision: 7",
+            "partition 0 persisted revision: 6",
+        ]
+    );
+}
+
+/// A partition that has neither an execution node nor replicas writes a dash for both, and the
+/// refusal keeps its place in the counts.
+#[test]
+fn a_partition_without_an_owner_or_replicas_writes_a_dash_for_both() {
+    let unit = InferencerUnitDescription {
+        unit: Unit::partition(2),
+        owner: None,
+        replicas: Vec::new(),
+        state: Err(StateInspectionRejection::OwnerUnavailable),
+    };
+    assert_eq!(
+        unit.lines(),
+        [
+            "partition 2 owner: -",
+            "partition 2 replicas: -",
+            "partition 2 branches: unavailable (owner_unavailable)",
+            "partition 2 state bytes: unavailable (owner_unavailable)",
+            "partition 2 published revision: unavailable (owner_unavailable)",
+            "partition 2 persisted revision: unavailable (owner_unavailable)",
         ]
     );
 }

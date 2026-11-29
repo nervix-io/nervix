@@ -82,8 +82,9 @@ stateful_fault_seconds() {
 # answer in FILE. Most kinds print one `owner:` and `replicas:` pair, or one `partition N:` line per
 # partition. DESCRIBE INFERENCER prints each execution unit's `owner:` and `replicas:` lines, then
 # the state its owner reports: a single unit's unprefixed, as most kinds print them, and a
-# partition's prefixed with its label, as in `partition 2 owner: node-1`. An empty replica list
-# reads as `-`. A unit labelled as anything but a partition leaves the entity without an owner.
+# partition's prefixed with its label, as in `partition 2 owner: node-1`. Every kind writes `-` for
+# a unit without an execution node and for one without replicas, and the reader keeps it. A unit
+# labelled as anything but a partition leaves the entity without an owner.
 stateful_entity_placement() {
     jq -Rn --rawfile description "$1" '
         ($description | split("\n")) as $lines
@@ -92,7 +93,7 @@ stateful_entity_placement() {
            | ($lines[$at + 1] // "") as $next
            | {kind: $unit.kind, unit: ($unit.index | tonumber), owner: $unit.owner,
               replicas: (($next | capture("^\($unit.kind) \($unit.index) replicas: (?<value>.*)$")? | .value)
-                         // "" | if . == "" then "-" else . end)}]
+                         // "")}]
           as $labelled
         | ($labelled | map(select(.kind == "partition") | {unit, owner, replicas})) as $partition_units
         | (($lines | map(capture("^partition (?<index>[0-9]+): owner=(?<owner>[^ ]+) replicas=(?<replicas>.*)$")?
@@ -105,8 +106,7 @@ stateful_entity_placement() {
              replicas: ($units | map(.replicas) | unique | join(";"))}
           else
             {units: [], owner: ($lines | map(capture("^owner: (?<value>.*)$")? | .value) | first),
-             replicas: ($lines | map(capture("^replicas: (?<value>.*)$")? | .value
-                                     | if . == "" then "-" else . end) | first)}
+             replicas: ($lines | map(capture("^replicas: (?<value>.*)$")? | .value) | first)}
           end'
 }
 

@@ -807,8 +807,10 @@ replica node-2 replicated revision: 7
 These are observations of immutable publications, not a synchronized state cut. Revisions
 are branch-local: a unit's revision at each stage is the highest branch revision observed at that
 stage, not a checkpoint covering every branch. Missing observations are shown as unavailable;
-revision zero remains a valid observed baseline. A partitioned inferencer prefixes each line with
-its partition, as in `partition 1 branches: 1`, as [`DESCRIBE REORDERER`](#inspect-held-rows) does.
+revision zero remains a valid observed baseline. A unit without an execution node writes
+`owner: -`, and a unit without replicas writes `replicas: -`, as every `DESCRIBE` placement line
+does. A partitioned inferencer prefixes each line with its partition, as in
+`partition 1 branches: 1`, as [`DESCRIBE REORDERER`](#inspect-held-rows) does.
 A unit whose owner cannot answer, such as a unit whose owner node stopped, reports the typed refusal
 in place of each count and of each replica's progress, as in
 `branches: unavailable (owner_unavailable)`, once failure detection judges that owner gone, and

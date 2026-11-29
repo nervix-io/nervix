@@ -852,16 +852,26 @@ stateful_entity_placement "${tmp_dir}/inferencer-partitions.txt" \
         and .units[0].owner == "node-1" and .units[1].owner == "node-2"
         and .units[2].replicas == "node-2, node-3"' >/dev/null \
     || fail 'the inferencer partition placement lost a unit or conflated its owners'
-# On one node a unit has no replicas, and a unit without an execution node names no owner.
+# On one node a unit has no replicas, and a unit without an execution node names no owner; the
+# product writes `-` for each.
 {
     inferencer_description
-    printf 'owner: unavailable\nreplicas: \n'
+    printf 'owner: -\nreplicas: -\n'
     printf '%s: unavailable (owner_unavailable)\n' branches 'state bytes' 'published revision' \
         'persisted revision'
 } >"${tmp_dir}/inferencer-unowned.txt"
 stateful_entity_placement "${tmp_dir}/inferencer-unowned.txt" \
-    | jq -e '.owner == "unavailable" and .replicas == "-" and .units == []' >/dev/null \
+    | jq -e '.owner == "-" and .replicas == "-" and .units == []' >/dev/null \
     || fail 'an inferencer unit without an execution node or replicas was misread'
+{
+    inferencer_description
+    inferencer_unit 'partition 0 ' - -
+    inferencer_unit 'partition 1 ' node-2 node-3
+} >"${tmp_dir}/inferencer-partly-unowned.txt"
+stateful_entity_placement "${tmp_dir}/inferencer-partly-unowned.txt" \
+    | jq -e '.owner == "-" and .units[0].owner == "-" and .units[0].replicas == "-"
+        and .units[1].owner == "node-2" and .units[1].replicas == "node-3"' >/dev/null \
+    || fail 'an inferencer partition without an execution node or replicas was misread'
 inferencer_description >"${tmp_dir}/inferencer-unscheduled.txt"
 stateful_entity_placement "${tmp_dir}/inferencer-unscheduled.txt" \
     | jq -e '.owner == null and .units == []' >/dev/null \
@@ -910,7 +920,7 @@ stateful_entity_placement "${tmp_dir}/inferencer-unreadable.txt" \
         local owner
         inferencer_description >"${file}"
         for owner in "$@"; do
-            inferencer_unit "partition ${unit} " "${owner}" '' >>"${file}"
+            inferencer_unit "partition ${unit} " "${owner}" - >>"${file}"
             unit=$((unit + 1))
         done
         inferencer_answer="${file}"
