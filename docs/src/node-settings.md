@@ -667,10 +667,11 @@ The key value is its RFC 7638 SHA-256 thumbprint in canonical base64url. Every n
 UUID, key and creation instant after it applies the record. Restart, leadership transfer and
 membership changes preserve them. The private key is never included in this description.
 
-`--cluster-id` remains the operator's display name and interconnect/gossip prerequisite. The
-indented `cluster identity` prerequisite names that configured value; the unindented `cluster uid`
-names the permanent generated identity. [Backup And Restore](backup-and-restore.md#what-a-restore-recreates)
-explains why a fresh cluster restored from an archive keeps its own UUID and key.
+`--cluster-id` remains the operator's display name and interconnect/gossip prerequisite, and has 1
+to 128 bytes; a node given another one does not start. The indented `cluster identity` prerequisite
+names that configured value; the unindented `cluster uid` names the permanent generated identity.
+[Backup And Restore](backup-and-restore.md#what-a-restore-recreates) explains why a fresh cluster
+restored from an archive keeps its own UUID and key.
 
 ## Cluster Licensing
 
@@ -932,7 +933,7 @@ them all, and each has one source:
 
 | Prerequisite | Source | Default | Two nodes run together when the values are |
 | --- | --- | --- | --- |
-| Cluster identity | `--cluster-id`, which the node's certificate must also name | `default` | equal |
+| Cluster identity | `--cluster-id`, 1 to 128 bytes, which the node's certificate must also name | `default` | equal |
 | Trust root | Detected: a SHA-256 fingerprint over the SHA-256 digests of the trust anchors in `--interconnect-tls-ca`, sorted and without repeats, so the order of the file does not change it | none | equal |
 | Wire contract | Fixed by the build: the fingerprint of the one node-to-node contract it speaks | none | equal |
 | Largest command, largest management event | Detected: the executor's operation limits | 1 MiB, 68 KiB | equal |
@@ -1278,29 +1279,32 @@ the node joining, and the node joins through another recorded member or its boot
 certificate that names the recorded member in another cluster is a cluster-identity refusal, and so
 is a certificate of another cluster at a bootstrap host.
 
-The member a joining node happens to reach first does not decide whether the cluster can run
-beside it: timing compatibility is not transitive, so a node can run beside the member it joined
-through and not beside another voter. The leader decides, on every membership reconciliation. It
-judges the runs of the live voters that published a record it reads in the order the runs started:
-a run is accepted when it can run beside every run accepted before it, and refused naming the first
-of those, in name order, that it cannot. The run that started last is the one that changed,
-so a member that returns with a record an older voter cannot run beside is refused, and the voters
-that kept running are not. Refusing a voter's run changes no membership. The leader judges a live
-node outside the membership against the accepted voters' records: it admits one that can run beside
-every one of them, refuses one that cannot, naming the first such voter, and leaves one that has
-published no record it can read outside the membership. The leader keeps its verdict on a refused
-run outside the membership, without judging that run again, until the run is no longer an admission
-candidate: the run stops once it reads the verdict, yet the failure detector keeps it live in gossip
-for several of its heartbeat intervals, about half a minute for a run that lived a second or two,
-and a member admitted after its run stopped would never run. Once the voter it named stops, is
-dropped or returns with a record the node could run beside, the leader therefore admits the node's
-next run, not the refused one.
+The member a joining node happens to reach first does not decide whether the cluster can run beside
+it: timing compatibility is not transitive, so a node can run beside the member it joined through
+and not beside another voter. The leader decides, on every membership reconciliation. It judges the
+runs of the live voters that published a record it reads in the order the runs started: a run is
+accepted when it can run beside every run accepted before it, and refused naming the first of those,
+in name order, that it cannot. The run that started last is the one that changed, so a member that
+returns with a record an older voter cannot run beside is refused, and the voters that kept running
+are not. Refusing a voter's run changes no membership. The leader judges a live node outside the
+membership against the accepted voters' records: it admits one that can run beside every one of
+them, refuses one that cannot, naming the first such voter, and leaves one that has published no
+record it can read outside the membership. It also refuses a node outside the membership once the
+membership has its [largest size](interconnect.md#the-largest-membership), 316 members, naming that
+size, and never refuses a member for it. The leader keeps its verdict on a refused run outside the
+membership, without judging that run again, until the run is no longer an admission candidate: the
+run stops once it reads the verdict, yet the failure detector keeps it live in gossip for several of
+its heartbeat intervals, about half a minute for a run that lived a second or two, and a member
+admitted after its run stopped would never run. Once the voter it named stops, is dropped or returns
+with a record the node could run beside, the leader therefore admits the node's next run, not the
+refused one.
 
 The leader publishes its verdicts in its gossip state under the key `admission_verdicts`, with the
 Raft term it leads. A node that finds another node leading withdraws the verdicts it published, and
 a reader that sees the verdicts of two leaders follows the newer term. A joining node reads the
 verdict on its own run, its name and incarnation, and stops on a refusal, which names the voter and
-the prerequisite with both values seen from the joining node. A member its stored membership names
+the prerequisite with both values seen from the joining node, or the membership's largest size. A
+member its stored membership names
 returns without changing the voters or the quorum, so its join ends once the leader has accepted
 its run and a peer's clock has answered within tolerance. Any other node's join ends once the
 membership it has applied admits it, because from then on the cluster may count it among its
@@ -1320,12 +1324,13 @@ newcomer is logged at `warn`, and the node stays.
 
 A refused node logs `this node was refused at join and stops` at `error`, requests its own stop,
 runs the ordinary shutdown phases, and exits with status `1`. Its report, beneath
-`this node was refused at join`, names the peer, the prerequisite and both values, or the clock it
-judged:
+`this node was refused at join`, names the peer, the prerequisite and both values, the clock it
+judged, or the largest membership the cluster already has:
 
 ```text
 node 'node-1' cannot run beside this node: raft-heartbeat-interval is 1s on this node and 250ms on the peer, not within a factor of 2
 the physical clock of node 'node-1' is beyond this node's clock-skew-tolerance of 500ms: the peer is at least 1.2s ahead
+the cluster already has its largest membership of 316 members
 ```
 
 The trust root follows the credentials a node holds. A credential reload that changes the trust

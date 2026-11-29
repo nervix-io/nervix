@@ -14987,6 +14987,12 @@ fn then_node_joined_the_cluster(world: &mut ScenarioWorld, node_id: String) {
     }
 }
 
+/// Lowers the largest membership of the nodes that start from now on, so a few nodes reach it.
+#[given(expr = "the largest membership is {int} members")]
+fn given_largest_membership(world: &mut ScenarioWorld, members: usize) {
+    world.fault_injection.lower_largest_membership(members);
+}
+
 #[given(expr = "node {string} claims cluster {string}")]
 fn given_node_claims_cluster(world: &mut ScenarioWorld, node_id: String, cluster_id: String) {
     let node_id = expand_placeholders(world, &node_id);

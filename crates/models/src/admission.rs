@@ -33,6 +33,8 @@ pub enum AdmissionVerdict {
         voter: ClusterNodeName,
         mismatch: PrerequisiteMismatch,
     },
+    /// The run is outside the membership, which already has `limit` members, the most it may have.
+    MembershipFull { limit: usize },
 }
 
 /// The verdicts one leader holds for the live runs it judged, with the Raft term it leads, so a

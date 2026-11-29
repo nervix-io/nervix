@@ -135,6 +135,11 @@ impl ConfiguredFaultInjection {
     ) -> bool {
         false
     }
+
+    /// A node built without the test harness always has the product's largest membership.
+    pub(crate) const fn lowered_membership(&self) -> Option<usize> {
+        None
+    }
 }
 
 pub use application::licensing::ConfiguredLicensingTestSupport;

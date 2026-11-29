@@ -170,6 +170,7 @@ mod entity_drop;
 mod entity_gate;
 mod entity_labels;
 mod error;
+mod gossip_supervision;
 mod http_endpoint;
 mod interconnect_relay;
 mod join_supervision;
@@ -240,7 +241,7 @@ mod web_console;
 pub use command_execution::{
     CommandExecutionCapacity, CommandExecutionPolicy, CommandRetryValidity,
 };
-use join_supervision::{JoinOutcome, JoinStanding, JoinSupervision};
+use join_supervision::{JoinStanding, JoinSupervision};
 use nervix_primitives::sync::Arc;
 pub use node_detection::NodeDetection;
 pub use node_identity::{GrpcTransport, NodeIdentity};
@@ -684,6 +685,7 @@ impl Application {
             raft_retention,
             operations: settings.consensus_operations,
             database: capabilities.consensus_database,
+            largest_membership: cluster::largest_membership(&fault_injection),
         };
         let consensus_result = startup.open_consensus(consensus_settings).await;
         let consensus = match consensus_result {
@@ -960,6 +962,9 @@ impl Application {
             )
             .await;
         }));
+        let (gossip_watch, gossip_failure) =
+            gossip_supervision::spawn(&cluster, shutdown.clone(), shutdown_coordinator.clone());
+        background_tasks.push(gossip_watch);
         let (join_refusal_sender, join_refusal) = watch::channel(None);
         if has_bootstrap_candidates {
             let supervision = JoinSupervision {
@@ -971,22 +976,11 @@ impl Application {
                 clock_skew_tolerance: settings.membership.clock_skew_tolerance(),
                 probe_retry_interval: settings.membership.gossip_interval(),
             };
-            let join_shutdown = shutdown.clone();
-            let join_coordinator = shutdown_coordinator.clone();
-            background_tasks.push(nervix_primitives::task::spawn(async move {
-                let outcome = supervision.run(join_shutdown).await;
-                let JoinOutcome::Refused(refusal) = outcome else {
-                    return;
-                };
-                error!(refusal = %refusal, "this node was refused at join and stops");
-                join_refusal_sender.send_replace(Some(refusal));
-                match join_coordinator.request_stop() {
-                    ShutdownRequestOutcome::Accepted(_) => {}
-                    ShutdownRequestOutcome::AlreadyRequested(_) => {
-                        debug!("the node was already stopping when its join was refused");
-                    }
-                }
-            }));
+            background_tasks.push(nervix_primitives::task::spawn(supervision.supervise(
+                shutdown.clone(),
+                shutdown_coordinator.clone(),
+                join_refusal_sender,
+            )));
         }
         if let Some(controller) = memory_pressure_controller {
             let memory_runtime = runtime.clone();
@@ -2967,6 +2961,7 @@ impl Application {
         if let Some(refusal) = refused_join {
             return Err(Report::new(refusal).change_context(AppError::JoinRefused));
         }
+        gossip_failure.result()?;
         initialization_result?;
         listeners.result?;
         cluster_shutdown_result?;

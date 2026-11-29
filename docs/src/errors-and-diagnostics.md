@@ -2092,6 +2092,12 @@ a `CapacitySettingsError` beneath `AppError::InvalidCapacitySettings`. A
 setting that a test names for a node but that the server's command line does not read keeps clap's
 error beneath `AppError::ReadSettings`.
 
+A node whose gossip server ends while it runs stops with `AppError::GossipStopped` above a
+`GossipStopped`, whose reason is the server's own error, or that its task returned. The node logs it
+at `error` as `stopping this node` when it requests its own stop, and exits with it once the
+shutdown phases have run. A cluster identifier that is empty or longer than 128 bytes is a
+`ClusterIdError` beneath `AppError::InvalidClusterId`, and the node does not start.
+
 The startup preflight runs once the settings have converted and before the node binds a listener
 or opens a store. Each check that fails is a `PreflightError` beneath `AppError::Preflight`, and
 each variant names what it judged with the values involved: `ExecutionLimits` for execution limits
@@ -2108,8 +2114,9 @@ with it. [The Startup Preflight](./node-settings.md#the-startup-preflight) lists
 
 A node that is refused as it joins stops with `AppError::JoinRefused` above a `JoinRefusedError`.
 `Prerequisite` holds the `JoinRefusal` that names the peer and the `PrerequisiteMismatch` from this
-node's side, and `ClockSkew` names the peer whose clock was judged, the skew one probe proved and
-this node's tolerance. The refusal is logged at `error` as
+node's side, `ClockSkew` names the peer whose clock was judged, the skew one probe proved and this
+node's tolerance, and `MembershipFull` names the largest membership the cluster already has. The
+refusal is logged at `error` as
 `this node was refused at join and stops` when the node requests its own stop. Before live policy
 discovery completes, startup cleans up the subsystems it started and returns that typed refusal.
 After startup, it returns the refusal once the shutdown phases have run. The exit renders the
@@ -2903,11 +2910,12 @@ evaluated it. The proposer wraps the typed refusal in a new report as
 
 A leader that refuses a run, or leaves a gossip-discovered node outside the membership, records why
 as a typed admission refusal rather than a report: the node has published no prerequisite record the
-leader can read, or it cannot run beside a live voter whose run the leader accepted, which it names
-with the mismatch. The refusal is an outcome of membership reconciliation, logged once while it
-holds, and never fails the reconciliation. The leader publishes a refused run's `AdmissionVerdict`
-in gossip, and the joining node turns its own into the `JoinRefusal` it stops with, the mismatch
-reversed to read from its side.
+leader can read, it cannot run beside a live voter whose run the leader accepted, which it names
+with the mismatch, or the membership already has its largest size, which it names. The refusal is an
+outcome of membership reconciliation, logged once while it holds, and never fails the
+reconciliation. The leader publishes a refused run's `AdmissionVerdict` in gossip, and the joining
+node turns its own into the `JoinRefusedError` it stops with, the mismatch reversed to read from its
+side.
 
 The durable store's own failure is a `StorageFailure`: a write beyond its admitted byte budget, a
 record that does not encode, a failed database write, stored state of an unrecognized shape, a

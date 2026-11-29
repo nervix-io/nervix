@@ -47,6 +47,10 @@ fn verdicts() -> AdmissionVerdicts {
         BTreeMap::from([
             (run("node-1", 10), AdmissionVerdict::Accepted),
             (run("node-3", 30), refused_beside_node_1()),
+            (
+                run("node-4", 40),
+                AdmissionVerdict::MembershipFull { limit: 316 },
+            ),
         ]),
     )
 }
@@ -63,6 +67,10 @@ fn a_verdict_is_found_by_the_exact_run_it_judged() {
     assert_eq!(
         verdicts.verdict_of(&run("node-3", 30)),
         Some(&refused_beside_node_1())
+    );
+    assert_eq!(
+        verdicts.verdict_of(&run("node-4", 40)),
+        Some(&AdmissionVerdict::MembershipFull { limit: 316 })
     );
     // Another run of the same node was not judged by these verdicts.
     assert_eq!(verdicts.verdict_of(&run("node-3", 31)), None);

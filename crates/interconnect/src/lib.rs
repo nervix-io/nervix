@@ -72,7 +72,10 @@ pub use connection::{
     RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
-pub use identity::{JoinTerms, TlsConfigBundle, TransportIdentity};
+pub use identity::{
+    ClusterIdError, JoinTerms, MAX_CLUSTER_ID_BYTES, TlsConfigBundle, TransportIdentity,
+    validate_cluster_id,
+};
 pub use inferencer_description::DescribeInferencerRequest;
 pub use kafka_start::{KafkaStartAction, KafkaStartRequest, KafkaStartResponse};
 pub use listener::{AcceptRetryDelay, AcceptRetryDelayError, is_connection_accept_failure};

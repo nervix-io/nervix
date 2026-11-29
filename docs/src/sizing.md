@@ -181,6 +181,18 @@ records the size its run measured at start, so a grown volume counts once that n
 [What A Node Needs To Start](capacity-planning.md#what-a-node-needs-to-start) sizes the volumes, and
 [The Startup Preflight](node-settings.md#the-startup-preflight) lists every check in order.
 
+## How Large A Cluster Can Be
+
+A cluster has at most 316 members, whatever its nodes' CPUs and memory: that is how many members one
+gossip digest describes when each has the longest name and the largest gossip address, as
+[The Largest Membership](interconnect.md#the-largest-membership) derives. A node that would be the
+317th is refused as it joins, logs `this node was refused at join and stops` at `error`, and exits
+with status `1`, and the cluster keeps running. Restarts, and runs that ended, count against no
+limit.
+
+A cluster identifier has 1 to 128 bytes, the length of every Nervix name, so every gossip message
+fits the bound members hold each other to. A node whose `--cluster-id` is longer does not start.
+
 ## Cluster Parameters
 
 A cluster parameter is what the whole cluster accepts or promises, so it has one committed value

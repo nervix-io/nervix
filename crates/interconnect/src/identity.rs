@@ -21,7 +21,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_crypto::digest::{Sha256, sha256};
 use nervix_models::{
-    ClusterNodeName, PrerequisiteTimings, RaftLogDurability, TrustRootFingerprint,
+    ClusterNodeName, MAX_NAME_LEN, PrerequisiteTimings, RaftLogDurability, TrustRootFingerprint,
 };
 use nervix_primitives::sync::StdArc;
 use percent_encoding::percent_decode_str;
@@ -31,6 +31,7 @@ use rustls::{
     server::WebPkiClientVerifier,
 };
 use rustls_pki_types::pem::{Error as PemError, PemObject};
+use thiserror::Error;
 use url::Url;
 use x509_parser::{
     extensions::GeneralName,
@@ -40,6 +41,47 @@ use x509_parser::{
 use super::{TlsConfigError, TlsPemFailureKind, TlsPemFileKind, TransportClock};
 
 const INTERCONNECT_ALPN: &[u8] = b"h2";
+
+/// The most bytes a cluster identifier may have.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a cluster identifier follows the 1 to 128 byte rule every Nervix name shares, \
+                  and a gossip Syn carries it whole beside the digest"
+    )
+)]
+pub const MAX_CLUSTER_ID_BYTES: usize = MAX_NAME_LEN;
+
+/// Why a string is not a cluster identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "cluster identifier construction returns pure length validation refusals"
+    )
+)]
+pub enum ClusterIdError {
+    #[error("cluster identifier must not be empty")]
+    Empty,
+    #[error("cluster identifier is {actual} bytes, above the {max} bytes it may have")]
+    TooLong { max: usize, actual: usize },
+}
+
+/// Refuses a cluster identifier that is empty or longer than [`MAX_CLUSTER_ID_BYTES`].
+pub fn validate_cluster_id(cluster_id: &str) -> Result<(), ClusterIdError> {
+    if cluster_id.is_empty() {
+        return Err(ClusterIdError::Empty);
+    }
+    if cluster_id.len() > MAX_CLUSTER_ID_BYTES {
+        return Err(ClusterIdError::TooLong {
+            max: MAX_CLUSTER_ID_BYTES,
+            actual: cluster_id.len(),
+        });
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CertificateIdentity {
@@ -412,7 +454,10 @@ mod tests {
     use error_stack::Report;
     use rustls_pki_types::pem::Error as PemError;
 
-    use super::{TlsConfigBundle, map_pem_error, parse_identity_uri, trust_root_fingerprint};
+    use super::{
+        ClusterIdError, MAX_CLUSTER_ID_BYTES, TlsConfigBundle, map_pem_error, parse_identity_uri,
+        trust_root_fingerprint, validate_cluster_id,
+    };
     use crate::{TlsConfigError, TlsPemFailureKind, TlsPemFileKind, TransportClock};
 
     #[test]
@@ -437,6 +482,34 @@ mod tests {
         assert_eq!(
             trust_root_fingerprint(&[b, a.clone(), a]).to_string(),
             expected
+        );
+    }
+
+    #[test]
+    fn a_cluster_identifier_has_at_least_one_byte_and_at_most_the_largest_name() {
+        for cluster_id in [
+            "c".to_string(),
+            "prod/eu-west 1".to_string(),
+            "x".repeat(MAX_CLUSTER_ID_BYTES),
+            // The bound counts bytes, and each of these letters takes two.
+            "\u{e9}".repeat(MAX_CLUSTER_ID_BYTES / 2),
+        ] {
+            assert_eq!(validate_cluster_id(&cluster_id), Ok(()), "{cluster_id}");
+        }
+        assert_eq!(validate_cluster_id(""), Err(ClusterIdError::Empty));
+        assert_eq!(
+            validate_cluster_id(&"x".repeat(MAX_CLUSTER_ID_BYTES + 1)),
+            Err(ClusterIdError::TooLong {
+                max: MAX_CLUSTER_ID_BYTES,
+                actual: MAX_CLUSTER_ID_BYTES + 1,
+            })
+        );
+        assert_eq!(
+            validate_cluster_id(&"\u{e9}".repeat(MAX_CLUSTER_ID_BYTES / 2 + 1)),
+            Err(ClusterIdError::TooLong {
+                max: MAX_CLUSTER_ID_BYTES,
+                actual: MAX_CLUSTER_ID_BYTES + 2,
+            })
         );
     }
 
