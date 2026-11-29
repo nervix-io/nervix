@@ -377,9 +377,10 @@ round synchronizes the owner's branch lifecycle before it installs a branch chec
 replica refuses a checkpoint only when that lifecycle does not name the branch, as for an evicted
 branch. A node without stable storage acknowledges nothing.
 
-While the checkpoint waits, it wakes on each replica report and, at least every tenth of the local replication cadence (100 milliseconds by default),
-rereads the unit assignment publication the branch retains, which schedule installation replaces. A
-replica the schedule replaces is replaced in the wait. The wait fails when the
+While the checkpoint waits, it wakes on each replica report and rereads the unit assignment
+publication the branch retains. The node's `--runtime-replica-confirmation-recheck` (100
+milliseconds by default) also wakes the wait to check the assignment between reports. The wait
+follows a replacement replica when a new schedule installs. It fails when the
 schedule assigns fewer replicas than the checkpoint was captured for, and when this node no longer
 executes the processor. A live replica that cannot install the checkpoint logs each refused
 installation and tries again in its next round, and the callback's acknowledgements wait for it
