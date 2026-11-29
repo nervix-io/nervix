@@ -534,7 +534,7 @@ generation as committed. Successful replies build no failure context.
 | Stateful processors | Branch-local deduplication, ordering, window, correlation, inference, and WASM execution or state failures, and a processor task's restore of the branches its lifecycle checkpoint names (`ProcessorBranchTaskError`) | Apply the processor's message or node policy, or fail a checkpoint and its held acknowledgements. A restore that fails installs no branch and stays pending: the task retries it after a backoff, holds its input, and refuses a lifecycle checkpoint or guest-state reset with `BranchesUnrestored` until an attempt succeeds. [Shutdown And Recovery](./shutdown.md#restoring-processor-branches) owns that sequence. |
 | Connector crates and host | Integration-specific configuration, decoding, external ingestor and emitter outcomes; host-owned routing, retry, flush, and acknowledgement failures | Separate a record rejection from an ingestor or emitter failure and follow the configured retry or acknowledgement contract. [Connector Crates And The Connector Contract](./connector-contract.md) owns those contracts. |
 | Materialized state and lookups | Dependency resolution, field and schema checks, defaults, lookup evaluation, snapshot opening, and state exchange | Use a declared absence policy only for unavailable state; report a genuine failed read or invalid state. |
-| Ingest grouping and relay batching | Route grouping, branch-key construction, Arrow batch assembly, relay admission, and delivery failures | Keep the affected concrete branch and fail or retry the correct in-memory attempt. |
+| Ingest grouping and relay batching | Route grouping, branch-key construction, Arrow batch assembly, relay admission, and delivery failures | Keep the affected branch and fail or retry the correct in-memory attempt. |
 | Client ingestor endpoint | Whether a submitted batch is a canonical Arrow IPC stream of the input schema (`ClientBatchError`), whether the node had capacity to validate it, and how its acknowledgement root resolved | Answer the batch as not admitted with its defect or a temporary refusal, or with its terminal outcome, and end a producer with the reason its attachment ended. |
 | Registry, placement, and planning | Invalid domain models, references, capabilities, branch relationships, flush contracts, schedules, and placements | Reject the command before activating an invalid graph or refuse a relocation plan. |
 | Runtime installation | A committed revision this node cannot plan or apply, a domain execution it cannot build or change (`RuntimeError::BuildDomainExecution` above the `ExecutionBuildError` step that failed), and ingestors that do not start once their revision is prepared | Plan the retry of each domain from the schedule its execution runs, and report the whole chain with the failed command, the domain's instantiation error and the runtime event. |
@@ -1576,9 +1576,9 @@ ready. A transport failure or an executed remote failure does not become absence
 Schema mismatch, a repeated dependency, an invalid default expression, a missing required default
 field, and a snapshot that cannot be decoded are failures. The materialized read or snapshot owner
 reports them with relay and placement context, and the branch-local processor that resolved the
-dependency names its concrete branch. Branch-local processor and relay failures name their branch
-the same way, so another branch cannot be mistaken for the failed one. A failure names a concrete
-branch by the fingerprint of its key, as described under
+dependency names its branch. Branch-local processor and relay failures name their branch
+the same way, so another branch cannot be mistaken for the failed one. A failure names a branch
+by the fingerprint of its key, as described under
 [Sensitive Data And Observability](#sensitive-data-and-observability), and unbranched work as
 `unbranched`. [Data Plane](./data-plane.md) owns branch execution and
 [Cluster Interconnect](./interconnect.md) owns snapshot exchange.
@@ -2563,7 +2563,7 @@ Each failure reports its owner's typed context above the cause it kept:
   Overflow of a finite-input intermediate sum is handled by the moment kernel's normalized mean,
   so it does not itself classify the window as failed; constant overflow-scale runs keep zero
   centered moments. [SIMD Kernels](./simd-kernels.md) owns that numerical path and its reference bounds.
-- `ProcessorBranchTaskError`, `BranchEntrypointError` and `ReingestorError` for the concrete branch
+- `ProcessorBranchTaskError`, `BranchEntrypointError` and `ReingestorError` for the branch
   work of a processor, a branched entrypoint and a reingestor: the domain time of accepted input
   that cannot be read, a branch that cannot be instantiated, a branch task that is gone or whose
   dispatch task failed, and input a processor receives before it has restored its branches.
@@ -3610,7 +3610,7 @@ the point where a value could otherwise enter a diagnostic:
 | Credentials that do not authenticate a call | The refusal alone, in the call's status |
 | A client batch's defect and the detail of a processing failure | Display text bounded to 1 KiB that quotes no payload value |
 | A failure another node executed | That node's operator description, as opaque text beside an already typed class and subject |
-| A concrete branch | The fingerprint of its key, as the next section describes |
+| A branch | The fingerprint of its key, as the next section describes |
 
 A structured message error is the same rule for a route: its message is non-sensitive, and the
 handler reads the failed input, its state snapshot and its partial output as typed fields under the
@@ -3618,7 +3618,7 @@ ordinary sensitivity rules, never as text in the error.
 
 ### Naming A Branch
 
-A branch schema may declare key fields `SENSITIVE`, so nothing that names a concrete branch in
+A branch schema may declare key fields `SENSITIVE`, so nothing that names a branch in
 text renders its key's field values. Errors, runtime events, negative acknowledgement reasons and
 logs name the execution a failure belongs to as `branch <fingerprint>` or `unbranched`; a log
 record carries the same text in its `scope` field. One type renders that text, and a branch key has
@@ -4044,7 +4044,7 @@ refuse, and unit tests beside each owner.
 | Local storage and foreign hooks retain complete typed causes | `just test-typed-error-runtime` checks database opening and trace DNS causes. Paced-driver ledger and effect-store tests retain typed I/O and decoding causes; `paced_simulation.feature` checks a contextual clock failure and malformed-file causes rendered once on one and three nodes |
 | A parse or lex diagnostic locates its token in the submitted source, in any statement of a batch | `typed_error_qualification.feature`: the byte span and underlined text of a single statement, of a later statement of a batch, and of a rejected character |
 | A validation failure keeps its owning model and its specific cause | `typed_error_qualification.feature`: a VM compile failure names the model and the unknown function, a message-error branch mismatch names the node and route, and a rejected alteration names the model and the refused operation and changes nothing |
-| A message error keeps its concrete branch and omits sensitive input | `typed_error_qualification.feature`, with interleaved records of two branches, and `node_error_policies.feature` for the structured operation of a route filter |
+| A message error keeps its branch and omits sensitive input | `typed_error_qualification.feature`, with interleaved records of two branches, and `node_error_policies.feature` for the structured operation of a route filter |
 | A runtime event and a failed command render the whole chain | `runtime_report_chains.feature` for an ingestor cadence above its clock arithmetic, `lookup.feature` for a domain build above a lookup, its line and its codec, and `lookup_hash_map.feature` for one internal error of a whole batch |
 | A cause appears once in a rendered chain | `inferencer.feature`: the cause of an unreadable ONNX model appears exactly once in the failed command's message |
 | A branch is named by its fingerprint | `wasm_processor.feature`: the server error of a branch with a sensitive key carries the fingerprint and not the key value. The runtime's unit tests hold every branch-local context to the same rendering |

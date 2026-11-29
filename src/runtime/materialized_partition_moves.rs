@@ -41,7 +41,7 @@ use nervix_recovery::NoReceiver as _;
 use tracing::{debug, warn};
 
 use super::{
-    BranchInstanceRegistry, BranchKey, BranchScope, MaterializedRelayStateOriginator,
+    BranchKey, BranchRegistry, BranchScope, MaterializedRelayStateOriginator,
     MaterializedRelayStateRead, NodeQuiesceWorkGuard, RelayInteractionCommand, RelayRecordBatch,
     Runtime,
     partition_claims::{
@@ -53,7 +53,7 @@ use super::{
 use crate::runtime_schema::{RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow};
 
 /// The keys a materialized relay unit holds rows for, with the time each was last written.
-pub(super) type MaterializedBranches = BranchInstanceRegistry<Option<BranchKey>, ()>;
+pub(super) type MaterializedBranches = BranchRegistry<Option<BranchKey>, ()>;
 
 /// What a materialized relay unit's state task is asked while its branch moves keys.
 pub(super) enum RelayStateCommand {
@@ -843,7 +843,7 @@ mod tests {
                 .assured("the test relay's assignment stays authoritative");
             let branches = state
                 .read()
-                .restored_branch_instances(Timestamp::from_unix_nanos(1));
+                .restored_branches(Timestamp::from_unix_nanos(1));
             let (commands, _command_rx) = mpsc::channel(1);
             let held = branches.snapshot_entries();
             let moves = MaterializedPartitionMoves::begin(

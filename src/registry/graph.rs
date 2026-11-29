@@ -25,9 +25,9 @@ use nervix_dataflow_graph::{
 #[cfg(test)]
 use nervix_models::ScheduledNode;
 use nervix_models::{
-    ConcreteBranchCoverage, CreateSchema, DomainName, DomainSchedule, ImpactEdgeKind,
-    ImpactNodeCoverage, IngestorInput, Model, ModelIndex, ModelKind, ModelName, NodeRef,
-    ParametrizerName, ParseAsType, RelayName, ResolvedBranching, SchemaField, SchemaFingerprint,
+    BranchCoverage, CreateSchema, DomainName, DomainSchedule, ImpactEdgeKind, ImpactNodeCoverage,
+    IngestorInput, Model, ModelIndex, ModelKind, ModelName, NodeRef, ParametrizerName, ParseAsType,
+    RelayName, ResolvedBranching, SchemaField, SchemaFingerprint,
 };
 use nervix_primitives::sync::Arc;
 use petgraph::{
@@ -715,15 +715,15 @@ impl ActiveNode {
             }
         };
         let branches = match declared_parametrizer {
-            Some(parametrizer) => ConcreteBranchCoverage::AllOfParametrizer {
+            Some(parametrizer) => BranchCoverage::AllOfParametrizer {
                 parametrizer: parametrizer.clone(),
             },
             None if self.resolved_branching.is_some()
                 && matches!(self.kind, ModelKind::Emitter | ModelKind::Reingestor) =>
             {
-                ConcreteBranchCoverage::All
+                BranchCoverage::All
             }
-            None => ConcreteBranchCoverage::Unbranched,
+            None => BranchCoverage::Unbranched,
         };
         ImpactNodeCoverage::execution(node, branches)
     }

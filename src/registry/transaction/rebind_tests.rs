@@ -3,7 +3,7 @@
 //! Test harness outside the product layer order.
 
 use nervix_models::{
-    ClusterNodeName, ConcreteBranchCoverage, ModelKind, NodeRef, ParseAsType, RebindResource,
+    BranchCoverage, ClusterNodeName, ModelKind, NodeRef, ParseAsType, RebindResource,
     RebindResourceMembers, RebindResourceSelection, ResourceId, StatePurge, StateResetImpact,
 };
 
@@ -362,10 +362,10 @@ fn a_tls_rebinding_refreshes_the_https_listener_without_pausing_a_running_domain
 }
 
 /// Rebinding a WASM processor's module is the state effect the impact report has to carry: the
-/// batch replaces the guest state of every concrete branch the processor executes, so the report
+/// batch replaces the guest state of every branch the processor executes, so the report
 /// names the reset over that whole branch and the batch pauses the processor to activate it.
 #[test]
-fn a_wasm_rebinding_reports_a_guest_state_reset_over_every_concrete_branch() {
+fn a_wasm_rebinding_reports_a_guest_state_reset_over_every_branch() {
     let domain = named("default");
     let node = ClusterNodeName::parse("node-a")
         .assured("the scheduler fixture node is an identifier-shaped literal");
@@ -432,7 +432,7 @@ fn a_wasm_rebinding_reports_a_guest_state_reset_over_every_concrete_branch() {
         &[StateResetImpact {
             node: ImpactNodeCoverage::execution(
                 node_ref(ModelKind::WasmProcessor, "filter_events"),
-                ConcreteBranchCoverage::AllOfParametrizer {
+                BranchCoverage::AllOfParametrizer {
                     parametrizer: named("by_tenant"),
                 },
             ),

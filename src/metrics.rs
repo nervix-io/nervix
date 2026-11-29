@@ -96,7 +96,7 @@ const BYTES_TOTAL: &str = "bytes_total";
 const MESSAGES_PER_BATCH: &str = "messages_per_batch";
 const DELIVERY_LATENCY_SECONDS: &str = "delivery_latency_seconds";
 const RELAY_BUFFER_LEN: &str = "relay_buffer_len";
-const BRANCH_INSTANCES: &str = "branch_instances";
+const BRANCHES: &str = "branches";
 const PLACEMENT_VIOLATING_UNITS: &str = "placement_violating_units";
 const PLACEMENT_WAITING_UNITS: &str = "placement_waiting_units";
 /// A domain's placement gauges carry only the domain: no label names a node, a rule or a tag.
@@ -442,7 +442,7 @@ impl MetricKey {
     }
 }
 
-/// A series recorded for one concrete branch, which it names by the fingerprint of its key: the
+/// A series recorded for one branch, which it names by the fingerprint of its key: the
 /// statistics it feeds reach sessions, and a branch's key fields may be `SENSITIVE`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct BranchMetricKey {
@@ -1866,7 +1866,7 @@ struct MetricSeries {
             reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
         )
     )]
-    branch_instance_references: DashMap<BranchInstanceMetricKey, BranchInstanceReferences>,
+    branch_references: DashMap<LiveBranchMetricKey, BranchReferences>,
     prometheus: PrometheusMetrics,
 }
 
@@ -1878,15 +1878,15 @@ pub(crate) enum BranchEvictionReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BranchInstanceMetricKey {
+struct LiveBranchMetricKey {
     domain: String,
-    branch: String,
+    parametrizer: String,
     physical_node_id: Option<ClusterNodeName>,
-    concrete_branch: Option<BranchKeyFingerprint>,
+    fingerprint: Option<BranchKeyFingerprint>,
 }
 
 #[derive(Debug)]
-struct BranchInstanceReferences {
+struct BranchReferences {
     count: usize,
     eviction_reason: Option<BranchEvictionReason>,
 }
@@ -1906,7 +1906,7 @@ struct PrometheusMetrics {
     messages_per_batch: HistogramVec,
     delivery_latency_seconds: HistogramVec,
     relay_buffer_len: HistogramVec,
-    branch_instances: IntGaugeVec,
+    branches: IntGaugeVec,
     placement_violating_units: IntGaugeVec,
     placement_waiting_units: IntGaugeVec,
     branch_evictions_total: IntCounterVec,
@@ -1994,7 +1994,7 @@ impl Default for RuntimeMetrics {
                 histograms: DashMap::new(),
                 branch_counters: DashMap::new(),
                 branch_histograms: DashMap::new(),
-                branch_instance_references: DashMap::new(),
+                branch_references: DashMap::new(),
                 prometheus,
             }),
         }
@@ -2087,12 +2087,8 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
-        let branch_instances = IntGaugeVec::new(
-            Opts::new(
-                BRANCH_INSTANCES,
-                "Current concrete branch keys with runtime instances on this Nervix node.",
-            )
-            .namespace("nervix"),
+        let branches = IntGaugeVec::new(
+            Opts::new(BRANCHES, "Live branches observed on this Nervix node.").namespace("nervix"),
             BRANCH_PROMETHEUS_LABELS,
         )
         .assured(
@@ -2140,9 +2136,9 @@ impl PrometheusMetrics {
         let branch_partition_keys_pending = IntGaugeVec::new(
             Opts::new(
                 BRANCH_PARTITION_KEYS_PENDING,
-                "Concrete branch keys this Nervix node's units still have to move while their \
-                 branch changes its partition count: keys held outside their partition and keys \
-                 being claimed.",
+                "Branch keys this Nervix node's units still have to move while their parametrizer \
+                 changes its partition count: keys held outside their partition and keys being \
+                 claimed.",
             )
             .namespace("nervix"),
             BRANCH_PROMETHEUS_LABELS,
@@ -2154,8 +2150,8 @@ impl PrometheusMetrics {
         let branch_partition_keys_claimed_total = IntCounterVec::new(
             Opts::new(
                 BRANCH_PARTITION_KEYS_CLAIMED_TOTAL,
-                "Total concrete branch keys this Nervix node's units claimed from the partition a \
-                 previous partition count placed them in.",
+                "Total branch keys this Nervix node's units claimed from the partition a previous \
+                 partition count placed them in.",
             )
             .namespace("nervix"),
             BRANCH_PROMETHEUS_LABELS,
@@ -2167,7 +2163,7 @@ impl PrometheusMetrics {
         let branch_evictions_total = IntCounterVec::new(
             Opts::new(
                 BRANCH_EVICTIONS_TOTAL,
-                "Total concrete branch keys evicted by Nervix.",
+                "Total branch keys evicted by Nervix.",
             )
             .namespace("nervix"),
             BRANCH_EVICTION_PROMETHEUS_LABELS,
@@ -2384,12 +2380,9 @@ impl PrometheusMetrics {
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
             );
-        registry
-            .register(Box::new(branch_instances.clone()))
-            .assured(
-                "this registry is built here and each metric is registered once under a distinct \
-                 name",
-            );
+        registry.register(Box::new(branches.clone())).assured(
+            "this registry is built here and each metric is registered once under a distinct name",
+        );
         for collector in [&placement_violating_units, &placement_waiting_units] {
             registry.register(Box::new(collector.clone())).assured(
                 "this registry is built here and each metric is registered once under a distinct \
@@ -2724,7 +2717,7 @@ impl PrometheusMetrics {
             messages_per_batch,
             delivery_latency_seconds,
             relay_buffer_len,
-            branch_instances,
+            branches,
             placement_violating_units,
             placement_waiting_units,
             branch_evictions_total,
@@ -3507,7 +3500,7 @@ pub(crate) struct RelayMetricRecorders {
     buffer: HistogramRecorders,
 }
 
-/// A task-local handle for one relay and concrete branch.
+/// A task-local handle for one relay and branch.
 #[derive(Debug, Clone)]
 pub(crate) struct RelayMetricsHandle {
     inner: Arc<RelayMetricRecorders>,
@@ -3558,7 +3551,7 @@ pub(crate) struct NodeBatchMetricsSpec<'a> {
     pub(crate) relay: &'a RelayName,
     pub(crate) physical_node_id: Option<&'a ClusterNodeName>,
     pub(crate) direction: &'static str,
-    /// The concrete branch the series also records per branch, by the fingerprint of its key.
+    /// The branch the series also records per branch, by the fingerprint of its key.
     pub(crate) branch: Option<BranchKeyFingerprint>,
 }
 
@@ -4356,7 +4349,7 @@ impl RuntimeMetrics {
         physical_node_id: Option<&ClusterNodeName>,
     ) {
         let physical_node = physical_node_label(physical_node_id);
-        self.series.prometheus.branch_instances.with_label_values(&[
+        self.series.prometheus.branches.with_label_values(&[
             domain.as_str(),
             parametrizer.as_str(),
             physical_node,
@@ -4440,37 +4433,37 @@ impl RuntimeMetrics {
                       lifetime"
         )
     )]
-    pub(crate) fn observe_branch_instance_created(
+    pub(crate) fn observe_branch_created(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
         physical_node_id: Option<&ClusterNodeName>,
-        concrete_branch: Option<BranchKeyFingerprint>,
+        fingerprint: Option<BranchKeyFingerprint>,
     ) {
         let physical_node = physical_node_label(physical_node_id);
-        let metric_key = BranchInstanceMetricKey {
+        let metric_key = LiveBranchMetricKey {
             domain: domain.as_str().to_string(),
-            branch: parametrizer.as_str().to_string(),
+            parametrizer: parametrizer.as_str().to_string(),
             physical_node_id: physical_node_id.cloned(),
-            concrete_branch,
+            fingerprint,
         };
-        match self.series.branch_instance_references.entry(metric_key) {
+        match self.series.branch_references.entry(metric_key) {
             Entry::Occupied(mut entry) => {
                 let references = entry.get_mut();
                 references.count = references
                     .count
                     .checked_add(1)
-                    .assured("the references counted here are branch instances held in memory");
+                    .assured("the references counted here are branch parts held in memory");
                 references.eviction_reason = None;
             }
             Entry::Vacant(entry) => {
-                entry.insert(BranchInstanceReferences {
+                entry.insert(BranchReferences {
                     count: 1,
                     eviction_reason: None,
                 });
                 self.series
                     .prometheus
-                    .branch_instances
+                    .branches
                     .with_label_values(&[domain.as_str(), parametrizer.as_str(), physical_node])
                     .inc();
             }
@@ -4485,42 +4478,41 @@ impl RuntimeMetrics {
                       lifetime"
         )
     )]
-    pub(crate) fn observe_branch_instance_removed(
+    pub(crate) fn observe_branch_removed(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
         physical_node_id: Option<&ClusterNodeName>,
-        concrete_branch: Option<BranchKeyFingerprint>,
+        fingerprint: Option<BranchKeyFingerprint>,
         reason: BranchEvictionReason,
     ) {
         let physical_node = physical_node_label(physical_node_id);
-        let metric_key = BranchInstanceMetricKey {
+        let metric_key = LiveBranchMetricKey {
             domain: domain.as_str().to_string(),
-            branch: parametrizer.as_str().to_string(),
+            parametrizer: parametrizer.as_str().to_string(),
             physical_node_id: physical_node_id.cloned(),
-            concrete_branch,
+            fingerprint,
         };
-        let (removed_key, record_eviction) =
-            match self.series.branch_instance_references.entry(metric_key) {
-                Entry::Occupied(mut entry) if entry.get().count > 1 => {
-                    let references = entry.get_mut();
-                    references.count -= 1;
-                    let record_eviction = references.eviction_reason.is_none();
-                    if record_eviction {
-                        references.eviction_reason = Some(reason);
-                    }
-                    (false, record_eviction)
+        let (removed_key, record_eviction) = match self.series.branch_references.entry(metric_key) {
+            Entry::Occupied(mut entry) if entry.get().count > 1 => {
+                let references = entry.get_mut();
+                references.count -= 1;
+                let record_eviction = references.eviction_reason.is_none();
+                if record_eviction {
+                    references.eviction_reason = Some(reason);
                 }
-                Entry::Occupied(entry) => {
-                    let references = entry.remove();
-                    (true, references.eviction_reason.is_none())
-                }
-                Entry::Vacant(_) => return,
-            };
+                (false, record_eviction)
+            }
+            Entry::Occupied(entry) => {
+                let references = entry.remove();
+                (true, references.eviction_reason.is_none())
+            }
+            Entry::Vacant(_) => return,
+        };
         if removed_key {
             self.series
                 .prometheus
-                .branch_instances
+                .branches
                 .with_label_values(&[domain.as_str(), parametrizer.as_str(), physical_node])
                 .dec();
         }
@@ -4546,21 +4538,21 @@ impl RuntimeMetrics {
                       lifetime"
         )
     )]
-    pub(crate) fn observe_branch_instance_detached(
+    pub(crate) fn observe_branch_detached(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
         physical_node_id: Option<&ClusterNodeName>,
-        concrete_branch: Option<BranchKeyFingerprint>,
+        fingerprint: Option<BranchKeyFingerprint>,
     ) {
         let physical_node = physical_node_label(physical_node_id);
-        let metric_key = BranchInstanceMetricKey {
+        let metric_key = LiveBranchMetricKey {
             domain: domain.as_str().to_string(),
-            branch: parametrizer.as_str().to_string(),
+            parametrizer: parametrizer.as_str().to_string(),
             physical_node_id: physical_node_id.cloned(),
-            concrete_branch,
+            fingerprint,
         };
-        let removed_key = match self.series.branch_instance_references.entry(metric_key) {
+        let removed_key = match self.series.branch_references.entry(metric_key) {
             Entry::Occupied(mut entry) if entry.get().count > 1 => {
                 entry.get_mut().count -= 1;
                 false
@@ -4574,7 +4566,7 @@ impl RuntimeMetrics {
         if removed_key {
             self.series
                 .prometheus
-                .branch_instances
+                .branches
                 .with_label_values(&[domain.as_str(), parametrizer.as_str(), physical_node])
                 .dec();
         }
@@ -5369,7 +5361,7 @@ impl RuntimeMetrics {
         self.dataflow_statistics_by_branch(|key| key.matches_dataflow_metric_ref(domain, metric))
     }
 
-    /// The statistics of every concrete branch whose series `include` selects, in fingerprint
+    /// The statistics of every branch whose series `include` selects, in fingerprint
     /// order. Each branch is named by the fingerprint of its key, because these statistics reach
     /// sessions and a branch's key fields may be `SENSITIVE`.
     fn dataflow_statistics_by_branch(
@@ -7478,7 +7470,7 @@ mod tests {
         let metrics = RuntimeMetrics::default();
         let domain = DomainName::parse("main").expect("valid domain");
         let parametrizer = ParametrizerName::parse("by_tenant").expect("valid identifier");
-        let concrete_branch = tenant_branch("acme");
+        let fingerprint = tenant_branch("acme");
         let has_sample = |rendered: &str, metric: &str, label_fragments: &[&str], value: u64| {
             let expected_suffix = format!(" {value}");
             rendered.lines().any(|line| {
@@ -7495,23 +7487,23 @@ mod tests {
             &parametrizer,
             Some(&ClusterNodeName::parse("node-1").expect("valid name")),
         );
-        metrics.observe_branch_instance_created(
+        metrics.observe_branch_created(
             &domain,
             &parametrizer,
             Some(&ClusterNodeName::parse("node-1").expect("valid name")),
-            Some(concrete_branch),
+            Some(fingerprint),
         );
-        metrics.observe_branch_instance_created(
+        metrics.observe_branch_created(
             &domain,
             &parametrizer,
             Some(&ClusterNodeName::parse("node-1").expect("valid name")),
-            Some(concrete_branch),
+            Some(fingerprint),
         );
 
         let rendered = metrics.prometheus_text();
         assert!(has_sample(
             &rendered,
-            "nervix_branch_instances",
+            "nervix_branches",
             &[
                 "parametrizer=\"by_tenant\"",
                 "domain=\"main\"",
@@ -7519,19 +7511,19 @@ mod tests {
             ],
             1,
         ));
-        assert!(!rendered.contains(&concrete_branch.to_string()));
+        assert!(!rendered.contains(&fingerprint.to_string()));
 
-        metrics.observe_branch_instance_removed(
+        metrics.observe_branch_removed(
             &domain,
             &parametrizer,
             Some(&ClusterNodeName::parse("node-1").expect("valid name")),
-            Some(concrete_branch),
+            Some(fingerprint),
             BranchEvictionReason::Lru,
         );
         let rendered = metrics.prometheus_text();
         assert!(has_sample(
             &rendered,
-            "nervix_branch_instances",
+            "nervix_branches",
             &[
                 "parametrizer=\"by_tenant\"",
                 "domain=\"main\"",
@@ -7551,18 +7543,18 @@ mod tests {
             1,
         ));
 
-        metrics.observe_branch_instance_removed(
+        metrics.observe_branch_removed(
             &domain,
             &parametrizer,
             Some(&ClusterNodeName::parse("node-1").expect("valid name")),
-            Some(concrete_branch),
+            Some(fingerprint),
             BranchEvictionReason::Ttl,
         );
 
         let rendered = metrics.prometheus_text();
         assert!(has_sample(
             &rendered,
-            "nervix_branch_instances",
+            "nervix_branches",
             &[
                 "parametrizer=\"by_tenant\"",
                 "domain=\"main\"",

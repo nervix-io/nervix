@@ -190,7 +190,7 @@ refusal.
   fingerprint of the exact cut the owner captured (every branch-local source and captured row
   watermark), the generation and revision high-watermarks of that cut, and its stage: `live` for
   running state, `stored` for state read from storage.
-- **Counts.** `branches` counts concrete branched keys, so unbranched state counts none even when
+- **Counts.** `branches` counts branch keys, so unbranched state counts none even when
   it has a row; `rows` counts the rows `LIMIT` counts; `bytes` is the owner's byte charge for the
   selected state. Counts always describe the complete selection, never only the returned page.
 - **Section.** A name, the shared `RowSchema`, the Row frames that carry its rows, the count of

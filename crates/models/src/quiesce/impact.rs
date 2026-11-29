@@ -621,7 +621,7 @@ impl ImpactAttribution {
     }
 }
 
-/// An opaque, non-payload identity for one concrete branch key.
+/// An opaque, non-payload identity for one branch key.
 ///
 /// Report producers fingerprint the canonical typed key. Raw branch fields are deliberately not
 /// report content because they may contain sensitive values.
@@ -674,7 +674,7 @@ impl BranchKeyFingerprint {
 }
 
 /// A branch key's fingerprint reads as its lowercase hexadecimal digest, the text every report,
-/// inspection, runtime event and log names a concrete branch by in place of its key's field values.
+/// inspection, runtime event and log names a branch by in place of its key's field values.
 impl std::fmt::Display for BranchKeyFingerprint {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fingerprint_hex::write(&self.0, formatter)
@@ -699,7 +699,7 @@ impl std::fmt::Display for BranchKeyFingerprint {
 )]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum ConcreteBranchCoverage {
+pub enum BranchCoverage {
     /// Every concrete execution of the logical node participates. This is used when the node's
     /// own configuration already carries its declared branch identity.
     All,
@@ -721,23 +721,23 @@ pub enum ConcreteBranchCoverage {
     },
 }
 
-impl ConcreteBranchCoverage {
+impl BranchCoverage {
     pub fn selected(
         parametrizer: ParametrizerName,
         keys: impl IntoIterator<Item = BranchKeyFingerprint>,
     ) -> Result<Self, Report<ImpactReportError>> {
         let keys = CanonicalImpactSet::new(keys);
         if keys.is_empty() {
-            return Err(Report::new(ImpactReportError::EmptyConcreteBranchCoverage));
+            return Err(Report::new(ImpactReportError::EmptyBranchCoverage));
         }
         Ok(Self::Selected { parametrizer, keys })
     }
 }
 
-/// One logical node and the concrete branch executions covered by an impact.
+/// One logical node and the branch executions covered by an impact.
 ///
 /// Configuration-only nodes carry `None`; an execution node always carries an explicit coverage
-/// value, including [`ConcreteBranchCoverage::Unbranched`].
+/// value, including [`BranchCoverage::Unbranched`].
 #[derive(
     Debug,
     Clone,
@@ -754,7 +754,7 @@ impl ConcreteBranchCoverage {
 )]
 pub struct ImpactNodeCoverage {
     pub node: NodeRef,
-    pub branches: Option<ConcreteBranchCoverage>,
+    pub branches: Option<BranchCoverage>,
 }
 
 impl ImpactNodeCoverage {
@@ -765,7 +765,7 @@ impl ImpactNodeCoverage {
         }
     }
 
-    pub fn execution(node: NodeRef, branches: ConcreteBranchCoverage) -> Self {
+    pub fn execution(node: NodeRef, branches: BranchCoverage) -> Self {
         Self {
             node,
             branches: Some(branches),
@@ -773,7 +773,7 @@ impl ImpactNodeCoverage {
     }
 
     pub fn all_executions(node: NodeRef) -> Self {
-        Self::execution(node, ConcreteBranchCoverage::All)
+        Self::execution(node, BranchCoverage::All)
     }
 }
 
@@ -794,7 +794,7 @@ impl ImpactNodeCoverage {
 )]
 pub struct ImpactGateBoundary {
     pub relay: RelayName,
-    pub branches: ConcreteBranchCoverage,
+    pub branches: BranchCoverage,
 }
 
 #[derive(
@@ -1860,8 +1860,8 @@ pub enum ImpactReportError {
     IncompleteWithoutDiagnostic,
     #[error("an impact item must be attributed to at least one operation")]
     EmptyAttribution,
-    #[error("selected concrete branch coverage requires at least one branch key")]
-    EmptyConcreteBranchCoverage,
+    #[error("selected branch coverage requires at least one branch key")]
+    EmptyBranchCoverage,
     #[error("impact report domain '{actual}' does not match owning domain '{expected}'")]
     DomainMismatch {
         expected: DomainName,
@@ -2012,11 +2012,11 @@ mod impact_report_tests {
         let relay = named::<RelayName>("events");
         let boundary = ImpactGateBoundary {
             relay: relay.clone(),
-            branches: ConcreteBranchCoverage::Unbranched,
+            branches: BranchCoverage::Unbranched,
         };
         let relay_node = ImpactNodeCoverage::execution(
             NodeRef::new(ModelKind::Relay, relay),
-            ConcreteBranchCoverage::Unbranched,
+            BranchCoverage::Unbranched,
         );
         PauseRequirement::Subgraph {
             scope: QuiesceSubgraph::new(
@@ -2052,9 +2052,9 @@ mod impact_report_tests {
         let relay = NodeRef::new(ModelKind::Relay, named::<ModelName>("events"));
         let junction = NodeRef::new(ModelKind::Junction, named::<ModelName>("normalize"));
         let relay_coverage =
-            ImpactNodeCoverage::execution(relay.clone(), ConcreteBranchCoverage::Unbranched);
+            ImpactNodeCoverage::execution(relay.clone(), BranchCoverage::Unbranched);
         let junction_coverage =
-            ImpactNodeCoverage::execution(junction.clone(), ConcreteBranchCoverage::Unbranched);
+            ImpactNodeCoverage::execution(junction.clone(), BranchCoverage::Unbranched);
         let before = ImpactTopology {
             nodes: CanonicalImpactSet::new([AttributedImpactNode {
                 coverage: relay_coverage.clone(),

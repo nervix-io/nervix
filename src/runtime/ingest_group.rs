@@ -1187,7 +1187,7 @@ impl BranchedEntrypointBatch {
     pub(super) fn filter_branch(
         &self,
         selection: BranchedBranchSelection,
-        ack_boundary: BranchInstanceAckBoundary,
+        ack_boundary: BranchAckBoundary,
     ) -> Result<RelayRecordBatch, IngestGroupFailure<Vec<AckSet>>> {
         let predicate = match self.branch_predicate(&selection) {
             Ok(predicate) => predicate,
@@ -1216,13 +1216,13 @@ impl BranchedEntrypointBatch {
         let mut acks = Vec::with_capacity(selected_rows.len());
         for row in selected_rows {
             acks.push(match ack_boundary {
-                BranchInstanceAckBoundary::Preserve => self.acks[row].clone(),
-                BranchInstanceAckBoundary::Reingestor(AckMode::Attached) => {
+                BranchAckBoundary::Preserve => self.acks[row].clone(),
+                BranchAckBoundary::Reingestor(AckMode::Attached) => {
                     let forwarded = self.acks[row].attached();
                     self.acks[row].ack_success();
                     forwarded
                 }
-                BranchInstanceAckBoundary::Reingestor(AckMode::Detached) => {
+                BranchAckBoundary::Reingestor(AckMode::Detached) => {
                     self.acks[row].ack_success();
                     AckSet::empty()
                 }
@@ -1315,7 +1315,7 @@ pub(super) async fn prepare_branched_entrypoint_input(
     executor: &Executor,
     ack_timing: &SharedRemoteAckTiming,
     input: BranchedEntrypointInput,
-    ack_boundary: BranchInstanceAckBoundary,
+    ack_boundary: BranchAckBoundary,
 ) -> Result<Vec<PreparedBranch>, IngestGroupFailure<Vec<AckSet>>> {
     let acks = BranchInputAcknowledgements::cloned(&input.acks);
     let decoded_limit = executor.limits().relay_decoded_bytes.as_u64();

@@ -1849,7 +1849,7 @@ three-node cluster with such a setting, through the harness step that names a se
 node, before restarting it with a valid one. Converting and validating the options takes no lock
 and adds no lifecycle path, so the deadlock detector has nothing of it to observe.
 
-The relay-capability scenarios preserve both concrete branches, exactly-once output and confirmed
+The relay-capability scenarios preserve both branches, exactly-once output and confirmed
 acknowledgements across raised and lowered receive bounds. The oversized-row case observes both
 branch refusals before submitting its fitting batch. A producer's first negative acknowledgement
 does not establish that every branch buffer has flushed. Controlled examples stagger the branch

@@ -931,10 +931,7 @@ impl ModelCandidate {
             parametrizer.schema, parametrizer.ttl
         );
         if let Some(eviction) = &parametrizer.eviction {
-            detail.push_str(&format!(
-                " · at most {} instances",
-                eviction.max_instances()
-            ));
+            detail.push_str(&format!(" · at most {} instances", eviction.max_branches()));
         }
         let node = NodeRef::new(ModelKind::Parametrizer, &parametrizer.name);
         Self::new(
@@ -1073,7 +1070,7 @@ mod tests {
                 branch(
                     "bounded_tenants",
                     Some(ParametrizerEviction::Lru {
-                        max_instances: NonZeroU64::new(3).assured("three is nonzero"),
+                        max_branches: NonZeroU64::new(3).assured("three is nonzero"),
                     }),
                 ),
                 relay(
@@ -2155,7 +2152,7 @@ mod tests {
         ] {
             assert!(
                 labels(&question, "").is_empty(),
-                "a target must accept every input's concrete branch"
+                "a target must accept every input's branch"
             );
         }
         let missing = configuration().resolve(

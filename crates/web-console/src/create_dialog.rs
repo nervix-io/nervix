@@ -282,7 +282,7 @@ pub(crate) enum ChoiceControl {
     ProcessorResourceVersion,
     /// Inserts a live input field into the inferencer `INPUTS` mapping being edited.
     InferencerInputField,
-    /// Inserts a field of the concrete branch's key into the last output assignment.
+    /// Inserts a field of the branch's key into the last output assignment.
     ProcessorBranchKeyField,
     /// Inserts a WASM guest's output field, aligned to the route's relay, into the last output
     /// assignment.

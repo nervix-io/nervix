@@ -1,5 +1,5 @@
 Feature: WASM processor runtime behavior
-  Scenario Outline: WASM enrichment references unchanged input columns inside concrete branches
+  Scenario Outline: WASM enrichment references unchanged input columns inside branches
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"
@@ -238,7 +238,7 @@ Feature: WASM processor runtime behavior
       | 1            | 0             |
       | 3            | 0             |
 
-  Scenario Outline: WASM processor filters records inside each concrete branch
+  Scenario Outline: WASM processor filters records inside each branch
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"

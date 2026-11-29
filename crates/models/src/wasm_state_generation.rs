@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The generation that names one lifetime of a WASM processor branch's guest state, and
 //!   the rule by which the generations of one processor advance.
-//! - **Depends on.** The non-sensitive concrete branch identity the impact vocabulary defines.
+//! - **Depends on.** The non-sensitive branch identity the impact vocabulary defines.
 //! - **Must not know.** Where a snapshot is stored, how replicas synchronize it, or which operation
 //!   publishes a transition.
 
@@ -24,7 +24,7 @@ use crate::{BranchKeyFingerprint, CommandExecutionReference};
 
 /// The branch-local guest state one coordinated reset replaces.
 ///
-/// A branched processor names either one concrete branch or every branch. An unbranched processor
+/// A branched processor names either one branch or every branch. An unbranched processor
 /// uses the explicit `Unbranched` variant so absence never doubles as an all-branches request.
 #[derive(
     Debug,
@@ -75,7 +75,7 @@ impl WasmStateResetScope {
         }
     }
 
-    /// Whether this scope selects the supplied concrete-branch fingerprint. `None` is the explicit
+    /// Whether this scope selects the supplied branch fingerprint. `None` is the explicit
     /// unbranched execution.
     pub fn contains(&self, branch: Option<&BranchKeyFingerprint>) -> bool {
         match (self, branch) {
@@ -572,14 +572,14 @@ impl fmt::Display for WasmStateGeneration {
 /// Every generation this value has ever handed out is below the one it hands out next, so a
 /// branch's generation only moves forward. Starting a new lifetime for every branch replaces all of
 /// them at one publication point, including branches that exist only as persisted snapshots, while
-/// starting a new lifetime for one concrete branch leaves every other branch in the lifetime it had.
+/// starting a new lifetime for one branch leaves every other branch in the lifetime it had.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct WasmStateGenerations {
     /// The generation of every branch that has not started a lifetime of its own since.
     every_branch: WasmStateGeneration,
-    /// The concrete branches that started a lifetime of their own after `every_branch` was
+    /// The branches that started a lifetime of their own after `every_branch` was
     /// published. Each generation here is later than `every_branch`.
     #[serde(with = "branch_generations")]
     #[cfg_attr(
@@ -642,7 +642,7 @@ mod branch_generations {
         for entry in entries {
             if branches.insert(entry.branch, entry.generation).is_some() {
                 return Err(D::Error::custom(
-                    "WASM state generations contain a duplicate concrete branch",
+                    "WASM state generations contain a duplicate branch",
                 ));
             }
         }
@@ -693,7 +693,7 @@ impl WasmStateGenerations {
         generation
     }
 
-    /// Start a new lifetime for one concrete branch and return its generation. Every other branch
+    /// Start a new lifetime for one branch and return its generation. Every other branch
     /// keeps the generation it had.
     pub fn begin_branch(&mut self, branch: BranchKeyFingerprint) -> WasmStateGeneration {
         let generation = self.latest().successor();
@@ -1622,12 +1622,12 @@ mod tests {
     }
 
     #[test]
-    fn concrete_branch_generations_have_a_json_safe_stored_shape() {
+    fn branch_generations_have_a_json_safe_stored_shape() {
         let mut generations = WasmStateGenerations::first();
         generations.begin_branch(branch(7));
 
         let encoded = serde_json::to_vec(&generations)
-            .expect("concrete branch generations must have a JSON representation");
+            .expect("branch generations must have a JSON representation");
         let decoded = serde_json::from_slice::<WasmStateGenerations>(&encoded)
             .expect("the current branch generation shape must decode");
 
@@ -1715,7 +1715,7 @@ mod tests {
         let Some(crate::ResolvedBranching::Branched { partitions, .. }) =
             &mut node.resolved_branching
         else {
-            unreachable!("the fixture has a concrete branch");
+            unreachable!("the fixture has a branch");
         };
         *partitions = crate::ResolvedParametrizerPartitions::Inherited(nonzero!(2u16));
         let held = crate::Unit::partition(0);

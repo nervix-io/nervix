@@ -28,7 +28,7 @@ Feature: Relay branch presence
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m MAX INSTANCES 2 EVICT LRU;
+        SCHEMA tenant_branch TTL 5m MAX BRANCHES 2 EVICT LRU;
 
       CREATE RELAY tenant_state
         SCHEMA notification

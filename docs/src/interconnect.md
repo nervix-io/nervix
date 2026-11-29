@@ -308,7 +308,7 @@ not change an existing operation's scope to advance the drain.
 
 A coordinated WASM guest-state reset uses the same authenticated coordination identity and adds its
 typed reset scope to the entity-gate purpose. Engagement publishes a branch-selective relay fence:
-one concrete fingerprint, the explicit unbranched instance, or all concrete branches. A retry must
+one concrete fingerprint, the explicit unbranched instance, or all branches. A retry must
 match the complete domain, relay and entity set, purpose, and scope. It cannot widen a one-branch
 hold or release another reset's hold.
 
@@ -1077,14 +1077,14 @@ runtime branch on another node. It preserves the Arrow batch as a columnar paylo
 bounded metadata beside it.
 
 A logical outgoing channel is identified by the authenticated destination node, payload role,
-domain, destination relay, and concrete branch. Different channels may run concurrently. Within one
+domain, destination relay, and branch. Different channels may run concurrently. Within one
 channel, the sender preserves FIFO order and permits at most one batch to wait for runtime admission.
 Each sender channel has a unique incarnation and a monotonically increasing sequence number.
 
 Every relay payload names the unit of the relay its batch belongs to: the single unit of a relay
 with one owner, or the partition of a partitioned relay that owns the batch's key, as
 [Relay Partitions](relay.md#relay-partitions) describes. A producer resolves the partition once,
-when it binds the channel for a concrete branch, and the owner routes of that relay are a table of
+when it binds the channel for a branch, and the owner routes of that relay are a table of
 one owner per unit that a schedule replaces whole. A schedule that moves one partition's owner
 retires only the channels of that partition's branches; the producers of every other partition keep
 delivering on the channels they hold, and each partition has its own routing generation that a
@@ -1468,7 +1468,7 @@ A receive-bound refusal creates no receiver attempt. The sender can slice the bo
 same unused channel position. If one row cannot fit, the current delivery's unadmitted suffix
 fails; an admitted prefix retains its acknowledgement owners. A later fitting delivery can reuse
 the unused position. Producer submissions are not route-buffer boundaries: rows from separate
-submissions can be collected into the same concrete branch delivery under `FLUSH EACH`.
+submissions can be collected into the same branch delivery under `FLUSH EACH`.
 
 A receiver refuses a grant for capacity when its relay budget cannot reserve the body, the largest
 decoded batch and decode scratch, when its application queue has no item left, when the capacity it
@@ -2049,7 +2049,7 @@ right. Durable synchronization does not run on the async reactor.
 
 A runtime-state placement names exactly the state it addresses: the domain, entity, execution unit,
 state kind, and
-concrete branch; for every kind of state except branch-aggregated metrics and Kafka domain offsets,
+branch; for every kind of state except branch-aggregated metrics and Kafka domain offsets,
 the fingerprint of the schemas the state is laid out by; and for WASM processor guest state the
 generation the committed schedule names for that branch. Branch-aggregated metrics and Kafka domain
 offsets depend on no schema, so their placements carry no fingerprint and stay current across every
@@ -2227,7 +2227,7 @@ poll interval, so a checkpoint whose announcement was lost reaches the replica w
 
 The owner publishes an empty final window checkpoint when it evicts a concrete window branch. A
 replica that installs that revision replaces the evicted branch's rows and sketch panes with the
-empty state. The branch lifecycle checkpoint records an incarnation for each concrete branch;
+empty state. The branch lifecycle checkpoint records an incarnation for each branch;
 restoring a window checkpoint with a different incarnation starts an empty window. Reusing a branch
 key after eviction therefore cannot attach a prior lifetime's retained rows, even when the earlier
 checkpoint remains on a replica.

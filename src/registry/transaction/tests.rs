@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nervix_models::{
     AckMode, AlterJunction, AlterProcessorOperation, AlterRelay, AlterRelayOperation, AlterSchema,
-    AlterSchemaOperation, BranchSelection, ClusterNodeName, CommandExecutionReference,
-    ConcreteBranchCoverage, CreateResource, CreateStatement, CreateVhost, DomainConfig, DomainPace,
-    DomainStartPoint, DropModel, FieldName, ImpactEdgeKind, ImpactPlanningBasis, Model, ModelKind,
-    OutputBranch, ParseAsType, ResetWasmState, ResourceId, ResourceName, ResourceUpload,
+    AlterSchemaOperation, BranchCoverage, BranchSelection, ClusterNodeName,
+    CommandExecutionReference, CreateResource, CreateStatement, CreateVhost, DomainConfig,
+    DomainPace, DomainStartPoint, DropModel, FieldName, ImpactEdgeKind, ImpactPlanningBasis, Model,
+    ModelKind, OutputBranch, ParseAsType, ResetWasmState, ResourceId, ResourceName, ResourceUpload,
     ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState, SchemaField, StateBranchField,
     StateBranchSelection, Statement, UserName, VhostTlsResource,
 };
@@ -271,7 +271,7 @@ fn reset_is_an_ordered_effect_and_replanning_the_same_identity_keeps_its_generat
         &step.impact.planned().effects.state_resets.as_slice()[0]
             .node
             .branches,
-        Some(ConcreteBranchCoverage::Selected { .. })
+        Some(BranchCoverage::Selected { .. })
     ));
     let PlannedTransactionStepKind::ResetWasmState { schedule, .. } = &step.kind else {
         panic!("the reset must stay an effect even when no Model changes");
@@ -934,10 +934,7 @@ fn entity_pause_report_and_execution_share_the_exact_affected_graph() {
         .nodes()
         .iter()
         .map(|node| {
-            assert_eq!(
-                node.coverage.branches,
-                Some(ConcreteBranchCoverage::Unbranched)
-            );
+            assert_eq!(node.coverage.branches, Some(BranchCoverage::Unbranched));
             node.coverage.node.clone()
         })
         .collect::<BTreeSet<_>>();

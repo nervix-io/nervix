@@ -2,7 +2,7 @@
 
 `RELAY` declares a named, schedulable runtime node between producers and consumers. Every relay
 has one primary owner, and a relay whose branch declares several partitions has one owner for each
-partition. Only an owner instantiates the relay buffer, concrete branch presence, relay metrics,
+partition. Only an owner instantiates the relay buffer, branch presence, relay metrics,
 subscription fan-out, and optional materialized state, each for the keys it owns.
 
 ```plexus
@@ -25,12 +25,12 @@ Branching is defined by a parametrizer, which names a schema:
   relay owners; see [Relay Partitions](#relay-partitions)
 - `PARTITIONS INHERITED` and `PARTITIONS <n> INHERITED` follow enumerable external partitions;
   see [Inherited Partitions](partitioning.md)
-- `MAX INSTANCES <n> EVICT LRU` can cap active concrete branch instances for that parametrizer
+- `MAX BRANCHES <n> EVICT LRU` can cap active branches for that parametrizer
 
 The web console's **Create** menu also has a parametrizer form. Its schema picker searches internal
 schemas in the captured domain, including schemas staged earlier in the attached transaction; the
 form requires a TTL, starts its partition count at 1, and accepts the optional positive LRU
-instance limit. Registry validation remains authoritative for whether the selected schema can
+branch limit. Registry validation remains authoritative for whether the selected schema can
 serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the stored parametrizer's
 canonical declaration.
 
@@ -58,7 +58,7 @@ CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4;
 
 The count is a whole number from 1 through 65535. A declaration that writes no count has one
 partition, and `SHOW CREATE PARAMETRIZER` omits `PARTITIONS 1`. `PARTITIONS` follows `TTL` and precedes
-`MAX INSTANCES`.
+`MAX BRANCHES`.
 
 A concrete key of a parametrizer with direct partitions lands in partition `seed mod n`. Its seed is the first eight bytes, read
 little-endian, of the key's fingerprint, the same fingerprint that names the branch in metrics and
@@ -82,11 +82,11 @@ them. See [Placement](placement.md).
 Each partition owner holds:
 
 - its own buffer of `CAPACITY` batches and its own dispatch gate
-- the presence of the keys of its partition, their TTL and their `MAX INSTANCES ... EVICT LRU` limit
+- the presence of the keys of its partition, their TTL and their `MAX BRANCHES ... EVICT LRU` limit
 - the materialized rows of its keys, when the relay is materialized
 - its own relay metrics, labelled with the partition
 
-A producer resolves its key's partition once, when it binds a concrete branch, and sends that
+A producer resolves its key's partition once, when it binds a branch, and sends that
 branch's batches to the owner of that partition. An owner accepts a batch from another node only for
 a partition it owns, and only when the key it decodes lands in that partition. Each partition owner
 fans its batches out to the relay's runtime consumers of that partition and to every session
@@ -211,7 +211,9 @@ replacing its owner buffer, advances the state epoch observed by readers, and re
 Adding state therefore has no interval in which post-commit records can bypass materialization.
 Dropping state purges the relay's in-memory and persisted materialized records before flow resumes.
 
-An ingestor or reingestor uses `BRANCHED BY <parametrizer>` to compute the branch key for each record. When records for a key arrive, Nervix uses a branch instance for that key. A branch instance is the runtime execution path for one concrete key.
+An ingestor or reingestor uses `BRANCHED BY <parametrizer>` to compute the branch key for each
+record. A branch is the runtime execution path for one key. Nervix sends records with the same
+key through that branch.
 
 Inside a branch, records retain their key while moving through the relay owner. Each concrete relay
 branch has:
@@ -223,19 +225,19 @@ branch has:
 
 Processing node state also belongs to the branch. That gives each group independent deduplicator
 history, reorder buffers, window accumulators, and materialized entries. Relay buffering is owned
-once per declared relay and may contain interleaved batches from several concrete branches.
+once per declared relay and may contain interleaved batches from several branches.
 
 Runtime branch rules:
 
-- an `INGESTOR` starts a branch for one concrete branch key through `BRANCHED BY <parametrizer>`
-- normal downstream processors keep the same parametrizer and concrete branch key
+- an `INGESTOR` starts a branch for one branch key through `BRANCHED BY <parametrizer>`
+- normal downstream processors keep the same parametrizer and branch key
 - output routes and forwarders send records to downstream relay names inside the same branch
 - stateful processors keep branch-local state for that group
 - a `REINGESTOR` may consume across a branch boundary and start new downstream branches through `BRANCHED BY <parametrizer>`
 - an `EMITTER` consumes records across the whole input relay and terminates the branch at an external emitter
 
 `branch` is a reserved namespace, so a relay cannot be named `branch`. Expressions inside a
-concrete branch may read its immutable key with `branch.<key>`. Bare fields never resolve to branch
+branch may read its immutable key with `branch.<key>`. Bare fields never resolve to branch
 fields. Unbranched execution has no `branch.<key>` values, and successful emitter expressions do
 not expose the branch scope.
 
@@ -319,7 +321,7 @@ ALTER RELAY notifications SET CAPACITY 5;
 ```
 
 The updated capacity is persisted in the relay definition and applied in place to the active owner
-buffer. Existing concrete branches, subscriptions, runtime consumers, and dispatch slots remain
+buffer. Existing branches, subscriptions, runtime consumers, and dispatch slots remain
 attached.
 
 A capacity change applies at once to admission and never discards buffered batches. Increasing
@@ -335,13 +337,13 @@ across every branch. If omitted, Nervix uses the default relay buffer.
 
 ## TTL
 
-TTL is a branch contract, not a relay-local setting. `CREATE PARAMETRIZER` declares `TTL <duration>` after `SCHEMA <schema>`. `UNBRANCHED` branch roots do not declare TTL because there are no concrete branch instances to expire.
+TTL is a branch contract, not a relay-local setting. `CREATE PARAMETRIZER` declares `TTL <duration>` after `SCHEMA <schema>`. `UNBRANCHED` branch roots do not declare TTL because there are no branches to expire.
 
 TTL controls:
 
 - concrete relay-branch presence on the owner
 - materialized-state cleanup when the relay is materialized
-- downstream processor state cleanup for the same concrete branch
+- downstream processor state cleanup for the same branch
 - cleanup of an emitter's held work for each concrete source branch
 
 Expiration semantics:
@@ -364,9 +366,9 @@ Expiration semantics:
   resolved, or a batch of it in processing: the branch stays, and its TTL counts again from that
   scan, so a slow or unavailable destination costs latency rather than rows (see
   [Emitters](emitters.md))
-- relay TTL and `MAX INSTANCES ... EVICT LRU` are enforced once by the relay owner across all
+- relay TTL and `MAX BRANCHES ... EVICT LRU` are enforced once by the relay owner across all
   producers in the cluster. A partitioned relay enforces them in each partition owner on the keys
-  of that partition, so `MAX INSTANCES` caps each partition
+  of that partition, so `MAX BRANCHES` caps each partition
 
 TTL is the expiration boundary; releasing the expired branch is a separate maintenance scan that
 runs on the physical clock. A branch is never released before its TTL has elapsed in the domain's
@@ -392,7 +394,7 @@ Current semantics:
 - Nervix keeps the latest full record per branch group according to record metadata watermarks
 - materialized state is persisted to Fjall
 - persisted snapshots are replicated to scheduler-selected state replicas
-- when a concrete branch-local relay expires, Nervix deletes the matching materialized entry and replicates that deletion
+- when a branch-local relay expires, Nervix deletes the matching materialized entry and replicates that deletion
 
 Because watermark and timestamp metadata travel alongside rows inside relay batches, batching does not change `LAST BY TIMESTAMP` semantics. Materialized state still compares records using the preserved runtime metadata for each row.
 
@@ -440,7 +442,7 @@ shares these clauses, the envelope, the continuation rules and the refusals desc
 
 Every successful read carries `CommandOutcome.state`, a typed `StateInspection` envelope. It names
 the domain and relay, complete selected branch/row/Arrow-byte counts, and each execution unit's
-owner, replicas and read origin. Branch counts count concrete branched keys; unbranched state has
+owner, replicas and read origin. Branch counts count branch keys; unbranched state has
 zero branches even when it has a row. Each origin includes the serving process incarnation, a captured-cut
 fingerprint, generation and revision high-watermarks, and the `live` or `stored` stage. The
 fingerprint includes every captured branch-local state lifetime and its generation/revision; the
@@ -497,7 +499,7 @@ If the buffer-metrics request fails, the description still shows the state summa
 metrics as unavailable.
 
 `DESCRIBE RELAY <relay> WHERE (...)` is answered only by the current owner of the key's partition
-and reports owner-authoritative concrete-branch existence and buffer metrics. A partitioned relay
+and reports owner-authoritative branch existence and buffer metrics. A partitioned relay
 also reports the key's partition and the node that owns it, as `partition: <p>` and `owner: <node>`
 after the existence line. A branch exists from the moment
 the owner accepts a batch for it until the owner evicts or expires it. Relay presence and metrics

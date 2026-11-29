@@ -2762,7 +2762,7 @@ structured message error. The ordinary preparation returns the codec's bytes unc
 retains the successful preparation with its source members for both single-row and batch payloads;
 retries receive those same bytes without re-encoding or preparing again.
 A **row emitter** receives a run of host-projected Arrow
-carriers of one source relay and concrete branch, the target columns their mapped columns are
+carriers of one source relay and branch, the target columns their mapped columns are
 written to, and each carrier's selected rows, execution time and, for an emitter that retains them,
 acknowledgements; it encodes its external representation from those columns. A **row request
 emitter** receives the same projected columns one carrier at a time and prepares requests from them
@@ -2819,7 +2819,7 @@ resolved partition count participates in plan equality. It evaluates the selecte
 once per admitted batch, after the route, and carries each row's `RecordEnvelope` beside the batch:
 the fixed clauses with the row's own values, or the reason the row has none. Where the envelope
 computes no value and selects no source partition, every row of every batch shares the one envelope
-its fixed clauses form. A source partition is resolved once per admitted concrete-branch batch and
+its fixed clauses form. A source partition is resolved once per admitted branch batch and
 retained with its rows' envelopes. A record
 without an envelope is rejected by the host under the emitter's message error policy, as an
 `evaluation` error of the `publish` operation, and never reaches the connector. Packing seals a
@@ -2848,7 +2848,7 @@ An explicit destination lives in `EmitterRecord::destination`, an optional share
 `RecordDestination` holding the exact STRING/BYTES key and optional source partition ordinal.
 The batch and retained payload share that owner across attempts. An absent destination allocates
 nothing, and key bytes contribute to the host's retained-byte accounting. Source relay and
-concrete branch remain independent packing fences even for an absent key.
+branch remain independent packing fences even for an absent key.
 
 A record emitter reads its record's envelope from `EmitterRecord::envelope`: the three flags, the
 timestamp, the two durations, the reply target, the message and deduplication identities, the
@@ -3271,7 +3271,7 @@ it refused for good is rejected, and the failure leaves only the rest of the wri
 
 A row emitter divides its own writes, because only the connector can measure what it sends. The
 host projects each buffered carrier once and hands the emitter every run of successive carriers of
-one source relay and concrete branch in one call, so a write never spans relays or branches. The
+one source relay and branch in one call, so a write never spans relays or branches. The
 typed plan passes the emitter's `BATCH` limits to the connector, which narrows them to what its
 destination takes in one request and divides the run by one rule the contract crate owns:
 candidates in packing order of at most the row limit, a candidate whose exact measured size exceeds

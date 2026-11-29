@@ -1,5 +1,5 @@
 [package]
-description = "Concrete branch instance lifetimes and the branch membership their owner publishes"
+description = "Branch lifetimes and the branch membership their owner publishes"
 edition.workspace = true
 license-file.workspace = true
 name = "nervix-branches"

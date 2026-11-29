@@ -38,7 +38,7 @@ impl KeyAlteration {
     fn alter(&self, key: &mut BranchKeyFields<StateField>) {
         let (fields, origin) = std::mem::replace(key, BranchKeyFields::Unbranched)
             .into_parts()
-            .assured("every key a scenario alters names a concrete branch");
+            .assured("every key a scenario alters names a branch");
         let mut fields = fields.into_vec();
         match self {
             Self::Rename { field, name } => Self::named(&mut fields, field).name = name.clone(),

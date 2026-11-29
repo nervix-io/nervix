@@ -6,12 +6,12 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckWindow, ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
-    AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchKeyFingerprint,
-    CanonicalImpactSet, ClientAttachmentId, ClientConsumerLimits, ClientEndpointContract,
-    ClientProducerAdmission, ClientProducerDescription, ClientProducerGrant, ClientProducerLimits,
-    ClientProducerPolicy, ConcreteBranchCoverage, ConfigurationImpact, ConfigurationTransition,
-    DomainClockObservation, DomainClockObservedState, DomainClockPeriod, DomainClockSkew,
-    DomainClockState, DomainTimeRate, DurationValue, ExecutionStepImpactReport,
+    AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchCoverage,
+    BranchKeyFingerprint, CanonicalImpactSet, ClientAttachmentId, ClientConsumerLimits,
+    ClientEndpointContract, ClientProducerAdmission, ClientProducerDescription,
+    ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy, ConfigurationImpact,
+    ConfigurationTransition, DomainClockObservation, DomainClockObservedState, DomainClockPeriod,
+    DomainClockSkew, DomainClockState, DomainTimeRate, DurationValue, ExecutionStepImpactReport,
     ExecutionStepOutcome, ForceFlushImpact, ImpactAttribution, ImpactDiagnostic,
     ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage,
     ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology, ImpactTopologyEdge,
@@ -458,8 +458,8 @@ fn diagnostic(kind: ImpactDiagnosticKind, number: Option<usize>) -> ImpactDiagno
     }
 }
 
-fn selected_keys() -> ConcreteBranchCoverage {
-    ConcreteBranchCoverage::selected(
+fn selected_keys() -> BranchCoverage {
+    BranchCoverage::selected(
         name("tenants"),
         [
             BranchKeyFingerprint::new([0xFF; 32]),
@@ -472,11 +472,10 @@ fn selected_keys() -> ConcreteBranchCoverage {
 fn full_effects() -> ImpactEffects {
     let relay = node(ModelKind::Relay, "events");
     let junction = node(ModelKind::Junction, "normalize");
-    let relay_execution =
-        ImpactNodeCoverage::execution(relay.clone(), ConcreteBranchCoverage::Unbranched);
+    let relay_execution = ImpactNodeCoverage::execution(relay.clone(), BranchCoverage::Unbranched);
     let junction_execution = ImpactNodeCoverage::execution(
         junction.clone(),
-        ConcreteBranchCoverage::AllOfParametrizer {
+        BranchCoverage::AllOfParametrizer {
             parametrizer: name("tenants"),
         },
     );
@@ -631,10 +630,8 @@ fn full_effects() -> ImpactEffects {
 }
 
 fn subgraph_pause() -> PauseRequirement {
-    let relay_execution = ImpactNodeCoverage::execution(
-        node(ModelKind::Relay, "events"),
-        ConcreteBranchCoverage::Unbranched,
-    );
+    let relay_execution =
+        ImpactNodeCoverage::execution(node(ModelKind::Relay, "events"), BranchCoverage::Unbranched);
     PauseRequirement::Subgraph {
         scope: QuiesceSubgraph::new(
             name("tenant"),
@@ -662,7 +659,7 @@ fn subgraph_pause() -> PauseRequirement {
                 AttributedGateBoundary {
                     boundary: ImpactGateBoundary {
                         relay: name("orders"),
-                        branches: ConcreteBranchCoverage::All,
+                        branches: BranchCoverage::All,
                     },
                     attribution: attribution(1, 2),
                 },

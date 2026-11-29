@@ -90,8 +90,8 @@ Registry validation refuses an undeclared bound through the same `WindowCollecti
 Registry planning converts the validated scheduled Models into typed processor specifications.
 Before a node revision is installed, runtime plan binding lowers every processor expression against
 the installed schemas, branch declarations, lookups and UDF catalog. The complete map of bound
-processor plans is published with the domain routing snapshot. Processor supervisors and concrete
-branch tasks consume those plans and never read the active graph or a semantic Model.
+processor plans is published with the domain routing snapshot. Processor supervisors and branch
+tasks consume those plans and never read the active graph or a semantic Model.
 
 ## The Expression Pipeline
 
@@ -380,13 +380,13 @@ revision and its publication.
 
 | Program | Compiled for execution |
 | --- | --- |
-| Routes of junctions, deduplicators, reorderers, inferencers, correlators, window processors and WASM processors, and processor `FROM ... WHERE` and `FILTER WHERE` | Once when the installed typed processor revision is bound, before its domain routing snapshot is published. Every concrete branch shares the plan's programs and prepared artifacts. A valid route that needs no VM program records that prepared absence and uses direct Arrow projection. |
-| `DEDUPLICATE ON`, reorderer `BY`, and `CORRELATE WHERE` | Once when the installed typed processor revision is bound, then shared by every concrete branch |
+| Routes of junctions, deduplicators, reorderers, inferencers, correlators, window processors and WASM processors, and processor `FROM ... WHERE` and `FILTER WHERE` | Once when the installed typed processor revision is bound, before its domain routing snapshot is published. Every branch shares the plan's programs and prepared artifacts. A valid route that needs no VM program records that prepared absence and uses direct Arrow projection. |
+| `DEDUPLICATE ON`, reorderer `BY`, and `CORRELATE WHERE` | Once when the installed typed processor revision is bound, then shared by every branch |
 | Ingestor `FILTER WHERE`, routes, and `BRANCHED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound when the ingestor starts, before its connector opens. Each ingestor unit binds its programs once; that unit's ingest groups share the bound programs. |
 | Reingestor `FROM ... WHERE`, `FILTER WHERE`, routes, and `BRANCHED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound for each input relay before that input's task starts |
 | Emitter `FROM ... WHERE`, routes, computed envelope values, HTTP request fields, SQS `FIFO GROUP`, `VALUES`, and OpenTelemetry mappings | Lowered once into the domain's typed emitter execution plans, then bound against installed schemas and UDFs when the task starts or swaps. Reconnects reuse the bound programs. |
-| Window aggregate argument and output programs, inferencer `INPUTS`, and inferencer output routes | Once when the installed typed processor revision is bound, then shared by every concrete branch |
-| Generator routes | Lowered into typed ordered route plans from the committed schedule, then compiled once when the domain's execution is built or the generator is swapped; each concrete branch task retains those compiled programs and the exact materialized source branch. |
+| Window aggregate argument and output programs, inferencer `INPUTS`, and inferencer output routes | Once when the installed typed processor revision is bound, then shared by every branch |
+| Generator routes | Lowered into typed ordered route plans from the committed schedule, then compiled once when the domain's execution is built or the generator is swapped; each branch task retains those compiled programs and the exact materialized source branch. |
 | Materialized-state `DEFAULT` | Compiled and executed in one step when the default binds |
 | `ON MESSAGE ERROR SEND TO ... SET` | The registry lowers the ordered assignments before installation. The domain execution or its replacement binds the lowered program once. It reads the original eligible input, the exact captured state, the optional partial output and structured error fields for each failed record. A route update installs a new prepared program; delivery never compiles one. |
 | Subscription `WHERE` | When the subscription is created |
@@ -527,7 +527,7 @@ rows' identities fit one identity record. A section whose sealing fails stages n
 the checkpoint as it was, so a restore the node refused only for room seals the same section again.
 
 Retained input keys may repeat, and argument rows are unbranched. The relay restore boundary
-applies one-record-per-concrete-branch validation after this shared decoder; that relay invariant
+applies one-record-per-branch validation after this shared decoder; that relay invariant
 does not restrict retained window rows. A relay's restored row views stay within its 8 MiB metadata
 ceiling, while a branch reopening its window charges the row views of every retained row to the
 independent `state_read` memory class, whose capacity equals the relay pool's, so a window retaining more rows than that ceiling reopens after a restart or a
@@ -1276,7 +1276,7 @@ exposing accumulator values or sketch contents.
 
 ### Branch Ownership And Accumulation
 
-A window and every accumulator in it are fields of the live window of exactly one concrete branch.
+A window and every accumulator in it are fields of the live window of exactly one branch.
 Only that branch's task changes them, through `&mut self`, without a lock. What leaves the task is
 an immutable publication. See [Window and WASM
 state](./data-plane-concurrency.md#window-and-wasm-state).
@@ -1426,7 +1426,7 @@ When the processor is applied, `processor/sketch.rs` requires these declarations
 
 - `MAX STATE SIZE`
 - duration `WIDTH` and `STEP`
-- for a branched window, a branch that declares `MAX INSTANCES`
+- for a branched window, `MAX BRANCHES` on its parametrizer
 
 It rejects a route when `1024 + reservations * (maximum panes + 1)` bytes exceed that size. The
 extra pane is the merged sketch built at emission.
@@ -1674,7 +1674,7 @@ The complete user-facing limits are in [Limits](./filter-map-functions.md#limits
 - Validation compiles to reject invalid statements, while installation compiles the programs
   selected by the typed revision against local schemas and capabilities.
 - Branched processor routes compile before publication and share their prepared patterns and
-  sets across concrete branch tasks of the same installed node revision.
+  sets across branch tasks of the same installed node revision.
 - A message-error route binds once per installed revision; each failed record executes that bound
   program with its captured inputs.
 - The text functions listed under [Allocation And Result Bounds](#allocation-and-result-bounds)

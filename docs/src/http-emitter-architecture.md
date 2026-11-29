@@ -120,7 +120,7 @@ Method, path, header-name, and header-value expressions must have exact, statica
 materialized state. A bodyless route has `input` and source-valued `message`, but no `output` or
 `partial_output` schema. Bare fields follow `message`. Branch fields, relay-name qualifiers,
 and source-envelope header reads are unavailable. A route may consume multiple source relays
-with the same payload schema, keeping each relay and concrete branch's collection separate.
+with the same payload schema, keeping each relay and branch's collection separate.
 Materialized dependencies and message-error targets must be compatible with every source's exact
 branch declaration.
 

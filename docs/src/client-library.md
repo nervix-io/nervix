@@ -261,7 +261,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A subscription delivers typed rows against the schema its subscribe reply announced.
 `SubscriptionRowsEvent::display_lines()` renders each row as one JSON object, prefixed with its
-concrete branch key as `key=<object> payload=<object>` on a branched relay; a sensitive field reads
+branch key as `key=<object> payload=<object>` on a branched relay; a sensitive field reads
 `"<masked>"`. The other subscription events report rows a dropping subscription could not deliver,
 rows it skipped, and the end of the subscription with its reason: `RelayChanged` when the relay was
 redefined, so the announced schema no longer describes its rows, or `RelayRemoved` when the relay

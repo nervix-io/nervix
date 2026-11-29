@@ -147,7 +147,7 @@ Feature: Generator node
       | 3            | 1             |
 
   @execution_resource_plan
-  Scenario Outline: Generator recreates only the evicted concrete branch after restart
+  Scenario Outline: Generator recreates only the evicted branch after restart
     Given branched relay expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -162,7 +162,7 @@ Feature: Generator node
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (tenant string, amount integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_branch_schema (tenant STRING);
-      CREATE PARAMETRIZER tenant_branch SCHEMA tenant_branch_schema TTL 5m MAX INSTANCES 1 EVICT LRU;
+      CREATE PARAMETRIZER tenant_branch SCHEMA tenant_branch_schema TTL 5m MAX BRANCHES 1 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification BRANCHED BY tenant_branch
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY generated_notifications SCHEMA generated_notification BRANCHED BY tenant_branch;

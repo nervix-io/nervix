@@ -98,7 +98,7 @@ At runtime, the ingestor:
   batch built from external input at 1,023 messages plus one payload's records
 - executes `FILTER WHERE` once against that whole group
 - executes each route's ordered construction and `WHERE` program once against the surviving group
-- resolves the concrete branch group from the referenced parametrizer
+- resolves the branch group from the referenced parametrizer
 - accumulates decoded rows independently for every matching destination and branch group
 - writes each route's buffered rows when its configured interval or size boundary fires, when the
   documented [`FLUSH IMMEDIATE` system timeout](plexus-overview.md) expires, or when the domain is
@@ -671,13 +671,13 @@ have room.
 ## Branch Semantics
 
 Ingestors are where external mixed flows enter branch-isolated processing. Every route independently
-constructs a concrete branch or becomes unbranched. The parametrizer owns the key schema, TTL, and
+constructs a branch or becomes unbranched. The parametrizer owns the key schema, TTL, and
 optional LRU eviction policy:
 
 - `CREATE PARAMETRIZER <parametrizer> SCHEMA <schema> TTL <duration>` declares the branch key schema and lifetime
 - `BRANCHED BY <parametrizer> SET field = expression, ...` constructs the route's key after output
   finalization and route filtering
-- `MAX INSTANCES <n> EVICT LRU` may be added to cap active concrete branch instances and evict the least recently used branch when capacity is reached
+- `MAX BRANCHES <n> EVICT LRU` may be added to cap active branches and evict the least recently used branch when capacity is reached
 - `UNBRANCHED` produces an absent branch key; it is not encoded as an empty string or synthetic
   root identifier
 - the parametrizer defines both the branch identity and its key shape; downstream relays and branch-preserving processors must reference that same parametrizer
@@ -688,7 +688,7 @@ Per-group behavior such as downstream deduplication, reordering, and window aggr
 
 Batching follows that same rule:
 
-- an ingestor buffers independently per concrete branch group
+- an ingestor buffers independently per branch group
 - `UNBRANCHED` produces one root branch and one batcher
 
 Client-backed ingestors can use resource-mounted client config values for TLS material and other file-based settings. See [Resources](resources.md#client-config-mounts).

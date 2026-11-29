@@ -74,7 +74,7 @@ impl OnnxSessionOptions {
     )]
     const INSPECTION_WORKING_MEMORY: InferencerWorkingMemory = InferencerWorkingMemory::Released;
 
-    /// A builder for the session one concrete branch runs its model in, keeping the working memory
+    /// A builder for the session one branch runs its model in, keeping the working memory
     /// its inferencer states.
     pub(crate) fn inference(
         environment: &Environment,

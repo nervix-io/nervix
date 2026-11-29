@@ -5,7 +5,7 @@
 //! - **Owns.** The scope-aware field pickers of set-only processor routes: window input fields
 //!   inserted as an aggregate's argument, the left and right fields of a correlator, a
 //!   generator's materialized state, an inferencer's generated output tensors, a WASM guest's
-//!   output fields, and the concrete branch's key fields. None offers the live input, which those
+//!   output fields, and the branch's key fields. None offers the live input, which those
 //!   routes cannot read.
 //! - **Depends on.** Processor drafts, typed choice controls and Leptos signals.
 //! - **Must not know.** Which functions aggregate, scope validation or route execution.
@@ -25,7 +25,7 @@ use super::{
     processor_draft::{NodeBranchDraft, ProcessorFamily},
 };
 
-/// The concrete branch's key fields, for a route of a processor declaring a named branch.
+/// The branch's key fields, for a route of a processor declaring a named branch.
 #[component]
 fn BranchKeyReferences(
     family: ProcessorFamily,
@@ -130,7 +130,7 @@ pub(super) fn ProcessorRouteReferences(
         ProcessorFamily::Generator => view! {
             <fieldset class="create-field create-generator-route-references">
                 <legend>"Materialized state and branch fields"</legend>
-                <p>"A generator route reads the materialized state of its relay and the concrete branch's key, never a live input. A chosen field is inserted at the end of the last output assignment."</p>
+                <p>"A generator route reads the materialized state of its relay and the branch's key, never a live input. A chosen field is inserted at the end of the last output assignment."</p>
                 <ChoiceGroup class_name="create-generator-state-fields" label="Materialized state fields to assign"
                     control=ChoiceControl::GeneratorStateField signals=signals request_tx=request_tx
                     session_generation=session_generation show_detail=true />
@@ -141,7 +141,7 @@ pub(super) fn ProcessorRouteReferences(
         ProcessorFamily::Inferencer => view! {
             <fieldset class="create-field create-inferencer-route-references">
                 <legend>"Generated tensors and branch fields"</legend>
-                <p>"An inferencer route reads each OUTPUT SCHEMA tensor as a generated field of the same name, declared materialized state and the concrete branch's key, never the live input. A chosen field is inserted at the end of the last output assignment."</p>
+                <p>"An inferencer route reads each OUTPUT SCHEMA tensor as a generated field of the same name, declared materialized state and the branch's key, never the live input. A chosen field is inserted at the end of the last output assignment."</p>
                 <GeneratedTensorReferences signals=signals />
                 <BranchKeyReferences family=family signals=signals request_tx=request_tx session_generation=session_generation />
             </fieldset>
@@ -150,7 +150,7 @@ pub(super) fn ProcessorRouteReferences(
         ProcessorFamily::Wasm => view! {
             <fieldset class="create-field create-wasm-route-references">
                 <legend>"Guest output and branch fields"</legend>
-                <p>"A WASM route reads the columns its guest returns, one aligned to each field of the route's relay, declared materialized state and the concrete branch's key, never the live input. A chosen field is inserted at the end of the last output assignment."</p>
+                <p>"A WASM route reads the columns its guest returns, one aligned to each field of the route's relay, declared materialized state and the branch's key, never the live input. A chosen field is inserted at the end of the last output assignment."</p>
                 <ChoiceGroup class_name="create-wasm-guest-fields" label="Guest output fields to assign"
                     control=ChoiceControl::WasmGuestField signals=signals request_tx=request_tx
                     session_generation=session_generation show_detail=true />

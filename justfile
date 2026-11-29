@@ -845,7 +845,7 @@ test-inferencer-admission *args: build-deps build-plexus-format build-test-cli b
     cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/inferencer_admission*.feature") }} {{ quote(args) }}
 
 # Run the inferencer owner tests: the session and its model runs, tensor columns, carried state and
-# its publication, and admission through one concrete branch.
+# its publication, and admission through one branch.
 test-inferencer-owners filter="runtime::inferencer" *args: build-deps
     #!/usr/bin/env bash
     set -euo pipefail
@@ -4103,7 +4103,7 @@ bench-relay-interaction *args: build-web-console
 
 # Measure the branch owner a relay owner task holds: batches for established branches, which
 # publish nothing, and branch churn, which creates, evicts and publishes once per batch.
-bench-branch-instances *args:
+bench-branches *args:
     cargo bench --package nervix-branches --bench owned_branches -- {{ args }}
 
 # Build the SIMD kernel crate's optimized unit-test binary for the x86-64-v3 payload the Docker

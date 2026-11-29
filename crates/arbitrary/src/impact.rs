@@ -15,8 +15,8 @@ use std::{collections::BTreeSet, num::NonZeroUsize};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
-    AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchKeyFingerprint,
-    CanonicalImpactSet, CommandExecutionReference, ConcreteBranchCoverage, ConfigurationImpact,
+    AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchCoverage,
+    BranchKeyFingerprint, CanonicalImpactSet, CommandExecutionReference, ConfigurationImpact,
     ConfigurationTransition, DomainName, DomainSchedule, ExecutionStepImpactReport,
     ExecutionStepOutcome, ForceFlushImpact, ImpactAttribution, ImpactDiagnostic,
     ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage,
@@ -350,11 +350,11 @@ impl Arbitrary<'_> {
 
     /// Which concrete executions of a node an impact covers: the unbranched one, every one, every
     /// key of a declared branch, or one through three fingerprinted keys of it.
-    pub fn concrete_branch_coverage(&mut self) -> ConcreteBranchCoverage {
+    pub fn branch_coverage(&mut self) -> BranchCoverage {
         match self.entropy.byte() % 4 {
-            0 => ConcreteBranchCoverage::Unbranched,
-            1 => ConcreteBranchCoverage::All,
-            2 => ConcreteBranchCoverage::AllOfParametrizer {
+            0 => BranchCoverage::Unbranched,
+            1 => BranchCoverage::All,
+            2 => BranchCoverage::AllOfParametrizer {
                 parametrizer: self.name(),
             },
             _ => {
@@ -364,8 +364,7 @@ impl Arbitrary<'_> {
                 for _ in 0..count {
                     keys.push(BranchKeyFingerprint::new(self.digest()));
                 }
-                ConcreteBranchCoverage::selected(branch, keys)
-                    .assured("at least one key was drawn above")
+                BranchCoverage::selected(branch, keys).assured("at least one key was drawn above")
             }
         }
     }
@@ -373,7 +372,7 @@ impl Arbitrary<'_> {
     /// An execution node with the concrete executions an impact covers.
     pub fn execution_node_coverage(&mut self) -> ImpactNodeCoverage {
         let node = self.execution_node_ref();
-        let branches = self.concrete_branch_coverage();
+        let branches = self.branch_coverage();
         ImpactNodeCoverage::execution(node, branches)
     }
 
@@ -448,7 +447,7 @@ impl Arbitrary<'_> {
         let mut gate_boundaries = Vec::with_capacity(gate_count);
         for _ in 0..gate_count {
             let relay = self.name::<RelayName>();
-            let branches = self.concrete_branch_coverage();
+            let branches = self.branch_coverage();
             let attribution = self.impact_attribution(operations);
             gate_boundaries.push(AttributedGateBoundary {
                 boundary: ImpactGateBoundary { relay, branches },
@@ -1332,16 +1331,15 @@ mod tests {
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
-        ActivationAction, ActualExecutionStepImpact, ConcreteBranchCoverage,
-        ConfigurationTransition, DomainName, DomainSchedule, ExecutionStepImpactReport,
-        ExecutionStepOutcome, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind,
-        ImpactEdgeKind, ImpactEffects, ImpactNodeCoverage, ImpactReportCompleteness,
-        ImpactTopology, ModelChangeAspect, ModelKind, OperationImpactReason, OperationImpactReport,
-        PauseRequirement, QuiesceSubgraph, QuiescenceOutcome, RebuildReason,
-        RequestedResourceVersion, ResourceCatalogAction, StatePurge, TransactionCommitPlan,
-        TransactionCommitStepKind, TransactionEntityGatePlan, TransactionImpactReport,
-        TransactionModelTransition, TransactionOperation, TransactionOperationNumber,
-        TransactionOperationRange,
+        ActivationAction, ActualExecutionStepImpact, BranchCoverage, ConfigurationTransition,
+        DomainName, DomainSchedule, ExecutionStepImpactReport, ExecutionStepOutcome,
+        ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects,
+        ImpactNodeCoverage, ImpactReportCompleteness, ImpactTopology, ModelChangeAspect, ModelKind,
+        OperationImpactReason, OperationImpactReport, PauseRequirement, QuiesceSubgraph,
+        QuiescenceOutcome, RebuildReason, RequestedResourceVersion, ResourceCatalogAction,
+        StatePurge, TransactionCommitPlan, TransactionCommitStepKind, TransactionEntityGatePlan,
+        TransactionImpactReport, TransactionModelTransition, TransactionOperation,
+        TransactionOperationNumber, TransactionOperationRange,
     };
     use rkyv::{
         Archive, Deserialize,
@@ -1395,10 +1393,10 @@ mod tests {
         "PauseRequirement::Subgraph",
         "PauseRequirement::Domain",
         "QuiesceSubgraph::gate_boundaries",
-        "ConcreteBranchCoverage::All",
-        "ConcreteBranchCoverage::Unbranched",
-        "ConcreteBranchCoverage::AllOfParametrizer",
-        "ConcreteBranchCoverage::Selected",
+        "BranchCoverage::All",
+        "BranchCoverage::Unbranched",
+        "BranchCoverage::AllOfParametrizer",
+        "BranchCoverage::Selected",
         "ImpactNodeCoverage::configuration",
         "ImpactNodeCoverage::execution",
         "ImpactTopology::nodes",
@@ -1557,22 +1555,20 @@ mod tests {
             assert_eq!(&rebuilt, attribution);
         }
 
-        fn branches(&mut self, branches: &ConcreteBranchCoverage) {
+        fn branches(&mut self, branches: &BranchCoverage) {
             match branches {
-                ConcreteBranchCoverage::All => self.see("ConcreteBranchCoverage::All"),
-                ConcreteBranchCoverage::Unbranched => {
-                    self.see("ConcreteBranchCoverage::Unbranched");
+                BranchCoverage::All => self.see("BranchCoverage::All"),
+                BranchCoverage::Unbranched => {
+                    self.see("BranchCoverage::Unbranched");
                 }
-                ConcreteBranchCoverage::AllOfParametrizer { .. } => {
-                    self.see("ConcreteBranchCoverage::AllOfParametrizer");
+                BranchCoverage::AllOfParametrizer { .. } => {
+                    self.see("BranchCoverage::AllOfParametrizer");
                 }
-                ConcreteBranchCoverage::Selected { parametrizer, keys } => {
-                    self.see("ConcreteBranchCoverage::Selected");
-                    let rebuilt = ConcreteBranchCoverage::selected(
-                        parametrizer.clone(),
-                        keys.as_slice().to_vec(),
-                    )
-                    .assured("a generated selection names a key");
+                BranchCoverage::Selected { parametrizer, keys } => {
+                    self.see("BranchCoverage::Selected");
+                    let rebuilt =
+                        BranchCoverage::selected(parametrizer.clone(), keys.as_slice().to_vec())
+                            .assured("a generated selection names a key");
                     assert_eq!(&rebuilt, branches);
                 }
             }
@@ -1763,7 +1759,7 @@ mod tests {
             self.topology(&effects.topology.after, within);
             for moved in &effects.ownership_moves {
                 self.see("ImpactEffects::ownership_moves");
-                assert_eq!(moved.node.branches, Some(ConcreteBranchCoverage::All));
+                assert_eq!(moved.node.branches, Some(BranchCoverage::All));
                 self.execution(&moved.node);
                 self.attribution(&moved.attribution, within);
             }

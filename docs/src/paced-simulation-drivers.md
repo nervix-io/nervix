@@ -37,7 +37,7 @@ with a 100 ms tick period and an equal admission skew, and this graph in it:
 | `rejection_notices` | Attached client emitter of the rejection notices |
 
 Each ingestor route keeps the reading, adds the domain time it was admitted at, and constructs one
-concrete branch per sensor. A reading the ingestor cannot admit becomes a rejection notice instead
+branch per sensor. A reading the ingestor cannot admit becomes a rejection notice instead
 of an error in a log:
 
 ```plexus
@@ -56,7 +56,7 @@ CREATE CLIENT PRODUCER INGESTOR simulated_readings
 
 The output emitter is attached, so a reading's batch completes for its producer only once a
 consumer acknowledged the reading's output. Its batches never mix sensors, because a client batch
-never combines concrete branches:
+never combines branches:
 
 ```plexus
 CREATE CLIENT CONSUMER EMITTER observed_readings
@@ -125,7 +125,7 @@ come from `NERVIX_USERNAME` and `NERVIX_PASSWORD` instead.
 | `--timestamps` | `at` | `at` submits to `simulated_readings`, `now` to `live_readings` |
 | `--ingestor`, `--emitter`, `--rejections` | the example's | The endpoints, when a graph names them differently |
 | `--ticks` | `50` | How many tick centers to submit readings for; `0` only replays |
-| `--sensors` | `3` | Sensors reporting at each tick center; each is a concrete branch |
+| `--sensors` | `3` | Sensors reporting at each tick center; each is a branch |
 | `--burst` | `1` | Readings each sensor reports at each tick center |
 | `--invalid-every` | `0` | Stamp the first reading of every Nth tick before the admission window |
 | `--invalid-from-generation` | `1` | Begin deliberately stale readings in this START generation; use `2` to exercise rejection after a restart |

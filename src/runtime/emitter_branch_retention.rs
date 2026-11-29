@@ -4,7 +4,7 @@
 //! - **Owns.** Source- and partition-local activity, TTL and LRU retirement, and the physical
 //!   maintenance wake while branch work is held, keeping every branch whose work the emitter still
 //!   holds, and removal of retired buffer and retry acknowledgement ownership.
-//! - **Depends on.** Typed emitter input plans, the branch instance registry, concrete branch
+//! - **Depends on.** Typed emitter input plans, the branch registry, branch
 //!   keys, the domain clock consumer, physical deadline capabilities, and the emitter host
 //!   buffer, retry and acknowledgement services.
 //! - **Must not know.** Models, connector I/O, encoding, persistence or graph validation.
@@ -20,7 +20,7 @@ use ahash::HashSet;
 use error_stack::{Report, ResultExt as _};
 use futures_util::pin_mut;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_branches::BranchInstanceRegistry;
+use nervix_branches::BranchRegistry;
 use nervix_connector::physical_time::{PhysicalDeadline, PhysicalDeadlineCapability};
 use nervix_models::{MessageErrorClass, RelayName, Timestamp, Unit};
 use nervix_primitives::{sync::watch, time::Instant};
@@ -41,7 +41,7 @@ pub(super) enum EmitterBranchRetentionError {
     Clock,
     #[error("the emitter branch maintenance deadline is outside the monotonic clock range")]
     ScanDeadline,
-    #[error("branched emitter input '{relay}' has no concrete branch key")]
+    #[error("branched emitter input '{relay}' has no branch key")]
     MissingBranch { relay: RelayName },
 }
 
@@ -131,7 +131,7 @@ struct EmitterSourceBranches {
             reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
         )
     )]
-    units: BTreeMap<Unit, BranchInstanceRegistry<BranchKey, ()>>,
+    units: BTreeMap<Unit, BranchRegistry<BranchKey, ()>>,
 }
 
 pub(super) struct EmitterBranchRetention {
@@ -249,7 +249,7 @@ impl EmitterBranchRetention {
         let instances = branches
             .units
             .entry(unit)
-            .or_insert_with(BranchInstanceRegistry::new);
+            .or_insert_with(BranchRegistry::new);
         let created = instances
             .get_or_try_create_with(concrete.clone(), now, |_, _| Ok::<(), Infallible>(()))
             .assured("branch activity tracking constructs no fallible state")

@@ -1185,7 +1185,7 @@ table BranchKey {
   cells: [Cell] (required);
 }
 
-/// Rows of one concrete branch.
+/// Rows of one branch.
 table RowBatch {
   /// Absent exactly when the relay is unbranched.
   branch_key: BranchKey;

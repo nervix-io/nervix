@@ -1,4 +1,4 @@
-//! Execution of one processor in a concrete branch and execution unit.
+//! Execution of one processor in a branch and execution unit.
 //!
 //! Layer: data plane.
 //! - **Owns.** Applying a prepared processor program to branch-local input and output.

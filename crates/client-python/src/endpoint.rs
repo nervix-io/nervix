@@ -722,7 +722,7 @@ impl Delivery {
         Ok(self.held(py)?.source_relay())
     }
 
-    /// The fingerprint of the concrete branch the output came from, or `None` when it is
+    /// The fingerprint of the branch the output came from, or `None` when it is
     /// unbranched.
     #[getter]
     fn branch_fingerprint<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {

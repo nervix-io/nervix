@@ -38,7 +38,7 @@ fn tenant(name: &str) -> BranchKey {
         FieldName::parse("tenant").assured("the model field name is valid"),
         RuntimeValue::String(name.to_string()),
     )])
-    .assured("one field forms a concrete branch key")
+    .assured("one field forms a branch key")
 }
 
 /// What reaches the claimant unit: an input from a source, or a report from one of its claim tasks.

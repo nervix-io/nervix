@@ -43,9 +43,9 @@ tenant_user_branch TTL 5m`; ingestor and reingestor routes construct concrete ke
 BY by_tenant_user SET ...`.
 
 `RELAY`s are scheduled runtime nodes between producers and consumers. Each has one owner that holds
-its buffer, concrete branch presence, fan-out, and metrics. Relays are declared as `BRANCHED BY
+its buffer, branch presence, fan-out, and metrics. Relays are declared as `BRANCHED BY
 <parametrizer>` or `UNBRANCHED`; only ingestors and reingestors carry the key mapping that constructs
-concrete branch identities. Processing state remains isolated by that identity, while one relay
+branch identities. Processing state remains isolated by that identity, while one relay
 owner coordinates its cluster-wide buffering and delivery. An emitter drains records out of the
 graph. A reingestor can compute a new group and start downstream branches under that grouping.
 

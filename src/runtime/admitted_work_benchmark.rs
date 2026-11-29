@@ -24,10 +24,10 @@ use nervix_models::{
 };
 
 use super::{
-    BranchInstanceAckBoundary, BranchKey, CompiledCodec, DomainClockLifecycle,
-    DomainRoutingSnapshot, EmitterConnectorContext, EmitterPublishBatch, Executor, RelayMessage,
-    RelayRecordBatch, Runtime, SharedRemoteAckTiming,
-    emitter_encoding::encode_pending_broker_payloads, prepare_branched_entrypoint_input,
+    BranchAckBoundary, BranchKey, CompiledCodec, DomainClockLifecycle, DomainRoutingSnapshot,
+    EmitterConnectorContext, EmitterPublishBatch, Executor, RelayMessage, RelayRecordBatch,
+    Runtime, SharedRemoteAckTiming, emitter_encoding::encode_pending_broker_payloads,
+    prepare_branched_entrypoint_input,
 };
 use crate::{
     runtime_ack::AckSet,
@@ -162,7 +162,7 @@ impl BranchedInputBenchmark {
             &self.executor,
             &self.ack_timing,
             self.input.clone(),
-            BranchInstanceAckBoundary::Preserve,
+            BranchAckBoundary::Preserve,
         ));
         match prepared {
             Ok(branches) => branches.len(),

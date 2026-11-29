@@ -34,7 +34,7 @@ use nervix_primitives::{
 };
 
 use super::{
-    BranchInstanceRegistry, BranchKey, RuntimeStateOperationError, RuntimeStatePlacement,
+    BranchKey, BranchRegistry, RuntimeStateOperationError, RuntimeStatePlacement,
     StateAssignmentAuthority, StateAssignmentToken, StateCapability, StateReplicationRoles,
     lsm_sequence::LsmSequence,
     materialized_snapshot::{
@@ -602,7 +602,7 @@ impl MaterializedRelayStateRead {
         })
     }
 
-    /// Every record this state holds, each with the concrete branch it belongs to.
+    /// Every record this state holds, each with the branch it belongs to.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -636,10 +636,10 @@ impl MaterializedRelayStateRead {
 
     /// Restore the materializer's nonpersisted activity registry at its domain-clock activation
     /// time. Row event watermarks keep their ordering meaning and are never activity timestamps.
-    pub(super) fn restored_branch_instances(
+    pub(super) fn restored_branches(
         &self,
         activated_at: nervix_models::Timestamp,
-    ) -> BranchInstanceRegistry<Option<BranchKey>, ()> {
+    ) -> BranchRegistry<Option<BranchKey>, ()> {
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -647,7 +647,7 @@ impl MaterializedRelayStateRead {
                 reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
             )
         )]
-        let mut instances = BranchInstanceRegistry::new();
+        let mut instances = BranchRegistry::new();
         for (branch, published) in self.state.entries.load().iter() {
             if published.load_full().is_some() {
                 instances.insert_changed(branch.clone(), activated_at, ());

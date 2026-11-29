@@ -185,11 +185,11 @@ impl Runtime {
         domain: &DomainName,
         parametrizer: Option<&ParametrizerName>,
     ) {
-        if let Some(branch) = parametrizer {
+        if let Some(parametrizer) = parametrizer {
             let dispatcher = self.inner.remote_dispatcher.load();
             self.inner.metrics.register_branch(
                 domain,
-                branch,
+                parametrizer,
                 dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
             );
         }
@@ -199,20 +199,20 @@ impl Runtime {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "one concrete branch lifetime registers its metric identity"
+            reason = "one branch lifetime registers its metric identity"
         )
     )]
-    pub(super) fn observe_branch_instance_created(
+    pub(super) fn observe_branch_created(
         &self,
         domain: &DomainName,
         parametrizer: Option<&ParametrizerName>,
         key: &Option<BranchKey>,
     ) {
-        if let Some(branch) = parametrizer {
+        if let Some(parametrizer) = parametrizer {
             let dispatcher = self.inner.remote_dispatcher.load();
-            self.inner.metrics.observe_branch_instance_created(
+            self.inner.metrics.observe_branch_created(
                 domain,
-                branch,
+                parametrizer,
                 dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
                 key.as_ref().map(BranchKey::fingerprint),
             );
@@ -223,36 +223,36 @@ impl Runtime {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "one concrete branch lifetime withdraws or detaches its metric identity"
+            reason = "one branch lifetime withdraws or detaches its metric identity"
         )
     )]
-    pub(super) fn observe_branch_instance_removed(
+    pub(super) fn observe_branch_removed(
         &self,
         domain: &DomainName,
         parametrizer: Option<&ParametrizerName>,
         key: &Option<BranchKey>,
         reason: Option<BranchEvictionReason>,
     ) {
-        let Some(branch) = parametrizer else {
+        let Some(parametrizer) = parametrizer else {
             return;
         };
         let dispatcher = self.inner.remote_dispatcher.load();
         let physical_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
-        let concrete_branch = key.as_ref().map(BranchKey::fingerprint);
+        let fingerprint = key.as_ref().map(BranchKey::fingerprint);
         if let Some(reason) = reason {
-            self.inner.metrics.observe_branch_instance_removed(
+            self.inner.metrics.observe_branch_removed(
                 domain,
-                branch,
+                parametrizer,
                 physical_node_id,
-                concrete_branch,
+                fingerprint,
                 reason,
             );
         } else {
-            self.inner.metrics.observe_branch_instance_detached(
+            self.inner.metrics.observe_branch_detached(
                 domain,
-                branch,
+                parametrizer,
                 physical_node_id,
-                concrete_branch,
+                fingerprint,
             );
         }
     }

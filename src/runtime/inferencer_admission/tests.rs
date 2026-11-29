@@ -1,4 +1,4 @@
-//! Owner evidence for admission-time inference through a concrete branch's processor node.
+//! Owner evidence for admission-time inference through a branch's processor node.
 //!
 //! Layer: test harness.
 //! Owns: one model run per admitted message whatever the routes, the worker class it runs on, and

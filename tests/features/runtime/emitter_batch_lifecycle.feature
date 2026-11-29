@@ -1,5 +1,5 @@
 Feature: Emitter batch lifecycle
-  Buffered rows and prepared payloads belong to the configuration and concrete branch that
+  Buffered rows and prepared payloads belong to the configuration and branch that
   admitted them. Lifecycle changes preserve their membership, acknowledgements and execution
   snapshot until delivery, or discard them when their exact branch lifetime ends.
 
@@ -259,7 +259,7 @@ Feature: Emitter batch lifecycle
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX INSTANCES 1 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1 EVICT LRU;
       CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
       CREATE VHOST edge batch-lifecycle-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -343,8 +343,8 @@ Feature: Emitter batch lifecycle
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER first_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX INSTANCES 1 EVICT LRU;
-      CREATE PARAMETRIZER second_tenant SCHEMA tenant_key TTL 5m MAX INSTANCES 1 EVICT LRU;
+      CREATE PARAMETRIZER first_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1 EVICT LRU;
+      CREATE PARAMETRIZER second_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1 EVICT LRU;
       CREATE RELAY plain_events SCHEMA event UNBRANCHED;
       CREATE RELAY first_events SCHEMA event BRANCHED BY first_tenant;
       CREATE RELAY second_events SCHEMA event BRANCHED BY second_tenant;

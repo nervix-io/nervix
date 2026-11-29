@@ -227,7 +227,7 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   LATEST creation position, the subscription's TYPE, endpoints, delivery/ACK expectations,
   emitter publishing mode, confirmation window and timeout where applicable, retry pacing,
   ordering, and offsets.
-- Isolation: unbranched or a concrete branch key, the parametrizer's branch TTL, optional instance
+- Isolation: unbranched or a branch key, the parametrizer's branch TTL, optional branch
   limit, and partition count when one relay owner per branch would funnel too much traffic (see
   [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
@@ -252,7 +252,7 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
 - Every `CREATE INFERENCER` needs `WORKING MEMORY RELEASED` or `WORKING MEMORY RETAINED` right after
   `FILE`; there is no default. Read `Runtime Nodes` → `Inferencer` → `Working memory` before
   choosing: prefer `RELEASED`, and choose `RETAINED` only for a measured model of many small
-  operations, since it keeps working memory per concrete branch that no budget counts.
+  operations, since it keeps working memory per branch that no budget counts.
 - For inference with model-carried state, read `Runtime Nodes` → `Inferencer` → `State tensors`
   and `Shutdown And Recovery` → `What Survives` before choosing port bindings, initialization,
   branch isolation or recovery guarantees, and `Inferencer State And Recovery` → `Guarantees And
@@ -594,7 +594,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   logical, while Wasmtime fuel and epoch yielding are physical safety controls.
 - Do not simulate a targeted WASM guest-state reset with `ALTER`, resource rebinding, or a
   stop/start cycle. A coordinated reset is a control-plane state-lifetime operation with an explicit
-  unbranched, concrete-branch, or all-branches target and a stable execution reference. Its one
+  unbranched, branch, or all-branches target and a stable execution reference. Its one
   public statement is `RESET WASM PROCESSOR ... STATE`, described below, and the
   `ON REJECTED STATE RESET` policy triggers it for one refused branch lifetime; do not invent any
   other reset syntax. Guest code reaches the same operation for its own branch through the SDK's
@@ -661,7 +661,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   For `APPROX_COUNT_DISTINCT`,
   `APPROX_QUANTILE`, and `APPROX_TOP_K`, read `Approximate Sketches`: the window needs
   `MAX STATE SIZE` after duration `WIDTH` and `STEP`, a branched window a branch with
-  `MAX INSTANCES <n> EVICT LRU`, and the precision or capacity sets both accuracy and memory.
+  `MAX BRANCHES <n> EVICT LRU`, and the precision or capacity sets both accuracy and memory.
 - Use a separate wire schema and codec when transport shape differs from the internal runtime
   schema. Read `Schemas And Codecs` → `Wire Schemas` for each format's vocabulary and exact
   binding matrix, and `Codecs` for the family and format heads. Select the complete head before
@@ -756,7 +756,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   one gated handoff or not at all. It is a one-time move, not pinning.
 - An emitter may list multiple `FROM <relay> [WHERE <expr>]` inputs when every relay declares the
   same payload schema. Unlike ordinary processors, those inputs may use differently named
-  branches. Keep collection separate per source relay and concrete branch, and remember that one
+  branches. Keep collection separate per source relay and branch, and remember that one
   node-wide materialized dependency or message-error relay must be exact-branch compatible with
   every source. Check [emitter retention](../../../docs/src/emitters.md#branch-semantics) when
   combining inputs, long flush intervals or required materialized-state waits.
@@ -863,7 +863,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   Postgres, MySQL, and MongoDB emitters and limited to `1MiB` for SQS. A batching Sentry emitter needs a
   codec with `ON EMITTING BATCH`, and a batching protobuf codec needs `BATCH MESSAGE`. Compatible
   rows from successive Arrow carriers in one flush may share a payload, but rows from different
-  source relays or concrete branches cannot. For the database emitters, the clause bounds each insert
+  source relays or branches cannot. For the database emitters, the clause bounds each insert
   or bulk write by row count and the exact size of what it carries; for OTEL, it bounds each
   protobuf export request by successful source-record count and uncompressed encoded size, and an
   OTEL request never combines records of two Arrow carriers; see
@@ -923,7 +923,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   node.
 - Add `COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]` after a relay input list only when the node
   should assemble input batches before execution. Omission means no additional input collection.
-  The policy is per source relay and concrete branch; correlators configure each side
+  The policy is per source relay and branch; correlators configure each side
   independently. Its duration uses the domain clock and starts when an empty collector receives
   data. Never add it to an ingestor.
 - Add `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or `FLUSH IMMEDIATE` to every flush-based

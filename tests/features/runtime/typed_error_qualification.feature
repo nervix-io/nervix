@@ -213,7 +213,7 @@ Feature: Typed error qualification through public streams
       | 1            |
       | 3            |
 
-  Scenario Outline: Processor message errors retain their concrete branch and omit sensitive input
+  Scenario Outline: Processor message errors retain their branch and omit sensitive input
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

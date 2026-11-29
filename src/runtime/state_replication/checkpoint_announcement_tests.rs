@@ -70,7 +70,7 @@ async fn runtime_report_chain_checkpoint_notification_log() {
         logs.next("ignored invalid runtime state checkpoint notification")
             .fields["error"],
         "runtime state placement for branch_lru state of deduplicator 'dedup_orders' in domain \
-         'default' carries an invalid branch key: a concrete branch key names at least one field"
+         'default' carries an invalid branch key: a branch key names at least one field"
     );
 }
 

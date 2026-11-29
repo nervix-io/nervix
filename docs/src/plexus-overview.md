@@ -113,7 +113,7 @@ CREATE [IF NOT EXISTS] SYSLOG CODEC <name>
 
 CREATE [IF NOT EXISTS] BRANCH <name> SCHEMA <schema> TTL <duration>
   [PARTITIONS <n>]
-  [MAX INSTANCES <n> EVICT LRU];
+  [MAX BRANCHES <n> EVICT LRU];
 
 CREATE [IF NOT EXISTS] RELAY <name> SCHEMA <schema> [CAPACITY <n>]
   [WITH MATERIALIZED STATE LAST BY TIMESTAMP];
@@ -474,12 +474,12 @@ TO <relay>
 `COLLECT FOR` is optional on graph nodes that consume relay input through `FROM`. It is unavailable
 to ingestors, which read external systems rather than relays. When omitted, each incoming Arrow
 batch proceeds directly to node execution. When present, Nervix maintains an input batch
-independently for each source relay and concrete branch, then executes the node when the duration
+independently for each source relay and branch, then executes the node when the duration
 expires or the optional size boundary is reached. Correlators configure the clause independently
 after each `LEFT FROM` and `RIGHT FROM` relay list. Emitters place it after their complete
 `FROM <relay> [WHERE ...] [, ...]` list. All emitter inputs declare the same payload schema, but
 they may belong to different parametrizers; collection remains independent for each source
-relay and concrete branch. Generators do not read a `FROM` relay and therefore have no input
+relay and branch. Generators do not read a `FROM` relay and therefore have no input
 collection clause. The duration is measured on the domain clock and starts when the source and
 branch collector changes from empty to non-empty. A paced domain's `TIME RATE` scales that wait.
 
@@ -787,7 +787,7 @@ affected field paths, timestamp, and a non-sensitive message. Error construction
 eligible original input, the exact materialized-state snapshot, an all-optional `partial_output`,
 and the structured `error` scope. The error route preserves the branch in which the failure
 occurred. On flush-based nodes, `SEND TO` records are buffered independently for the owning `TO`
-route and concrete branch, then emitted when that route's `FLUSH` interval or maximum batch size
+route and branch, then emitted when that route's `FLUSH` interval or maximum batch size
 fires. They are not dispatched immediately. Error-record construction failures are logged and
 no-acked without recursively invoking the same policy. General and global errors remain node-wide
 and do not inherit a route-local `FLUSH` policy.
@@ -1140,14 +1140,14 @@ General notes:
   clock for the session alone and are not persisted either; see
   [Domain Clock Attachment](sessions.md#domain-clock-attachment)
 - session subscription names are unique within a connected session; one session may subscribe to relays from multiple domains, and `DELETE SUBSCRIPTION` uses the name rather than repeating subscription parameters
-- every `RELAY` is scheduled with one owner, or with one owner per partition when its branch
-  declares `PARTITIONS <n>` of more than one; only an owner instantiates its buffer, concrete
-  branch presence, fan-out, subscriptions, and metrics for the keys it owns
+- every `RELAY` is scheduled with one owner, or with one owner per partition when its parametrizer
+  declares `PARTITIONS <n>` of more than one. Only an owner instantiates its buffer, branch
+  presence, fan-out, subscriptions, and metrics for the keys it owns
 - relay `CAPACITY` bounds the owner buffer cluster-wide, once per partition of a partitioned
   relay; each producer node and remote consumer node adds one fixed in-flight dispatch slot,
   independent of branch count
 - materialized state adds scheduler-selected state replicas to the relay rather than a separate
   runtime-node kind; ordinary relays report no replicas
 - ingestors and reingestors construct branch identities, and a relay owner applies branch TTL and
-  `MAX INSTANCES` across all producers for that relay, each partition owner on its own keys
+  `MAX BRANCHES` across all producers for that relay, each partition owner on its own keys
 - `DESCRIBE INGESTOR` exposes runtime-facing ingestor state, including memory-backpressure state and committed Kafka `OFFSET BY DOMAIN` partition assignment

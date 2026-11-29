@@ -3,7 +3,7 @@
 //! Layer: language.
 //! - **Owns.** Parsing an explicit WASM guest-state reset selection.
 //! - **Depends on.** Shared Plexus tokens and vocabulary Models.
-//! - **Must not know.** Sessions, processor schedules, branch instances, or checkpoint storage.
+//! - **Must not know.** Sessions, processor schedules, branches, or checkpoint storage.
 
 #![cfg_attr(
     nervix_lint,
