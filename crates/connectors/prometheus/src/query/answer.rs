@@ -2,10 +2,12 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Reading one answer: whether it holds samples at all, what the API refused or what it
-//!   held instead of a vector, and each float sample as the object the vocabulary declares,
-//!   including the exact instant the API's decimal seconds name.
-//! - **Depends on.** The vocabulary's sample contract and the API's JSON.
+//! - **Owns.** Reading one answer: whether it holds samples at all, what the API refused, with the
+//!   back-off hint a refusal asking to slow down carries, or what it held instead of a vector, and
+//!   each float sample as the object the vocabulary declares, including the exact instant the
+//!   API's decimal seconds name.
+//! - **Depends on.** The vocabulary's sample contract, the connector contract's back-off hint and
+//!   the API's JSON.
 //! - **Must not know.** How a query is sent or a response is read, the domain cadence, or the codec
 //!   that judges a delivered sample.
 
@@ -21,6 +23,7 @@ use std::collections::BTreeMap;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
+use nervix_connector::BackoffHint;
 use nervix_models::{
     PROMETHEUS_VECTOR_RESULT, PrometheusSample, PrometheusSampleValue, PrometheusUnsupportedResult,
     Timestamp,
@@ -83,11 +86,13 @@ pub(super) struct PrometheusFloatSample<'a> {
     value: String,
 }
 
-/// A response to one query: its status and the bounded body read from it.
+/// A response to one query: its status, the bounded body read from it, and the back-off hint it
+/// states when it asks to slow down.
 #[derive(Debug)]
 pub(super) struct PrometheusQueryResponse {
     pub(super) status: StatusCode,
     pub(super) body: Vec<u8>,
+    pub(super) backoff_hint: Option<BackoffHint>,
 }
 
 impl PrometheusQueryResponse {
@@ -117,9 +122,22 @@ impl PrometheusQueryResponse {
         PrometheusFloatSample::of_vector(data.result)
     }
 
+    /// What this response says instead of samples, with the back-off hint it states when it asks
+    /// to slow down.
+    fn refusal(
+        &self,
+        answer: Option<PrometheusQueryAnswer<'_>>,
+    ) -> Report<PrometheusQueryIngestorError> {
+        let refusal = self.refusal_cause(answer);
+        match self.backoff_hint {
+            Some(hint) => refusal.attach(hint),
+            None => refusal,
+        }
+    }
+
     /// What this response says instead of samples: the API's own `errorType` and `error` where it
     /// holds them. A proxy's page in front of the API holds neither, and has only its status.
-    fn refusal(
+    fn refusal_cause(
         &self,
         answer: Option<PrometheusQueryAnswer<'_>>,
     ) -> Report<PrometheusQueryIngestorError> {
@@ -271,6 +289,7 @@ mod tests {
         PrometheusQueryResponse {
             status: StatusCode::OK,
             body: body.as_bytes().to_vec(),
+            backoff_hint: None,
         }
     }
 
@@ -416,6 +435,7 @@ mod tests {
         let refused = PrometheusQueryResponse {
             status: StatusCode::BAD_REQUEST,
             body: br#"{"status":"error","errorType":"bad_data","error":"invalid parameter \"query\": 1:5: parse error: unclosed left parenthesis"}"#.to_vec(),
+            backoff_hint: None,
         };
         let failure = failure_of(&refused);
         assert!(
@@ -460,6 +480,7 @@ mod tests {
             let page = PrometheusQueryResponse {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 body: body.as_bytes().to_vec(),
+                backoff_hint: None,
             };
             let failure = failure_of(&page);
             assert!(
@@ -471,6 +492,42 @@ mod tests {
                 "{body}: {failure:?}"
             );
         }
+    }
+
+    /// A refusal asking to slow down keeps the hint its answer stated, whether the API or a proxy
+    /// in front of it answered.
+    #[test]
+    fn a_refusal_carries_the_back_off_hint_its_answer_stated() {
+        let hint = BackoffHint::new(
+            std::time::Duration::from_secs(30),
+            nervix_connector::BackoffHintSource::RetryAfter,
+        );
+        for body in [
+            r#"{"status":"error","errorType":"unavailable","error":"too many queries"}"#,
+            "<html><body>upstream unavailable</body></html>",
+        ] {
+            let limited = PrometheusQueryResponse {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                body: body.as_bytes().to_vec(),
+                backoff_hint: hint,
+            };
+            let failure = failure_of(&limited);
+            assert_eq!(
+                failure.downcast_ref::<BackoffHint>(),
+                hint.as_ref(),
+                "{body}"
+            );
+        }
+        let unhinted = PrometheusQueryResponse {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: b"{}".to_vec(),
+            backoff_hint: None,
+        };
+        assert!(
+            failure_of(&unhinted)
+                .downcast_ref::<BackoffHint>()
+                .is_none()
+        );
     }
 
     /// Nanosecond Unix time passed the `f64` mantissa in 1970, so these rows hold only if the

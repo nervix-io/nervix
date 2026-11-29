@@ -281,6 +281,7 @@ async fn emitter_outcomes_count_the_first_drain_attempt_of_an_already_pending_re
             reason: Some("destination refused the first attempt"),
             kind: EmitterRetryKind::Infrastructure,
             give_up_at: None,
+            hint: None,
         },
     );
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -431,6 +432,7 @@ fn emitter_outcomes_record_only_successfully_scheduled_retry_delays() {
                 reason: Some("retry"),
                 kind: EmitterRetryKind::Infrastructure,
                 give_up_at: None,
+                hint: None,
             },
         );
     }
@@ -444,6 +446,7 @@ fn emitter_outcomes_record_only_successfully_scheduled_retry_delays() {
             reason: Some("outside the monotonic range"),
             kind: EmitterRetryKind::Infrastructure,
             give_up_at: None,
+            hint: None,
         },
     );
     let metrics = DestinationProbe { context: &context };

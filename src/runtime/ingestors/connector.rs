@@ -24,12 +24,12 @@ use std::{pin::pin, time::Duration};
 use async_trait::async_trait;
 use error_stack::{FrameKind, Report, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, ClientResourceMounts, IngestMetadataRow, IngestorAckPolicy,
-    IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport, IngestorBatch,
-    IngestorBatchAcknowledgement, IngestorBatchRequest, IngestorCapabilities, IngestorConnector,
-    IngestorError, IngestorHost, IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult,
-    IngestorLoopHost, IngestorLoopServices, IngestorMessage, IngestorPlan, IngestorPoll,
-    IngestorReadBudget, IngestorReadHold, IngestorReadOutcome, IngestorResume,
+    BackoffHint, BrokerIngestorConnector, ClientResourceMounts, IngestMetadataRow,
+    IngestorAckPolicy, IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport,
+    IngestorBatch, IngestorBatchAcknowledgement, IngestorBatchRequest, IngestorCapabilities,
+    IngestorConnector, IngestorError, IngestorHost, IngestorIntakeError, IngestorIntakeMessage,
+    IngestorIntakeResult, IngestorLoopHost, IngestorLoopServices, IngestorMessage, IngestorPlan,
+    IngestorPoll, IngestorReadBudget, IngestorReadHold, IngestorReadOutcome, IngestorResume,
     IngestorResumeOutcome, IngestorSettlement, IngestorSettlementOperation,
     IngestorSettlementOutcome, IngestorSuspendCause, PacedIngestorConnector, ParsedRetryPolicy,
     next_retry_delay, physical_time::actual_utc_now,
@@ -67,6 +67,12 @@ use read::{
 
 #[path = "connector_poll.rs"]
 mod poll;
+
+#[path = "connector_paced_wait.rs"]
+mod paced_wait;
+use paced_wait::{
+    DeferredPoll, PacedIngestorCadence, defer_paced_poll, paced_poll_deferral, wait_for_paced_retry,
+};
 
 impl IngestorSpec {
     /// The identity this ingestor's running ingestor is registered under.
@@ -750,8 +756,12 @@ impl RuntimeIngestorHost {
         }
     }
 
-    fn record_poll_error(&self, reason: String) {
-        self.status.connection.record_error(reason.clone());
+    /// Publishes a failed poll's `reason`, with the back-off hint its answer stated, which defers
+    /// the next poll and inspection shows.
+    fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>) {
+        self.status
+            .connection
+            .record_error_hinted(reason.clone(), hint);
         self.report_error(reason);
     }
 
@@ -2065,7 +2075,9 @@ trait PacedIngestorLoopServices: IngestorLoopServices {
         intake_batch: NonZeroUsize,
     ) -> IngestorIntakeResult<bool>;
     fn should_skip_poll(&self) -> bool;
-    fn record_poll_error(&self, reason: String);
+    /// Publishes a failed poll's or resume's `reason`, with the back-off hint a poll's answer
+    /// stated.
+    fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>);
 }
 
 #[async_trait]
@@ -2086,28 +2098,8 @@ impl PacedIngestorLoopServices for RuntimeIngestorHost {
         self.quiesce.should_skip_poll()
     }
 
-    fn record_poll_error(&self, reason: String) {
-        RuntimeIngestorHost::record_poll_error(self, reason);
-    }
-}
-
-#[async_trait]
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        recurring,
-        reason = "the retained cadence selects each paced ingestor poll"
-    )
-)]
-trait PacedIngestorCadence: Send + 'static {
-    async fn next(&mut self, cancellation: &CancellationToken) -> DomainClockWaitResult<Timestamp>;
-}
-
-#[async_trait]
-impl PacedIngestorCadence for DomainCadence {
-    async fn next(&mut self, cancellation: &CancellationToken) -> DomainClockWaitResult<Timestamp> {
-        let occurrence = DomainCadence::next(self, cancellation).await?;
-        Ok(occurrence.due_at())
+    fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>) {
+        RuntimeIngestorHost::record_poll_error(self, reason, hint);
     }
 }
 
@@ -2182,7 +2174,7 @@ where
             Err(error) => {
                 *ready = false;
                 host.mark_unready();
-                host.record_poll_error(format!("{error:#}"));
+                host.record_poll_error(format!("{error:#}"), None);
                 return if wait_for_paced_retry(host, shutdown, error_retry).await {
                     PacedIngestorAction::Restart
                 } else {
@@ -2223,6 +2215,9 @@ async fn run_paced_ingestor<C, H, D>(
     );
     let mut ready = false;
     let mut failed_poll = false;
+    // The instant the last failed poll's answer asked the next poll to wait for, until that next
+    // poll's beat takes it.
+    let mut deferral: Option<Instant> = None;
 
     loop {
         nervix_primitives::task::consume_budget().await;
@@ -2270,6 +2265,20 @@ async fn run_paced_ingestor<C, H, D>(
                 break;
             }
         };
+        let deferred = defer_paced_poll(
+            &mut host,
+            &mut cadence,
+            &cadence_cancellation,
+            &mut shutdown,
+            deferral.take(),
+            due_at,
+        )
+        .await;
+        let due_at = match deferred {
+            DeferredPoll::Poll(due_at) => due_at,
+            DeferredPoll::Restart => continue,
+            DeferredPoll::Stop => break,
+        };
         if host.should_skip_poll() {
             continue;
         }
@@ -2303,7 +2312,11 @@ async fn run_paced_ingestor<C, H, D>(
             }
             Err(error) => {
                 host.record_poll(IngestorReadOutcome::Failed, elapsed);
-                host.record_poll_error(format!("{error:#}"));
+                // An answer asking to slow down defers the next poll to the instant it named, and
+                // inspection shows the wait and its source until a poll succeeds.
+                let hint = error.downcast_ref::<BackoffHint>().copied();
+                deferral = paced_poll_deferral(hint);
+                host.record_poll_error(format!("{error:#}"), hint);
                 failed_poll = true;
                 continue;
             }
@@ -2339,21 +2352,6 @@ where
 {
     if let Err(error) = host.flush().await {
         host.report_error(format!("{error:#}"));
-    }
-}
-
-async fn wait_for_paced_retry<H>(
-    host: &mut H,
-    shutdown: &mut watch::Receiver<bool>,
-    delay: Duration,
-) -> bool
-where
-    H: IngestorLoopServices,
-{
-    nervix_primitives::select! {
-        changed = shutdown.changed() => !(changed.is_err() || *shutdown.borrow()),
-        _ = host.wait_for_quiesce_change() => true,
-        _ = sleep(delay) => true,
     }
 }
 

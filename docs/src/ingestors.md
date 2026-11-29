@@ -1462,6 +1462,19 @@ the ingestor's transient error, in the form `transient error: failed to read fro
 one answered with `204` included, clears it. A failed poll is not sent again: the next poll runs at
 the next due instant, so the failed instant delivers nothing.
 
+An answer that asks the ingestor to slow down, a `429 Too Many Requests` or a
+`503 Service Unavailable` with one valid `Retry-After` in whole seconds or as an HTTP date, defers
+the next poll to the instant it names, by at most one `EVERY` interval. A poll whose instant
+passed before its due instant runs as usual. One whose instant falls before the due instant after
+it runs at that instant, and its `metadata.polled_at` stays the instant it was due. One whose
+instant falls at or after the due instant after it is dropped, and the poll due then runs. With
+`EVERY 10s`, a poll at 12:00:00 answered `429` with `Retry-After: 15` moves the 12:00:10 poll to
+12:00:15, and 12:00:20 polls as usual; with `Retry-After: 3600`, 12:00:10 is dropped and 12:00:20
+polls. While the wait lasts, `DESCRIBE INGESTOR` shows it on its `server back-off:` line, such as
+`server back-off: Retry-After 1h`, until a poll succeeds. Any other failing status, and a
+`Retry-After` read the one way [the connector contract](connector-contract.md#back-off-hints)
+states that reads as none, defers nothing.
+
 | What the poll met | `<failure>` |
 | --- | --- |
 | A status that is neither `2xx` nor a redirect its client follows | `HTTP ingestor returned status 503 Service Unavailable` |
@@ -3295,6 +3308,12 @@ A poll that cannot read its answer fails as a whole, before any sample of the an
 `transient error: failed to read from prometheus ingestor: <failure>`, and every attached session
 receives it as a server error. The next query that succeeds clears it. A failed poll is not sent
 again: the next query runs at the next due instant, so the failed instant stays a gap in the series.
+
+A `429 Too Many Requests` or `503 Service Unavailable` with one valid `Retry-After` defers the next
+query to the instant it names, by at most one `EVERY` interval, as for
+[an HTTP poll](#when-an-http-poll-fails): a deferred query keeps the instant it was due as its
+evaluation instant, so the series stays on its grid, and `DESCRIBE INGESTOR` shows the wait on its
+`server back-off:` line until a query succeeds.
 
 | What the poll met | `<failure>` |
 | --- | --- |
