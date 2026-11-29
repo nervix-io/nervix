@@ -109,13 +109,16 @@ fn bolero_entity_drop_report_round_trip() {
                 let executor = Executor::default();
                 let class = DropReportRequest::CLASS;
                 for revision in [0, u64::MAX, case.revision] {
-                    nervix_primitives::task::consume_budget().await;
-                    let request = DropReportRequest {
-                        coordination: case.coordination(),
-                        domain: case.domain(),
-                        revision,
-                    };
-                    assert_round_trip(&executor, class, request).await;
+                    for through_revision in [None, Some(revision), Some(u64::MAX)] {
+                        nervix_primitives::task::consume_budget().await;
+                        let request = DropReportRequest {
+                            coordination: case.coordination(),
+                            domain: case.domain(),
+                            revision,
+                            through_revision,
+                        };
+                        assert_round_trip(&executor, class, request).await;
+                    }
                 }
                 let mut full_width = case.discarded();
                 for discarded in &mut full_width {

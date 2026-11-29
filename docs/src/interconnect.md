@@ -600,8 +600,9 @@ bounded frame through the existing snapshot bulk quota; the inferencer codec val
 The current fingerprint also covers materialized inspection page requests and their typed
 descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
 covers processor state pages whose sections name every one of their bounded bodies, the drop
-report request and its answers with the kinds of discarded work, and the drop report and the stop
-report a command's replicated result carries.
+report request's revision bounds and its answers with the kinds of discarded work, the recorded
+runtime publication of each transaction drop step, and the drop report and the stop report a
+command's replicated result carries.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current

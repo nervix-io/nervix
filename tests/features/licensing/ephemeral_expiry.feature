@@ -29,7 +29,9 @@ Feature: Ephemeral activation expiry and the licensing stop gate
       """
       mode: activated
       policy: stopped
-      processing: stopped by licensing: ephemeral activation expired at {{expired_at}}
+      processing: stopped
+      processing stop reason: ephemeral_expired
+      ephemeral expires at: {{expired_at}}
       """
     And node "<observer>" eventually reports status containing "{{domain}} status=Stopped"
     And a licensing Error notice saying "Processing stopped" is observed
@@ -69,7 +71,9 @@ Feature: Ephemeral activation expiry and the licensing stop gate
     Then node "<observer>" eventually describes this license without a selected domain
       """
       policy: stopped
-      processing: stopped by licensing: ephemeral activation expired at {{expired_at}}
+      processing: stopped
+      processing stop reason: ephemeral_expired
+      ephemeral expires at: {{expired_at}}
       """
     And the independent activation binding matches placeholder "ephemeral"
     And node "<observer>" eventually reports status containing "{{domain}} status=Stopped"
@@ -115,7 +119,9 @@ Feature: Ephemeral activation expiry and the licensing stop gate
       """
       status: expired
       policy: stopped
-      processing: stopped by licensing: ephemeral activation expired at {{expired_at}}
+      processing: stopped
+      processing stop reason: ephemeral_expired
+      ephemeral expires at: {{expired_at}}
       """
     And the independent activation binding matches placeholder "first_activation"
     And the licensing service marks placeholder "first_activation" expired and frees its slot
@@ -130,7 +136,7 @@ Feature: Ephemeral activation expiry and the licensing stop gate
       """
     Then node "<observer>" eventually describes this license without a selected domain
       """
-      policy: licensed fresh
+      policy: licensed_fresh
       processing: running
       """
     And a licensing Info notice saying "Processing may resume" is observed
@@ -177,7 +183,9 @@ Feature: Ephemeral activation expiry and the licensing stop gate
     Then node "node-1" eventually describes this license without a selected domain
       """
       policy: stopped
-      processing: stopped by licensing: ephemeral activation expired at {{expired_at}}
+      processing: stopped
+      processing stop reason: ephemeral_expired
+      ephemeral expires at: {{expired_at}}
       """
     And the independent activation binding matches placeholder "ephemeral"
     And node "node-2" eventually reports status containing "{{domain}} status=Stopped"
@@ -470,13 +478,17 @@ Feature: Ephemeral activation expiry and the licensing stop gate
     Then node "<observer>" eventually describes this license without a selected domain
       """
       policy: stopped
-      processing: stopped by licensing: ephemeral activation expired at {{expired_at}}
+      processing: stopped
+      processing stop reason: ephemeral_expired
+      ephemeral expires at: {{expired_at}}
       """
     When the cluster is restarted
     Then node "<observer>" eventually describes this license without a selected domain
       """
       policy: stopped
-      processing: stopped by licensing: ephemeral activation expired at {{expired_at}}
+      processing: stopped
+      processing stop reason: ephemeral_expired
+      ephemeral expires at: {{expired_at}}
       """
     And node "<observer>" eventually reports raft voters "<voters>"
     And the current leader node is saved as placeholder "licensing_leader"
@@ -499,7 +511,7 @@ Feature: Ephemeral activation expiry and the licensing stop gate
       """
     Then node "<observer>" eventually describes this license without a selected domain
       """
-      policy: licensed fresh
+      policy: licensed_fresh
       processing: running
       """
     And node "<observer>" eventually reports raft voters "<voters_after>"

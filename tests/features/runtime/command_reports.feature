@@ -106,6 +106,94 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       | 1            |
       | 3            |
 
+  @command_reports_drop_recovery
+  Scenario: A new leader reports a DROP that was already applied before the leadership move
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When leadership is transferred to node "node-1"
+    Then node "node-1" eventually observes a stable leader
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( id STRING );
+      CREATE RELAY incoming SCHEMA event UNBRANCHED;
+      CREATE RELAY unique_events SCHEMA event UNBRANCHED;
+      CREATE DEDUPLICATOR dedup_events FROM incoming
+        DEDUPLICATE ON input.id MAX TIME 10m UNBRANCHED
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      START;
+      """
+    Given client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    Given leadership moves from node "node-1" to node "node-3" before its next command outcome is recorded
+    When within "60s" client "operator" executes these Plexus commands
+      """
+      DROP DEDUPLICATOR dedup_events;
+      """
+    Then the leadership move before the command outcome record completed
+    And the typed drop report is
+      """
+      deduplicator dedup_events: nothing
+      """
+    And the last command output contains
+      """
+      deduplicator 'dedup_events' discarded nothing, state removed
+      """
+    And the last cluster operation completes within "25s"
+
+  @command_reports_drop_recovery
+  Scenario: A new leader reports every entity dropped by a COMMIT that was already applied
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When leadership is transferred to node "node-1"
+    Then node "node-1" eventually observes a stable leader
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( id STRING );
+      CREATE RELAY incoming SCHEMA event UNBRANCHED;
+      CREATE RELAY copied SCHEMA event UNBRANCHED;
+      CREATE JUNCTION copy FROM incoming UNBRANCHED
+        TO copied INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      START;
+      """
+    Given client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    # Creating a resource runs in its own step, so the two drops publish different revisions.
+    And client "operator" executes these Plexus commands
+      """
+      BEGIN;
+      DROP JUNCTION copy;
+      CREATE RESOURCE report_boundary;
+      DROP RELAY copied;
+      """
+    Given leadership moves from node "node-1" to node "node-3" before its next command outcome is recorded
+    When within "60s" client "operator" executes these Plexus commands
+      """
+      COMMIT;
+      """
+    Then the leadership move before the command outcome record completed
+    And the typed drop report is
+      """
+      junction copy: nothing
+      relay copied: nothing
+      """
+    And the last command output contains
+      """
+      junction 'copy' discarded nothing, state removed
+      """
+    And the last command output contains
+      """
+      relay 'copied' discarded nothing, state removed
+      """
+    And the last cluster operation completes within "25s"
+
   @command_reports_commit
   Scenario Outline: The outcome of a COMMIT, and of the request that holds it, lists every entity the transaction dropped on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"

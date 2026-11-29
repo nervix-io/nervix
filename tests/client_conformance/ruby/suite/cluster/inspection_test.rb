@@ -41,6 +41,12 @@ module RubySuite
         assert_equal 'LICENSE', license_inspection.entity_kind
         assert_nil license_inspection.rejection
         assert_equal 2, license_inspection.counts.rows
+        summary, _, transitions = license_inspection.units.fetch(0).sections
+        facts = (summary.schema.fields + transitions.schema.fields).to_h { |field| [field.name, field.type] }
+        assert_equal NX::FieldType::STRING, facts.fetch('policy')
+        assert_equal NX::FieldType::DATETIME, facts.fetch('licensing_time')
+        assert_equal NX::FieldType::U64, facts.fetch('cluster_key_generation')
+        assert_equal NX::FieldType::BOOL, facts.fetch('acknowledged')
         outcome = execute("SHOW RELAY #{relay} MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;", reader)
         assert_instance_of NX::Outcome, outcome
         inspection = outcome.state_inspection

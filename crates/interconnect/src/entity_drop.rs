@@ -27,8 +27,8 @@ use crate::{InterconnectRequest, PoolClass, RemoteOperationFailure, RequestSubqu
 pub enum DropReportAnswer {
     /// The node has not applied the revision yet.
     Pending,
-    /// The node holds no report for the revision: it restarted after the revision applied, so
-    /// what an earlier run of it discarded is not known.
+    /// The node can no longer report everything the request covers, for example after restarting
+    /// or replacing an already collected report with a newer drop.
     Unknown,
     /// Everything the node discarded, entity by entity and kind by kind; empty when it ran none of
     /// the dropped entities or they held nothing.
@@ -41,8 +41,11 @@ pub enum DropReportAnswer {
 pub struct DropReportRequest {
     pub coordination: CoordinationIdentity,
     pub domain: DomainName,
-    /// The runtime revision whose application dropped the entities.
+    /// The first runtime revision that dropped the requested entities.
     pub revision: u64,
+    /// Include installations up to this revision, if the coordinator has a terminal record.
+    /// The installation may include the drop in a newer runtime revision.
+    pub through_revision: Option<u64>,
 }
 
 impl InterconnectRequest for DropReportRequest {

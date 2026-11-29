@@ -76,6 +76,22 @@ impl CapabilityName {
 }
 
 impl Quota {
+    /// The quota's kind under its declared name, the one its serialized `kind` tag carries.
+    pub const fn kind_name(self) -> &'static str {
+        match self {
+            Self::Bounded { .. } => "bounded",
+            Self::Unlimited => "unlimited",
+        }
+    }
+
+    /// The most usage a bounded quota admits; an unlimited quota has no bound.
+    pub const fn bound(self) -> Option<u64> {
+        match self {
+            Self::Bounded { value } => Some(value),
+            Self::Unlimited => None,
+        }
+    }
+
     pub const fn admits(self, usage: u64) -> bool {
         match self {
             Self::Unlimited => true,
@@ -95,6 +111,16 @@ impl Quota {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quota_names_its_kind_and_its_bound() {
+        let bounded = Quota::Bounded { value: 5 };
+        assert_eq!((bounded.kind_name(), bounded.bound()), ("bounded", Some(5)));
+        assert_eq!(
+            (Quota::Unlimited.kind_name(), Quota::Unlimited.bound()),
+            ("unlimited", None)
+        );
+    }
 
     #[test]
     fn every_capability_name_is_its_catalog_spelling() {

@@ -445,6 +445,39 @@ fn exact_typed_rows_origins_and_continuation_round_trip_beside_their_json() {
     assert!(text.contains("\"secret\":\"<masked>\""));
 }
 
+/// A cluster-license page whose one section is `section`, holding `rows` rows.
+fn license_page(section: StateInspectionSection, rows: usize) -> StateInspection {
+    let counts = StateInspectionCounts {
+        branches: 0,
+        rows: u64::try_from(rows).assured("a fixture row count fits u64"),
+        bytes: 1,
+    };
+    StateInspection {
+        entity: StateInspectionEntity::ClusterLicense,
+        result: StateInspectionResult::Page(StateInspectionPage {
+            counts,
+            unit_count: 1,
+            units: vec![StateInspectionUnit {
+                unit: Unit::SINGLE,
+                owner: name("node_a"),
+                replicas: Vec::new(),
+                origin: StateInspectionOrigin {
+                    node: ClusterNodeIdentity::new(name("node_a"), ClusterNodeIncarnation::new(3)),
+                    fingerprint: [7; 32],
+                    generation: 2,
+                    revision: 2,
+                    stage: StateInspectionStage::Stored,
+                },
+                counts,
+                sections: vec![section],
+                wasm: None,
+            }],
+            continuation: None,
+            wasm_binding: None,
+        }),
+    }
+}
+
 /// A cluster-license page whose one section is `capabilities`, with each row's state and deadline.
 fn license_capabilities(rows: &[(&str, &str, Option<Timestamp>)]) -> StateInspection {
     let limits = SessionLimits::DEFAULT;
@@ -475,41 +508,74 @@ fn license_capabilities(rows: &[(&str, &str, Option<Timestamp>)]) -> StateInspec
     let frame = encoder
         .finish(&limits)
         .assured("accepted cells finish within their bound");
-    let counts = StateInspectionCounts {
-        branches: 0,
-        rows: u64::try_from(rows.len()).assured("a fixture row count fits u64"),
-        bytes: 1,
+    license_page(
+        StateInspectionSection {
+            name: "capabilities".to_string(),
+            schema,
+            frames: vec![frame],
+            omitted_rows: 0,
+            watermarks: None,
+        },
+        rows.len(),
+    )
+}
+
+/// A license summary renders each typed cell on its own line under the column's spoken name: a
+/// boolean as `true` or `false`, and a null cell, a fact that has no value, as `none`.
+#[test]
+fn a_license_summary_renders_one_line_per_typed_cell() {
+    let limits = SessionLimits::DEFAULT;
+    let at = Timestamp::from_unix_nanos(1_700_000_000_000_000_000);
+    let optional = |raw: &str, ty: ParseAsType| SchemaField {
+        optional: true,
+        ..field(raw, ty, false)
     };
-    StateInspection {
-        entity: StateInspectionEntity::ClusterLicense,
-        result: StateInspectionResult::Page(StateInspectionPage {
-            counts,
-            unit_count: 1,
-            units: vec![StateInspectionUnit {
-                unit: Unit::SINGLE,
-                owner: name("node_a"),
-                replicas: Vec::new(),
-                origin: StateInspectionOrigin {
-                    node: ClusterNodeIdentity::new(name("node_a"), ClusterNodeIncarnation::new(3)),
-                    fingerprint: [7; 32],
-                    generation: 2,
-                    revision: 2,
-                    stage: StateInspectionStage::Stored,
-                },
-                counts,
-                sections: vec![StateInspectionSection {
-                    name: "capabilities".to_string(),
-                    schema,
-                    frames: vec![frame],
-                    omitted_rows: 0,
-                    watermarks: None,
-                }],
-                wasm: None,
-            }],
-            continuation: None,
-            wasm_binding: None,
-        }),
-    }
+    let schema = RowSchema {
+        fields: vec![
+            field("mode", ParseAsType::String, false),
+            field("cluster_key", ParseAsType::String, false),
+            field("cluster_key_generation", ParseAsType::U64, false),
+            field("signing_key_revoked", ParseAsType::Bool, false),
+            field("refresh_after", ParseAsType::Datetime, false),
+            optional("valid_until", ParseAsType::Datetime),
+            optional("last_success_at", ParseAsType::Datetime),
+        ],
+        branch: None,
+    };
+    let mut encoder = StateRowsEncoder::unbranched(&limits);
+    encoder
+        .push_row(|writer| {
+            writer.push_string("activated")?;
+            writer.push_string("kid-1")?;
+            writer.push_u64(2)?;
+            writer.push_bool(false)?;
+            writer.push_datetime(at)?;
+            writer.push_null()?;
+            writer.push_datetime(at)
+        })
+        .assured("the fixed summary row fits");
+    let frame = encoder
+        .finish(&limits)
+        .assured("accepted cells finish within their bound");
+    let text = license_page(
+        StateInspectionSection {
+            name: "summary".to_string(),
+            schema,
+            frames: vec![frame],
+            omitted_rows: 0,
+            watermarks: None,
+        },
+        1,
+    )
+    .display_text()
+    .assured("a conforming summary row renders");
+    assert_eq!(
+        text,
+        format!(
+            "mode: activated\ncluster key: kid-1 (generation 2)\nsigning key revoked: \
+             false\nrefresh after: {at}\nvalid until: none\nlast success at: {at}\n"
+        )
+    );
 }
 
 #[test]

@@ -11,10 +11,46 @@ Feature: Signed license activation
     Then node "node-1" eventually describes this license without a selected domain
       """
       mode: activated
-      policy: licensed fresh
+      policy: licensed_fresh
       processing: running
       conditions not understood: 0
+      connectivity: reachable
       capability licensing.dummy: disabled
+      """
+    And the last license inspection reports these typed facts
+      """
+      summary mode string activated
+      summary policy string licensed_fresh
+      summary processing string running
+      summary activation_id string
+      summary activation_kind string persistent
+      summary activation_created_at datetime
+      summary license_key string TESTABCD
+      summary verification string verified
+      summary signing_key_revoked bool false
+      summary status string active
+      summary license_id string
+      summary organization_id string
+      summary plan_code string
+      summary plan_version u64
+      summary term_starts_at datetime
+      summary term_ends_at datetime
+      summary refresh_after datetime
+      summary overdue_at datetime
+      summary valid_until datetime?
+      summary decision_revision u64
+      summary conditions_revision u64
+      summary issued_at datetime
+      summary received_at datetime
+      summary connectivity string reachable
+      summary last_success_at datetime?
+      summary last_failure_at datetime?
+      transitions previous_kind string
+      transitions previous_value u64?
+      transitions target_kind string
+      transitions target_value u64?
+      transitions usage_at_start u64
+      transitions acknowledged bool
       """
 
     Examples:
@@ -32,9 +68,14 @@ Feature: Signed license activation
     Then node "node-1" eventually describes this license without a selected domain
       """
       mode: activated
-      policy: licensed fresh
+      policy: licensed_fresh
       verification: verified
       processing: running
+      """
+    And the last license inspection reports these typed facts
+      """
+      summary activation_kind string ephemeral
+      summary ephemeral_expires_at datetime
       """
     And the licensing service holds one activation and one creation request identity
 

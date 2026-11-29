@@ -2131,9 +2131,9 @@ impl SessionServiceImpl {
                 }
             }
             let drops = match listener_revision {
-                Some(revision) if !dropped.is_empty() => {
-                    Some(Box::pin(self.collect_drop_report(&domain, revision, &dropped)).await)
-                }
+                Some(revision) if !dropped.is_empty() => Some(
+                    Box::pin(self.collect_drop_report(&domain, revision, None, &dropped)).await,
+                ),
                 Some(_) | None => None,
             };
             completed_result = Some(model_mutation_success_result(
