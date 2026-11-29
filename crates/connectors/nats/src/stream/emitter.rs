@@ -227,11 +227,11 @@ impl EmitterLifecycle for NatsStreamEmitter {
                     let missing = matches!(error.kind(), GetStreamErrorKind::JetStream(ref cause)
                     if cause.error_code() == ErrorCode::STREAM_NOT_FOUND);
                     let report = if missing {
-                        let missing = EmitterOpenError::MissingExternalEntity {
-                            connector: NATS,
-                            kind: "NATS stream",
-                            name: self.stream.as_str().to_owned(),
-                        };
+                        let missing = EmitterOpenError::missing_external_entity(
+                            NATS,
+                            "NATS stream",
+                            self.stream.as_str().to_owned(),
+                        );
                         let description = missing.to_string();
                         Report::new(error)
                             .change_context(missing)

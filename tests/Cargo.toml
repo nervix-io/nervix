@@ -102,6 +102,7 @@ nervix-client-core = { workspace = true, features = ["arrow"] }
 nervix-client-ffi = { workspace = true }
 nervix-client-host = { workspace = true }
 nervix-client-wire = { workspace = true, features = ["grpc"] }
+nervix-connector-fake = { workspace = true }
 nervix-connector-kafka = { workspace = true }
 nervix-consensus = { workspace = true }
 # The scenarios read the deadlock evidence diagnostic nodes record.

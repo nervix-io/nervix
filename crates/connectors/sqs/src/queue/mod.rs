@@ -411,11 +411,11 @@ impl SqsQueueEmitter {
             .as_service_error()
             .is_some_and(GetQueueUrlError::is_queue_does_not_exist);
         if missing {
-            return Report::new(EmitterOpenError::MissingExternalEntity {
-                connector: SQS,
-                kind: "SQS queue",
-                name: queue.to_string(),
-            })
+            return Report::new(EmitterOpenError::missing_external_entity(
+                SQS,
+                "SQS queue",
+                queue.to_string(),
+            ))
             .attach_printable(failure.description());
         }
         failure.report(EmitterOpenError::Initialize { connector: SQS })
@@ -1244,14 +1244,14 @@ mod tests {
             (),
         );
         let missing = SqsQueueEmitter::queue_lookup_error(&client, "missing-queue", &missing);
-        assert!(matches!(
+        assert_eq!(
             missing.current_context(),
-            EmitterOpenError::MissingExternalEntity {
-                connector: SQS,
-                kind: "SQS queue",
-                name,
-            } if name == "missing-queue"
-        ));
+            &EmitterOpenError::missing_external_entity(
+                SQS,
+                "SQS queue",
+                "missing-queue".to_string()
+            ),
+        );
 
         let refused = SdkError::<GetQueueUrlError, ()>::dispatch_failure(ConnectorError::io(
             "connection refused".into(),

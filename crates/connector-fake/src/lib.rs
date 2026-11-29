@@ -20,12 +20,14 @@ mod emitter_host;
 mod ingestor;
 mod ingestor_host;
 mod pooled_client;
+mod provisioned_entity;
 
 pub use emitter::*;
 pub use emitter_host::*;
 pub use ingestor::*;
 pub use ingestor_host::*;
 pub use pooled_client::*;
+pub use provisioned_entity::*;
 
 #[cfg(all(test, not(any(feature = "shuttle", feature = "loom"))))]
 mod tests;

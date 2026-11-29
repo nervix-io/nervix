@@ -4160,6 +4160,28 @@ impl Cluster {
         self.fault_injection.clear_emitter_client_fault(emitter);
     }
 
+    pub(crate) fn install_fake_emitter_topic(
+        &self,
+        emitter: &str,
+        topic: nervix_connector_fake::ProvisionedTopic,
+    ) {
+        let emitter = nervix_models::EmitterName::parse(emitter)
+            .assured("the scenario supplies a valid emitter name");
+        self.fault_injection
+            .install_fake_emitter_topic(emitter, topic);
+    }
+
+    pub(crate) fn fake_emitter_topic(
+        &self,
+        emitter: &str,
+    ) -> nervix_connector_fake::ProvisionedTopic {
+        let emitter = nervix_models::EmitterName::parse(emitter)
+            .assured("the scenario supplies a valid emitter name");
+        self.fault_injection
+            .fake_emitter_topic(&emitter)
+            .verified("the scenario installed a provisioned topic for this emitter")
+    }
+
     pub(crate) fn observe_emitter_opens(&self, emitter: &str) {
         let emitter = nervix_models::EmitterName::parse(emitter)
             .assured("the scenario supplies a valid emitter name");
