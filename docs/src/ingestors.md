@@ -797,9 +797,10 @@ The expression type surface matches the full Nervix internal schema type set:
 
 - `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - `F32`, `F64`
-- `BOOL`, `STRING`, `DATETIME`
+- `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`
+- `ARRAY<...>` and `VEC<...>`
 
-`DATETIME` is the internal logical timestamp type. JSON or AVRO `string` and CBOR `text` wire values require `ENCODE <field> AS RFC3339` on the codec before they can decode into the named `DATETIME` field.
+`DATETIME` is the internal logical timestamp type. JSON or AVRO `string` and CBOR `text` wire values require `ENCODE <field> AS RFC3339` on the codec before they can decode into the named `DATETIME` field. `DURATION` is a signed length of time, which a codec reads as ISO 8601 text or as a number of a unit its `ENCODE` rule names; see [Durations](schemas-and-codecs.md#durations).
 
 ### Payload Facts
 

@@ -1431,11 +1431,11 @@ Nervix checks these mappings against the source schema during `CREATE` and `ALTE
 the destination. Database and Iceberg columns accept Plexus scalar, array and vector types, except a
 `DURATION`, alone or as a list element, which each of them declares rejected: `VALUES key 'wait' is
 a DURATION, which POSTGRES TABLE declares rejected`. OTEL fields require their documented exact
-types. For example, an I32 source field can supply
-`severity_number`, while the integer literal `9` is inferred as I64 and is refused for that field.
-OTEL attributes accept supported scalar values and arrays or vectors of those values; `RESOURCE`
-entries must be literal expressions. Mapping types are never implicitly coerced. A refused
-alteration preserves the emitter's accepted configuration.
+types. For example, an I32 source field can supply `severity_number`, while the integer literal `9`
+is inferred as I64 and is refused for that field. OTEL attributes accept supported scalar values and
+arrays or vectors of those values; no OTEL field or attribute takes a `DURATION`. `RESOURCE` entries
+must be literal expressions. Mapping types are never implicitly coerced. A refused alteration
+preserves the emitter's accepted configuration.
 
 ## Header invocations
 
@@ -3573,6 +3573,7 @@ The ClickHouse `VALUES` encoding contract is:
 | `STRING` | JSON string with escaped quotes, backslashes, and control characters |
 | `BYTES` | Raw octets in a JSON string, escaping quote, backslash, and control octets; no base64 conversion |
 | `DATETIME` | RFC 3339 JSON string |
+| `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY<T>` and `VEC<T>` | JSON array, recursively applying the element encoding, including for nested `BYTES` |
 
 An optional mapped value writes `null`, including an optional list element. Mappings whose inferred
@@ -3664,6 +3665,7 @@ it to the column's declared type:
 | `STRING` | The UTF-8 text |
 | `BYTES` | `bytea` hex text: `\x`, then two hex digits per octet |
 | `DATETIME` | RFC 3339 timestamp text at UTC offset `+00:00` |
+| `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY<T>`, `VEC<T>` | Recursive JSON text; `BYTES` elements are padded base64 and non-finite floats are `null` |
 
 A typed null binds as a `NULL` element, and so does a non-finite float, which a `NOT NULL` column
@@ -3929,6 +3931,7 @@ values bind as SQL `NULL`. The target table must already exist and provide compa
 | `STRING` | UTF-8 bytes |
 | `BYTES` | The original octets |
 | `DATETIME` | RFC 3339 timestamp bytes with nanosecond precision where needed |
+| `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY`, `VEC` | JSON text, recursively; byte elements use padded base64 and datetime elements use RFC 3339 strings; null elements and non-finite floating-point elements become JSON `null` |
 
 Other Arrow representations are outside the declared direct-value contract. Mapped expressions
@@ -4064,6 +4067,7 @@ inside arrays, and BSON field order follows `VALUES` order.
 | `STRING` | String |
 | `BYTES` | Binary with the Generic subtype |
 | `DATETIME` | Date, rounded down to whole Unix milliseconds |
+| `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY`, `VEC` | Array, with each element mapped by this table |
 
 These integer widths and native dates are the current encoding contract. Recreate collections
@@ -4454,7 +4458,8 @@ contains it, at every depth of a mapped `VEC` or `ARRAY` value such as `VEC<VEC<
 including values before the Unix epoch. A `DATETIME` therefore maps to a `timestamptz` column, at
 the top level or as a list element, and a `timestamptz_ns` column is refused at open. An integer
 that Iceberg holds in a wider integer keeps its value: `I8`, `U8`, `I16` and `U16` write an `int`
-column and `U32` writes a `long` column, while a `U64` has no Iceberg type and is refused at open.
+column and `U32` writes a `long` column, while a `U64` has no Iceberg type and is refused at open. A
+`DURATION` is refused when the emitter is created or altered.
 An `ARRAY` value writes an Iceberg list of its elements, and `BYTES` writes a `binary` column.
 
 Every commit matches the mapped columns against the table's schema as that commit finds it, by the

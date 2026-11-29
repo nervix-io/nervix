@@ -189,12 +189,11 @@ and acknowledgement boundaries.
 | Ruby | Typed column arrays and immutable IPC buffers; an Arrow-capable library can exchange canonical IPC bytes |
 | JVM | Bulk Java arrays and read-only direct IPC/frame buffers; Arrow Java exchanges canonical IPC |
 
-PyCapsules share Arrow array buffers across the language boundary; this does not remove IPC
-encoding or transport copies. Ruby and Java bulk arrays copy, while their retained native buffer
-views borrow. Widths, float bits, signed DATETIME and DURATION nanoseconds, embedded NULs and
-non-UTF-8 bytes
-survive their declared mappings; Java uses a `long`'s bits for unsigned 64-bit values. No binding
-introduces row-map payloads, implicit numeric conversions or per-cell callbacks from Rust.
+PyCapsules share Arrow array buffers across the language boundary; this does not remove IPC encoding
+or transport copies. Ruby and Java bulk arrays copy, while their retained native buffer views
+borrow. Widths, float bits, signed DATETIME and DURATION nanoseconds, embedded NULs and non-UTF-8
+bytes survive their declared mappings; Java uses a `long`'s bits for unsigned 64-bit values. No
+binding introduces row-map payloads, implicit numeric conversions or per-cell callbacks from Rust.
 
 ## Typed Inspection
 

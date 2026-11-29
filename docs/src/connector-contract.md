@@ -1700,8 +1700,8 @@ Values are text, a `STRING`, on every side but one whose transport types its hea
 the model lists each exact type a value may have and the transport type it travels as. `SQS QUEUE`
 emitters declare `STRING` as `String`, `U8` to `I64` as `Number` and `BYTES` as `Binary`, the data
 types of an SQS message attribute. The registry and the VM accept a `write_header` value only of a
-declared type, so a float, a `BOOL` or a `DATETIME` is refused on `SQS QUEUE` and anything but a
-`STRING` on every other emitter.
+declared type, so a float, a `BOOL`, a `DATETIME` or a `DURATION` is refused on `SQS QUEUE` and
+anything but a `STRING` on every other emitter.
 On the ingest side the model is what `read_header` and `read_headers` find: `read_headers` returns
 a name's values in the order the model keeps them, at most one of them under `last_wins` and
 `sorted_by_name`, and a `lowercase` entity's names are read in lowercase. On the emit side it is what

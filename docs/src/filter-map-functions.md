@@ -305,7 +305,7 @@ which must fit a `DURATION`: `106752d` is refused with `it does not fit a DURATI
 most 106751d 23h 47m 16s 854ms 775us 807ns`. A literal is never negative: `-30s` applies unary
 minus to `30s`, so it is the negative duration thirty seconds long, and `-1h 30m` negates the
 whole literal. [Duration And Datetime Arithmetic](#duration-and-datetime-arithmetic) describes the
-operators a duration takes.
+operators a duration takes, and [Durations](schemas-and-codecs.md#durations) the type as a whole.
 
 Text, the CLI and the web console show a duration in the same literal form, its non-zero parts
 from days down to nanoseconds: `1h 30m`, `1s 500ms`, `1d 12h`. Zero shows as `0s`, and a duration
@@ -1020,13 +1020,12 @@ values the earliest argument is returned, so `greatest(-0.0, 0.0)` is `-0.0` and
 `greatest(0.0, -0.0)` is `0.0`. Every argument is evaluated, whichever one is returned.
 
 `clamp` takes three arguments of one exact type: any numeric type, `STRING`, `DATETIME`, or
-`DURATION`. It
-compares exactly as `<` and `>` do, so it returns a NaN value unchanged and keeps `-0.0` inside a
-range that starts at `0.0`. A null argument produces a null result. A message whose low bound is
-above its high bound, or whose floating-point bound is NaN, reports an `invalid_argument` error,
-`clamp lower bound is above its upper bound` or `clamp bound is NaN`, and yields null, so give a
-route whose bounds can cross an `ON MESSAGE ERROR` policy. A message with a null argument is never
-failed.
+`DURATION`. It compares exactly as `<` and `>` do, so it returns a NaN value unchanged and keeps
+`-0.0` inside a range that starts at `0.0`. A null argument produces a null result. A message whose
+low bound is above its high bound, or whose floating-point bound is NaN, reports an
+`invalid_argument` error, `clamp lower bound is above its upper bound` or `clamp bound is NaN`, and
+yields null, so give a route whose bounds can cross an `ON MESSAGE ERROR` policy. A message with a
+null argument is never failed.
 
 ## Context And Identity
 
@@ -2112,7 +2111,7 @@ Eight functions describe the values of one `ARRAY` or `VEC`, beside `sum`, `mean
 | `list_var_samp(list)`, `list_stddev_samp(list)` | numeric | optional `F64` | the list has fewer than two elements |
 | `list_median(list)` | numeric | optional `F64` | the list is empty |
 | `list_quantile(list, percentile)` | numeric; `percentile` a numeric literal from 0 to 100 | optional `F64` | the list is empty |
-| `list_argmin(list)`, `list_argmax(list)` | numeric, `BOOL`, `STRING`, `DATETIME` | optional `I64` | the list is empty |
+| `list_argmin(list)`, `list_argmax(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION` | optional `I64` | the list is empty |
 
 The results are always optional, as those of `mean`, `min`, and `first` are, and a null list gives
 null.
@@ -2357,6 +2356,7 @@ local execution admission and caches follow the node's
 | JSON document | 16,777,216 bytes and 128 levels of nesting | `JSON_VALUE` and `JSON_EXISTS`, with `invalid_argument`; `TRY_JSON_VALUE` yields null |
 | JSON path | 64 steps; array index up to 4,294,967,295 | Rejected when the statement is parsed |
 | `DATETIME` | `1677-09-21T00:12:43.145224192Z` through `2262-04-11T23:47:16.854775807Z`, in nanoseconds | Datetime functions and conversions, with `overflow` |
+| `DURATION` | `-106751d 23h 47m 16s 854ms 775us 808ns` through `106751d 23h 47m 16s 854ms 775us 807ns` | A literal, rejected when the statement is parsed; duration arithmetic and `to_duration`, with `overflow` |
 | Datetime format | 256 bytes per value, counting every directive at its longest | Rejected when the statement is applied |
 | `date_bin` width | 9,223,372,036,854,775,807 nanoseconds, about 292 years | Rejected when the statement is applied |
 | Fixed list width | 1 through 2,147,483,647 elements per fixed level | Declared list types and the fixed widths computed by list expressions and `COLLECT_ARRAY` |

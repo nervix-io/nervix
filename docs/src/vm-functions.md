@@ -557,7 +557,7 @@ field.
    Its arm execution is `WholeBatch`, because two comparison bitmaps and two selections cost less
    than narrowing a batch to the selected rows.
 4. **Type check.** `builtin_output_type` requires three arguments of one identical, ordered type
-   (numeric, `STRING`, or `DATETIME`) and returns that type:
+   (numeric, `STRING`, `DATETIME`, or `DURATION`) and returns that type:
    - an `I32` bound beside an `I64` value is a `type_mismatch`
    - a `BOOL` value is `unsupported_function`
 
@@ -569,7 +569,7 @@ field.
 6. **Execute.** `execute_builtin` calls `extremum::clamp`:
    - **Comparisons.** For integers and floats it compares the value with each bound in one pass
      over the value buffers, with IEEE 754 rules, so a NaN value is neither below nor above
-     anything. For `STRING` and `DATETIME` it calls Arrow's `lt` and `gt`.
+     anything. For `STRING`, `DATETIME`, and `DURATION` it calls Arrow's `lt` and `gt`.
    - **Selection.** Two `zip` selections pick the bound or the value for each row. `nullif` then
      nulls every row that has a null argument or invalid bounds.
    - **Errors.** It returns bitmaps of the rows whose bounds are invalid. The runtime builds a
@@ -1052,25 +1052,36 @@ The reference owns each family's contract. These notes describe its implementati
     branch-free lanes for shifts.
   - Classification never fails.
 - **Temporal.** A `DATETIME` is signed nanoseconds since the epoch in an Arrow UTC timestamp.
-  A `DURATION` is a signed count of nanoseconds in an Arrow `Duration(Nanosecond)` array. It
-  compares and orders through Arrow's comparison kernels, as a `DATETIME` does, and converts to
-  and from no other type by a cast.
-  - `TemporalArithmetic` in the catalog names the six binary forms the two types take, and both
-    the compiler's typing and the runtime's dispatch classify an operator and its operand types
-    through it; unary `-` types a `DURATION` to itself. Every form is exact `i64` arithmetic on nanoseconds: `datetime::duration` reads a
-    `DATETIME` or `DURATION` operand as an `I64` array over the same value and validity buffers,
-    without a copy and in the operand's own column or scalar shape, and runs the checked integer
-    sums and differences, the explicit SIMD lanes of the `I64` operators. Negation is the checked
-    integer negation. A lane whose result leaves `i64` fails, so an instant outside the `DATETIME`
-    range and a duration longer than a `DURATION` holds are row errors, never wrapped values.
-  - `duration_floor`, `duration_ceil`, and `duration_round` divide by one unit prepared as a
-    `SignedDivisor` once per call, and round from the truncated quotient and remainder;
-    `to_duration` multiplies in `i128` and fails a lane that does not fit `i64`.
+  - `TemporalArithmetic` in the catalog names the six binary forms a `DATETIME` and a `DURATION`
+    take, and both the compiler's typing and the runtime's dispatch classify an operator and its
+    operand types through it. Every form is exact `i64` arithmetic on nanoseconds:
+    `datetime::duration` reads a `DATETIME` or `DURATION` operand as an `I64` array over the same
+    value and validity buffers, without a copy and in the operand's own column or scalar shape, and
+    runs the checked integer sums and differences, the explicit SIMD lanes of the `I64` operators. A
+    lane whose result leaves `i64` fails, so an instant outside the `DATETIME` range and a duration
+    longer than a `DURATION` holds are row errors, never wrapped values.
   - Fixed units compute in checked lanes.
   - Calendar units and zones use Jiff with the IANA database it bundles, and never read the host's
     zone or locale.
   - Time zones, formats, units, and widths resolve once when the call is lowered.
   - `now()` and every execution-local instant come from the execution context.
+- **Durations.** A `DURATION` is a signed count of nanoseconds in an Arrow `Duration(Nanosecond)`
+  array, with a scalar register type of its own.
+  - A literal lowers to its nanoseconds and stays a scalar operand. Unary `-` is the checked integer
+    negation, so it fails only for the shortest duration, and `+` and `-` are the forms of
+    `TemporalArithmetic` above. Every other arithmetic operator over a duration is a compile error
+    that names the operand types.
+  - It is one of the ordered types. Comparisons, `BETWEEN`, and `clamp` run Arrow's comparison
+    kernels over it as over a `DATETIME`, list extremes and positions compare its elements as
+    integers, an `IN` set holds it as native `i64` members, and window ordering and sketches read it
+    as one typed slice per run.
+  - `duration_floor`, `duration_ceil`, and `duration_round` divide by one unit prepared as a
+    `SignedDivisor` once per call, and round from the truncated quotient and remainder, so they
+    never fail. `to_duration` multiplies in `i128` and fails a lane that does not fit `i64`.
+  - The compiler refuses what would change a duration in silence: a cast to or from any other type,
+    alone or as a list element, a `JSON_VALUE` target, and every numeric function and aggregate.
+  - A folded operator or conversion applies the lane contract of its kernel, as [Folding, Sharing,
+    And Scalar Values](#folding-sharing-and-scalar-values) describes.
 - **Strings.**
   - `length`, `bit_length`, `octet_length`, and `trim` read or copy contiguous slices.
   - `LIKE` and `ILIKE` are Arrow kernels behind a pattern-length bound.
@@ -1520,16 +1531,18 @@ window emitted before the failing one keep their output.
 
 An internal type reaches every layer that lists the types, and a statement Nervix accepts must not
 fail later in a corner that forgot it. Treat this as the checklist for a new internal type, the
-way `DURATION` was added; every step lands in the same change.
+way `DURATION` was added. Every step lands in the same change, except that a boundary may first
+refuse the type and carry it in a later change, as the codecs, WASM guests and UDFs did.
 
 1. **Vocabulary.** Add the `ParseAsType` variant, its place in `scalar_variants()`, its `Display`
    and canonical spelling, and its one Arrow data type in `arrow_data_type()`. A value of the type
    that crosses layers as a scalar, such as a literal, a branch key field or a binding, is one
    semantic vocabulary type, as `DurationValue` is, never a raw integer.
-2. **Language.** Add the type keyword to the shared token definition, the schema type parser and
-   the expression's declared types. A literal for the type is one shared grammar primitive, read by
-   expressions and relay bindings alike, with positive, negative and completion-context tests and
-   a clean `just plexus-completion-walk`.
+2. **Language.** Add the type keyword to the shared token definition, the schema type parser and the
+   types an expression may declare in a cast or a JSON read. A literal for the type is one shared
+   grammar primitive, read by expressions, relay bindings and the branch selection of a state read
+   alike, with positive, negative and completion-context tests and a clean `just
+   plexus-completion-walk`.
 3. **Stored shapes and the interconnect.** A new `ParseAsType` or `Literal` variant changes the
    registry's Model archive header, the consensus keyspace namespace (its [stored-shape
    marker](./consensus-storage-and-replication.md#keyspace-names-and-the-stored-shape-marker)), the
@@ -1544,24 +1557,45 @@ way `DURATION` was added; every step lands in the same change.
    every catch-all arm the type would otherwise fall into in silence: a generic array, the cast
    kernel, a JSON target.
 5. **Runtime values.** Add the `RuntimeValue` variant with its remote, serializable, backup and
-   key-text forms, the reverse Arrow mapping, the IPC field layouts a peer's stream is held to,
-   the client Row encoder, deduplication and reorder key parts, and window argument values.
-6. **Decisions.** Every boundary that cannot carry the type refuses it when the statement is
-   created, with a typed error naming the field: codecs and their wire bindings, WASM guest schemas,
-   UDF signatures, and connector mapped values, which declare it rejected.
-7. **Clients.** Add the session cell to `session.fbs`, its row views and its text and JSON
+   key-text forms, its retained size, the reverse Arrow mapping, the IPC field layouts a peer's
+   stream is held to, the client Row encoder, deduplication and reorder key parts, and window
+   argument values. Add it to the projection of runtime values into a program's input columns, which
+   is how a program reads it from materialized state, a branch key or a lookup: a type missing there
+   compiles and then fails every message.
+6. **Decisions.** Every boundary either carries the type in a representation it declares or refuses
+   it when the statement is created, with a typed error naming the field: codecs and their wire
+   bindings, WASM guest schemas, UDF signatures, inferencer tensors, header writes and envelope
+   properties, and connector mapped values, which declare it rejected.
+7. **Carrying it across a boundary.** Where a boundary carries the type:
+   - A codec binds it and converts it as [Adding A Wire Type Or An Encoding
+     Rule](./wire-schema-binding.md#adding-a-wire-type-or-an-encoding-rule) sets out, and its value
+     has one form in the JSON view of JAQ and protobuf programs.
+   - A WASM guest takes it as a `ProcessorTypeKind` of the guest protocol, whose FlatBuffers
+     identifier changes with it, so a guest built against the previous protocol is refused. The
+     generated guest code, the SDK's Arrow mapping, the host's type conversions both ways, the
+     reference guests and the checked-in chaos guest follow in the same change.
+   - A UDF takes it as a Roto column type that holds the Arrow values without conversion, with the
+     operations that mean something for the type and their per-row errors.
+8. **Clients.** Add the session cell to `session.fbs`, its row views and its text and JSON
    renderings, the host `FieldType`, every binding with its typed stub and the C header, every
-   conformance probe and host suite, the conformance ledger and the client-wire corpus.
-8. **Generators and properties.** Add the type to every generator in `nervix-arbitrary` and to the
-   generators that enumerate the value variants themselves (interconnect, backup, runtime-state and
-   client properties), keep it out of the domains of the boundaries that refuse it, such as the
-   codec domains, register the round-trip and malformed-input properties it needs, and advance the
-   domain version of every target whose generated domain grows.
-9. **Documentation.** The internal type list in [Schemas And
-   Codecs](./schemas-and-codecs.md#internal-schemas), the literal and each function's type list in
-   [Expression Functions](./filter-map-functions.md), the binding table in [Wire Schema
-   Binding](./wire-schema-binding.md#the-binding-rule), the client manuals and host guides, and the
-   Plexus skill.
+   conformance probe and host suite, the conformance ledger and the client-wire corpus. The web
+   console's schema and UDF editors list `scalar_variants()`; check the forms that offer a choice by
+   type.
+9. **Generators and properties.** Add the type to every generator in `nervix-arbitrary` and to the
+   generators and oracles that enumerate the value variants themselves (interconnect, backup,
+   runtime-state, generated-batch and client properties), keep it out of the domains of the
+   boundaries that refuse it, and register the round-trip and malformed-input properties it needs.
+   Advance the domain version of every target whose generated domain grows, the targets that draw
+   the type only through a generated schema, statement or expression included, with the register
+   and its pins.
+10. **Documentation.** The type table and the type's own section in [Schemas And
+    Codecs](./schemas-and-codecs.md#internal-schemas); the literal, the type names in messages, the
+    limits and each function's type list in [Expression Functions](./filter-map-functions.md); the
+    binding table in [Wire Schema Binding](./wire-schema-binding.md#the-binding-rule); the
+    mapped-value tables of [Emitters](./emitters.md); [User-Defined Functions](./udfs.md) and [WASM
+    Processor Guests](./wasm-processor-guests.md); the client manual and every host guide; the
+    chapters that list what the stored shapes and the interconnect's contract hold; and the Plexus
+    skill.
 
 ## Adding A Function
 
