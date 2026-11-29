@@ -1146,12 +1146,18 @@ past its step limit, a minimum above its maximum, or a size that is not a whole 
 such data fails to decode with a typed error and is never normalized into a valid value. A timestamp
 is its signed Unix nanoseconds, and every conversion into one goes through them, so two spellings of
 one instant, such as an offset and its UTC equivalent, or a leap second and the second after it, are
-one timestamp. Every duration Nervix reads from text, whether a Plexus literal, a domain-clock period
-or skew, a Model's timeout, interval, retention or TTL, a window aggregate's delay, or a node's
-command-line option, is read by one guarded parser in the vocabulary. It refuses text whose spans
-could add up to the most seconds a duration holds with a typed error; the grammar library it wraps
-would panic on such text instead of failing, and Clippy rejects every other way of reaching that
-library's parser.
+one timestamp. A `DURATION` is likewise its signed count of nanoseconds, held as one `DurationValue`
+wherever a single value passes between layers, such as a literal, a branch key field or a
+subscription binding. A plain count stands for it only in the column kernels that compute on it and
+where a boundary carries integers: an Arrow column, a session cell, a guest's or UDF's column, and
+the stored and peer archives. Every duration Nervix reads from text of its own, whether a Plexus
+literal, a domain-clock period or skew, a Model's timeout, interval, retention or TTL, a window
+aggregate's delay, or a node's command-line option, is read by one guarded parser in the vocabulary.
+It refuses text whose spans could add up to the most seconds a duration holds with a typed error;
+the grammar library it wraps would panic on such text instead of failing, and Clippy rejects every
+other way of reaching that library's parser. ISO 8601 text in a payload is a wire representation,
+which the codec's [encoding rule](./wire-schema-binding.md#encoding-rules) reads with its own
+parser.
 
 Archive validation establishes the archived structure, then each vocabulary value is checked when
 it is read back. A refusal in a list can therefore follow values that were already constructed.

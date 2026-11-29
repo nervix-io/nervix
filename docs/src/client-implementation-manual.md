@@ -628,17 +628,18 @@ The conformance report carries values chosen to break careless readers: every in
 extremes, 64-bit values on both sides of JavaScript's safe-integer boundary, an absent and a
 present-zero optional value, text with multi-byte characters and an embedded NUL, bytes that are not
 UTF-8, empty text and bytes, `-0.0`, the smallest subnormal and the largest finite floats by their
-bits, the extreme `DATETIME` nanoseconds, and a redacted field. The corpus adds lists, a NaN with a
-payload, infinity, and nullable and sensitive branch key fields.
+bits, the extreme `DATETIME` and `DURATION` nanoseconds, and a redacted field. The corpus adds
+lists, a NaN with a payload, infinity, and nullable and sensitive branch key fields.
 
 | Runtime | Pitfall | Required handling |
 | --- | --- | --- |
 | JavaScript and TypeScript | A `Number` holds 53 bits of integer precision. | Read `U64`, `I64`, `DATETIME`, `DURATION`, request identities, generations, and counts as `BigInt`. |
 | JavaScript and TypeScript | JavaScriptCore, which Bun runs on, canonicalizes a NaN it materializes as a `Number`; V8 keeps the payload. | Read a float's bits from the buffer as an unsigned integer when the bits matter, instead of calling the generated `value()` accessor. |
 | JavaScript and TypeScript | `Date` has millisecond precision and a narrower range than the protocol's nanoseconds. | Keep a `DATETIME` as a `BigInt` of nanoseconds. |
-| Java and other JVM languages | There are no unsigned primitive types. | JNI preserves a `U64` in a `long`; compare and print it with the unsigned `Long` operations. Generations, identities, unsigned offsets and durations use the same bit-preserving rule. Values read from the binding's column copies are raw bytes of the declared width, so widen a `U8`, `U16`, or `U32` without sign extension. |
+| Java and other JVM languages | There are no unsigned primitive types. | JNI preserves a `U64` in a `long`; compare and print it with the unsigned `Long` operations. Generations, identities, and unsigned offsets and waits use the same bit-preserving rule, while a `DATETIME` or a `DURATION` is a signed `long`. Values read from the binding's column copies are raw bytes of the declared width, so widen a `U8`, `U16`, or `U32` without sign extension. |
 | C and C++ | Strings may contain NUL, and the binding never terminates them. | Use the length every accessor returns; never treat a value as a C string. |
 | Python | A `memoryview` borrows memory it does not own. | Keep the object that owns the buffer alive for as long as the view is used. |
+| Python | `datetime.timedelta` holds whole microseconds. | Keep a `DURATION` as an `int` of nanoseconds. |
 | Every runtime | A borrowed value reads the frame it was verified in. | Keep the frame alive, and unchanged, while any borrowed value is used, and copy what must outlive it. |
 
 ## Domain Clock Attachment
@@ -1167,10 +1168,10 @@ it. A CPython host follows these rules instead:
   and `uncertainty` raise `TypeMismatchError` otherwise.
 - **N-5.** A host that exchanges Arrow data through the PyCapsule interface MUST give a submission
   the producer's field names in order, exactly its types, `timestamp[ns, tz=+00:00]` for a
-  `DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or in any list element. The package refuses anything
-  else with `InvalidArgumentError` before it sends a batch. A rows event's Arrow export marks every
-  sensitive field nullable and reads a withheld value as a null; a host MUST read `states` to tell a
-  withheld value from a null.
+  `DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or in any list
+  element. The package refuses anything else with `InvalidArgumentError` before it sends a batch. A
+  rows event's Arrow export marks every sensitive field nullable and reads a withheld value as a
+  null; a host MUST read `states` to tell a withheld value from a null.
 
 The [Python Client Library](client-library-python.md) shows these rules with examples from the
 package's pytest suite.
@@ -1556,8 +1557,9 @@ codes and parameters supplied by the server.
 
 Embedded `NXRB` frames use the existing verified Row/Cell representation and the session transfer
 bound. A retained frame MUST keep its backing bytes alive after its containing outcome is released.
-Clients MUST preserve full integer widths, float bits, datetime values, bytes, nested lists, null
-and redaction. Watermark column identities are their declared positions, never guessed names.
+Clients MUST preserve full integer widths, float bits, datetime and duration values, bytes, nested
+lists, null and redaction. Watermark column identities are their declared positions, never guessed
+names.
 
 Resume the opaque continuation with the same domain, inspected entity and selector. On `StaleContinuation`,
 start a new read; do not combine it with rows from the abandoned sequence. Complete counts describe

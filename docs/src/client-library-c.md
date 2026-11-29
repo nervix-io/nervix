@@ -212,6 +212,9 @@ generation and schema. Read `nx_event` objects until a rows event for the subscr
 Each event is owned; any borrowed frame, string or value requires a live event reference (B-2,
 B-3). Read strings as byte spans, including embedded NULs, and prefer whole-column accessors (B-4,
 B-6). A null data buffer asks the variable-length accessor for its required size.
+`nx_event_column_fixed` copies a `DATETIME` (`NX_TYPE_DATETIME`) and a `DURATION`
+(`NX_TYPE_DURATION`) as one `int64_t` of nanoseconds per cell, since the Unix epoch in UTC and as a
+signed length of time, over their whole ranges.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:columns}}
@@ -440,7 +443,10 @@ exactly as described; the binding keeps no acknowledgement or reconnect state of
 
 Describe every field and list level exactly, including sensitivity and nullability. An open in a
 transaction is refused. Read `nx_error_open_refusal` for its typed reason (B-12). Builders copy
-each column buffer before returning, so the application can reuse it immediately (B-13).
+each column buffer before returning, so the application can reuse it immediately (B-13). A
+`DURATION` field is `NX_TYPE_DURATION`, and `nx_batch_builder_fixed` takes its values as `int64_t`
+nanoseconds, negative lengths included; in an IPC stream it is an Arrow `Duration(Nanosecond)`
+column.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:build_submit}}

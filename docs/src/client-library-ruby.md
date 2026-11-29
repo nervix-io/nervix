@@ -215,10 +215,11 @@ and a schema describing the rows and branch key.
 {{#include ../../tests/client_conformance/ruby/suite/cluster/subscriptions_test.rb:subscribe}}
 ```
 
-`next_event` reads the next event of any subscription the session holds. Branch on its `kind`.
-For `ROWS`, columns contain Ruby integers, floats, booleans, strings, binary strings, and signed
-nanoseconds for timestamps and durations. Null is `nil`; a withheld sensitive value is `NX::REDACTED`. `states`
-distinguishes them. The branch key has its own `Part`.
+`next_event` reads the next event of any subscription the session holds. Branch on its `kind`. For
+`ROWS`, columns contain Ruby integers, floats, booleans, strings and binary strings. A `DATETIME` is
+an integer of nanoseconds since the Unix epoch, and a `DURATION` an integer of signed nanoseconds.
+Null is `nil`; a withheld sensitive value is `NX::REDACTED`. `states` distinguishes them. The branch
+key has its own `Part`.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/subscriptions_test.rb:rows}}
@@ -362,7 +363,8 @@ An open refusal is a `RejectedError` with a typed `open_refusal` (R-4).
 
 `BatchBuilder` copies every input and validates the complete batch at `finish`. Supply presence
 states, offsets and fixed or variable data for each type level; integer widths and floating-point
-bits are preserved.
+bits are preserved. A `DURATION` field is `NX::FieldType::DURATION`, and `fixed` takes its signed
+nanoseconds packed with `q*`.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/boundary/columns_test.rb:build_batch}}

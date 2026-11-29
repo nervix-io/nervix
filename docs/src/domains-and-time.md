@@ -29,6 +29,12 @@ together without losing nanosecond precision. Canonical Plexus may render a dura
 several spans, and that text is accepted wherever a duration literal is expected. The following
 clause remains separate: for example, `PERIOD 1m 30s SKEW 250ms` names two durations.
 
+A clause writes this form for a length of time that is a fixed part of its statement, such as
+`TTL 5m` or `FLUSH EACH 100ms`. A `DURATION` value, which a field holds and an expression computes,
+has a literal of its own with fewer spellings, described under [Duration
+Literals](filter-map-functions.md#duration-literals) in Expression Functions;
+[Durations](schemas-and-codecs.md#durations) describes the type.
+
 Each consumer still applies its own bounds. Cluster parameters use the limits in
 [Node Settings](node-settings.md#committed-parameter-changes); paced domain periods and skews
 use the limits below.

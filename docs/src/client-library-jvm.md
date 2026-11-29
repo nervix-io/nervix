@@ -204,10 +204,12 @@ row fields and branch-key fields separately, with every list level, nullability 
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:subscribe}}
 ```
 
-Read `nextEvent` with a deadline. `ROWS` carries typed columns, a batch and a frame. States distinguish
-values, nulls and redaction; redacted bytes are not a usable value. Fixed-width bytes use native byte
-order. Strings are UTF-8 and bytes can contain NUL. Read nested columns through `Batch` one level at
-a time, with offsets into the next level.
+Read `nextEvent` with a deadline. `ROWS` carries typed columns, a batch and a frame. States
+distinguish values, nulls and redaction; redacted bytes are not a usable value. Fixed-width bytes
+use native byte order. A `DATETIME` and a `DURATION` are eight bytes each, read as a signed `long`
+of nanoseconds, since the Unix epoch and as a length of time that `java.time.Duration.ofNanos` holds
+exactly. Strings are UTF-8 and bytes can contain NUL. Read nested columns through `Batch` one level
+at a time, with offsets into the next level.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:read_rows}}
@@ -346,8 +348,10 @@ attachment, ACK window and retry policy. The fields fixture in the suite declare
 ```
 
 Build a batch by copying whole column levels through `BatchBuilder`, or import canonical IPC with
-`Batch.fromIpc`. Submitting a batch returns an identity. `pending()` lists the identities still held
-and includes an outcome once it is known. `submitIpc` submits bytes produced by other Arrow tooling.
+`Batch.fromIpc`. A `DURATION` field is `FieldType.DURATION`, and `BatchBuilder.fixed` takes its
+signed nanoseconds as native-order bytes. Submitting a batch returns an identity. `pending()` lists
+the identities still held and includes an outcome once it is known. `submitIpc` submits bytes
+produced by other Arrow tooling.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:submit}}
@@ -486,15 +490,16 @@ array-valued components use Java array identity, so compare their contents expli
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:frame_lifetime}}
 ```
 
-Unsigned 64-bit identities, counts, offsets and durations retain their bits in `long`. Use
+Unsigned 64-bit identities, counts, offsets and waits retain their bits in `long`. Use
 `Long.compareUnsigned` and `Long.toUnsignedString`; fixed-width column buffers use native byte order.
 
 ## Arrow Interop
 
-The library exchanges canonical Arrow IPC bytes. `Batch.fromIpc` validates the exact Arrow schema, one batch and
-row count; `ipc` copies a stream and `ipcBuffer` exposes a retained direct view. Arrow Java is an
-optional application dependency and is not required to load the client jar. The suite round-trips
-through the client's own reader without an Arrow Java dependency.
+The library exchanges canonical Arrow IPC bytes. `Batch.fromIpc` validates the exact Arrow schema,
+in which a `DURATION` field is `Duration(Nanosecond)`, one batch and row count; `ipc` copies a
+stream and `ipcBuffer` exposes a retained direct view. Arrow Java is an optional application
+dependency and is not required to load the client jar. The suite round-trips through the client's
+own reader without an Arrow Java dependency.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:arrow_ipc}}

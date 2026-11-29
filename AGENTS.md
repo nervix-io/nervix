@@ -567,7 +567,8 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   programs and their prepared artifacts, the runtime bridge and execution context, scalar operands,
   selected-row execution of conditional arms, row and batch errors, kernel selection and SIMD use,
   function-family implementations, list conversions and kernels, injected functions, window
-  aggregation and sketches, and retained sequence representation, bounds and recovery.
+  aggregation and sketches, retained sequence representation, bounds and recovery, and adding an
+  internal type or a function.
   [Expression Functions](docs/src/filter-map-functions.md) owns every public function contract.
 - [SIMD Kernels](docs/src/simd-kernels.md): kernel ownership, dispatch or build targets, arithmetic
   or bitmap contracts, byte scanning, typed run execution, scalar/level qualification, SIMD
@@ -575,8 +576,8 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 - [Wire Schema Binding](docs/src/wire-schema-binding.md): a wire format's vocabulary and its Models,
   how a wire type binds internal types, codec `ENCODE` rules, a schemaful codec's decoder, encoder
   or the value model it decodes through, value fidelity, and the stored shapes and canonical text a
-  wire type reaches. [Schemas And Codecs](docs/src/schemas-and-codecs.md) owns the statements and
-  the public binding table.
+  wire type reaches. [Schemas And Codecs](docs/src/schemas-and-codecs.md) owns the statements, the
+  internal types and the public binding table.
 - [Resource Versions And Bindings](docs/src/resource-versions.md): the resource catalog, upload
   installation or replication, version resolution, how a binding is validated, classified, pinned or
   loaded, `REBIND RESOURCE`, the HTTPS listener's certificate installation.
@@ -711,8 +712,14 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 ### Types and sensitivity
 
 - All schemaful operations are exact-type operations. Implicit casts, parsing, stringification,
-  numeric widening or narrowing, datetime/string interchange and wire/internal coercions are
-  forbidden.
+  numeric widening or narrowing, datetime/string and duration/number interchange and wire/internal
+  coercions are forbidden.
+- Every boundary an internal type reaches (a codec, a function family, a client binding, a guest or
+  UDF signature, a connector's mapped value, a stored or peer shape) either carries it in a
+  representation the boundary declares or refuses it when the statement is created, with a typed
+  error naming the field. A statement that creation accepted never fails at run time because a path
+  forgot the type. A change that adds such a boundary, or a type, follows [Adding An Internal
+  Type](docs/src/vm-functions.md#adding-an-internal-type).
 - Scalar operators and scalar functions use their declared scalar operands. Computation on
   `ARRAY` and `VEC` elements uses named list functions, with distinct names for list/list and
   list/scalar arithmetic. New list functions start with `list_` and have names distinct from
@@ -734,8 +741,8 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 - A wire type names a representation its format actually has, never a Nervix type, and a format
   declares no wire type that no internal type can bind.
 - A wire type binds an internal type only through a representation that returns every value it
-  carries unchanged. The exact-type rule above admits no widening or narrowing binding: AVRO `int`
-  binds only `I32` and `long` only `I64`.
+  carries unchanged. The exact-type rule above admits no widening or narrowing binding: of the
+  integer types, AVRO `int` binds only `I32` and `long` only `I64`.
 - An interchange of a non-text internal type, as text or as a number of a unit, is an explicit
   `ENCODE` rule on the codec, and a value the format carries natively takes no rule. A rule may
   select among the representations its internal type declares: `DATETIME` and `BYTES` keep their
@@ -749,9 +756,10 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   rule of its innermost type, under the list field's `ENCODE` rule.
 - A format's decoder and encoder work from the validated pair of wire type and internal type, with
   the rule where the pair leaves a choice, and never read or write a Nervix type name in a payload.
-- A change to a wire type enum or to the encoding rules changes the registry's Model archive header
-  and the consensus keyspace namespace in the same change. A new wire type or rule lands with its
-  binding-matrix entry, a public scenario and its generator, as the checklist in [Wire Schema
+- A change to a wire type enum or to the encoding rules changes the registry's Model archive header,
+  the consensus keyspace namespace and the interconnect's wire contract in the same change. A new
+  wire type or rule lands with its binding-matrix entry, a public scenario and its generator, as the
+  checklist in [Wire Schema
   Binding](docs/src/wire-schema-binding.md#adding-a-wire-type-or-an-encoding-rule) sets out.
 
 ### Construction
@@ -1418,9 +1426,12 @@ at `tests/`, depends on `httparse`.
   declared inside the function when their use stays there and at module level otherwise; a type
   alias for a tuple is not a name for its elements.
 - Internal runtime, application, persistence and domain-clock time uses semantic datetime or
-  timestamp types, never raw Unix integers. Nanosecond Unix integers are boundary representations
-  for serialization, public or cross-node protocols and Arrow timestamp arrays, converted to typed
-  timestamps immediately after decoding and back only at the boundary.
+  timestamp types, never raw Unix integers. A length of time in a Model, a plan or a public value is
+  a `DURATION` or a typed duration, never a bare integer with an unwritten unit; a clause's fixed
+  duration may stay the text its statement wrote, read only by the vocabulary's one duration parser.
+  Nanosecond integers, since the Unix epoch or of elapsed time, are boundary representations for
+  serialization, public or cross-node protocols and Arrow timestamp and duration arrays, converted
+  to the typed value immediately after decoding and back only at the boundary.
 
 ### Collections, conversions and sharing
 
