@@ -391,6 +391,8 @@ mod state_replication;
 mod state_snapshot_exchange;
 mod state_snapshot_transfer;
 mod state_store;
+mod stop_step;
+pub(crate) use stop_step::RuntimeStopStep;
 mod subscription_interests;
 mod subscription_predicate;
 #[cfg(test)]

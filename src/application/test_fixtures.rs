@@ -47,6 +47,7 @@ use rcgen::{
 #[cfg(feature = "shuttle")]
 use super::shutdown::{
     ShutdownCoordinator, ShutdownMoveOutcome, ShutdownPhaseOutcome, ShutdownRequest,
+    TerminalTeardownStep,
 };
 use super::{
     Args,
@@ -1005,6 +1006,18 @@ pub(in crate::application) async fn shut_down_in_phase_order(
     shutdown.begin_save(ShutdownPhaseOutcome::Completed);
     shutdown.begin_moves(ShutdownPhaseOutcome::Completed);
     shutdown.begin_terminal_teardown(ShutdownMoveOutcome::NowhereToMove);
+    for step in [
+        TerminalTeardownStep::ServiceTasks,
+        TerminalTeardownStep::Installations,
+        TerminalTeardownStep::Runtime,
+        TerminalTeardownStep::FailureDetection,
+        TerminalTeardownStep::Consensus,
+        TerminalTeardownStep::Membership,
+        TerminalTeardownStep::Interconnect,
+        TerminalTeardownStep::Storage,
+    ] {
+        shutdown.enter_teardown_step(step);
+    }
     shutdown.finish(ShutdownPhaseOutcome::Completed);
     request
 }
