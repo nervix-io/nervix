@@ -37,6 +37,9 @@ fn iso8601_text_reads_every_spelling_of_a_fixed_length_duration() {
         ("PT1.5H", 5_400 * SECOND),
         ("PT0.000000001S", 1),
         ("P0Y1D", 86_400 * SECOND),
+        ("P0Y0M0W1D", 86_400 * SECOND),
+        ("P106751DT23H47M16.854775807S", i64::MAX),
+        ("-PT153722867M16.854775808S", i64::MIN),
         ("-PT2562047H47M16.854775808S", i64::MIN),
         ("PT2562047H47M16.854775807S", i64::MAX),
     ];
@@ -81,6 +84,12 @@ fn iso8601_text_refuses_calendar_units_unreadable_text_and_what_no_duration_hold
         ("PT1S ", Iso8601Refusal::Unreadable),
         ("PT0.0000000001S", Iso8601Refusal::Unreadable),
         ("PT1.5H30M", Iso8601Refusal::Unreadable),
+        ("P19999Y", Iso8601Refusal::Unreadable),
+        ("P239977M", Iso8601Refusal::Unreadable),
+        ("P1043498W", Iso8601Refusal::Unreadable),
+        ("P7304485D", Iso8601Refusal::Unreadable),
+        ("PT99999999999999S", Iso8601Refusal::Unreadable),
+        ("P7304484D", Iso8601Refusal::OutOfRange),
         ("PT9223372037S", Iso8601Refusal::OutOfRange),
         ("-PT2562047H47M16.854775809S", Iso8601Refusal::OutOfRange),
     ];
