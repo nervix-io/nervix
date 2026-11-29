@@ -316,10 +316,9 @@ impl SessionServiceImpl {
                         .management_event_bytes
                         .as_u64(),
                 );
-                let reported_by = match connectivity.as_ref() {
-                    Some(publication) => Some(publication.leader.node_id()),
-                    None => None,
-                };
+                let reported_by = connectivity
+                    .as_ref()
+                    .map(|publication| publication.leader.node_id());
                 let observed = LicenseObservation {
                     initialized,
                     policy: &policy,
