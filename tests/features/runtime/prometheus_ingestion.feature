@@ -419,3 +419,45 @@ Feature: Prometheus ingestion
       | cluster_size |
       | 1            |
       | 3            |
+
+  @prometheus_poll_backoff
+  Scenario Outline: A query asked to slow down until between two beats runs at the instant its Retry-After names, evaluated at the beat it deferred, on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 200; body {"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[0,"1"]}]}}
+      respond 503; header Retry-After: 4
+      respond 200; body {"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[0,"2"]}]}}
+      respond 200; body {"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[0,"3"]}]}}
+      """
+    And HTTP receiver "api" answers unscripted requests with 'respond 200; body {"status":"success","data":{"resultType":"vector","result":[]}}'
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA sample ( value F64 );
+      CREATE SCHEMA evaluated_sample ( value F64, evaluated_at DATETIME OPTIONAL );
+      CREATE WIRE JSON SCHEMA sample_wire MODE LOOSE ( value number );
+      CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
+      CREATE RELAY samples SCHEMA evaluated_sample UNBRANCHED;
+      CREATE PROMETHEUS CLIENT prom_main CONFIG {
+        'addr' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+      };
+      CREATE PROMETHEUS QUERY INGESTOR prom_samples
+        FROM prom_main QUERY 'up' EVERY 3s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
+        TO samples INHERIT ALL SET evaluated_at = metadata.evaluated_at UNBRANCHED
+        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION samples_subscription TO samples;
+      START;
+      """
+    # The second query is answered 503 and asked to wait four seconds, which ends between the next
+    # two beats. The next beat's query waits for that instant and still evaluates at its beat; the
+    # beat after it queries as usual.
+    Then within "60s" the relay subscription receives payloads whose "evaluated_at" steps by "6s, 3s"
+    And HTTP receiver "api" request 3 arrived at least "4s" after request 2
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

@@ -618,3 +618,92 @@ Feature: HTTP client ingestion
       | 3            | TRACE    |
       | 1            | GET POST |
       | 3            | GET POST |
+
+  @http_poll_backoff
+  Scenario Outline: A poll asked to slow down until between two beats runs at the instant its Retry-After names, as the beat it deferred, on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 200; body {"user_id":1}
+      respond 429; header Retry-After: 4
+      respond 200; body {"user_id":2}
+      respond 200; body {"user_id":3}
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( user_id I64 );
+      CREATE SCHEMA polled_event ( user_id I64, polled_at DATETIME OPTIONAL );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA polled_event UNBRANCHED;
+      CREATE HTTP CLIENT source CONFIG {
+        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 3s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL SET polled_at = metadata.polled_at UNBRANCHED
+        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION event_subscription TO events;
+      START;
+      """
+    # The second poll is answered 429 and asked to wait four seconds, which ends between the next
+    # two beats. The next beat's poll waits for that instant and keeps its beat as its polled_at;
+    # the beat after it polls as usual.
+    Then within "60s" the relay subscription receives payloads whose "polled_at" steps by "6s, 3s"
+    And HTTP receiver "api" request 3 arrived at least "4s" after request 2
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @http_poll_backoff
+  Scenario Outline: A poll asked to slow down for an hour defers one beat and no more, and DESCRIBE INGESTOR shows the server's back-off, on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 200; body {"user_id":1}
+      respond 429; header Retry-After: 3600
+      respond 200; body {"user_id":2}
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( user_id I64 );
+      CREATE SCHEMA polled_event ( user_id I64, polled_at DATETIME OPTIONAL );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA polled_event UNBRANCHED;
+      CREATE HTTP CLIENT source CONFIG {
+        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 3s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL SET polled_at = metadata.polled_at UNBRANCHED
+        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION event_subscription TO events;
+      START;
+      """
+    Then HTTP receiver "api" eventually receives at least 2 requests
+    And within "5s" DESCRIBE INGESTOR "polled" on the leader node contains
+      """
+      server back-off: Retry-After 1h
+      """
+    # An hour's Retry-After defers the next poll by one beat and no more: the beat after the
+    # refused poll is dropped, and the beat after that polls.
+    And within "60s" the relay subscription receives payloads whose "polled_at" steps by "9s"
+    And HTTP receiver "api" request 3 arrived at least "5s" after request 2
+    And within "10s" DESCRIBE INGESTOR "polled" on the leader node contains
+      """
+      server back-off: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

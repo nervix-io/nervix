@@ -922,7 +922,10 @@ see [Database Client Connection Pools](database-client-pools.md). A full pool is
 not a failure, so an acquisition timeout or a lost connection is reported as `ERROR` instead.
 
 Below it, `transient error:` shows the failure the emitter is retrying, and `reconnect backoff:` and
-`reconnect wait:` show the retry's delay and what remains of it. `misconfigured:` follows them and
+`reconnect wait:` show the retry's delay and what remains of it. `server back-off:` shows the delay
+the destination asked for with that failure and the field it stated it in, such as
+`Retry-After 1h` or `gRPC RetryInfo 2s`, or `-`; the retry waits it only up to its `MAX`, so
+`reconnect backoff:` can read shorter. `misconfigured:` follows them and
 shows, in place of `transient error:`, a destination that refuses the writes as the emitter is
 configured, which it retries on the same policy until an operator repairs the setup; of those two
 lines, the one that does not apply reads `-`. `give up in:` shows how long remains before the

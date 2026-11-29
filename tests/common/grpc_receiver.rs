@@ -7,7 +7,8 @@
 //! - **Owns.** One loopback listener serving HTTP/2 without TLS, the connections it accepts, the
 //!   scripted answers their calls take, the calls they captured, the faults they observed, and the
 //!   bounded stop that ends all of them.
-//! - **Depends on.** Tokio, the `h2` server, and gRPC's length-prefixed message framing.
+//! - **Depends on.** Tokio, the `h2` server, gRPC's length-prefixed message framing, and the
+//!   maintained implementation of its status and error details.
 //! - **Must not know.** Scenario state, nodes, Plexus, or what the messages it captures mean.
 //!
 //! # Scripted answers
@@ -15,10 +16,11 @@
 //! Every call is read to the end of its request before it is answered, and each one takes the next
 //! answer from the script. Once the script is empty, calls are accepted: they receive an empty
 //! response message and `grpc-status: 0`, which is a valid answer to any method whose response
-//! message has no required field. A call can instead receive a trailers-only status, lose its
-//! answer when the receiver closes the whole connection, or be held unanswered until the client
-//! resets it. The last two are how a scenario loses an answer to a call the service already
-//! received, and holds a call past its deadline.
+//! message has no required field. A call can instead receive a trailers-only status, with or
+//! without a `google.rpc.RetryInfo` detail that asks the client to wait, lose its answer when the
+//! receiver closes the whole connection, or be held unanswered until the client resets it. The last
+//! two are how a scenario loses an answer to a call the service already received, and holds a call
+//! past its deadline.
 //!
 //! # Bounds
 //!
@@ -40,6 +42,7 @@ use nervix_primitives::{
     time::Instant,
 };
 use nervix_recovery::Discarded as _;
+use otel_tonic_types::{ErrorDetails, StatusExt as _};
 use thiserror::Error;
 
 use super::http_receiver::{
@@ -59,6 +62,9 @@ pub(crate) enum GrpcAnswer {
     Accept,
     /// A trailers-only response carrying this status, which is never `OK`.
     Status(tonic::Code),
+    /// A trailers-only response carrying this status, which is never `OK`, and a
+    /// `google.rpc.RetryInfo` detail that asks the client to wait this long before it tries again.
+    StatusWithRetryInfo { code: tonic::Code, wait: Duration },
     /// Capture the call, then close its connection without answering it or any other call on it.
     LoseResponse,
     /// Capture the call, then answer nothing until the client resets it or the receiver stops.
@@ -649,6 +655,9 @@ impl GrpcCall {
         match self.state.next_answer() {
             GrpcAnswer::Accept => self.accept(&mut respond),
             GrpcAnswer::Status(code) => self.respond_with_status(&mut respond, code),
+            GrpcAnswer::StatusWithRetryInfo { code, wait } => {
+                self.respond_with_retry_info(&mut respond, code, wait);
+            }
             GrpcAnswer::LoseResponse => {
                 self.lost.cancel();
                 // The unanswered stream stays open until the connection that carries it is gone.
@@ -785,6 +794,24 @@ impl GrpcCall {
         ]);
         respond
             .send_response(response, true)
+            .discarded("a client that reset the call no longer reads its answer");
+    }
+
+    /// Answers with a trailers-only response carrying `code` and a `google.rpc.RetryInfo` detail
+    /// that asks the client to wait `wait`, as the maintained status implementation writes it.
+    fn respond_with_retry_info(
+        &self,
+        respond: &mut h2::server::SendResponse<Bytes>,
+        code: tonic::Code,
+        wait: Duration,
+    ) {
+        let status = otel_tonic::Status::with_error_details(
+            otel_tonic::Code::from(i32::from(code)),
+            "scripted by the test receiver",
+            ErrorDetails::with_retry_info(Some(wait)),
+        );
+        respond
+            .send_response(status.into_http::<()>(), true)
             .discarded("a client that reset the call no longer reads its answer");
     }
 

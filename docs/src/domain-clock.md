@@ -726,6 +726,14 @@ misses multiple occurrences, the cadence returns the newest due instant once and
 to the first future boundary. Consumers that need both meanings keep the scheduled due instant
 separate from the fresh execution snapshot taken when work actually runs.
 
+A poll whose predecessor's answer asked to slow down waits on two clocks at once: the physical
+instant the answer's [back-off hint](./connector-contract.md#back-off-hints) names, and the
+cadence's next occurrence. Whichever comes first ends the wait. The physical instant runs the
+deferred poll with its own scheduled due instant; the next occurrence drops the deferred poll, as
+a missed occurrence is dropped, and polls at its own due instant. A paused or slowed paced domain
+therefore never holds a poll longer than its hint asked, and an accelerated one caps the hint at
+one of its own intervals.
+
 [Connector Crates And The Connector Contract](./connector-contract.md#ingestor-boundary) defines
 the paced ingestor's host and connector responsibilities; this chapter owns the cadence's time
 mapping and missed-occurrence behavior.

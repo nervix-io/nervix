@@ -346,8 +346,11 @@ The shared variables are:
   duplicate on this path.
 - `RETRY POLICY BACKOFF <duration> MAX <duration> [GIVE UP AFTER <duration>]` is required by every
   mode. Infrastructure retry delays begin at `BACKOFF`, double on each attempt, and cap at `MAX`. A
-  server-requested delay, such as an HTTP rate-limit interval, can extend an individual delay; one
-  the node's monotonic clock cannot schedule extends nothing. Without `GIVE UP AFTER`, retries
+  server-requested delay, such as an HTTP rate-limit interval, can extend an individual delay up to
+  `MAX` and no further, and only after a transient answer: a misconfigured destination's delay
+  extends nothing. `DESCRIBE EMITTER` shows the delay the server asked for and the field it was
+  stated in on its `server back-off:` line, such as `server back-off: Retry-After 1h`, beside the
+  `reconnect backoff:` it actually waits. Without `GIVE UP AFTER`, retries
   continue with backpressure until the external system recovers or an operator repairs its
   provisioning. [Giving up](#giving-up) describes the limit `GIVE UP AFTER` puts on them.
 
@@ -816,7 +819,8 @@ status (`408`, `425`, `429`, `500`–`599`, `401`, `403` or `407`) whose final h
 one valid `Retry-After` field asks for a delay of its own: whole seconds, or an HTTP date in
 IMF-fixdate, RFC 850 or asctime form, compared with actual UTC when the response arrives. A date
 already past asks for no delay. The next attempt waits for the longer of that delay and the
-backoff, even beyond `MAX`, and the backoff sequence itself continues unchanged. A `Retry-After`
+backoff, up to `MAX` and no further, and the backoff sequence itself continues unchanged. A
+`Retry-After`
 that is missing, repeated in more than one field, malformed, such as fractional seconds, or
 unrepresentable, such as a delay ending after the year 2262, asks for nothing. `Retry-After` never
 turns a delivery or a rejection into a retry.
@@ -899,7 +903,8 @@ Header invocations appear in `SHOW CREATE EMITTER` rather than in `DESCRIBE`.
 While a request is pending after a failed attempt — waiting out its backoff or `Retry-After`,
 or sent again and not yet answered — `DESCRIBE EMITTER` reports that failure as its
 [transient error](metrics-and-observability.md#emitter-outcomes-and-lifecycle), with the `reconnect backoff` the retry waited and the `reconnect wait` still
-left, and the node reports it as a runtime event. It clears once the pending request is delivered.
+left, and the `server back-off` its `Retry-After` asked for, and the node reports it as a runtime
+event. It clears once the pending request is delivered.
 The failure names its cause and, for a response, its status, such as
 `HTTP endpoint answered with retryable status 503`,
 `HTTP endpoint answered with authentication or authorization status 401`,
@@ -3092,11 +3097,12 @@ A write sends its envelopes one at a time, in order, and the answer to each deci
 
 Such an event is sent again until Sentry delivers or rejects it, so a revoked key or a deleted
 project holds the emitter in retry until an operator repairs its client. On every retried status,
-Nervix reads `Retry-After`, as a number of seconds or as an HTTP date taken against actual UTC,
-and `X-Sentry-Rate-Limits`, taking the longest delay any of its quotas names, whatever their
-categories. When the longer of the two exceeds the policy's next backoff delay, the next attempt
-waits for it instead, even beyond `MAX`; a value Nervix cannot read, and a delay the node's
-monotonic clock cannot schedule, extends nothing.
+Nervix reads `Retry-After` the one way every connector reads it, as whole seconds or an HTTP date
+taken against actual UTC, and `X-Sentry-Rate-Limits`, taking the longest delay any of its quotas
+names, whatever their categories. When the longer of the two exceeds the policy's next backoff
+delay, the next attempt waits for it instead, up to `MAX` and no further; a value Nervix cannot
+read, such as fractional `Retry-After` seconds or a date in a zone other than `GMT`, extends
+nothing.
 
 ### OTEL
 
@@ -3399,7 +3405,7 @@ hold.
 Connection failures, timeouts, lost responses, HTTP `429` and `5xx`, gRPC `RESOURCE_EXHAUSTED`, and
 the gRPC codes the OTLP specification lists as retryable — `CANCELLED`, `DEADLINE_EXCEEDED`,
 `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` and `DATA_LOSS` — retry with backpressure.
-`Retry-After` and gRPC `RetryInfo` can extend the declared retry delay. Bad IDs, enum strings,
+`Retry-After` and gRPC `RetryInfo` can extend the declared retry delay up to its `MAX`. Bad IDs, enum strings,
 severity values, numeric ranges, or histogram shapes reject only the affected record through `ON
 MESSAGE ERROR`. HTTP `400` and gRPC `INVALID_ARGUMENT` reject every record in that request without
 retry, with one shared error reference. Any other HTTP status or gRPC code the receiver answers

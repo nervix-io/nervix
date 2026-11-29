@@ -270,3 +270,127 @@ Feature: OTEL Export requests through unknown outcomes
       | 3            | grpc          |
       | 1            | http/protobuf |
       | 3            | http/protobuf |
+
+  @otel_export_retries
+  Scenario Outline: An OTLP/HTTP export waits the Retry-After its receiver names <case>
+    Given HTTP receiver "collector" is running
+    And HTTP receiver "collector" answers with
+      """
+      <response>
+      """
+    And HTTP receiver "collector" answers unscripted requests with "respond 200"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64, body STRING );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE VHOST edge otel-hint-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE OTEL CLIENT otel_main CONFIG {
+        'endpoint' = '{{http_receiver.collector}}',
+        'protocol' = 'http/protobuf',
+        'timeout_ms' = 5000
+      };
+      CREATE OTEL LOGS EMITTER hinted_logs FROM events
+        TO otel_main
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s VALUES { 'time' = now(), 'body' = input.body }
+          RESOURCE { 'service.name' = 'nervix-cucumber' }
+          BATCH MAX MESSAGES 1 MAX SIZE 1KiB
+        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "otel-hint-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":1,"body":"hinted-{{test_id}}"}]
+      """
+    Then HTTP receiver "collector" eventually receives at least 2 requests
+    And HTTP receiver "collector" request 2 repeats the body of request 1
+    And HTTP receiver "collector" request 2 arrived at least "<minimum_gap>" after request 1
+
+    Examples:
+      | cluster_size | case                                    | response                                                        | minimum_gap |
+      | 1            | only up to MAX when it asks for an hour | respond 503; header Retry-After: 3600                           | 3s          |
+      | 3            | only up to MAX when it asks for an hour | respond 503; header Retry-After: 3600                           | 3s          |
+      | 1            | never when its seconds are fractional   | respond 429; header Retry-After: 3600.5                         | 100ms       |
+      | 3            | never when its seconds are fractional   | respond 429; header Retry-After: 3600.5                         | 100ms       |
+      | 1            | never when it is repeated               | respond 429; header Retry-After: 3600; header Retry-After: 3600 | 100ms       |
+      | 3            | never when it is repeated               | respond 429; header Retry-After: 3600; header Retry-After: 3600 | 100ms       |
+
+  @otel_export_retries
+  Scenario Outline: An OTLP/gRPC export waits the RetryInfo its receiver names only up to MAX, and DESCRIBE EMITTER shows it, on <cluster_size> nodes
+    Given OTLP receiver "collector" is running for "grpc"
+    And OTLP receiver "collector" answers with
+      """
+      slow down 1h
+      """
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64, body STRING );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE VHOST edge otel-retry-info-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE OTEL CLIENT otel_main CONFIG {
+        'endpoint' = '{{otlp_receiver.collector}}',
+        'protocol' = 'grpc',
+        'timeout_ms' = 5000
+      };
+      CREATE OTEL LOGS EMITTER hinted_logs FROM events
+        TO otel_main
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 15s VALUES { 'time' = now(), 'body' = input.body }
+          RESOURCE { 'service.name' = 'nervix-cucumber' }
+          BATCH MAX MESSAGES 1 MAX SIZE 1KiB
+        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "otel-retry-info-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":1,"body":"hinted-{{test_id}}"}]
+      """
+    Then OTLP receiver "collector" eventually receives at least 1 export request
+    # The receiver asks for an hour. The retry waits the declared MAX of 15 seconds instead, the
+    # backoff the emitter reports, and the hour shows as the server's back-off until an export
+    # succeeds.
+    And within "10s" DESCRIBE EMITTER "hinted_logs" on the leader node contains
+      """
+      reconnect backoff: 15s
+      """
+    And the last command output contains
+      """
+      server back-off: gRPC RetryInfo 1h
+      """
+    And OTLP receiver "collector" eventually receives at least 2 export requests
+    And OTLP receiver "collector" request 2 repeats request 1
+    And within "10s" DESCRIBE EMITTER "hinted_logs" on the leader node contains
+      """
+      server back-off: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
