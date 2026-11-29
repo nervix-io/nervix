@@ -72,6 +72,8 @@ typedef struct nx_outcome nx_outcome;
 typedef struct nx_inspection nx_inspection;
 typedef struct nx_entity_labels nx_entity_labels;
 typedef struct nx_node_inspection nx_node_inspection;
+typedef struct nx_drop_report nx_drop_report;
+typedef struct nx_stop_report nx_stop_report;
 typedef enum {
     NX_ENTITY_LABEL_VIEW_COMMITTED = 1,
     NX_ENTITY_LABEL_VIEW_STAGED = 2
@@ -526,6 +528,58 @@ typedef enum nx_settlement {
     NX_SETTLEMENT_CONSUMER_ENDED = 5
 } nx_settlement;
 
+/* What a dropped entity held when its nodes destroyed it. */
+typedef enum nx_discarded_work_kind {
+    /* Records an emitter had not delivered. */
+    NX_DISCARDED_UNDELIVERED_RECORDS = 1,
+    /* Rows a reorderer held until their release time. */
+    NX_DISCARDED_HELD_ROWS = 2,
+    NX_DISCARDED_WINDOW_ROWS = 3,
+    /* Records a correlator held until their partner arrived. */
+    NX_DISCARDED_WAITING_RECORDS = 4,
+    /* Messages a REQUIRED WAIT retained until their materialized state was present. */
+    NX_DISCARDED_WAITING_MESSAGES = 5,
+    /* Payloads an ingestor retained without admitting them. */
+    NX_DISCARDED_RETAINED_PAYLOADS = 6,
+    NX_DISCARDED_RELAY_MESSAGES = 7,
+    /* Messages a node had taken in and not passed on. */
+    NX_DISCARDED_UNPROCESSED_MESSAGES = 8
+} nx_discarded_work_kind;
+
+/* How a stop ended. */
+typedef enum nx_stop_ending {
+    /* Every message in motion came to rest before the domain's tasks ended. */
+    NX_STOP_COMPLETED = 1,
+    /* An operator's request ended the domain's tasks while work was still in motion. */
+    NX_STOP_ENFORCED_BY_OPERATOR = 2,
+    /* The licensing stop ended the domain's tasks while work was still in motion. */
+    NX_STOP_ENFORCED_BY_LICENSING = 3
+} nx_stop_ending;
+
+/* What a stop's teardown cut. */
+typedef enum nx_stop_cut_kind {
+    /* Work still in motion that an enforcement cut. */
+    NX_STOP_CUT_ENFORCED = 1,
+    NX_STOP_CUT_WINDOW_ACKNOWLEDGEMENTS = 2,
+    NX_STOP_CUT_REORDERER_ROWS = 3,
+    NX_STOP_CUT_CORRELATOR_RECORDS = 4,
+    NX_STOP_CUT_REQUIRED_WAIT_MESSAGES = 5,
+    NX_STOP_CUT_EMITTER_UNDELIVERED = 6,
+    NX_STOP_CUT_BRANCH_LIMIT_ENTRY = 7,
+    NX_STOP_CUT_RELAY_BATCHES = 8,
+    NX_STOP_CUT_NODE_BATCHES = 9,
+    NX_STOP_CUT_INGESTOR_PAUSE_BUFFER = 10
+} nx_stop_cut_kind;
+
+/* Why a stop's teardown cut what an entity held. */
+typedef enum nx_stop_cut_reason {
+    NX_STOP_CUT_REASON_ENFORCEMENT = 1,
+    /* The kind has no saved form yet, so a stop cuts what it holds rather than wait for it. */
+    NX_STOP_CUT_REASON_NOT_SAVED_YET = 2,
+    /* The stop ended the ingestor's session and the payloads it retained. */
+    NX_STOP_CUT_REASON_SESSION_ENDED = 3
+} nx_stop_cut_reason;
+
 /* ---- Errors ------------------------------------------------------------------------------- */
 
 nx_error_kind nx_error_kind_of(const nx_error *error);
@@ -672,6 +726,56 @@ nx_error *nx_inspection_schema(const nx_inspection *inspection, size_t unit, siz
 /* A verified NXRB RowBatch frame; borrowed until the inspection handle is freed. */
 nx_error *nx_inspection_row_frame(const nx_inspection *inspection, size_t unit, size_t section, size_t frame, const uint8_t **data, size_t *len);
 void nx_inspection_free(nx_inspection *inspection);
+
+/* ---- Drop and stop reports ---------------------------------------------------------------- */
+
+/* Retain what dropping entities discarded, independently of outcome. A DROP, or the COMMIT of a
+   transaction, that dropped an entity that runs on nodes reports it; every other outcome fails with
+   NX_ERROR_INVALID_ARGUMENT. Free with nx_drop_report_free. */
+nx_error *nx_outcome_drop_report(const nx_outcome *outcome, nx_drop_report **out);
+/* The dropped entities, ordered by kind and then by name. */
+size_t nx_drop_report_entity_count(const nx_drop_report *report);
+/* One dropped entity's kind as Plexus names it, such as WINDOW PROCESSOR, its name and how many
+   kinds of work it discarded, zero when it discarded nothing. Returns false when index is outside
+   the list. The bytes borrow the report. */
+bool nx_drop_report_entity(const nx_drop_report *report, size_t index, const uint8_t **kind,
+                           size_t *kind_len, const uint8_t **name, size_t *name_len,
+                           size_t *discarded);
+/* One kind of work an entity discarded and how many records, rows, messages or payloads of it,
+   summed over the nodes that reported. Returns false when either index is outside its list. */
+bool nx_drop_report_discarded(const nx_drop_report *report, size_t entity, size_t index,
+                              nx_discarded_work_kind *kind, uint64_t *items);
+/* The nodes whose discards are not known, in name order. */
+size_t nx_drop_report_unreported_count(const nx_drop_report *report);
+bool nx_drop_report_unreported_node(const nx_drop_report *report, size_t index,
+                                    const uint8_t **name, size_t *name_len);
+void nx_drop_report_free(nx_drop_report *report);
+
+/* Retain how a stop ended and what its teardown cut, independently of outcome. A STOP whose stop
+   ended reports it; every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with
+   nx_stop_report_free. */
+nx_error *nx_outcome_stop_report(const nx_outcome *outcome, nx_stop_report **out);
+void nx_stop_report_domain(const nx_stop_report *report, const uint8_t **domain,
+                           size_t *domain_len);
+nx_stop_ending nx_stop_report_ending(const nx_stop_report *report);
+/* Whether an operator's request enforced the stop, and its execution reference when it did. */
+bool nx_stop_report_enforcing_request(const nx_stop_report *report, const uint8_t **reference,
+                                      size_t *reference_len);
+/* Every node that ran the domain, in name order. */
+size_t nx_stop_report_node_count(const nx_stop_report *report);
+/* One node's name, whether its cuts are known and how many it has. A node that left or restarted
+   before it reported has no known cuts. Returns false when index is outside the list. */
+bool nx_stop_report_node(const nx_stop_report *report, size_t index, const uint8_t **name,
+                         size_t *name_len, bool *reported, size_t *cuts);
+/* One cut of one entity's work on one node: the entity's kind as Plexus names it, its name, what was
+   cut, why, and how many rows, records, messages, batches or payloads. An entity can have several
+   cuts of one kind, one for each state of motion its work was in. Returns false when either index
+   is outside its list. The bytes borrow the report. */
+bool nx_stop_report_cut(const nx_stop_report *report, size_t node, size_t index,
+                        const uint8_t **entity_kind, size_t *entity_kind_len,
+                        const uint8_t **entity, size_t *entity_len, nx_stop_cut_kind *kind,
+                        nx_stop_cut_reason *reason, uint64_t *items);
+void nx_stop_report_free(nx_stop_report *report);
 
 /* ---- Outcomes ----------------------------------------------------------------------------- */
 

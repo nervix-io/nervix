@@ -128,6 +128,24 @@ impl Outcome {
             .map(crate::NodeInspection::new)
     }
 
+    /// What the nodes discarded for the entities the command dropped, retained independently of
+    /// this outcome. `None` for a command that dropped no entity that runs on nodes.
+    pub fn drop_report(&self) -> Option<crate::DropReport> {
+        self.outcome
+            .drop_report
+            .as_deref()
+            .map(crate::DropReport::new)
+    }
+
+    /// How the stop the command requested ended and what it cut, retained independently of this
+    /// outcome. `None` for every other command.
+    pub fn stop_report(&self) -> Option<crate::StopReport> {
+        self.outcome
+            .stop_report
+            .as_deref()
+            .map(crate::StopReport::new)
+    }
+
     pub fn command(&self) -> &CommandOutcome {
         &self.outcome
     }

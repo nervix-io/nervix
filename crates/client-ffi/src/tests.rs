@@ -40,6 +40,7 @@ use crate::{
 
 mod batches;
 mod clock_events;
+mod command_reports;
 mod connect_options;
 mod domain_clock;
 mod endpoints;
@@ -1000,6 +1001,8 @@ fn command_outcome(disposition: CommandDisposition, subscription: bool) -> Comma
         resource_upload: None,
         backup: None,
         restore: None,
+        drop_report: None,
+        stop_report: None,
     }
 }
 

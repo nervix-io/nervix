@@ -9,7 +9,7 @@
 use nervix_consensus::CommandExecution;
 use nervix_models::{
     CommandExecutionReference, DomainName, DomainStatus, OperatorStopRequest, StopDomain,
-    StopRequest, StopRequestId, WaitLimit,
+    StopReport, StopRequest, StopRequestId, WaitLimit,
 };
 
 use super::answer::{cancelled_answer, stopped_answer};
@@ -180,12 +180,19 @@ impl SessionServiceImpl {
             && ending.resolved.contains(own)
         {
             // The answer names what the stop cut, so it waits for the report beside the ending.
-            if ending.report.is_none() {
+            let Some(teardown) = &ending.report else {
                 return StopResolution::Waiting;
-            }
-            return StopResolution::Ended(Box::new(command_ok(stopped_answer(
-                domain, ending, own,
-            ))));
+            };
+            let report = StopReport {
+                domain: domain.clone(),
+                ending: ending.ending.clone(),
+                teardown: teardown.clone(),
+            };
+            let message = stopped_answer(&report, own);
+            return StopResolution::Ended(Box::new(CommandResult {
+                stop_report: Some(Box::new(report)),
+                ..command_ok(message)
+            }));
         }
         StopResolution::Withdrawn
     }

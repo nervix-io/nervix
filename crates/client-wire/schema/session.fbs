@@ -1859,6 +1859,149 @@ table UserLabelOwner { name: string (required); }
 union EntityLabelOwner { ModelLabelOwner, DomainLabelOwner, ResourceLabelOwner, UserLabelOwner }
 table EntityLabelsInspection { owner: EntityLabelOwner (required); labels: [LabelEntry] (required); policy: EntityLabelPolicy (required); view: EntityLabelView (required); }
 
+// ---------------------------------------------------------------------------------------------
+// Drop and stop reports
+// ---------------------------------------------------------------------------------------------
+
+/// What a dropped entity held when its nodes destroyed it. The entity's share of every message of
+/// each kind was released as done.
+enum DiscardedWorkKind : ubyte {
+  /// Records an emitter had not delivered.
+  UndeliveredRecords,
+  /// Rows a reorderer held until their release time.
+  HeldRows,
+  /// Rows resting in a window.
+  WindowRows,
+  /// Records a correlator held until their partner arrived.
+  WaitingRecords,
+  /// Messages a REQUIRED WAIT retained until their materialized state was present.
+  WaitingMessages,
+  /// Payloads an ingestor retained without admitting them.
+  RetainedPayloads,
+  /// Messages a relay held for its consumers.
+  RelayMessages,
+  /// Messages a node had taken in and not passed on.
+  UnprocessedMessages
+}
+
+/// Work of one kind discarded for a dropped entity, summed over the nodes that reported.
+table DiscardedWork {
+  /// Required.
+  kind: DiscardedWorkKind = null;
+  /// Records, rows, messages or payloads, as the kind counts them.
+  items: ulong;
+}
+
+/// One entity a change dropped and what the nodes that reported discarded for it.
+table DroppedEntity {
+  entity: NodeRef (required);
+  /// In strictly ascending DiscardedWorkKind order. Empty when nothing was discarded.
+  discarded: [DiscardedWork] (required);
+}
+
+/// What the nodes discarded for the entities a change dropped.
+table DropReport {
+  /// Every entity the change dropped that runs on nodes, in strictly ascending order of its kind's
+  /// text, such as `window_processor`, and then of its name.
+  entities: [DroppedEntity] (required);
+  /// The nodes whose discards are not known, because they left, did not report in time, or
+  /// restarted after they applied the change. In strictly ascending name order.
+  unreported: [string] (required);
+}
+
+/// Every message in motion came to rest before the domain's tasks ended.
+table StopCompleted {}
+
+/// The STOP an operator requested under this execution reference.
+table OperatorStopRequest {
+  execution_reference: string (required);
+}
+
+/// The licensing stop gate's request.
+table LicensingStopRequest {}
+
+/// A request to stop a domain.
+union StopRequest {
+  OperatorStopRequest,
+  LicensingStopRequest
+}
+
+/// A request ended the domain's tasks while work was still in motion.
+table StopEnforced {
+  /// The request whose ENFORCE, or the licensing stop's fixed time, ended them.
+  by: StopRequest (required);
+}
+
+/// How the stop of a domain ended.
+union StopEnding {
+  StopCompleted,
+  StopEnforced
+}
+
+/// What a stop's teardown cut. Every kind but Enforced is held work that has no saved form yet, or
+/// was discarded with the ingestor session that held it.
+enum StopCutKind : ubyte {
+  /// Work still in motion that an enforcement cut.
+  Enforced,
+  /// The acknowledgements still pending for rows resting in a window.
+  WindowAcknowledgements,
+  /// Rows a reorderer holds until their release time.
+  ReordererRows,
+  /// Records a correlator holds until their partner arrives.
+  CorrelatorRecords,
+  /// Messages a REQUIRED WAIT retains until their state is present.
+  RequiredWaitMessages,
+  /// Records an emitter had not delivered.
+  EmitterUndelivered,
+  /// The message an entry point holds at the limit of branches.
+  BranchLimitEntry,
+  /// Batches a relay holds that its consumers cannot take.
+  RelayBatches,
+  /// Batches a node still holds that cannot move on.
+  NodeBatches,
+  /// Payloads an ingestor's quiesce buffer retained for a pause still open at the stop.
+  IngestorPauseBuffer
+}
+
+/// One cut of one entity's work on one node. An entity that held work in several states of motion,
+/// such as a publish on the wire beside records waiting for the next flush, has a cut of the same
+/// kind for each of them, and one record can be part of more than one, so cuts of one kind do not
+/// add up to a number of records.
+table StopCut {
+  entity: NodeRef (required);
+  /// Required.
+  kind: StopCutKind = null;
+  /// Rows, records, messages, batches or payloads, as the kind counts them.
+  items: ulong;
+}
+
+/// Every cut of one node's teardown, empty when it cut nothing.
+table ReportedStopCuts {
+  cuts: [StopCut] (required);
+}
+
+/// The node left or restarted before its report was collected, so what it cut is not known.
+table UnreportedStopCuts {}
+
+union NodeStopCuts {
+  ReportedStopCuts,
+  UnreportedStopCuts
+}
+
+/// What one node that ran the domain cut.
+table NodeStopReport {
+  node: string (required);
+  cuts: NodeStopCuts (required);
+}
+
+/// How the stop of a domain ended, and what its teardown cut.
+table StopReport {
+  domain: string (required);
+  ending: StopEnding (required);
+  /// Every node that ran the domain, in strictly ascending name order.
+  nodes: [NodeStopReport] (required);
+}
+
 table CommandOutcome {
   /// The execution_reference of the request.
   execution_reference: string (required);
@@ -1892,6 +2035,11 @@ table CommandOutcome {
   entity_labels: EntityLabelsInspection;
   /// Committed node facts and observed membership flags, regardless of the requested format.
   node_inspection: NodeInspection;
+  /// Present when the command dropped entities that run on nodes: a DROP of one, or the COMMIT of a
+  /// transaction that dropped some. The message renders it too.
+  drop_report: DropReport;
+  /// Present when the command was a STOP whose stop ended. The message renders it too.
+  stop_report: StopReport;
 }
 
 table TransactionAttached {

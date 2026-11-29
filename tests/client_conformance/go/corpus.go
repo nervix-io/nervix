@@ -251,6 +251,20 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 		}
 		lines = append(lines, restore...)
 	}
+	if report := outcome.DropReport(nil); report != nil {
+		dropped, err := dropReportLines(report)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, dropped...)
+	}
+	if report := outcome.StopReport(nil); report != nil {
+		stopped, err := stopReportLines(report)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, stopped...)
+	}
 	if state := outcome.State(nil); state != nil {
 		inspected, err := stateInspectionLines(state)
 		if err != nil {
@@ -368,6 +382,113 @@ func restoreReportLines(report *session.RestoreReport) ([]string, error) {
 		lines = append(lines, fmt.Sprintf("RESTORE_STEP kind=%s domain=%s outcome=%s",
 			session.EnumNamesRestoreStepKind[*kind], orNone(domain),
 			session.EnumNamesRestoreStepOutcome[*outcome]))
+	}
+	return lines, nil
+}
+
+// entityText renders a reference to one entity as its kind and its name.
+func entityText(entity *session.NodeRef) (string, error) {
+	if entity == nil || entity.Kind() == nil {
+		return "", errors.New("an entity reference lacks its kind")
+	}
+	return fmt.Sprintf("%s/%s", session.EnumNamesModelKind[*entity.Kind()], entity.Name()), nil
+}
+
+// dropReportLines renders what dropping entities discarded, by entity and kind.
+func dropReportLines(report *session.DropReport) ([]string, error) {
+	unreported := "none"
+	if report.UnreportedLength() > 0 {
+		nodes := make([]string, 0, report.UnreportedLength())
+		for index := 0; index < report.UnreportedLength(); index++ {
+			nodes = append(nodes, string(report.Unreported(index)))
+		}
+		unreported = strings.Join(nodes, ",")
+	}
+	lines := []string{"DROP unreported=" + unreported}
+	for index := 0; index < report.EntitiesLength(); index++ {
+		dropped := new(session.DroppedEntity)
+		if !report.Entities(dropped, index) {
+			return nil, errors.New("a dropped entity is missing")
+		}
+		entity, err := entityText(dropped.Entity(nil))
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, "DROPPED entity="+entity)
+		for work := 0; work < dropped.DiscardedLength(); work++ {
+			discarded := new(session.DiscardedWork)
+			if !dropped.Discarded(discarded, work) || discarded.Kind() == nil {
+				return nil, errors.New("discarded work lacks its kind")
+			}
+			lines = append(lines, fmt.Sprintf("DISCARDED kind=%s items=%d",
+				session.EnumNamesDiscardedWorkKind[*discarded.Kind()], discarded.Items()))
+		}
+	}
+	return lines, nil
+}
+
+// stopEndingText renders how a stop ended and the request that enforced it.
+func stopEndingText(report *session.StopReport) (string, error) {
+	if report.EndingType() == session.StopEndingStopCompleted {
+		return "completed", nil
+	}
+	if report.EndingType() != session.StopEndingStopEnforced {
+		return "", fmt.Errorf("undeclared stop ending %d", report.EndingType())
+	}
+	enforced := new(session.StopEnforced)
+	if err := union(report.Ending, enforced); err != nil {
+		return "", err
+	}
+	switch enforced.ByType() {
+	case session.StopRequestLicensingStopRequest:
+		return "enforced by=licensing", nil
+	case session.StopRequestOperatorStopRequest:
+		operator := new(session.OperatorStopRequest)
+		if err := union(enforced.By, operator); err != nil {
+			return "", err
+		}
+		return "enforced by=operator:" + string(operator.ExecutionReference()), nil
+	default:
+		return "", fmt.Errorf("undeclared stop request %d", enforced.ByType())
+	}
+}
+
+// stopReportLines renders how a stop ended and what each node's teardown cut.
+func stopReportLines(report *session.StopReport) ([]string, error) {
+	ending, err := stopEndingText(report)
+	if err != nil {
+		return nil, err
+	}
+	lines := []string{fmt.Sprintf("STOP domain=%s ending=%s", report.Domain(), ending)}
+	for index := 0; index < report.NodesLength(); index++ {
+		node := new(session.NodeStopReport)
+		if !report.Nodes(node, index) {
+			return nil, errors.New("a stop report lacks a node")
+		}
+		if node.CutsType() == session.NodeStopCutsUnreportedStopCuts {
+			lines = append(lines, fmt.Sprintf("STOP_NODE name=%s cuts=unreported", node.Node()))
+			continue
+		}
+		if node.CutsType() != session.NodeStopCutsReportedStopCuts {
+			return nil, fmt.Errorf("undeclared stop cuts %d", node.CutsType())
+		}
+		reported := new(session.ReportedStopCuts)
+		if err := union(node.Cuts, reported); err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("STOP_NODE name=%s cuts=%d", node.Node(), reported.CutsLength()))
+		for position := 0; position < reported.CutsLength(); position++ {
+			cut := new(session.StopCut)
+			if !reported.Cuts(cut, position) || cut.Kind() == nil {
+				return nil, errors.New("a stop cut lacks its kind")
+			}
+			entity, err := entityText(cut.Entity(nil))
+			if err != nil {
+				return nil, err
+			}
+			lines = append(lines, fmt.Sprintf("STOP_CUT entity=%s kind=%s items=%d",
+				entity, session.EnumNamesStopCutKind[*cut.Kind()], cut.Items()))
+		}
 	}
 	return lines, nil
 }

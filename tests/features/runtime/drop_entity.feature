@@ -703,6 +703,150 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 1            |
       | 3            |
 
+  @drop_entity_cancelled
+  Scenario Outline: A transaction that drops an entity and creates it again unchanged reports no drop and waits for nothing on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, id STRING );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event BRANCHED BY by_tenant;
+      CREATE DEDUPLICATOR dedup_events FROM incoming
+        DEDUPLICATE ON input.id
+        MAX TIME 10m
+        BRANCHED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      START;
+      """
+    Given client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    # The run leaves the graph as it was: the deduplicator is neither destroyed nor emptied, so the
+    # answer claims no drop, and it does not wait for a revision that dropped one.
+    And within "15s" client "operator" executes these Plexus commands
+      """
+      BEGIN;
+      DROP DEDUPLICATOR dedup_events;
+      CREATE DEDUPLICATOR dedup_events FROM incoming
+        DEDUPLICATE ON input.id
+        MAX TIME 10m
+        BRANCHED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      COMMIT;
+      """
+    Then the last command output contains
+      """
+      quiesce level: DYNAMIC
+      """
+    And the last command output does not contain
+      """
+      dedup_events
+      """
+    And the last command carries no drop report
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @drop_entity_changed
+  Scenario Outline: A transaction that drops an entity and creates it again with another setting keeps its state and reports no drop on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, id STRING );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, id string );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event BRANCHED BY by_tenant;
+      CREATE VHOST edge changed-drop-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE DEDUPLICATOR dedup_events FROM incoming
+        DEDUPLICATE ON input.id
+        MAX TIME 10m
+        BRANCHED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE SUBSCRIPTION unique_rows TO unique_events;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "changed-drop-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","id":"1"}
+      """
+    And http payload is posted to node "node-1" with host "changed-drop-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"globex","id":"1"}
+      """
+    Then within "30s" the relay subscription receives payloads
+      """
+      {"id":"1","tenant":"acme"}
+      {"id":"1","tenant":"globex"}
+      """
+    # A second session commits the transaction, so the subscription stays open across it.
+    Given client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    And client "operator" executes these Plexus commands
+      """
+      BEGIN;
+      DROP DEDUPLICATOR dedup_events;
+      CREATE DEDUPLICATOR dedup_events FROM incoming
+        DEDUPLICATE ON input.id
+        MAX TIME 20m
+        BRANCHED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      COMMIT;
+      """
+    Then the last command carries no drop report
+    And the last command output does not contain
+      """
+      dedup_events
+      """
+    # The run changed the deduplicator and dropped nothing: each branch still knows the id it saw.
+    When http payload is posted to node "node-1" with host "changed-drop-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","id":"1"}
+      """
+    And http payload is posted to node "node-1" with host "changed-drop-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"globex","id":"1"}
+      """
+    And http payload is posted to node "node-1" with host "changed-drop-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","id":"2"}
+      """
+    And http payload is posted to node "node-1" with host "changed-drop-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"globex","id":"2"}
+      """
+    Then within "30s" the relay subscription receives payloads
+      """
+      {"id":"2","tenant":"acme"}
+      {"id":"2","tenant":"globex"}
+      """
+    And the relay subscription does not receive a payload within "3s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @drop_entity_recreated_empty
   Scenario: A deduplicator dropped while a node is down and created again starts empty on every node
     Given Kafka is running

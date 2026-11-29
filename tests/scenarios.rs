@@ -223,6 +223,7 @@ mod client_producers;
 mod client_reply_kind;
 mod client_traffic;
 mod cluster_identity;
+mod command_reports;
 mod common;
 mod database_batches;
 #[cfg(feature = "deloxide")]
@@ -19392,11 +19393,12 @@ async fn execute_command_request_with_reference_on_leader(
     world.last_command_disposition = Some(result.disposition.clone());
     if result.succeeded() {
         world.last_command_error = None;
-        world.last_command_output = Some(result.message);
+        world.last_command_output = Some(result.message.clone());
     } else {
         world.last_command_output = None;
-        world.last_command_error = Some(result.message);
+        world.last_command_error = Some(result.message.clone());
     }
+    world.last_client_outcome = Some(ClientCommandOutcome::from(result));
 }
 
 #[then("the last command request reports an expired execution reference")]
@@ -19617,7 +19619,8 @@ async fn then_background_command_request_succeeds(world: &mut ScenarioWorld) {
         result.message
     );
     world.last_command_error = None;
-    world.last_command_output = Some(result.message);
+    world.last_command_output = Some(result.message.clone());
+    world.last_client_outcome = Some(ClientCommandOutcome::from(result));
 }
 
 #[when(expr = "client {string} begins executing these Plexus commands in the background")]

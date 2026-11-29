@@ -109,6 +109,16 @@ codes!(inspection_rejection(host::InspectionRejection) {
 });
 codes!(inspection_stage(host::InspectionStage) {Live=1,Stored=2});
 codes!(inspection_unit_kind(host::InspectionUnitKind) {Single=1,Partition=2,Instance=3});
+codes!(discarded_work_kind(host::DiscardedWorkKind) {
+    UndeliveredRecords=1,HeldRows=2,WindowRows=3,WaitingRecords=4,WaitingMessages=5,
+    RetainedPayloads=6,RelayMessages=7,UnprocessedMessages=8,
+});
+codes!(stop_ending(host::StopEnding) {Completed=1,EnforcedByOperator=2,EnforcedByLicensing=3});
+codes!(stop_cut_kind(host::StopCutKind) {
+    Enforced=1,WindowAcknowledgements=2,ReordererRows=3,CorrelatorRecords=4,RequiredWaitMessages=5,
+    EmitterUndelivered=6,BranchLimitEntry=7,RelayBatches=8,NodeBatches=9,IngestorPauseBuffer=10,
+});
+codes!(stop_cut_reason(host::StopCutReason) {Enforcement=1,NotSavedYet=2,SessionEnded=3});
 codes!(event_kind(host::EventKind) {
     Rows=1,DeliveryLost=2,RowsSkipped=3,Ended=4,Interrupted=5,ConsumerOverflow=6,RestorationFailed=7,
 });

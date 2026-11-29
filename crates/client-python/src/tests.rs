@@ -10,6 +10,8 @@
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 
+#[path = "command_report_tests.rs"]
+mod command_reports;
 #[path = "inspection_tests.rs"]
 mod inspection;
 mod server;

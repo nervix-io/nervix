@@ -24,14 +24,14 @@ use nervix_models::{
     ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
     ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
     CommandExecutionReference, DomainClockObservation, DomainClockObservedState,
-    DomainClockTickObservation, ModelKind, ModelName, NodeRef, ParseAsType, PlacementPolicy,
-    RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive, RestoreMode, RestoreReport,
-    RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField,
-    Timestamp,
+    DomainClockTickObservation, DropReport, ModelKind, ModelName, NodeRef, NodeStopReport,
+    ParseAsType, PlacementPolicy, RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive,
+    RestoreMode, RestoreReport, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
+    RestoredUsers, SchemaField, StopEnding, StopReport, StopRequestId, Timestamp,
 };
 
 use super::{
-    fixtures::{limits, name, non_zero, request},
+    fixtures::{limits, name, non_zero, reference, request},
     samples::{
         client_messages, command_outcome, diagnostics, domain_clock_observations, leader, producer,
         producer_description, producer_fields, row_schema, rows_frame, subscription,
@@ -516,6 +516,20 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         (
+            "server_command_drop_report.nxsm",
+            reply(
+                32,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.drop_report =
+                        Some(Box::new(crate::command_reports::tests::drop_example()));
+                    outcome
+                })),
+            ),
+        ),
+        (
             "server_command_failed.nxsm",
             command(1, CommandDisposition::Failed),
         ),
@@ -699,6 +713,57 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                         crate::StateInspectionRejection::StaleContinuation,
                     );
                     outcome.state = Some(Box::new(state));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_stop_completed.nxsm",
+            reply(
+                33,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.stop_report = Some(Box::new(
+                        crate::command_reports::tests::stop_example(StopEnding::Completed),
+                    ));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_stop_enforced.nxsm",
+            reply(
+                34,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.stop_report = Some(Box::new(
+                        crate::command_reports::tests::stop_example(StopEnding::Enforced {
+                            by: StopRequestId::Operator(reference(
+                                "0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44",
+                            )),
+                        }),
+                    ));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_stop_licensing.nxsm",
+            reply(
+                35,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.stop_report = Some(Box::new(
+                        crate::command_reports::tests::stop_example(StopEnding::Enforced {
+                            by: StopRequestId::Licensing,
+                        }),
+                    ));
                     outcome
                 })),
             ),
@@ -2031,6 +2096,12 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
     if let Some(report) = &outcome.restore {
         render_restore_report(report, lines);
     }
+    if let Some(report) = &outcome.drop_report {
+        render_drop_report(report, lines);
+    }
+    if let Some(report) = &outcome.stop_report {
+        render_stop_report(report, lines);
+    }
     if let Some(state) = &outcome.state {
         render_state_inspection(state, lines);
     }
@@ -2108,6 +2179,60 @@ fn render_restore_report(report: &RestoreReport, lines: &mut Vec<String>) {
             "RESTORE_STEP kind={kind} domain={domain} outcome={:?}",
             step.outcome
         ));
+    }
+}
+
+fn render_drop_report(report: &DropReport, lines: &mut Vec<String>) {
+    let mut unreported = report
+        .unreported
+        .iter()
+        .map(|node| node.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    if unreported.is_empty() {
+        unreported = "none".to_string();
+    }
+    lines.push(format!("DROP unreported={unreported}"));
+    for (entity, discarded) in &report.entities {
+        lines.push(format!(
+            "DROPPED entity={:?}/{}",
+            entity.kind, entity.identifier
+        ));
+        for (kind, items) in discarded {
+            lines.push(format!("DISCARDED kind={kind:?} items={items}"));
+        }
+    }
+}
+
+fn render_stop_report(report: &StopReport, lines: &mut Vec<String>) {
+    let ending = match &report.ending {
+        StopEnding::Completed => "completed".to_string(),
+        StopEnding::Enforced {
+            by: StopRequestId::Operator(reference),
+        } => format!("enforced by=operator:{reference}"),
+        StopEnding::Enforced {
+            by: StopRequestId::Licensing,
+        } => "enforced by=licensing".to_string(),
+    };
+    lines.push(format!(
+        "STOP domain={} ending={ending}",
+        report.domain.as_str()
+    ));
+    for (node, teardown) in &report.teardown.nodes {
+        let cuts = match teardown {
+            NodeStopReport::Reported { cuts } => cuts,
+            NodeStopReport::Unreported => {
+                lines.push(format!("STOP_NODE name={node} cuts=unreported"));
+                continue;
+            }
+        };
+        lines.push(format!("STOP_NODE name={node} cuts={}", cuts.len()));
+        for cut in cuts {
+            lines.push(format!(
+                "STOP_CUT entity={:?}/{} kind={:?} items={}",
+                cut.entity_kind, cut.entity, cut.kind, cut.items
+            ));
+        }
     }
 }
 

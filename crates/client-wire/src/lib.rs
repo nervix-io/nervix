@@ -35,6 +35,7 @@ mod backup;
 mod choice;
 mod codec;
 mod command;
+mod command_reports;
 mod common;
 mod consumer;
 mod domain;

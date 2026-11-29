@@ -374,6 +374,8 @@ pub(crate) fn command_outcome(disposition: CommandDisposition) -> CommandOutcome
         resource: None,
         backup: None,
         restore: None,
+        drop_report: None,
+        stop_report: None,
     }
 }
 
