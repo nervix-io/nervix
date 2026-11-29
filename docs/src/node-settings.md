@@ -962,12 +962,14 @@ Raft timings rely on it. A node does not configure its election timeouts: a foll
 election after a randomized timeout between six and twelve of its own heartbeat intervals, 1.5 to 3
 seconds by default. A compatible leader's heartbeat is shorter than twice the follower's, so the
 slowest heartbeat a compatible leader sends stays within a third of the follower's minimum
-election timeout. Gossip derives its failure detector the same way: it assumes ten gossip
-intervals between a peer's heartbeats until it has observed some, and takes no gap longer than
-twenty gossip intervals as a sample, 5 and 10 seconds by default. A stopping node keeps gossiping
-until two gossip intervals, 1 second by default, have passed since it advertised that it is
-terminating, so its peers hear the advertisement before it leaves
-([Terminal Teardown](shutdown.md#terminal-teardown)).
+election timeout. Gossip derives its failure detector the same way: beside the intervals it measured
+between a peer's heartbeats it counts five assumed ones of ten gossip intervals, and it takes no gap
+longer than twenty gossip intervals as one, 5 and 10 seconds by default. The detector's other values
+are fixed ([How Gossip Judges A Peer](interconnect.md#how-gossip-judges-a-peer)): how many of its
+usual intervals a peer may be silent, how many intervals its usual one is learned from, and how long
+a dead run stays. A stopping node keeps gossiping until two gossip intervals, 1 second by default,
+have passed since it advertised that it is terminating, so its peers hear the advertisement before
+it leaves ([Terminal Teardown](shutdown.md#terminal-teardown)).
 
 The maximum Raft election timeout also bounds the leader lease and a heartbeat's response wait.
 The interval still schedules heartbeats; an answer later than one interval but inside the lease
@@ -1800,10 +1802,12 @@ not node settings. The current resolution is documented in
 
 The per-session bounds of the [client session protocol](client-session-protocol.md) (requests in
 flight, producers, consumers and batch credit), the chunk bounds both peers of a stream check, the
-process exit statuses and the forced-exit report bound of [Shutdown](shutdown.md#exit-status), and
-the absence markers of packed atomic encodings are fixed the same way, each at its owner. A memory
-charge that mirrors a buffer sized by `--execution-bulk-chunk-bytes` derives from the resolved bulk
-chunk rather than repeating its default.
+process exit statuses and the forced-exit report bound of [Shutdown](shutdown.md#exit-status), the
+[phi threshold and sampling window of the gossip failure
+detector](interconnect.md#how-gossip-judges-a-peer), and the absence markers of packed atomic
+encodings are fixed the same way, each at its owner. A memory charge that mirrors a buffer sized by
+`--execution-bulk-chunk-bytes` derives from the resolved bulk chunk rather than repeating its
+default.
 
 The shared session codec in `nervix-client-wire` fixes the WebSocket close codes RFC 6455
 assigns, the frame header and the table and traversal budgets of rule F-3 of the
