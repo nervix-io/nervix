@@ -1093,10 +1093,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/duration-interchange/src/__fuzz__/properties__bolero_iso8601_text_is_read_exactly_or_refused/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "duration-interchange-iso8601-text"
-invariant = "Arbitrary duration text reads as exactly the duration a separate reading of the ISO 8601 grammar gives, or is refused with the same typed reason: unreadable, a calendar unit or outside the 64-bit nanosecond range; reading it never panics."
+invariant = "Duration text drawn from the grammar's own parts, edited, or drawn symbol by symbol reads as exactly the duration a separate reading of the ISO 8601 grammar gives, or is refused with the same typed reason: unreadable, a nonzero calendar unit or outside the 64-bit nanosecond range; text with a count past what jiff holds for its unit is refused; reading never panics."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-duration-interchange"

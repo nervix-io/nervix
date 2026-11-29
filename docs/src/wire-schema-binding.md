@@ -166,13 +166,14 @@ payload.
 - `ISO8601` reads jiff's Temporal ISO 8601 duration grammar whole: an optional `+` or `-`, `P`, date
   units, then `T` and time units, a fraction of up to nine digits after a `.` or a `,` on the last
   unit, and designators in either case, so `P1DT2H`, `PT1M30.5S`, `-PT5S` and `pt1h0,5s` all read.
-  A day is exactly 24 hours. Years, months and weeks have no fixed length and refuse the payload
-  with the unit named, and so do text the grammar does not read and a value outside the 64-bit
-  nanosecond range. The encoders write one canonical form, jiff's printing of a signed duration:
-  hours as the largest unit, uppercase designators, a leading `-` below zero and only the fraction
-  digits the value needs, such as `PT26H3M4.5S`, `-PT24H0.5S` and `PT0S`. It counts hours rather
-  than days because ISO 8601's day is a nominal calendar day, so a reader never has to guess whether
-  a `P1D` means 24 hours.
+  A day is exactly 24 hours. Years, months and weeks have no fixed length, so text that counts any
+  of them refuses the payload with the unit named, while `P0Y1D`, which counts none, is one day.
+  Text jiff does not read refuses the payload too, a count past what jiff holds for its unit, such
+  as 20,000 years, included, and so does a value outside the 64-bit nanosecond range. The encoders
+  write one canonical form, jiff's printing of a signed duration: hours as the largest unit,
+  uppercase designators, a leading `-` below zero and only the fraction digits the value needs, such
+  as `PT26H3M4.5S`, `-PT24H0.5S` and `PT0S`. It counts hours rather than days because ISO 8601's day
+  is a nominal calendar day, so a reader never has to guess whether a `P1D` means 24 hours.
 - `NANOS`, `MICROS`, `MILLIS` and `SECONDS` write a duration as a number of their unit. An integer
   wire type holds a whole number of the unit: a value that is not one fails its row, unless the rule
   writes `ROUND`, to the nearest and halfway away from zero as `duration_round` rounds, `CEIL`, up,

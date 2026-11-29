@@ -380,9 +380,9 @@ CREATE WIRE JSON CODEC job_codec FROM WIRE SCHEMA job_wire TO SCHEMA job
 `ISO8601` text names days, hours, minutes and seconds, with up to nine fraction digits on the last
 unit, a leading `-` for a value below zero, designators in either case and a `.` or `,` before a
 fraction: `PT1M30.5S`, `-PT5S`, `P1DT2H` and `pt1h0,5s` all read, and a day is 24 hours. Years,
-months and weeks have no fixed length, so text that names them is refused. A codec writes one form:
-hours as the largest unit, such as `PT26H3M4.5S` for one day, two hours, three minutes and 4.5
-seconds, `-PT5S` and `PT0S`.
+months and weeks have no fixed length, so text that counts any of them is refused, while `P0Y1D` is
+one day. A codec writes one form: hours as the largest unit, such as `PT26H3M4.5S` for one day, two
+hours, three minutes and 4.5 seconds, `-PT5S` and `PT0S`.
 
 `MICROS`, `MILLIS` and `SECONDS` are coarser than a `DURATION`, so a value need not be a whole number
 of their unit. Without a rounding word, a whole-number field refuses such a value for its row, and a
