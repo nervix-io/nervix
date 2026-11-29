@@ -1034,7 +1034,10 @@ the same committed policy, as [Application Health And
 Availability](#application-health-and-availability) describes. A connection that closes fails every
 stream it carried. Membership decides that a peer left: a typed request that requires a live target
 ends as `TargetLeft` when its target leaves the published live set, and a departed or replaced owner
-is replaced by failover, whose route change ends the deliveries and streams that named it.
+is replaced by failover, whose route change ends the deliveries and streams that named it. A
+stopping node goes on judging its peers until its runtime has stopped, so whatever its runtime's
+stop still waits for ends as it would while the node serves
+([Terminal Teardown](./shutdown.md#terminal-teardown)).
 Connection setup, the one exchange that runs before a connection exists to watch, keeps its
 five-second budget covering DNS, TCP, TLS, HTTP/2 and connection binding; refusing a connection
 during binding is part of setting it up and uses the same budget.

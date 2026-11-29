@@ -100,7 +100,7 @@ use nervix_server::{
     FaultInjection, ModelPublicationRefusalKind, SchedulerMode, WasmStateResetRequestError,
     application::{
         InternalTransportMode, NODE_TAGS_OPTION, SettingOverride, ShutdownMoveOutcome,
-        run_server_process,
+        TerminalTeardownStep, run_server_process,
     },
     memory_pressure::MemoryPressureConfig,
     runtime::revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
@@ -14641,6 +14641,39 @@ async fn then_node_is_still_saving_or_moving_after(
         "node '{node_id}' was expected to be still saving or moving after {wait:?}, but its \
          shutdown stood {progress:?}"
     );
+}
+
+/// Holds a stopping node to a step of terminal teardown that something it waits for keeps it on.
+#[then(expr = "within {string} the terminal teardown of node {string} is on the step {string}")]
+async fn then_terminal_teardown_is_on_step(
+    world: &mut ScenarioWorld,
+    limit: String,
+    node_id: String,
+    teardown_step: String,
+) {
+    let limit = parse_duration_text(&limit).expect("step duration must be a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    let expected = teardown_step
+        .parse::<TerminalTeardownStep>()
+        .unwrap_or_else(|error| {
+            panic!("unknown terminal teardown step '{teardown_step}': {error}")
+        });
+    let deadline = Instant::now() + limit;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let progress = world.cluster().node_stop_progress(&node_id);
+        if let Some(progress) = progress
+            && progress.teardown_step == Some(expected)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node_id}' was expected to be on the terminal teardown step '{expected}' \
+             within {limit:?}, but its shutdown stood {progress:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[when("all nodes are gracefully stopped")]
