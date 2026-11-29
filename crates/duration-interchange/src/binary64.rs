@@ -20,15 +20,51 @@ use meticulous::ResultExt as _;
 use crate::Unit;
 
 /// Bits of a binary64 significand, the implicit leading bit included.
-const SIGNIFICAND_BITS: u32 = 53;
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "IEEE 754 binary64 has a 53-bit significand, which f64::MANTISSA_DIGITS states"
+    )
+)]
+const SIGNIFICAND_BITS: u32 = f64::MANTISSA_DIGITS;
 /// Bits of a binary64 significand that its encoding stores.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "IEEE 754 binary64 stores every significand bit but the implicit leading one"
+    )
+)]
 const FRACTION_BITS: u32 = SIGNIFICAND_BITS - 1;
 /// The exponent bias of the binary64 encoding.
-const EXPONENT_BIAS: i32 = 1023;
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "IEEE 754 binary64 biases its exponent by one below f64::MAX_EXP, 1023"
+    )
+)]
+const EXPONENT_BIAS: i32 = f64::MAX_EXP - 1;
 /// The encoded exponent of the infinities and NaNs, one above the largest finite one.
-const INFINITE_EXPONENT: u64 = 0x7ff;
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "IEEE 754 binary64 encodes the infinities and NaNs with an all-ones exponent"
+    )
+)]
+const INFINITE_EXPONENT: u64 = f64::INFINITY.to_bits() >> FRACTION_BITS;
 /// A bound on the nanoseconds of every unit: the conversions rely on its product with a
 /// significand fitting 83 bits and on a 127-bit dividend keeping 98 bits of quotient.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the binding chapter's exact 128-bit conversions hold for units below 2^30 \
+                  nanoseconds"
+    )
+)]
 const SCALE_LIMIT: u64 = 1 << 30;
 const _: () = {
     let mut index = 0;

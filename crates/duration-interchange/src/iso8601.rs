@@ -77,9 +77,9 @@ pub enum Iso8601Refusal {
 /// A refusal carries its reason alone. jiff's errors quote the text or the numbers they could not
 /// read, and the text is a payload value, so none of them is kept beneath it.
 pub fn read_iso8601(text: &str) -> Result<i64, Report<Iso8601Refusal>> {
-    let Ok(span) = PARSER.parse_span(text) else {
-        return Err(Report::new(Iso8601Refusal::Unreadable));
-    };
+    let span = PARSER
+        .parse_span(text)
+        .map_err(|_| Iso8601Refusal::Unreadable)?;
     for (unit, count) in [
         (CalendarUnit::Years, i64::from(span.get_years())),
         (CalendarUnit::Months, i64::from(span.get_months())),
@@ -89,9 +89,9 @@ pub fn read_iso8601(text: &str) -> Result<i64, Report<Iso8601Refusal>> {
             return Err(Report::new(Iso8601Refusal::CalendarUnit { unit }));
         }
     }
-    let Ok(duration) = span.to_duration(SpanRelativeTo::days_are_24_hours()) else {
-        return Err(Report::new(Iso8601Refusal::OutOfRange));
-    };
+    let duration = span
+        .to_duration(SpanRelativeTo::days_are_24_hours())
+        .map_err(|_| Iso8601Refusal::OutOfRange)?;
     match i64::try_from(duration.as_nanos()) {
         Ok(nanoseconds) => Ok(nanoseconds),
         Err(_) => Err(Report::new(Iso8601Refusal::OutOfRange)),

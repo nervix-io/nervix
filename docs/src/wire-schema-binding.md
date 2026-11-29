@@ -188,7 +188,9 @@ payload.
 - A rule on a list field governs the innermost scalar elements at every depth, and only them.
 
 `nervix-duration-interchange` owns both readings and every writing, worked out exactly on the
-float's bits and in 128-bit integers, so no float operation rounds on the way.
+float's bits and in 128-bit integers, so no float operation rounds on the way. Those integers stay
+exact because every unit is below 2^30 nanoseconds: a unit times a 53-bit significand fits 83 bits,
+and a dividend scaled to 127 bits keeps at least 98 bits of quotient.
 
 A JAQ-native or protobuf codec is a transformation: its programs read and write the row's JSON
 view, in which a `DATETIME` is always RFC 3339 text, `BYTES` always padded base64 text and a
