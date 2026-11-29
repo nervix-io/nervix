@@ -1355,3 +1355,180 @@ async fn a_terminating_advertisement_is_held_only_until_its_propagation_has_pass
     nervix_primitives::time::advance(Duration::from_millis(600)).await;
     assert_eq!(advertisement.propagation_remaining(propagation), None);
 }
+
+/// A member's own failure to run its gossip server must not go unnoticed: the task that died without
+/// telling how it ended is reported as it is.
+#[nervix_primitives::test]
+async fn the_end_of_the_gossip_server_is_reported_with_how_it_ended() {
+    let node = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
+    let interconnect = crate::application::test_fixtures::test_interconnect("test", &node).await;
+    let cluster = start_cluster(loopback_member_settings(&node, &interconnect, None))
+        .await
+        .assured("the member starts on its loopback interconnect");
+
+    let end = cluster.gossip_server_end();
+    tokio::pin!(end);
+    assert!(
+        nervix_primitives::time::timeout(Duration::from_millis(200), &mut end)
+            .await
+            .is_err(),
+        "a running gossip server has not ended"
+    );
+
+    cluster
+        .chitchat_server
+        .lock()
+        .as_ref()
+        .assured("the gossip server runs")
+        .abort();
+    let end = nervix_primitives::time::timeout(Duration::from_secs(10), &mut end)
+        .await
+        .assured("the aborted gossip server's end is observed");
+    assert_eq!(
+        end,
+        GossipServerEnd::Failed("Chitchat server panicked".to_string())
+    );
+
+    interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
+#[nervix_primitives::test]
+async fn the_end_of_a_gossip_server_that_is_stopped_is_reported_too() {
+    let node = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
+    let interconnect = crate::application::test_fixtures::test_interconnect("test", &node).await;
+    let cluster = start_cluster(loopback_member_settings(&node, &interconnect, None))
+        .await
+        .assured("the member starts on its loopback interconnect");
+    let end = nervix_primitives::task::spawn(cluster.gossip_server_end());
+
+    let _ = cluster.shutdown().await;
+    let ended = nervix_primitives::time::timeout(Duration::from_secs(10), end)
+        .await
+        .assured("the stopped gossip server's end is observed");
+    assert!(ended.is_ok(), "the observing task ran to its end");
+
+    interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
+/// A digest lists the runs a member knows, and one that outgrew a message ended the gossip server.
+/// A member that knows far more runs than one digest describes keeps its gossip, sends every message
+/// within the gossip bound and still passes on what it serves.
+#[nervix_primitives::test]
+async fn members_that_know_more_runs_than_a_digest_describes_keep_gossiping() {
+    const DOMAIN: &str = "gossip";
+    const RELAY: &str = "orders";
+    /// Ten restarts of a hundred members within the time a dead run stays in every digest.
+    const PHANTOM_RUNS: usize = 1_000;
+    const MEMBERSHIP_BOUND: Duration = Duration::from_secs(30);
+
+    let first = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
+    let second = ClusterNodeName::parse("node-2").assured("the fixture node name is valid");
+    let authority = crate::application::test_fixtures::TestCertificateAuthority::generate();
+    let first_interconnect = authority.interconnect("test", &first).await;
+    let second_interconnect = authority.interconnect("test", &second).await;
+    let first_cluster = start_cluster(loopback_member_settings(&first, &first_interconnect, None))
+        .await
+        .assured("the first member starts on its loopback interconnect");
+    let second_cluster = start_cluster(loopback_member_settings(
+        &second,
+        &second_interconnect,
+        Some(first_interconnect.local_addr()),
+    ))
+    .await
+    .assured("the second member starts with the first as its bootstrap host");
+    wait_until_live(&second_cluster, &first, MEMBERSHIP_BOUND).await;
+    wait_until_live(&first_cluster, &second, MEMBERSHIP_BOUND).await;
+
+    // Runs that ended, as a member learns them from its peers, named and addressed as widely as a
+    // member's run can be.
+    let phantom_runs = (0..PHANTOM_RUNS).map(|run| {
+        ChitchatId::new(
+            format!("node{run:0>124}"),
+            run.try_into().assured("a run's number is a generation"),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 1)),
+        )
+    });
+    {
+        let mut chitchat = first_cluster.chitchat.lock().await;
+        for run in phantom_runs {
+            chitchat.reset_node_state_if_update(
+                &run,
+                std::iter::once((
+                    "key".to_string(),
+                    chitchat::VersionedValue {
+                        value: "value".to_string(),
+                        version: 1,
+                        status: chitchat::DeletionStatus::Set,
+                    },
+                )),
+                1,
+                0,
+            );
+        }
+    }
+
+    first_cluster
+        .reconcile_local_subscription_interest(DOMAIN, RELAY, || true)
+        .await;
+    let first_identity = first_cluster.local_node_identity().await;
+    let version = first_cluster
+        .local_subscription_interest_version(DOMAIN, RELAY)
+        .await
+        .assured("the first member advertises the interest it reconciled above");
+    let learned = nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        second_cluster.wait_for_subscription_interest(&first_identity, DOMAIN, RELAY, version),
+    )
+    .await;
+    assert!(
+        learned.is_ok(),
+        "node-2 never learned what node-1 serves while node-1 knows {PHANTOM_RUNS} runs"
+    );
+    for (name, cluster) in [("node-1", &first_cluster), ("node-2", &second_cluster)] {
+        assert!(
+            nervix_primitives::time::timeout(
+                Duration::from_millis(200),
+                cluster.gossip_server_end()
+            )
+            .await
+            .is_err(),
+            "{name}'s gossip server ended"
+        );
+    }
+
+    let _ = second_cluster.shutdown().await;
+    let _ = first_cluster.shutdown().await;
+    second_interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+    first_interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
+/// The largest membership is a number the documentation states, derived from how many of the widest
+/// entries one digest describes.
+#[test]
+fn the_largest_membership_is_the_number_of_widest_entries_one_digest_describes() {
+    assert_eq!(LARGEST_MEMBERSHIP, 316);
+    assert_eq!(
+        chitchat::digest_entry_len(MAX_NAME_LEN, true),
+        181,
+        "a digest entry of a node with a 128-byte name and an IPv6 gossip address"
+    );
+}
+
+#[test]
+fn a_scenario_lowers_the_largest_membership_a_node_starts_with() {
+    let faults = crate::ConfiguredFaultInjection::default();
+    assert_eq!(largest_membership(&faults), LARGEST_MEMBERSHIP);
+    #[cfg(feature = "testing")]
+    {
+        faults.lower_largest_membership(3);
+        assert_eq!(largest_membership(&faults), 3);
+    }
+}

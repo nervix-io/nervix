@@ -1714,19 +1714,59 @@ exchange. The gossip bound is the largest message Chitchat builds, 65,510 bytes,
 an exchange's payload to it. The management event is 68 KiB so that the largest exchange, that
 payload with its typed request fields and envelope, travels as one management request; a node
 refuses to start when its management-event bound cannot carry the largest exchange, encoded as a
-send encodes it. Every SynAck and Ack therefore fits one exchange. Chitchat does not budget a Syn,
-which carries only the sender's digest, with an entry for every known node, and the cluster
-identifier; a Syn outgrows the bound only once that digest and identifier no longer fit one message.
-The sender refuses any message above the bound and logs it at `warn`, because Chitchat discards the
-error of a reply it cannot send and builds the same reply again on the next round. A node that
-cannot take an exchange answers with a typed refusal rather than text: the message exceeds the
-gossip bound, the sending node could not be registered as an outbound peer, or its gossip receiver
-has shut down. Chitchat hands each outgoing datagram to a four-message queue for that destination.
-One worker per destination drives its interconnect requests in order, each waiting for its peer
-while liveness keeps the peer and its connection; a slow or unreachable peer therefore holds only its
-own destination's queue, never the gossip loop or its exchanges with healthy peers. A full
-destination queue drops its newest datagram, and the next gossip round retries. Closing the
-transport cancels queued work and exchanges in flight.
+send encodes it. Every SynAck and Ack therefore fits one exchange. A Syn carries the sender's digest
+and the cluster identifier, and fits too, because [The Largest Membership](#the-largest-membership)
+bounds the digest and a cluster identifier has at most 128 bytes. The sender refuses any message
+above the bound and logs it at `warn`, because Chitchat discards the error of a reply it cannot send
+and builds the same reply again on the next round. A node that cannot take an exchange answers with
+a typed refusal rather than text: the message exceeds the gossip bound, the sending node could not
+be registered as an outbound peer, or its gossip receiver has shut down. Chitchat hands each
+outgoing datagram to a four-message queue for that destination. One worker per destination drives
+its interconnect requests in order, each waiting for its peer while liveness keeps the peer and its
+connection; a slow or unreachable peer therefore holds only its own destination's queue, never the
+gossip loop or its exchanges with healthy peers. A full destination queue drops its newest datagram,
+and the next gossip round retries. Closing the transport cancels queued work and exchanges in
+flight.
+
+The gossip server runs for as long as the node does. If it ends while the node is running, the node
+logs `stopping this node` at `error` with why, requests its own stop, runs the ordinary shutdown
+phases and returns `AppError::GossipStopped`, because a node without gossip no longer learns which of
+its peers are live.
+
+### The Largest Membership
+
+A cluster has at most 316 members. That is how many members one gossip digest describes when each
+has the longest name and the largest gossip address there are, and the leader admits none beyond it,
+as [Prerequisites At Join](node-settings.md#prerequisites-at-join) describes.
+
+A Syn and a SynAck start with the sender's digest: a two-byte count, then an entry for each node it
+describes. An entry names the node by its name, generation and gossip address, and gives its
+heartbeat, last collected version and newest version. It takes 41 bytes plus the name for an IPv4
+address, and 53 plus the name for an IPv6 one, so a node with a 128-byte name and an IPv6 address
+takes the most, 181 bytes.
+
+Chitchat keeps a digest to 57,314 bytes: the 65,507-byte message budget less the message type's byte
+and an 8 KiB reserve that a SynAck's delta and a Syn's cluster identifier share. A SynAck therefore
+always has room for a delta, whatever its digest holds, and building a message never fails for its
+size. When not every node fits, the digest describes the member itself, the nodes it considers live,
+the nodes it has not assessed yet, and then the runs it considers dead, from the latest death, and
+leaves the others out, the oldest dead runs first. When the live nodes alone do not fit, each digest
+describes a random part of them. A node left out of a digest keeps its state; only its presence in
+that message is missing. A delta shares the states of live nodes before those of dead ones, and a
+member whose own digest leaves nodes out shares only the nodes that this digest or the peer's
+describes.
+
+The largest membership is (57,314 − 2) / 181 = 316 members. Shorter names and IPv4 addresses take
+less of a digest, and the room they leave is for the runs that ended: a run stays in digests for half
+of the 24-hour dead-node retention, 12 hours, as does the previous run of every restarted node and
+the run of every newcomer the leader refused. They count against no membership limit, and a digest
+with no room for all of them leaves out the oldest first.
+
+The leader refuses a newcomer, and only a newcomer, once the membership has its largest size: it
+counts the voters and the learners, so a member that returns and a learner that catches up are never
+refused. It reports the refusal once while it holds, at `warn`, and its verdict on that run stays
+until the run leaves gossip, as a verdict on an incompatible run does; the next run of the node is
+judged again.
 
 Incoming exchanges take one bounded queue between the interconnect handler and Chitchat, which
 reads it as its socket. The node capability `--gossip-receive-queue-capacity` sets how many
@@ -1768,19 +1808,19 @@ membership, after which application health and Raft reconciliation use the curre
 
 Admission to consensus membership requires an available interconnect endpoint. A discovered node
 without one is not an admission candidate, so it is neither added as a learner nor promoted to
-voter, and it becomes eligible on the round that publishes an endpoint this node accepts. The
-leader also admits a candidate only when its published prerequisite record is one the leader can
-read and is compatible with the record of every live voter whose run it accepted; it logs a
-candidate it leaves out for that reason once while the reason holds, at `warn` for a record that
-cannot run beside a voter and at `debug` for a record not yet published. It publishes its verdicts
-on the live runs it judged under the gossip key `admission_verdicts`, as
-[Prerequisites At Join](node-settings.md#prerequisites-at-join) describes. The
-client and web-console advertisements are independent of admission: a node joins, votes, and leads
-with either of them unavailable. Membership replaces the recorded address of an existing member
-when its advertised endpoint changes. A returning voter remains a voter, while a learner still
-waits to catch up before promotion. The recorded address is a startup contact hint; live Raft
-traffic uses authenticated discovery by node identity. A node removed from membership stays out
-until it returns with a newer incarnation.
+voter, and it becomes eligible on the round that publishes an endpoint this node accepts. The leader
+also admits a candidate only when its published prerequisite record is one the leader can read and
+is compatible with the record of every live voter whose run it accepted, and only while the
+membership is below its [largest size](#the-largest-membership); it logs a candidate it leaves out
+for one of those reasons once while the reason holds, at `warn` for a record that cannot run beside
+a voter or for a full membership and at `debug` for a record not yet published. It publishes its
+verdicts on the live runs it judged under the gossip key `admission_verdicts`, as [Prerequisites At
+Join](node-settings.md#prerequisites-at-join) describes. The client and web-console advertisements
+are independent of admission: a node joins, votes, and leads with either of them unavailable.
+Membership replaces the recorded address of an existing member when its advertised endpoint changes.
+A returning voter remains a voter, while a learner still waits to catch up before promotion. The
+recorded address is a startup contact hint; live Raft traffic uses authenticated discovery by node
+identity. A node removed from membership stays out until it returns with a newer incarnation.
 
 Discovery does not flatten a joint Raft configuration into its voter union. Membership
 reconciliation first finishes the recorded uniform target, including an interrupted removal,

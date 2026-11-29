@@ -2062,8 +2062,7 @@ dependencies = [
 [[package]]
 name = "chitchat"
 version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e25c92757b21f67dbef0518f9359b6c9af187ffbbbbcb9ea73a45034d135100d"
+source = "git+https://github.com/nervix-io/chitchat.git?rev=381e6888e128d6d9b4279e2e2daaaba1c1f66c01#381e6888e128d6d9b4279e2e2daaaba1c1f66c01"
 dependencies = [
  "anyhow",
  "async-trait",

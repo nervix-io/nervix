@@ -768,6 +768,14 @@ test-node-prerequisites *args: build-deps build-plexus-format build-test-cli bui
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input "$(pwd)/tests/features/cluster/node_prerequisites.feature" {{ quote(args) }}
 
+# Membership limit scenarios: a node that would exceed the largest membership is refused as it
+# joins, on native nodes and the session client.
+test-membership-limit *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input "$(pwd)/tests/features/cluster/membership_limit.feature" {{ quote(args) }}
+
 # Verify infrastructure capacities and derived liveness through native nodes and public clients.
 test-infrastructure-settings *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash

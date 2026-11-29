@@ -46,12 +46,13 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{GossipNode, GossipState};
 use nervix_dns::DnsLookupError;
 use nervix_interconnect::{
-    BootstrapExpectation, InterconnectRequest, PeerTarget, PoolClass, RequestContext, RequestError,
-    RequestSubquota, Transport as InterconnectTransport, TransportError,
+    BootstrapExpectation, InterconnectRequest, MAX_CLUSTER_ID_BYTES, PeerTarget, PoolClass,
+    RequestContext, RequestError, RequestSubquota, Transport as InterconnectTransport,
+    TransportError,
 };
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, NodeEndpoint, NodePrerequisites,
-    NodeServiceUrl,
+    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, MAX_NAME_LEN, NodeEndpoint,
+    NodePrerequisites, NodeServiceUrl,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -63,6 +64,7 @@ use nervix_primitives::{
 };
 use nervix_recovery::{Discarded as _, Reported as _};
 use rkyv::{Archive, Deserialize, Serialize};
+use thiserror::Error;
 use tracing::{debug, info, warn};
 
 #[cfg(test)]
@@ -143,6 +145,32 @@ const CHITCHAT_MESSAGE_HEADER_BYTES: usize = 3;
 )]
 const MAX_GOSSIP_MESSAGE_BYTES: usize =
     CHITCHAT_MESSAGE_BUDGET_BYTES + CHITCHAT_MESSAGE_HEADER_BYTES;
+
+/// The most members a cluster may have: how many nodes one gossip digest describes when each of
+/// their names is as long as a name may be and each of their gossip addresses is an IPv6 one, the
+/// largest entry. With more members, a digest would leave live ones out, and their peers would hear
+/// of them in some messages only.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the Cluster Interconnect chapter bounds a cluster by how many nodes with the \
+                  longest name and an IPv6 gossip address one gossip digest describes"
+    )
+)]
+pub const LARGEST_MEMBERSHIP: usize = chitchat::max_digest_entries(MAX_NAME_LEN, true);
+
+/// The most members a cluster may have, which a scenario lowers to reach it with a few nodes.
+pub(crate) fn largest_membership(faults: &crate::ConfiguredFaultInjection) -> usize {
+    faults.lowered_membership().unwrap_or(LARGEST_MEMBERSHIP)
+}
+
+// A Syn carries the cluster identifier, with its length, in the room its digest leaves for the
+// delta of an answer, so the longest identifier takes nothing from the digest.
+const _: () = assert!(
+    size_of::<u16>() + MAX_CLUSTER_ID_BYTES <= chitchat::DELTA_RESERVE_LEN,
+    "a gossip Syn's cluster identifier must fit beside the largest digest"
+);
 
 #[cfg_attr(
     nervix_lint,
@@ -1665,7 +1693,38 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
     })
 }
 
+/// How the task that runs the gossip server ended.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum GossipServerEnd {
+    /// Its task returned, as when it is told to stop.
+    #[error("its task returned")]
+    Returned,
+    /// Its task failed, with why.
+    #[error("{0}")]
+    Failed(String),
+}
+
 impl ClusterHandle {
+    /// Waits for the gossip server to end, and returns how it did. The node's shutdown of it ends
+    /// it as well, so the caller decides whether that end was expected.
+    pub(crate) fn gossip_server_end(&self) -> impl Future<Output = GossipServerEnd> + use<> {
+        let termination = self
+            .chitchat_server
+            .lock()
+            .as_ref()
+            .map(ChitchatHandle::termination_watcher);
+        async move {
+            let Some(termination) = termination else {
+                // This handle already stopped its gossip server, so there is none to wait for.
+                return std::future::pending().await;
+            };
+            match termination.await {
+                Ok(()) => GossipServerEnd::Returned,
+                Err(error) => GossipServerEnd::Failed(format!("{error:#}")),
+            }
+        }
+    }
+
     pub fn local_incarnation(&self) -> nervix_models::ClusterNodeIncarnation {
         self.local_incarnation
     }

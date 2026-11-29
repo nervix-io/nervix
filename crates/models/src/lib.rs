@@ -334,10 +334,10 @@ pub use name_spelling::NamePosition;
 pub use names::{
     BuiltinFunctionName, ClientName, ClusterNodeName, CodecName, CorrelatorName, DeduplicatorName,
     DomainName, DotPolicy, EmitterName, EndpointName, FieldName, GeneratorName, InferencerName,
-    IngestorName, JunctionName, LookupName, ModelName, NameError, ParametrizerName, PlacementName,
-    ReingestorName, RelayName, ReordererName, ResourceName, SchemaName, SignalingProtocolName,
-    SubscriptionName, UdfName, UserName, VhostName, WasmProcessorName, WindowProcessorName,
-    WireSchemaName,
+    IngestorName, JunctionName, LookupName, MAX_NAME_LEN, ModelName, NameError, ParametrizerName,
+    PlacementName, ReingestorName, RelayName, ReordererName, ResourceName, SchemaName,
+    SignalingProtocolName, SubscriptionName, UdfName, UserName, VhostName, WasmProcessorName,
+    WindowProcessorName, WireSchemaName,
 };
 pub use nervix_licensing_vocabulary::ActivationKind;
 pub use node_capabilities::{

@@ -84,6 +84,7 @@ mod live_view_gap_tests;
 mod materialized_fetch_hold;
 mod materialized_reads;
 mod materialized_row_boundaries;
+mod membership_limit;
 mod model_publication;
 mod node_record_announcement;
 mod orphaned_domain_pause;
@@ -436,6 +437,8 @@ struct FaultInjectionState {
     ownership_handoff_reconciliations: ownership_handoff_commit::ObservedReconciliationsByNode,
     /// Nodes that hold back the announcement of their record.
     held_node_record_announcements: node_record_announcement::HeldRecordAnnouncements,
+    /// The largest membership a scenario lowered.
+    lowered_membership: membership_limit::LoweredMembership,
     forced_recovery_pauses:
         DashMap<DomainName, Arc<forced_recovery::ForcedRecoveryPause>, RandomState>,
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
@@ -683,6 +686,7 @@ impl Default for FaultInjection {
                 ownership_handoff_prepare_response_pauses: DashMap::default(),
                 ownership_handoff_reconciliations: Default::default(),
                 held_node_record_announcements: Default::default(),
+                lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),
                 domain_clock_authority_proposal_rejections: DashMap::default(),
