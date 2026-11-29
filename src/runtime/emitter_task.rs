@@ -424,6 +424,8 @@ impl EmitterConnectorContext {
         self.status.record_error(error.into());
     }
 
+    /// Publishes the retry the emitter waits `backoff` for after `error`, with the outside
+    /// system's back-off hint the wait honours.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -431,8 +433,6 @@ impl EmitterConnectorContext {
                       external Into contract"
         )
     )]
-    /// Publishes the retry the emitter waits `backoff` for after `error`, with the outside
-    /// system's back-off hint the wait honours.
     pub(super) fn record_retry(
         &self,
         error: impl Into<String>,

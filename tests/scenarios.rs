@@ -2941,8 +2941,8 @@ impl FromStr for OtlpAnswer {
 impl OtlpAnswer {
     /// The answer that asks for `wait`, such as `1h`. Both transports state it in whole seconds.
     fn slow_down(wait: &str) -> Result<Self, String> {
-        let wait = humantime::parse_duration(wait).map_err(|error| {
-            format!("'{wait}' is no wait an OTLP receiver can ask for: {error}")
+        let wait = parse_duration_text(wait).map_err(|error| {
+            format!("'{wait}' is no wait an OTLP receiver can ask for: {error:#}")
         })?;
         if wait.subsec_nanos() != 0 {
             return Err(format!(
