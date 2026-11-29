@@ -717,7 +717,7 @@ service access or service-issued trust documents.
 `RELEASE LICENSE` commits the free target policy before contacting the service. It returns after
 that local commit and waits for no other licensing request, not even an automatic refresh that
 retries an unreachable service; `DESCRIBE LICENSE` reports `mode: released`, `policy: releasing`
-and `release: awaiting service confirmation` while the leader retries notification. A refresh of
+and `release: awaiting_confirmation` while the leader retries notification. A refresh of
 the released activation ends when the release commits, and its answer, should one arrive after
 the commit, applies nothing. Only a key rotation still pending is finished with the service first,
 so a release waits for that rotation. Existing grants
@@ -764,8 +764,9 @@ unacceptable new decision. A supplied root succession authorizes later epochs; a
 that chain is refused without replacing the committed decision.
 
 Licensing time is committed and monotone. The leader proposes physical observations at deadline
-crossings independently of its refresh attempt. The derived refresh state is `licensed fresh`,
-`licensed due`, or `licensed overdue`; a bounded `valid_until` crossing becomes `lapsed freeze`.
+crossings independently of its refresh attempt. The derived refresh state, which
+`DESCRIBE LICENSE` reports as its `policy`, is `licensed_fresh`, `licensed_due` or
+`licensed_overdue`; a bounded `valid_until` crossing becomes `lapsed`, a freeze.
 An outage moves no signed deadline, and restart resets none. Freeze keeps existing work running and
 keeps each capability permitted only for its existing uses; it limits no base feature, so it
 refuses no domain or member. No current capability tracks its uses, so today a freeze refuses
@@ -803,8 +804,9 @@ edited or unverifiable document cannot lift it. A persistent activation never cl
 
 While the gate is closed:
 
-- `DESCRIBE LICENSE` reports `policy: stopped` and
-  `processing: stopped by licensing: ephemeral activation expired at <instant>`.
+- `DESCRIBE LICENSE` reports `policy: stopped`, `processing: stopped` and
+  `processing stop reason: ephemeral_expired`; the instant is the activation's
+  `ephemeral_expires_at`.
 - The cluster never falls back to the free policy. Licensing refuses no domain creation, restore or
   node join; a domain created while the gate is closed stays stopped.
 - The leader stops every running domain through the ordinary graceful stop, which preserves its
@@ -832,7 +834,53 @@ stay stopped until an operator starts them.
 
 Every node answers `DESCRIBE LICENSE` without selecting a domain or redirecting to the leader.
 It reports the mode, policy, public identity, committed time, processing state and capabilities. An activation adds its binding, public credential identifier, decision and conditions
-revisions, verification, signed deadlines, license facts and refresh state.
+revisions, verification, signed deadlines, license facts and the service's connectivity.
+
+Each fact is one typed column of the `summary` section's one row: identifiers as strings, versions,
+revisions and counts as unsigned integers, times as datetimes, flags as booleans and every state
+under its declared name. No cell packs several facts or holds JSON; the text and JSON renderings
+are projections of these columns. A fact the cluster's mode or state does not have is a column the
+row leaves out, and a fact that can lack a value is a column whose cell is null, which the text
+renders as `none`.
+
+| Column | Type | Reported |
+| --- | --- | --- |
+| `mode` | string | Always: `free`, `activated` or `released` |
+| `transitions_active` | u64 | Always: committed transitions whose grant is still active |
+| `policy` | string | Always: `free`, `licensed_fresh`, `licensed_due`, `licensed_overdue`, `lapsed`, `stopped`, `degraded` or `releasing`, the names the licensing metrics use |
+| `cluster_uid`, `cluster_key` | string | Always: the permanent identity and the current key's identifier |
+| `cluster_key_generation` | u64 | Always |
+| `licensing_time` | datetime | Always: committed licensing time |
+| `processing` | string | Always: `running` or `stopped` |
+| `processing_stop_reason` | string | While processing is stopped: `ephemeral_expired` |
+| `conditions_not_understood` | u64 | Always |
+| `release` | string | Released: `awaiting_confirmation` or `confirmed` |
+| `released_at` | datetime | Released |
+| `grants_until` | datetime | Released, while a grant remains |
+| `service` | string | With an activation: the licensing service's URL |
+| `activation_id` | string | With an activation |
+| `activation_kind` | string | With an activation: `persistent` or `ephemeral` |
+| `activation_created_at` | datetime | With an activation |
+| `ephemeral_expires_at` | datetime | With an ephemeral activation |
+| `license_key` | string | With an activation: the public credential identifier |
+| `verification` | string | With an activation: `verified` or `unverifiable` |
+| `signing_key_revoked` | bool | With a verified decision |
+| `status` | string | With a verified decision: the decision's status, such as `active` or `expired` |
+| `license_id`, `organization_id`, `plan_code` | string | With a verified decision |
+| `plan_version` | u64 | With a verified decision |
+| `term_starts_at`, `term_ends_at` | datetime | With a verified decision: the license term |
+| `refresh_after`, `overdue_at` | datetime | With a verified decision |
+| `valid_until` | datetime, null when unbounded | With a verified decision |
+| `warning` | string | With an unverifiable decision: `decision_unverifiable` |
+| `rejection` | string | With a rejected decision: the rejection's rendered cause chain, the one free-text cell |
+| `decision_revision`, `conditions_revision` | u64 | With an activation |
+| `issued_at`, `received_at` | datetime | With an activation: the decision's independent issue and receipt times |
+| `connectivity` | string | With an activation: `unknown`, `reachable`, `unreachable` or `refusing` |
+| `connectivity_since` | datetime | While unreachable or refusing |
+| `connectivity_failure` | string | While unreachable: `transport` or `timeout` |
+| `connectivity_refusal` | string | While refusing: the service's problem code |
+| `last_success_at`, `last_failure_at` | datetime, null when none was observed | With an activation |
+| `connectivity_reported_by` | string | On a follower: the leader whose observation it shows |
 
 A capability is a feature a license switches on. The typed `capabilities` section lists every
 catalog capability with its `state`, `enabled` or `disabled`, and the text form prints one line
@@ -847,7 +895,7 @@ reached the cluster. A follower marks the leader's
 incarnation- and tenure-bound connectivity observation as reported. Connectivity distinguishes
 reachable service, transport outage and non-retryable service refusal, retaining each outage or
 refusal's start and typed cause. Connectivity grants nothing; a failed request renews no deadline.
-A degraded inspection also renders its typed decision-verification rejection.
+A degraded inspection also reports its decision-verification rejection.
 The command carries the same observation in a typed cluster-license state-inspection envelope
 with one unit and shared Row sections, so applications need not parse display text.
 
@@ -860,8 +908,11 @@ leader transfer preserve the transition's identity, start and deadline. The next
 the committed transition, and a service-signed acknowledgement replaces its copy. Only that
 acknowledgement or a signed administrator extension can move a deadline later. Before acknowledgement,
 the signed offline deadline also bounds the temporary permission.
-The typed `transitions` section exposes each identity, condition, original and target values,
-usage at start, start time, signed deadline, effective deadline and acknowledgement. `issued_at`
+The typed `transitions` section has one row per condition a committed transition affects: its
+`transition_id` and `condition`, its `started_at`, signed `deadline` and `effective_until`, the
+quota before and after as `previous_kind` and `target_kind` (`bounded` or `unlimited`) with
+`previous_value` and `target_value` (null for an unlimited quota), its `usage_at_start`, and
+`acknowledged`, a boolean. `issued_at`
 and `received_at` are independent typed decision timestamps; `transitions_active` counts committed
 grants that remain active.
 

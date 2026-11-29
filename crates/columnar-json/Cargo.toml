@@ -16,6 +16,7 @@ chrono = { workspace = true }
 error-stack = { workspace = true }
 itoa = { workspace = true }
 meticulous = { workspace = true }
+nervix-duration-interchange = { workspace = true }
 nervix-simd-kernels = { workspace = true }
 ryu = { workspace = true }
 serde_json = { workspace = true }

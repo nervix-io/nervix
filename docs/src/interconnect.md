@@ -542,6 +542,10 @@ of a domain included. It fences the domain start a `START`
 command commits on its own, with the start revision its execution records, and transaction commit
 plans and step effects that carry no lifecycle step.
 
+The fingerprint also covers the `server back-off:` text of an emitter's dataflow node status and of
+an ingestor description: the field an outside system stated its back-off hint in and the wait it
+asked for.
+
 The fingerprint also covers the `DURATION` type: the Models that declare it or write a duration
 literal, and the duration values branch keys, relay payloads, materialized records and other
 runtime values carry between nodes as signed nanoseconds.
@@ -600,7 +604,8 @@ Emitter statements exchanged through the control plane use explicit `KEY` expres
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
 `WIRE_CONTRACT` fingerprint identifies that archived Model layout, including the `parametrizer`
 Model kind, an inferencer's required `WORKING MEMORY` policy, a WASM processor's required
-`MAX TABLE ELEMENTS`, the typed `payload` expression scope,
+`MAX TABLE ELEMENTS`, a codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with
+their rounding words, the typed `payload` expression scope,
 typed materialized relay inspection, ingestor read interactions,
 corridor/domain-wide placement coverage, pace-only domain configuration, exact partition/instance
 relocation selections, ingestor acknowledgement and connector lifecycle observations, and the current
@@ -1008,10 +1013,12 @@ node, so an emitter with several [instances](emitters.md#emitter-instances) is a
 instance at that instance's owner; a node scheduled as one unit is asked about its `Single` unit. A
 domain or entity drain status reports each publishing emitter with the unit that publishes, so
 instances of one emitter are reported apart. An emitter's dataflow node status carries its retried
-failure with whether that failure is a misconfiguration, and the milliseconds that remained before
-the owner gives up its oldest retried unit when the owner answered, so `DESCRIBE EMITTER` on any
-node shows the owner's `misconfigured:` and `give up in:` lines. An ingestor description is the
-execution owner's report of the ingestor. Its last decode rejection crosses as a typed record: a
+failure with whether that failure is a misconfiguration, the destination's back-off hint it
+honours, and the milliseconds that remained before the owner gives up its oldest retried unit when
+the owner answered, so `DESCRIBE EMITTER` on any node shows the owner's `misconfigured:`,
+`server back-off:` and `give up in:` lines. An ingestor description is the execution owner's report
+of the ingestor, the back-off hint a paced ingestor honours included. Its last decode rejection
+crosses as a typed record: a
 reference, an instant, what refused the payload (a codec name, or the connector kind for a message a
 paced poll could not decode), field paths, an optional Kafka or syslog position and the rendered
 diagnostic. The asking node renders that record; it never parses one.

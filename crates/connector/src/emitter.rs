@@ -875,14 +875,6 @@ pub enum EmitterFinishError {
 
 pub type EmitterFinishResult = Result<EmitterFinish, Report<EmitterFinishError>>;
 
-/// How long the external system asked the host to wait before its next attempt.
-///
-/// A connector attaches this to a publish failure when the receiver stated a delay of its own, such
-/// as an OTLP `retry_info` or an HTTP `Retry-After`. The host waits at least this long, and never
-/// less than its own backoff.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EmitterRetryDelay(pub Duration);
-
 /// The result of acquiring an emitter's transport without replacing its owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmitterResume {

@@ -2,7 +2,7 @@
 
 use nervix_models::{
     CodecEncoding, CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig,
-    CodecWireFormat, CreateCodec, RequestedResourceVersion,
+    CodecWireFormat, CreateCodec, DurationRounding, RequestedResourceVersion,
 };
 
 use crate::Arbitrary;
@@ -59,12 +59,8 @@ impl Arbitrary<'_> {
             let fields = self.distinct_names(0, ENCODING_RULES);
             let mut rules = Vec::with_capacity(fields.len());
             for field in fields {
-                rules.push(CodecEncodingRule {
-                    field,
-                    encoding: self
-                        .entropy
-                        .pick([CodecEncoding::Rfc3339, CodecEncoding::Base64]),
-                });
+                let encoding = self.codec_encoding();
+                rules.push(CodecEncodingRule { field, encoding });
             }
             rules
         };
@@ -75,6 +71,26 @@ impl Arbitrary<'_> {
             schema,
             encoding_rules,
         }
+    }
+
+    /// Any current encoding rule: a text rule, a duration rule, or a coarse duration unit with or
+    /// without its rounding word.
+    fn codec_encoding(&mut self) -> CodecEncoding {
+        let rounding = self.entropy.pick([
+            None,
+            Some(DurationRounding::Round),
+            Some(DurationRounding::Ceil),
+            Some(DurationRounding::Floor),
+        ]);
+        self.entropy.pick([
+            CodecEncoding::Rfc3339,
+            CodecEncoding::Base64,
+            CodecEncoding::Iso8601,
+            CodecEncoding::Nanos,
+            CodecEncoding::Micros { rounding },
+            CodecEncoding::Millis { rounding },
+            CodecEncoding::Seconds { rounding },
+        ])
     }
 
     /// JAQ programs for at least one direction, with a batch program only beside an emitting one.

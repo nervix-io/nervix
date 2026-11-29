@@ -2600,6 +2600,57 @@ async fn then_http_receiver_request_carries_cbor_byte_string_elements(
     );
 }
 
+/// Compare a captured CBOR body, as the CBOR data item it decodes to, with the docstring's JSON
+/// object read as a CBOR map: a JSON integer is a CBOR integer, a JSON number with a fraction a
+/// CBOR float and a JSON string CBOR text. CBOR writes a map with a definite or an indefinite length
+/// and a float in the width that holds it; each pair is the same item.
+#[then(expr = "HTTP receiver {string} request {int} carries this CBOR item")]
+async fn then_http_receiver_request_carries_cbor_item(
+    world: &mut ScenarioWorld,
+    name: String,
+    position: usize,
+    #[step] step: &Step,
+) {
+    let payload = expand_placeholders(world, docstring(step));
+    let json: serde_json::Value =
+        serde_json::from_str(&payload).expect("CBOR fixture must be valid JSON");
+    let expected =
+        ciborium::value::Value::serialized(&json).expect("JSON fixture fits a CBOR value");
+    let request = captured_http_request(world, &name, position);
+    let received: ciborium::value::Value = ciborium::from_reader(request.body.as_slice())
+        .unwrap_or_else(|error| {
+            panic!("HTTP receiver '{name}' request {position} must carry one CBOR item: {error}")
+        });
+    assert_eq!(
+        received, expected,
+        "HTTP receiver '{name}' request {position} must carry the complete CBOR item"
+    );
+}
+
+/// Compare a captured JSON body, as the JSON value it parses to, with the docstring's value. A JAQ
+/// program's JSON writer spaces its output as its own formatter does; the value it wrote is what a
+/// reader receives.
+#[then(expr = "HTTP receiver {string} request {int} carries this JSON value")]
+async fn then_http_receiver_request_carries_json_value(
+    world: &mut ScenarioWorld,
+    name: String,
+    position: usize,
+    #[step] step: &Step,
+) {
+    let payload = expand_placeholders(world, docstring(step));
+    let expected: serde_json::Value =
+        serde_json::from_str(&payload).expect("the JSON fixture must be valid JSON");
+    let request = captured_http_request(world, &name, position);
+    let received: serde_json::Value =
+        serde_json::from_slice(&request.body).unwrap_or_else(|error| {
+            panic!("HTTP receiver '{name}' request {position} must carry one JSON value: {error}")
+        });
+    assert_eq!(
+        received, expected,
+        "HTTP receiver '{name}' request {position} must carry the complete JSON value"
+    );
+}
+
 /// Finds the one captured request with the docstring's request line, wherever it arrived, and
 /// compares it with the request the docstring describes. Requests of independent branches or
 /// source relays have no order between them, so a scenario names each by its request line.
@@ -2905,6 +2956,9 @@ enum OtlpAnswer {
     Reject,
     /// HTTP `503`, or gRPC `UNAVAILABLE`: the receiver asks the client to try again.
     Unavailable,
+    /// HTTP `503` with a `Retry-After`, or gRPC `UNAVAILABLE` with a `RetryInfo` detail: the receiver
+    /// asks the client to wait this long, in whole seconds, before it tries again.
+    SlowDown { wait: Duration },
     /// HTTP `403`, or gRPC `PERMISSION_DENIED`: the receiver refuses this client as it is
     /// configured, which no retry of the same request changes until the receiver is repaired.
     Forbidden,
@@ -2925,24 +2979,43 @@ impl FromStr for OtlpAnswer {
             "forbidden" => Ok(Self::Forbidden),
             "lose response" => Ok(Self::LoseResponse),
             "hold response" => Ok(Self::HoldResponse),
-            other => Err(format!(
-                "unknown OTLP receiver answer '{other}'; expected accept, reject, unavailable, \
-                 forbidden, lose response, or hold response"
-            )),
+            other => match other.strip_prefix("slow down ") {
+                Some(wait) => Self::slow_down(wait),
+                None => Err(format!(
+                    "unknown OTLP receiver answer '{other}'; expected accept, reject, \
+                     unavailable, slow down <wait>, forbidden, lose response, or hold response"
+                )),
+            },
         }
     }
 }
 
 impl OtlpAnswer {
+    /// The answer that asks for `wait`, such as `1h`. Both transports state it in whole seconds.
+    fn slow_down(wait: &str) -> Result<Self, String> {
+        let wait = parse_duration_text(wait).map_err(|error| {
+            format!("'{wait}' is no wait an OTLP receiver can ask for: {error:#}")
+        })?;
+        if wait.subsec_nanos() != 0 {
+            return Err(format!(
+                "an OTLP receiver asks for a wait of whole seconds, not {wait:?}"
+            ));
+        }
+        Ok(Self::SlowDown { wait })
+    }
+
     /// This answer as the HTTP receiver's script spells it.
     fn http_response(self) -> ReceiverResponse {
         let script = match self {
-            Self::Accept => "respond 200",
-            Self::Reject => "respond 400",
-            Self::Unavailable => "respond 503",
-            Self::Forbidden => "respond 403",
-            Self::LoseResponse => "lose response",
-            Self::HoldResponse => "hold response",
+            Self::Accept => "respond 200".to_string(),
+            Self::Reject => "respond 400".to_string(),
+            Self::Unavailable => "respond 503".to_string(),
+            Self::SlowDown { wait } => {
+                format!("respond 503; header Retry-After: {}", wait.as_secs())
+            }
+            Self::Forbidden => "respond 403".to_string(),
+            Self::LoseResponse => "lose response".to_string(),
+            Self::HoldResponse => "hold response".to_string(),
         };
         script
             .parse()
@@ -2955,6 +3028,10 @@ impl OtlpAnswer {
             Self::Accept => GrpcAnswer::Accept,
             Self::Reject => GrpcAnswer::Status(tonic::Code::InvalidArgument),
             Self::Unavailable => GrpcAnswer::Status(tonic::Code::Unavailable),
+            Self::SlowDown { wait } => GrpcAnswer::StatusWithRetryInfo {
+                code: tonic::Code::Unavailable,
+                wait,
+            },
             Self::Forbidden => GrpcAnswer::Status(tonic::Code::PermissionDenied),
             Self::LoseResponse => GrpcAnswer::LoseResponse,
             Self::HoldResponse => GrpcAnswer::HoldResponse,
@@ -3124,8 +3201,8 @@ async fn given_otlp_receiver_is_running(world: &mut ScenarioWorld, name: String,
 }
 
 /// Each line is one answer, taken by the next Export request in order: `accept`, `reject`,
-/// `unavailable`, `forbidden`, `lose response`, or `hold response`. Requests beyond the script are
-/// accepted.
+/// `unavailable`, `slow down <wait>` with a wait of whole seconds such as `1h`, `forbidden`,
+/// `lose response`, or `hold response`. Requests beyond the script are accepted.
 #[given(expr = "OTLP receiver {string} answers with")]
 async fn given_otlp_receiver_answers_with(
     world: &mut ScenarioWorld,
@@ -35455,6 +35532,78 @@ async fn then_subscriptions_passed_different_metric_values(
     );
 }
 
+/// Asserts that the next subscription payloads carry an RFC 3339 instant in `field` that steps by
+/// exactly each of `steps`, a comma-separated list of durations, from one payload to the next: one
+/// more payload than steps arrives within `duration`. A polling ingestor's `polled_at` steps this
+/// way by the beats it polled, whatever load delays each poll.
+#[then(
+    expr = "within {string} the relay subscription receives payloads whose {string} steps by \
+            {string}"
+)]
+async fn then_relay_subscription_payload_instants_step_by(
+    world: &mut ScenarioWorld,
+    duration: String,
+    field: String,
+    steps: String,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let steps: Vec<Duration> = steps
+        .split(',')
+        .map(|step| parse_duration_text(step.trim()).expect("every step must be a valid duration"))
+        .collect();
+    let session = world
+        .active_session
+        .as_mut()
+        .expect("an active session with subscription must exist");
+    let deadline = Instant::now() + duration;
+    let mut instants = Vec::with_capacity(steps.len() + 1);
+    let mut observed = Vec::with_capacity(steps.len() + 1);
+    while instants.len() <= steps.len() {
+        nervix_primitives::task::consume_budget().await;
+        let now = Instant::now();
+        assert!(
+            now < deadline,
+            "timed out after receiving {} of {} subscription payloads; observed {observed:?}",
+            instants.len(),
+            steps.len() + 1
+        );
+        let event = session
+            .try_next_subscription(deadline.saturating_duration_since(now))
+            .await
+            .expect("failed while waiting for subscription payloads")
+            .unwrap_or_else(|| {
+                panic!(
+                    "timed out after receiving {} of {} subscription payloads; observed \
+                     {observed:?}",
+                    instants.len(),
+                    steps.len() + 1
+                )
+            });
+        let payload = event.payload;
+        let value = serde_json::from_str::<serde_json::Value>(&payload)
+            .unwrap_or_else(|error| panic!("subscription payload is not valid JSON: {error}"));
+        let Some(text) = value.get(&field).and_then(serde_json::Value::as_str) else {
+            panic!("subscription payload {value} has no text field '{field}'");
+        };
+        let instant = chrono::DateTime::parse_from_rfc3339(text)
+            .unwrap_or_else(|error| panic!("'{field}' of {value} is not RFC 3339: {error}"));
+        instants.push(instant);
+        observed.push(payload.clone());
+        world.last_subscription_payload = Some(payload);
+    }
+    for (index, step) in steps.iter().enumerate() {
+        let actual = (instants[index + 1] - instants[index])
+            .to_std()
+            .unwrap_or_else(|_| panic!("'{field}' went back in time across {observed:?}"));
+        assert_eq!(
+            actual,
+            *step,
+            "'{field}' of payload {} stepped by {actual:?}, not {step:?}, across {observed:?}",
+            index + 2
+        );
+    }
+}
+
 #[then(expr = "within {string} {int} relay subscription payloads share field {string}")]
 async fn then_relay_subscription_payloads_share_field(
     world: &mut ScenarioWorld,
@@ -36442,6 +36591,21 @@ async fn then_last_server_error_does_not_contain(world: &mut ScenarioWorld, #[st
 /// The typed error the last captured server error carries beside its text: the error's class and
 /// the graph node that produced it. A client reads these fields, never the text, so the step
 /// compares them exactly. `kind` is the node kind's snake_case name, as `DESCRIBE` writes it.
+/// The server error the last step matched carries the docstring too: one report renders its whole
+/// chain once, so the context and the cause beneath it are fragments of the same message.
+#[then(expr = "the last server error also contains")]
+async fn then_last_server_error_also_contains(world: &mut ScenarioWorld, #[step] step: &Step) {
+    let expected = expand_placeholders(world, docstring(step).trim());
+    let Some(captured) = world.last_server_error.as_ref() else {
+        panic!("server error must be captured before assertion");
+    };
+    assert!(
+        captured.message.contains(&expected),
+        "the last server error must contain {expected:?}: {}",
+        captured.message
+    );
+}
+
 #[then(expr = "the last server error reports the class {string} of the {word} {string}")]
 async fn then_last_server_error_reports_the_class_of_the_node(
     world: &mut ScenarioWorld,

@@ -43,6 +43,10 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
     assert license_inspection.domain is None and license_inspection.entity_name is None
     assert license_inspection.entity_kind == "LICENSE" and license_inspection.rejection is None
     assert license_inspection.counts is not None and license_inspection.counts.rows == 2
+    summary, _, transitions = license_inspection.units[0].sections
+    facts = {field.name: field.type for field in [*summary.schema.fields, *transitions.schema.fields]}
+    assert facts["policy"] == nx.FieldType.STRING and facts["licensing_time"] == nx.FieldType.DATETIME
+    assert facts["cluster_key_generation"] == nx.FieldType.U64 and facts["acknowledged"] == nx.FieldType.BOOL
     outcome = execute(reader, f"SHOW RELAY {relay} MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;")
     inspection = outcome.state_inspection
     assert isinstance(inspection, nx.Inspection)
