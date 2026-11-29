@@ -40,7 +40,7 @@ Feature: Cluster licensing release and transfer
       """
       mode: released
       policy: releasing
-      release: awaiting service confirmation
+      release: awaiting_confirmation
       """
     And node "node-1" eventually has cluster key generation 3
     When the cluster licensing clock passes the "valid_until" deadline
@@ -97,7 +97,7 @@ Feature: Cluster licensing release and transfer
       """
       mode: released
       policy: releasing
-      release: awaiting service confirmation
+      release: awaiting_confirmation
       """
     # The refresh ended with the activation it was for, so a local rotation no longer waits for it.
     When these Plexus commands begin executing in the background as "rotation"
