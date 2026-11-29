@@ -67,7 +67,8 @@ innermost elements.
 
 The `<cbor_type>` in a declared CBOR wire schema is one of `integer`, `float`, `boolean`, `text`,
 `bytes`, or `array`. `DATETIME` uses `text` with an `RFC3339` codec rule, and `BYTES` uses native
-CBOR byte strings.
+CBOR byte strings. A `DURATION` uses `text` with an `ISO8601` rule, or `integer` or `float` with a
+unit rule.
 
 ```plexus,ignore
 CREATE [IF NOT EXISTS] USER <name> WITH PASSWORD '<password>';
@@ -646,7 +647,8 @@ Expression types match the full Nervix internal schema type set:
 
 `AS` and `TRY_CAST(expr AS TYPE)` convert between scalar types and accept long and short spellings,
 such as `AS UINT8` or `AS U8`; see [Conversions](filter-map-functions.md#conversions) for every
-spelling and the values each conversion rejects.
+spelling and the values each conversion rejects. A `DURATION` converts to and from no other type
+that way; the functions below count its units.
 
 Supported built-ins include string, null-handling, numeric, regex, and contextual functions such as:
 
@@ -656,6 +658,8 @@ Supported built-ins include string, null-handling, numeric, regex, and contextua
 - extrema: `greatest`, `least`, `clamp`
 - datetime: `date_part`, `date_trunc`, `date_bin`, `date_add`, `date_diff`, `to_unix`, `from_unix`,
   `format_datetime`, `parse_datetime`, with calendar units and explicit time zones
+- durations: `duration_floor`, `duration_ceil`, `duration_round`, `to_duration`, beside `+`, `-` and
+  the comparisons of [Durations](schemas-and-codecs.md#durations)
 - IP addresses and networks: `ip_from_string`, `ip_to_string`, `ip_family`, `ip_trunc`,
   `ip_in_network`, `ip_unmap`, `is_ip_address`, over 4- or 16-octet `BYTES` addresses
 - URLs: `url_scheme`, `url_host`, `url_port`, `url_path`, `url_query`, `url_fragment`,
