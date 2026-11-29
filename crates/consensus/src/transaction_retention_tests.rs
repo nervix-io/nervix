@@ -112,6 +112,8 @@ impl RetentionFixture {
                     transaction_admission: None,
                     backup: None,
                     restore: None,
+                    drop_report: None,
+                    stop_report: None,
                 }),
             },
         );

@@ -2499,6 +2499,8 @@ async fn reclaimed_command_retry_fence_survives_snapshot_installation() -> TestR
                     transaction_admission: None,
                     backup: None,
                     restore: None,
+                    drop_report: None,
+                    stop_report: None,
                 }),
             },
         )

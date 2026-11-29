@@ -131,6 +131,30 @@ handle with a typed deleter.
 {{#include ../../tests/client_conformance/c/suite/contract.h:node_inspection}}
 ```
 
+### Read Drop And Stop Reports
+
+`nx_outcome_drop_report` retains an `nx_drop_report` after a `DROP`, or the `COMMIT` of a transaction,
+that dropped entities that run on nodes; every other outcome fails with
+`NX_ERROR_INVALID_ARGUMENT`. The indexed accessors read each dropped entity's kind as Plexus names it,
+its name and each `nx_discarded_work_kind` it discarded with a count, none when nothing was
+discarded, and the nodes whose discards are not known. An index outside its list returns false. The
+names borrow the report, which outlives the outcome and is released with `nx_drop_report_free`.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:drop_report}}
+```
+
+`nx_outcome_stop_report` retains an `nx_stop_report` after a `STOP` whose stop ended.
+`nx_stop_report_ending` says how it ended, and `nx_stop_report_enforcing_request` returns true with
+the execution reference of the operator's request that enforced it. `nx_stop_report_node` says
+whether a node reported and how many cuts it has; `nx_stop_report_cut` reads the entity, an
+`nx_stop_cut_kind`, an `nx_stop_cut_reason` and a count. Release it with `nx_stop_report_free`. C++
+can own both handles with a typed deleter.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:stop_report}}
+```
+
 ### Read Materialized State
 
 `SHOW RELAY <relay> MATERIALIZED STATE` returns its typed result with the command's outcome.

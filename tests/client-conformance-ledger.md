@@ -313,6 +313,31 @@ inputs; it does not add a wire format or synchronization owner.
 `client-python-inspection-enums` separately registers the new bidirectional enum conversions
 for 32 cases with 8-byte inputs; deterministic vocabulary checks name every canonical code.
 
+## Drop and stop reports
+
+Every host suite's cluster tier drops a window processor that holds two rows and reads
+`WINDOW_ROWS` with the count two from the typed drop report, drops a relay that held nothing, and
+reads no report from a command that dropped nothing. It then stops a domain of its own with two rows
+resting in a window and reads the completed ending, every node's cuts and the two pending window
+acknowledgements from the typed stop report, and enforces a second stop, whose report names the
+enforcing command's own execution reference. The tests are
+`test_a_drop_report_says_what_the_dropped_entity_discarded` and
+`test_a_stop_report_says_how_the_stop_ended_and_what_it_cut` (pytest and minitest),
+`aDropReportSaysWhatTheDroppedEntityDiscarded` and `aStopReportSaysHowTheStopEndedAndWhatItCut`
+(JUnit), and `test_drop_report_says_what_the_dropped_entity_discarded` and
+`test_stop_report_says_how_the_stop_ended_and_what_it_cut` (C and C++); the host guides include their
+`drop_report` and `stop_report` anchors, and each boundary tier checks the four enumerations.
+
+Go, Node.js and Bun read both reports in the shared corpus: a drop of every discarded kind with an
+entity that held nothing and two nodes that did not report, and a stop that completed, one an
+operator enforced and one the licensing stop enforced, each with a node that cut every kind, one that
+cut nothing and one that did not report.
+
+`client-host-command-reports` rebuilds both complete reports from the shared host views for 256 cases
+with 512-byte inputs, `client-python-command-reports` and `client-jvm-command-reports` read them back
+through pyo3 and JNI for 128 cases each, and the C and Ruby owner tests read every kind, reason and
+ending.
+
 ## Batch buffers
 
 What the binding copies on the way from a host's buffers to the session and back:
@@ -331,7 +356,8 @@ of them. `just test-client-wire` checks that the checked-in bytes are exactly wh
 and that decoding them prints exactly the report; `just update-client-wire-corpus` regenerates both
 for review. The corpus covers what the live relay does not: fixed and variable lists, nested lists,
 a NaN with a payload, infinity, a nullable and a sensitive branch key field, command outcomes with
-diagnostics, a leader redirect with and without a known leader, an unknown outcome, a rejection, a
+diagnostics, a drop report and stop reports of every ending, a leader redirect with and without a
+known leader, an unknown outcome, a rejection, a
 subscription refused with its typed refusal and diagnostic, a subscription ending, and client
 requests with a present-zero and an absent optional position, a preview fingerprint, a subscribe
 that restores a subscription under the branched schema it expects, and the largest request identity.

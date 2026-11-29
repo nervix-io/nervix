@@ -232,6 +232,12 @@ impl WireValues<'_> {
                 self.arbitrary.entropy().any_u64(),
             )));
         }
+        if self.arbitrary.entropy().flag() {
+            command.drop_report = Some(Box::new(self.arbitrary.drop_report()));
+        }
+        if self.arbitrary.entropy().flag() {
+            command.stop_report = Some(Box::new(self.arbitrary.stop_report()));
+        }
     }
 }
 

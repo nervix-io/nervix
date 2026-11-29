@@ -749,7 +749,9 @@ message for display, diagnostics with optional source spans, and, for a request 
 statements, the outcome of each statement in written order. It also carries the transaction this
 session is bound to while the command was served, the operation admission when the command accepted
 one operation into the transaction, the typed inspection, WASM state, or resource description a
-describing statement produced, and the summary of a backup's archive or the report of a restore.
+describing statement produced, the summary of a backup's archive or the report of a restore, and the
+[drop report or stop report](#drop-and-stop-reports) of a command that dropped entities or stopped a
+domain.
 
 Before interpreting any outcome, the client checks that its execution reference equals the
 request's. A matching transport request identity alone does not establish that the outcome belongs
@@ -901,9 +903,9 @@ The leader serializes the requests that carry one reference, then consults its r
 
 The first reply is itself rebuilt from the durable record, so the reply to the original attempt and
 the reply to a repetition are identical except for their origin. The record keeps the disposition,
-message, diagnostics, per-statement outcomes, transaction status, operation admission, and the
-archive summary of a completed backup. It does
-not keep the typed inspection, WASM state, or resource description that a describing statement
+message, diagnostics, per-statement outcomes, transaction status, operation admission, the
+archive summary of a completed backup, the report of a restore, and the drop and stop reports. It
+does not keep the typed inspection, WASM state, or resource description that a describing statement
 returns, because those statements are reads and record nothing.
 
 An execution whose attempt returns `OutcomeUnknown`, a leader redirect, or `TransactionDetached`
@@ -2777,6 +2779,39 @@ properties, declared choices, unique names, and the bounds of each record and of
 empty successful result still carries its envelope. A selector that fails while evaluating one
 node's record excludes that node and includes its diagnostic with the successful outcome.
 Large replies use the ordinary reply-transfer and `ReplyTooLarge` contracts.
+
+## Drop And Stop Reports
+
+`CommandOutcome.drop_report` carries a `DropReport` when the command dropped entities that run on
+nodes: a `DROP` of one, the `COMMIT` of a transaction that dropped some, or the request that holds
+that `COMMIT` among other statements, whose one outcome carries what they dropped together. It lists
+every dropped entity, in ascending order of its kind's text, such as `window_processor`, and then of
+its name, whatever was discarded for it. An entity's `discarded` list names each `DiscardedWorkKind`
+that was discarded with how many records, rows, messages or payloads of it, summed over the nodes
+that reported, in ascending kind order; it is empty when nothing was discarded. `unreported` names
+the nodes whose discards are not known, in ascending name order. A command that dropped only
+entities that run on no node, such as a schema, or nothing at all carries no report. A model run
+that drops an entity and creates it again leaves it as it was or changes it and does not drop it, so
+no report lists it.
+
+`CommandOutcome.stop_report` carries a `StopReport` when the command was a `STOP` whose stop ended.
+It names the domain, and its `ending` is `StopCompleted`, or `StopEnforced` with the request that
+enforced the stop: an operator's, by its execution reference, or the licensing stop's. `nodes` lists
+every node that ran the domain, in ascending name order. Each is either `ReportedStopCuts`, with every
+`StopCut` its teardown made, empty when it cut nothing, or `UnreportedStopCuts`
+when the node left or restarted before its report was collected. An entity that held work in several
+states of motion, such as a publish on the wire beside records waiting for the next flush, has a cut
+of the same kind for each, so cuts of one kind do not add up to a number of records. Every request
+that joined one stop receives the same report. A `STOP` that was refused, cancelled or withdrawn
+carries none.
+
+The message of either answer is rendered from the same value, so a client reads the tables and shows
+the message. Every entity and node name, domain and execution reference is validated as the
+vocabulary spells it, and the receiver refuses an undeclared kind, an ending or a node without its
+union value, and a list that repeats an entry or leaves its declared order. The `DROP` entry of the
+[statement catalog](plexus-overview.md#statement-catalog) owns what a drop discards, and [Stopping A
+Domain](domains-and-time.md#stopping-a-domain) what a stop cuts. Counts use unsigned 64-bit integers,
+and large reports use the ordinary reply-transfer and `ReplyTooLarge` contracts.
 
 ## State Inspection Envelope
 

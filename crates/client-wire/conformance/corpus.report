@@ -125,6 +125,22 @@ LABEL_VIEW committed revision=41
 LABEL key=str:656d707479 value=str:
 LABEL key=str:6f776e6572 value=str:20ce9420
 LABEL key=str:7465616d2f70617468 value=str:4d697865642043617365202f2065617374
+FRAME server_command_drop_report.nxsm
+REPLY 32 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+DROP unreported=node-2,node-3
+DROPPED entity=Deduplicator/dedup_txns
+DROPPED entity=Reorderer/held
+DISCARDED kind=UndeliveredRecords items=18446744073709551615
+DISCARDED kind=HeldRows items=18446744073709551614
+DISCARDED kind=WindowRows items=18446744073709551613
+DISCARDED kind=WaitingRecords items=18446744073709551612
+DISCARDED kind=WaitingMessages items=18446744073709551611
+DISCARDED kind=RetainedPayloads items=18446744073709551610
+DISCARDED kind=RelayMessages items=18446744073709551609
+DISCARDED kind=UnprocessedMessages items=18446744073709551608
 FRAME server_command_failed.nxsm
 REPLY 1 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -287,6 +303,63 @@ DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206
 DIAGNOSTIC span=none message=str:
 STATE domain=sales kind=Relay name=events
 STATE_REFUSED StaleContinuation
+FRAME server_command_stop_completed.nxsm
+REPLY 33 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+STOP domain=tenant ending=completed
+STOP_NODE name=node-1 cuts=10
+STOP_CUT entity=WindowProcessor/collection_window kind=Enforced items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=WindowAcknowledgements items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=ReordererRows items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=CorrelatorRecords items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=RequiredWaitMessages items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=EmitterUndelivered items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=BranchLimitEntry items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=RelayBatches items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=NodeBatches items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=IngestorPauseBuffer items=18446744073709551615
+STOP_NODE name=node-2 cuts=0
+STOP_NODE name=node-3 cuts=unreported
+FRAME server_command_stop_enforced.nxsm
+REPLY 34 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+STOP domain=tenant ending=enforced by=operator:0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44
+STOP_NODE name=node-1 cuts=10
+STOP_CUT entity=WindowProcessor/collection_window kind=Enforced items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=WindowAcknowledgements items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=ReordererRows items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=CorrelatorRecords items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=RequiredWaitMessages items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=EmitterUndelivered items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=BranchLimitEntry items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=RelayBatches items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=NodeBatches items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=IngestorPauseBuffer items=18446744073709551615
+STOP_NODE name=node-2 cuts=0
+STOP_NODE name=node-3 cuts=unreported
+FRAME server_command_stop_licensing.nxsm
+REPLY 35 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+STOP domain=tenant ending=enforced by=licensing
+STOP_NODE name=node-1 cuts=10
+STOP_CUT entity=WindowProcessor/collection_window kind=Enforced items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=WindowAcknowledgements items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=ReordererRows items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=CorrelatorRecords items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=RequiredWaitMessages items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=EmitterUndelivered items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=BranchLimitEntry items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=RelayBatches items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=NodeBatches items=18446744073709551615
+STOP_CUT entity=WindowProcessor/collection_window kind=IngestorPauseBuffer items=18446744073709551615
+STOP_NODE name=node-2 cuts=0
+STOP_NODE name=node-3 cuts=unreported
 FRAME server_command_unknown.nxsm
 REPLY 4 COMMAND outcome_unknown reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
