@@ -34,6 +34,7 @@ use nervix_models::{
     WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
     WasmGuestStateRenderStage, WasmGuestStateSection, WasmStateEntryKey,
 };
+use nervix_primitives::time::Instant;
 use nervix_wasm::{
     CompiledWasmProcessor, SavedStateRejection, WasmExecutionContext, WasmGuestOperation,
     WasmStateDescription,
@@ -264,7 +265,7 @@ struct WasmRenderJob {
     committed: StdArc<WasmGuestState>,
     module: WasmBranchModule,
     revision: Option<u64>,
-    budget: Duration,
+    deadline: Instant,
 }
 
 impl WasmRenderJob {
@@ -303,9 +304,12 @@ impl WasmRenderJob {
                 });
             }
         };
-        let budget = self.budget;
-        let rendered = scheduler.block_on(nervix_primitives::time::timeout(
-            budget,
+        let deadline = self.deadline;
+        let budget = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_default();
+        let rendered = scheduler.block_on(nervix_primitives::time::timeout_at(
+            deadline,
             self.render(cancellation),
         ));
         match rendered {
@@ -565,16 +569,19 @@ impl Runtime {
     }
 
     /// The guest's description of `source`'s committed checkpoint, rendered on a scratch instance
-    /// within `budget` and discarded. A render that fails reports its stage and diagnostic in the
+    /// before the read's deadline and discarded. A render that fails reports its stage and diagnostic in the
     /// description and changes nothing else: the live instance, its checkpoints and the
     /// processor's error policy never see it.
     pub(crate) async fn render_wasm_state_description(
         &self,
         plan: &WasmDescriptionPlan,
         source: &WasmDescriptionSource,
-        budget: Duration,
+        deadline: Instant,
     ) -> WasmGuestStateDescription {
-        let render = match self.render_wasm_state_sections(plan, source, budget).await {
+        let render = match self
+            .render_wasm_state_sections(plan, source, deadline)
+            .await
+        {
             Ok(sections) => WasmGuestStateRender::Described { sections },
             Err(failure) => {
                 tracing::debug!(
@@ -596,7 +603,7 @@ impl Runtime {
         &self,
         plan: &WasmDescriptionPlan,
         source: &WasmDescriptionSource,
-        budget: Duration,
+        deadline: Instant,
     ) -> Result<Vec<WasmGuestStateSection>, WasmRenderFailure> {
         let module = plan.module(source);
         let mut restored_revision = None;
@@ -667,7 +674,7 @@ impl Runtime {
             committed: source.committed.clone(),
             module: module.clone(),
             revision: source.revision(),
-            budget,
+            deadline,
         };
         let rendered = executor
             .run_cpu(
@@ -1096,7 +1103,7 @@ mod tests {
             committed: StdArc::new(state),
             module: counting_module(),
             revision,
-            budget,
+            deadline: Instant::now() + budget,
         };
         let reservation = executor
             .try_reserve(MemoryClass::StateRead, 1)

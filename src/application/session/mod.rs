@@ -309,6 +309,59 @@ impl SessionShared {
         self.delivery.outbound.send(frame).await
     }
 
+    async fn send_wasm_state_record(
+        &self,
+        request_id: RequestId,
+        record: nervix_client_wire::WasmStateRecord,
+        deadline: nervix_primitives::time::Instant,
+    ) -> Result<(), nervix_models::StateInspectionRejection> {
+        use nervix_models::StateInspectionRejection;
+
+        let reply = Reply {
+            request_id,
+            body: ReplyBody::WasmStateRecord(Box::new(record)),
+        };
+        let delivery = match self.encode_reply(reply, None).await {
+            Ok(delivery) => delivery,
+            Err(ReplyEncodingFailure::Encoding(error)) => {
+                debug!(%request_id, error = %format_args!("{error:#}"), "could not encode a WASM state record");
+                return Err(StateInspectionRejection::ReplyTooLarge);
+            }
+            Err(ReplyEncodingFailure::Workers(error)) => {
+                debug!(%request_id, error = %format_args!("{error:#}"), "could not prepare a WASM state record");
+                return Err(StateInspectionRejection::NotReady);
+            }
+        };
+        match delivery {
+            ReplyDelivery::Frame(frame) => self.send_wasm_state_frame(frame, deadline).await,
+            ReplyDelivery::Transfer(parts) => {
+                for part in parts {
+                    self.send_wasm_state_frame(part, deadline).await?;
+                    self.traffic().transfer_part(self.transport);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn send_wasm_state_frame(
+        &self,
+        frame: EncodedFrame<ServerFrame>,
+        deadline: nervix_primitives::time::Instant,
+    ) -> Result<(), nervix_models::StateInspectionRejection> {
+        use nervix_models::StateInspectionRejection;
+        use nervix_primitives::time::{Instant, sleep_until};
+
+        if Instant::now() >= deadline {
+            return Err(StateInspectionRejection::Deadline);
+        }
+        nervix_primitives::select! {
+            biased;
+            _ = sleep_until(deadline) => Err(StateInspectionRejection::Deadline),
+            sent = self.send_frame(frame) => sent.map_err(|_| StateInspectionRejection::OwnerUnavailable),
+        }
+    }
+
     /// Resolves once the session has ended, whatever ended it.
     async fn ended(&self) {
         self.delivery.outbound.ended().await;
@@ -399,6 +452,12 @@ impl SessionShared {
         state_format: Option<nervix_models::InspectionFormat>,
     ) -> Result<ReplyDelivery, ReplyEncodingFailure> {
         let carries_report = match &reply.body {
+            ReplyBody::WasmStateRecord(record) => {
+                matches!(
+                    record.as_ref(),
+                    nervix_client_wire::WasmStateRecord::Branch { .. }
+                )
+            }
             ReplyBody::Inspection(InspectionOutcome::Inspected(_)) => true,
             ReplyBody::Command(outcome) => {
                 outcome.inspection.is_some()
@@ -1260,9 +1319,12 @@ async fn serve_command(
     let execution_reference = command.execution_reference.clone();
     #[cfg(feature = "testing")]
     let reply_script_request = command.clone();
+    let mut output = |record, deadline| -> futures_util::future::BoxFuture<'_, _> {
+        Box::pin(shared.send_wasm_state_record(request_id, record, deadline))
+    };
     let processing = shared
         .service
-        .process_command(command, subscriptions, admission);
+        .process_command(command, subscriptions, admission, &mut output);
     let processed = nervix_primitives::select! {
         biased;
         processed = processing => processed,

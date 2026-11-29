@@ -62,7 +62,11 @@ inspection_read() {
     if [[ -n "${clauses}" ]]; then
         text+=" ${clauses}"
     fi
-    text+=" FORMAT JSON;"
+    if [[ "${family}" == wasm ]]; then
+        text+=" FORMAT JSONL;"
+    else
+        text+=" FORMAT JSON;"
+    fi
     rm -f "${output}.txt" "${output}.document.json" "${output}.json" "${output}.reader-error.txt"
     local previous_host="${cli_host}"
     local status=0
@@ -72,10 +76,15 @@ inspection_read() {
     domain_cli_command "${text}" >"${output}.txt" 2>&1 || status=$?
     cli_host="${previous_host}"
     finished="$(epoch_ms)"
-    # The administration container's progress lines precede the document and diagnostics may
-    # follow it, so the answer is the first JSON document of the transcript.
-    sed -n '/^{/,$p' "${output}.txt" | jq -c -n 'input' >"${output}.document.json" 2>/dev/null \
-        || : >"${output}.document.json"
+    # Separate the typed answer from the administration container's progress and diagnostics.
+    if [[ "${family}" == wasm ]]; then
+        sed -n '/^{.*}$/p' "${output}.txt" \
+            | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' \
+                >"${output}.document.json" 2>/dev/null || : >"${output}.document.json"
+    else
+        sed -n '/^{/,$p' "${output}.txt" | jq -c -n 'input' >"${output}.document.json" 2>/dev/null \
+            || : >"${output}.document.json"
+    fi
     if ! jq -n --slurpfile document "${output}.document.json" \
         --arg family "${family}" --arg phase "${read_phase}" --arg host "${host}" --arg statement "${text}" \
         --arg started "${started}" --arg finished "${finished}" --arg status "${status}" \

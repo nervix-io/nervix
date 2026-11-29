@@ -76,10 +76,10 @@ async fn a_moving_duplex_frame_outlasts_one_write_progress_bound() {
         .expect("the test payload fits its memory class");
     let mut writer = FrameWriter::new(stream);
     let result = writer
-        .send_frame(ChargedBytes::from_owned(
-            vec![0x5a; PAYLOAD_BYTES],
-            reservation,
-        ))
+        .send_frame(
+            ChargedBytes::from_owned(vec![0x5a; PAYLOAD_BYTES], reservation),
+            false,
+        )
         .await;
     assert!(
         result.is_ok(),
@@ -168,10 +168,10 @@ async fn a_duplex_frame_waits_for_a_receiver_that_holds_its_window_and_is_writte
     let writing = spawn(async move {
         let mut writer = FrameWriter::new(stream);
         let result = writer
-            .send_frame(ChargedBytes::from_owned(
-                vec![0x5a; PAYLOAD_BYTES],
-                reservation,
-            ))
+            .send_frame(
+                ChargedBytes::from_owned(vec![0x5a; PAYLOAD_BYTES], reservation),
+                false,
+            )
             .await;
         (result, writer)
     });

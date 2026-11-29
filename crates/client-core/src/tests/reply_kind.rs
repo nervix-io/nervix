@@ -8,7 +8,7 @@
 
 use nervix_client_wire::{
     CancelOutcome, CancelRequest, CancelState, CancellationStage, DomainClockAttachDisposition,
-    DomainClockAttachOutcome, ReplyBodyKind, RequestCancelled,
+    DomainClockAttachOutcome, ReplyBodyKind, RequestCancelled, WasmStateRecord,
 };
 use nervix_models::{DomainClockObservation, DomainClockObservedState};
 
@@ -222,6 +222,33 @@ async fn a_read_answered_by_a_command_outcome_is_interrupted_without_adopting_it
         loopback.client.active_transaction_status().await.is_none(),
         "the command outcome's transaction was not adopted"
     );
+}
+
+#[nervix_primitives::test]
+async fn a_wasm_state_record_addressed_to_a_non_command_ends_the_exchange() {
+    let mut fixture = reader_fixture(4);
+    let request = register(&fixture.pending, &ClientRequest::ListDomains).await;
+    let record = WasmStateRecord::Completed {
+        counts: Default::default(),
+        continuation: None,
+    };
+    let flow = fixture
+        .reader
+        .route(reply_frame(
+            request.request_id,
+            ReplyBody::WasmStateRecord(Box::new(record)),
+        ))
+        .await;
+
+    assert_eq!(flow, ReaderFlow::End);
+    assert!(matches!(
+        fixture.pending.lock().failure(),
+        ClientError::ReplyKindMismatch {
+            request: RequestKind::ListDomains,
+            reply: ReplyBodyKind::WasmStateRecord,
+        }
+    ));
+    assert!(request.reply.await.is_err());
 }
 
 #[nervix_primitives::test]

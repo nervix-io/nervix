@@ -831,6 +831,11 @@ selected entries, checkpoint stages and recovery outcomes, and the returned `bra
 order. Each branch entry names its opaque fingerprint, absent for the unbranched execution, and
 carries its current-lifetime checkpoint, its recorded recovery, or both.
 
+Use `Client::execute_with_wasm_state_records` to consume each typed record as it arrives without
+assembling a page. The callback runs on the session reader, so keep it short. A terminal refusal
+ends the call and leaves the records the callback received available. Each branch record has a
+continuation for the next read. `FORMAT JSONL` renders one complete JSON object per record.
+
 `DESCRIBE LICENSE;` returns the same typed envelope with `StateInspectionEntity::ClusterLicense`
 and its `summary`, `capabilities` and `transitions` sections, including when no domain is
 selected.
