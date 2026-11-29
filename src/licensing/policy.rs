@@ -159,6 +159,8 @@ pub fn next_deadline(policy: &LicensingPolicy) -> Option<Timestamp> {
 }
 
 impl LicensingPolicy {
+    /// The policy state under its declared name, which `DESCRIBE LICENSE` reports as `policy` and
+    /// the licensing metrics as their `state` label.
     pub fn state_name(&self) -> &'static str {
         match self.state {
             PolicyState::Free => "free",
@@ -169,16 +171,6 @@ impl LicensingPolicy {
             PolicyState::Stopped { .. } => "stopped",
             PolicyState::Degraded => "degraded",
             PolicyState::Releasing => "releasing",
-        }
-    }
-
-    pub fn display_state(&self) -> &'static str {
-        match self.state {
-            PolicyState::LicensedFresh => "licensed fresh",
-            PolicyState::LicensedDue => "licensed due",
-            PolicyState::LicensedOverdue => "licensed overdue",
-            PolicyState::Lapsed => "lapsed freeze",
-            _ => self.state_name(),
         }
     }
 
@@ -344,7 +336,6 @@ mod tests {
         };
         policy.state = PolicyState::Stopped { reason };
         assert_eq!(policy.state_name(), "stopped");
-        assert_eq!(policy.display_state(), "stopped");
         assert_eq!(policy.processing_stop(), Some(reason));
     }
 }

@@ -163,11 +163,15 @@ fn license_text(page: &StateInspectionPage) -> Result<String, Report<WireDecodeE
     Ok(output)
 }
 
+/// The text of one licensing cell. A boolean reads `true` or `false`, and a null cell, a fact that
+/// has no value, such as a decision without a validity bound, reads `none`.
 fn display_cell(cell: Option<CellView<'_>>) -> Result<String, Report<WireDecodeError>> {
     Ok(match cell {
         Some(CellView::String(value)) => value.to_string(),
         Some(CellView::U64(value)) => value.to_string(),
         Some(CellView::Datetime(value)) => value.to_string(),
+        Some(CellView::Bool(value)) => value.to_string(),
+        Some(CellView::Null) => "none".to_string(),
         Some(value) => format!("{value:?}"),
         None => {
             return Err(Report::new(WireDecodeError::InvalidValue {

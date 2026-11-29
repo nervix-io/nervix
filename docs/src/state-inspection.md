@@ -81,7 +81,9 @@ no clauses.
 | `DESCRIBE LICENSE` | The published licensing policy | `summary`, `capabilities`, `transitions` |
 
 [Runtime Nodes](./processors.md#inspect-remembered-keys) and
-[Relay](./relay.md#inspect-materialized-state) define each section's fields, order and meaning.
+[Relay](./relay.md#inspect-materialized-state) define each section's fields, order and meaning, and
+[Cluster Licensing](./node-settings.md#cluster-licensing) those of `DESCRIBE LICENSE`, one typed
+column per fact.
 
 ### Selecting branches
 
