@@ -4280,6 +4280,27 @@ fn json_number_f32(wide: f64) -> f32 {
     nearest
 }
 
+/// The wire value a JSON value holds for a `DURATION`: text, a float, or a whole number within a
+/// signed or an unsigned 64-bit integer. Any other value is not a duration's wire value.
+fn borrowed_json_duration_value<'value>(
+    value: &'value BorrowedValue<'_>,
+) -> Option<WireValue<'value>> {
+    if let Some(text) = value.as_str() {
+        return Some(WireValue::Text(text));
+    }
+    if value.is_f64() {
+        let float = value.cast_f64()?;
+        return Some(WireValue::Float(float));
+    }
+    if let Some(whole) = value.as_i64() {
+        return Some(WireValue::Whole(i128::from(whole)));
+    }
+    if let Some(whole) = value.as_u64() {
+        return Some(WireValue::Whole(i128::from(whole)));
+    }
+    None
+}
+
 fn append_borrowed_json_value_to_arrow(
     builder: &mut dyn ArrayBuilder,
     ty: &ParseAsType,
@@ -4355,15 +4376,7 @@ fn append_borrowed_json_value_to_arrow(
             Ok(())
         }
         ParseAsType::Duration => {
-            let wire_value = if let Some(text) = value.as_str() {
-                WireValue::Text(text)
-            } else if value.is_f64() {
-                WireValue::Float(value.cast_f64().ok_or_else(incompatible)?)
-            } else if let Some(whole) = value.as_i64() {
-                WireValue::Whole(i128::from(whole))
-            } else if let Some(whole) = value.as_u64() {
-                WireValue::Whole(i128::from(whole))
-            } else {
+            let Some(wire_value) = borrowed_json_duration_value(value) else {
                 return Err(incompatible());
             };
             duration::append_duration(
@@ -4499,6 +4512,17 @@ fn sequence_element_data_type<'a>(
     }
 }
 
+/// The wire value an AVRO value holds for a `DURATION`: a `string`, a `long` or a `double`, the
+/// three types a duration binds. Any other value is not a duration's wire value.
+fn avro_duration_value(value: &AvroValue) -> Option<WireValue<'_>> {
+    match value {
+        AvroValue::String(text) => Some(WireValue::Text(text)),
+        AvroValue::Long(whole) => Some(WireValue::Whole(i128::from(*whole))),
+        AvroValue::Double(float) => Some(WireValue::Float(*float)),
+        _ => None,
+    }
+}
+
 fn append_avro_value_to_arrow(
     builder: &mut dyn ArrayBuilder,
     ty: &ParseAsType,
@@ -4578,11 +4602,8 @@ fn append_avro_value_to_arrow(
             Ok(())
         }
         ParseAsType::Duration => {
-            let wire_value = match value {
-                AvroValue::String(text) => WireValue::Text(text),
-                AvroValue::Long(whole) => WireValue::Whole(i128::from(*whole)),
-                AvroValue::Double(float) => WireValue::Float(*float),
-                _ => return Err(incompatible()),
+            let Some(wire_value) = avro_duration_value(value) else {
+                return Err(incompatible());
             };
             duration::append_duration(
                 builder,

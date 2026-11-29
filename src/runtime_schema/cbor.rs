@@ -615,6 +615,17 @@ fn integer_as<T: TryFrom<i128>>(value: &Value) -> Option<T> {
     T::try_from(i128::from(*integer)).ok()
 }
 
+/// The wire value a CBOR item holds for a `DURATION`: text, an integer, or a float, a half or single
+/// float read as the binary64 value it is. Any other item is not a duration's wire value.
+fn duration_wire_value(value: &Value) -> Option<WireValue<'_>> {
+    match value {
+        Value::Text(text) => Some(WireValue::Text(text)),
+        Value::Integer(whole) => Some(WireValue::Whole(i128::from(*whole))),
+        Value::Float(float) => Some(WireValue::Float(*float)),
+        _ => None,
+    }
+}
+
 pub(super) fn append_to_arrow(
     builder: &mut dyn ArrayBuilder,
     ty: &ParseAsType,
@@ -682,12 +693,8 @@ pub(super) fn append_to_arrow(
             }
         ),
         ParseAsType::Duration => {
-            let wire_value = match value {
-                Value::Text(text) => WireValue::Text(text),
-                Value::Integer(whole) => WireValue::Whole(i128::from(*whole)),
-                // A half or single float reads as the binary64 value it is.
-                Value::Float(float) => WireValue::Float(*float),
-                _ => return Err(incompatible()),
+            let Some(wire_value) = duration_wire_value(value) else {
+                return Err(incompatible());
             };
             duration::append_duration(
                 builder,

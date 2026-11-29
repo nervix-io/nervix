@@ -429,119 +429,232 @@ impl ReferenceUnit {
             Self::Week | Self::Month | Self::Year => None,
         }
     }
+
+    /// The calendar unit a duration in this unit is refused for, if it is one.
+    fn calendar(self) -> Option<CalendarUnit> {
+        match self {
+            Self::Year => Some(CalendarUnit::Years),
+            Self::Month => Some(CalendarUnit::Months),
+            Self::Week => Some(CalendarUnit::Weeks),
+            Self::Second | Self::Minute | Self::Hour | Self::Day => None,
+        }
+    }
+
+    /// The unit `designator` names, in either case, before `T` or after it.
+    fn designated(in_time: bool, designator: u8) -> Option<Self> {
+        match (in_time, designator.to_ascii_uppercase()) {
+            (false, b'Y') => Some(Self::Year),
+            (false, b'M') => Some(Self::Month),
+            (false, b'W') => Some(Self::Week),
+            (false, b'D') => Some(Self::Day),
+            (true, b'H') => Some(Self::Hour),
+            (true, b'M') => Some(Self::Minute),
+            (true, b'S') => Some(Self::Second),
+            _ => None,
+        }
+    }
+}
+
+/// Why the reference read no duration from a text.
+#[derive(Debug, Clone, Copy)]
+enum ReferenceStop {
+    /// The text is refused, for the reason jiff's reading must give too.
+    Refused(Iso8601Refusal),
+    /// A number longer than six digits, outside the domain the reference reads.
+    Outside,
+}
+
+const UNREADABLE: ReferenceStop = ReferenceStop::Refused(Iso8601Refusal::Unreadable);
+
+/// One unit the reference read: its count, and the fraction digits scaled to nine that only the
+/// last unit, a time unit, carries.
+struct ReferenceComponent {
+    unit: ReferenceUnit,
+    value: i128,
+    fraction: Option<i128>,
+}
+
+/// What the reference read from a whole text: its sign and its units, largest first.
+struct ReferenceDuration {
+    negative: bool,
+    components: Vec<ReferenceComponent>,
+}
+
+impl ReferenceDuration {
+    /// The nanoseconds the units add up to, refusing a nonzero calendar unit and a total outside
+    /// the 64-bit range.
+    fn nanoseconds(&self) -> Result<i64, Iso8601Refusal> {
+        for component in &self.components {
+            if let Some(unit) = component.unit.calendar()
+                && component.value != 0
+            {
+                return Err(Iso8601Refusal::CalendarUnit { unit });
+            }
+        }
+        let mut total: i128 = 0;
+        for component in &self.components {
+            let Some(per_unit) = component.unit.nanoseconds() else {
+                continue;
+            };
+            total += component.value * per_unit;
+            if let Some(digits) = component.fraction {
+                total += digits * per_unit / 1_000_000_000;
+            }
+        }
+        if self.negative {
+            total = -total;
+        }
+        i64::try_from(total).map_err(|_| Iso8601Refusal::OutOfRange)
+    }
+}
+
+/// The reference's position in the text it reads.
+struct ReferenceCursor<'a> {
+    text: &'a str,
+    position: usize,
+}
+
+impl<'a> ReferenceCursor<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.position).copied()
+    }
+
+    fn at_digit(&self) -> bool {
+        match self.peek() {
+            Some(byte) => byte.is_ascii_digit(),
+            None => false,
+        }
+    }
+
+    /// Takes a leading sign, returning whether the duration is negative.
+    fn sign(&mut self) -> bool {
+        match self.peek() {
+            Some(b'-') => {
+                self.position += 1;
+                true
+            }
+            Some(b'+') => {
+                self.position += 1;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes `designator` in either case.
+    fn take_designator(&mut self, designator: u8) -> bool {
+        let Some(byte) = self.peek() else {
+            return false;
+        };
+        if !byte.eq_ignore_ascii_case(&designator) {
+            return false;
+        }
+        self.position += 1;
+        true
+    }
+
+    /// Takes a decimal point or comma.
+    fn take_separator(&mut self) -> bool {
+        if !matches!(self.peek(), Some(b'.' | b',')) {
+            return false;
+        }
+        self.position += 1;
+        true
+    }
+
+    /// Takes the ASCII digits at the cursor, at most `limit` of them.
+    fn digits(&mut self, limit: usize) -> &'a str {
+        let start = self.position;
+        while self.position - start < limit && self.at_digit() {
+            self.position += 1;
+        }
+        &self.text[start..self.position]
+    }
+
+    /// Takes the next unit with its count and fraction, or nothing when no digits follow.
+    fn component(&mut self, in_time: bool) -> Result<Option<ReferenceComponent>, ReferenceStop> {
+        let digits = self.digits(usize::MAX);
+        if digits.is_empty() {
+            return Ok(None);
+        }
+        if digits.len() > 6 {
+            return Err(ReferenceStop::Outside);
+        }
+        let value: i128 = digits.parse().expect("ASCII digits parse");
+        let mut fraction = None;
+        if in_time && self.take_separator() {
+            let fraction_digits = self.digits(9);
+            if fraction_digits.is_empty() {
+                return Err(UNREADABLE);
+            }
+            let scaled = format!("{fraction_digits:0<9}");
+            fraction = Some(scaled.parse::<i128>().expect("ASCII digits parse"));
+        }
+        let Some(designator) = self.peek() else {
+            return Err(UNREADABLE);
+        };
+        let Some(unit) = ReferenceUnit::designated(in_time, designator) else {
+            return Err(UNREADABLE);
+        };
+        self.position += 1;
+        Ok(Some(ReferenceComponent {
+            unit,
+            value,
+            fraction,
+        }))
+    }
+
+    /// Reads the whole text: a sign, `P`, date units, then `T` and time units, each unit smaller
+    /// than the one before, and nothing after a unit with a fraction.
+    fn duration(mut self) -> Result<ReferenceDuration, ReferenceStop> {
+        let negative = self.sign();
+        if !self.take_designator(b'P') {
+            return Err(UNREADABLE);
+        }
+        let mut components: Vec<ReferenceComponent> = Vec::new();
+        let mut in_time = false;
+        loop {
+            if !in_time && self.take_designator(b'T') {
+                in_time = true;
+                if !self.at_digit() {
+                    return Err(UNREADABLE);
+                }
+                continue;
+            }
+            let Some(component) = self.component(in_time)? else {
+                break;
+            };
+            if let Some(previous) = components.last()
+                && previous.unit <= component.unit
+            {
+                return Err(UNREADABLE);
+            }
+            let has_fraction = component.fraction.is_some();
+            components.push(component);
+            if has_fraction {
+                break;
+            }
+        }
+        if self.position != self.text.len() || components.is_empty() {
+            return Err(UNREADABLE);
+        }
+        Ok(ReferenceDuration {
+            negative,
+            components,
+        })
+    }
 }
 
 /// A separate reading of the Temporal ISO 8601 duration grammar: a sign, `P`, date units, then `T`
 /// and time units with a fraction of up to nine digits on the last one, units in descending order,
 /// every number at most six digits long so that no unit reaches a limit of jiff's own.
 fn reference_read_iso8601(text: &str) -> Option<Result<i64, Iso8601Refusal>> {
-    let bytes = text.as_bytes();
-    let mut position = 0;
-    let negative = match bytes.first() {
-        Some(b'-') => {
-            position += 1;
-            true
-        }
-        Some(b'+') => {
-            position += 1;
-            false
-        }
-        _ => false,
-    };
-    if !matches!(bytes.get(position), Some(b'P' | b'p')) {
-        return Some(Err(Iso8601Refusal::Unreadable));
+    let cursor = ReferenceCursor { text, position: 0 };
+    match cursor.duration() {
+        Ok(duration) => Some(duration.nanoseconds()),
+        Err(ReferenceStop::Refused(refusal)) => Some(Err(refusal)),
+        Err(ReferenceStop::Outside) => None,
     }
-    position += 1;
-    let mut units: Vec<(ReferenceUnit, i128)> = Vec::new();
-    let mut in_time = false;
-    let mut fraction: Option<(ReferenceUnit, i128)> = None;
-    loop {
-        if !in_time && matches!(bytes.get(position), Some(b'T' | b't')) {
-            in_time = true;
-            position += 1;
-            if !matches!(bytes.get(position), Some(digit) if digit.is_ascii_digit()) {
-                return Some(Err(Iso8601Refusal::Unreadable));
-            }
-            continue;
-        }
-        let start = position;
-        while matches!(bytes.get(position), Some(digit) if digit.is_ascii_digit()) {
-            position += 1;
-        }
-        if position == start {
-            break;
-        }
-        if position - start > 6 {
-            return None;
-        }
-        let value: i128 = text[start..position].parse().expect("ASCII digits parse");
-        let mut fraction_value = None;
-        if in_time && matches!(bytes.get(position), Some(b'.' | b',')) {
-            position += 1;
-            let fraction_start = position;
-            while position - fraction_start < 9
-                && matches!(bytes.get(position), Some(digit) if digit.is_ascii_digit())
-            {
-                position += 1;
-            }
-            if position == fraction_start {
-                return Some(Err(Iso8601Refusal::Unreadable));
-            }
-            let digits = format!("{:0<9}", &text[fraction_start..position]);
-            fraction_value = Some(digits.parse::<i128>().expect("ASCII digits parse"));
-        }
-        let unit = match (in_time, bytes.get(position)) {
-            (false, Some(b'Y' | b'y')) => ReferenceUnit::Year,
-            (false, Some(b'M' | b'm')) => ReferenceUnit::Month,
-            (false, Some(b'W' | b'w')) => ReferenceUnit::Week,
-            (false, Some(b'D' | b'd')) => ReferenceUnit::Day,
-            (true, Some(b'H' | b'h')) => ReferenceUnit::Hour,
-            (true, Some(b'M' | b'm')) => ReferenceUnit::Minute,
-            (true, Some(b'S' | b's')) => ReferenceUnit::Second,
-            _ => return Some(Err(Iso8601Refusal::Unreadable)),
-        };
-        position += 1;
-        if let Some((previous, _)) = units.last()
-            && *previous <= unit
-        {
-            return Some(Err(Iso8601Refusal::Unreadable));
-        }
-        units.push((unit, value));
-        if let Some(fraction_value) = fraction_value {
-            fraction = Some((unit, fraction_value));
-            break;
-        }
-    }
-    if position != bytes.len() || units.is_empty() {
-        return Some(Err(Iso8601Refusal::Unreadable));
-    }
-    for (unit, value) in &units {
-        let calendar = match unit {
-            ReferenceUnit::Year => Some(CalendarUnit::Years),
-            ReferenceUnit::Month => Some(CalendarUnit::Months),
-            ReferenceUnit::Week => Some(CalendarUnit::Weeks),
-            _ => None,
-        };
-        if let Some(calendar) = calendar
-            && *value != 0
-        {
-            return Some(Err(Iso8601Refusal::CalendarUnit { unit: calendar }));
-        }
-    }
-    let mut total: i128 = 0;
-    for (unit, value) in &units {
-        if let Some(per_unit) = unit.nanoseconds() {
-            total += value * per_unit;
-        }
-    }
-    if let Some((unit, digits)) = fraction {
-        let per_unit = unit.nanoseconds().expect("a fraction is on a time unit");
-        total += digits * per_unit / 1_000_000_000;
-    }
-    if negative {
-        total = -total;
-    }
-    Some(i64::try_from(total).map_err(|_| Iso8601Refusal::OutOfRange))
 }
 
 #[test]

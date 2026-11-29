@@ -504,19 +504,7 @@ impl<'a> JsonColumn<'a> {
                         row,
                     })
                 })?;
-                match written {
-                    // ISO 8601 duration text holds only digits, designators, a sign and a point,
-                    // none of which a JSON string escapes.
-                    Written::Text(text) => write_json_bytes!(write!(output, "\"{text}\"")),
-                    Written::Whole(whole) => {
-                        let mut buffer = itoa::Buffer::new();
-                        write_json_bytes!(output.write_all(buffer.format(whole).as_bytes()));
-                    }
-                    Written::Float(float) => {
-                        let mut buffer = ryu::Buffer::new();
-                        write_json_bytes!(output.write_all(buffer.format(float).as_bytes()));
-                    }
-                }
+                Self::write_duration(written, output)?;
             }
             Self::List { offsets, elements } => {
                 let bounds = offsets.value_offsets();
@@ -549,6 +537,28 @@ impl<'a> JsonColumn<'a> {
                     float32_encoding,
                     output,
                 )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a duration in the form its field's rule gave it: ISO 8601 text, or a whole or a
+    /// float count of a unit.
+    fn write_duration<W: io::Write>(
+        written: Written,
+        output: &mut W,
+    ) -> error_stack::Result<(), JsonWriteError> {
+        match written {
+            // ISO 8601 duration text holds only digits, designators, a sign and a point, none of
+            // which a JSON string escapes.
+            Written::Text(text) => write_json_bytes!(write!(output, "\"{text}\"")),
+            Written::Whole(whole) => {
+                let mut buffer = itoa::Buffer::new();
+                write_json_bytes!(output.write_all(buffer.format(whole).as_bytes()));
+            }
+            Written::Float(float) => {
+                let mut buffer = ryu::Buffer::new();
+                write_json_bytes!(output.write_all(buffer.format(float).as_bytes()));
             }
         }
         Ok(())
