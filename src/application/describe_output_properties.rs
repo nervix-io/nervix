@@ -215,7 +215,8 @@ impl<'a> Reports<'a> {
         let last_decode_rejection = self.decode_rejection();
         let oversized_payloads_total = self.number();
         let memory_backpressure_paused = self.arbitrary.entropy().flag();
-        let transient_error = self.text();
+        let connection_error = self.text();
+        let misconfigured = self.arbitrary.entropy().flag() && connection_error.is_some();
         let reconnect_backoff = self.text();
         let reconnect_wait_millis = if self.arbitrary.entropy().flag() {
             Some(self.number())
@@ -238,7 +239,8 @@ impl<'a> Reports<'a> {
             last_decode_rejection,
             oversized_payloads_total,
             memory_backpressure_paused,
-            transient_error,
+            connection_error,
+            misconfigured,
             reconnect_backoff,
             reconnect_wait_millis,
             server_backoff,

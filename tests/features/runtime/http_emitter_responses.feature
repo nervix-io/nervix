@@ -90,6 +90,8 @@ Feature: HTTP REQUEST emitter response classification
       | 3            | 409    | refused           |
       | 1            | 413    | destination_limit |
       | 3            | 413    | destination_limit |
+      | 1            | 422    | refused           |
+      | 3            | 422    | refused           |
 
   @http_emitter_responses
   Scenario Outline: HTTP retryable response <status> retains the current request and reports it while it is pending
@@ -142,7 +144,20 @@ Feature: HTTP REQUEST emitter response classification
     # The retry is held unresolved, so the answer that left record 1 pending stays reported.
     And within "30s" DESCRIBE EMITTER "published" on the leader node contains
       """
-      transient error: HTTP endpoint answered with <failure> <status>
+      <error_field>: HTTP endpoint answered with <failure> <status>
+      """
+    And the last command output owner is saved as placeholder "http_emitter_owner"
+    And within "30s" DESCRIBE EMITTER "published" on the leader node contains
+      """
+      reconnect backoff: <retry_backoff>
+      """
+    And node "{{http_emitter_owner}}" observability metric "nervix_emitter_publish_attempts_total" with labels eventually equals 1
+      """
+      emitter="published"
+      connector="HTTP"
+      entity="REQUEST"
+      operation="publish"
+      outcome="<attempt_outcome>"
       """
     When HTTP receiver "api" releases its held responses with "respond 204"
     Then HTTP receiver "api" eventually receives at least 3 requests
@@ -153,7 +168,7 @@ Feature: HTTP REQUEST emitter response classification
       Accept: */*
       """
     And HTTP receiver "api" request 2 repeats request 1
-    And HTTP receiver "api" request 2 arrived at least "200ms" after request 1
+    And HTTP receiver "api" request 2 arrived at least "<retry_gap>" after request 1
     And HTTP receiver "api" request 3 is
       """
       POST /events/2
@@ -162,27 +177,31 @@ Feature: HTTP REQUEST emitter response classification
     And HTTP receiver "api" request 1 has no header "Accept-Encoding"
     And HTTP receiver "api" request 1 has no header "Content-Type"
     And HTTP receiver "api" has captured exactly 3 requests
+    And within "30s" DESCRIBE EMITTER "published" on the leader node contains
+      """
+      misconfigured: -
+      """
 
     Examples:
-      | cluster_size | status | failure                                |
-      | 1            | 401    | authentication or authorization status |
-      | 3            | 401    | authentication or authorization status |
-      | 1            | 403    | authentication or authorization status |
-      | 3            | 403    | authentication or authorization status |
-      | 1            | 407    | authentication or authorization status |
-      | 3            | 407    | authentication or authorization status |
-      | 1            | 408    | retryable status                       |
-      | 3            | 408    | retryable status                       |
-      | 1            | 425    | retryable status                       |
-      | 3            | 425    | retryable status                       |
-      | 1            | 429    | retryable status                       |
-      | 3            | 429    | retryable status                       |
-      | 1            | 500    | retryable status                       |
-      | 3            | 500    | retryable status                       |
-      | 1            | 503    | retryable status                       |
-      | 3            | 503    | retryable status                       |
-      | 1            | 599    | retryable status                       |
-      | 3            | 599    | retryable status                       |
+      | cluster_size | status | error_field     | failure                                | retry_gap | retry_backoff | attempt_outcome |
+      | 1            | 401    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
+      | 3            | 401    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
+      | 1            | 403    | misconfigured   | authentication or authorization status | 1s        | 1s            | misconfigured   |
+      | 3            | 403    | misconfigured   | authentication or authorization status | 1s        | 1s            | misconfigured   |
+      | 1            | 407    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
+      | 3            | 407    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
+      | 1            | 408    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 408    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 1            | 425    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 425    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 1            | 429    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 429    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 1            | 500    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 500    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 1            | 503    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 503    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 1            | 599    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 599    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
 
   @http_emitter_responses
   Scenario Outline: Valid HTTP response headers <case> deliver without reading a body

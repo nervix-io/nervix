@@ -708,6 +708,7 @@ impl EmitterDeclaration for PulsarTopicEmitter {
             space: "Pulsar protocol ServerError",
             form: "the name of the ServerError value the broker answered with",
             example: "NotAllowedError",
+            outcomes: &[],
         }),
         bounds: PULSAR_EMITTER_BOUNDS,
     };

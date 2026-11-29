@@ -22,7 +22,7 @@ fn task_state(context: &EmitterConnectorContext) -> EmitterTaskState {
     });
     EmitterTaskState::new(
         EmitterConnectorState::Unavailable {
-            retry_open: false,
+            retry_open: None,
             reason: "test emitter is unavailable".to_string(),
         },
         buffer,
@@ -1230,7 +1230,7 @@ async fn a_task_ended_without_a_stop_deadline_leaves_its_emitter_unfinished() {
 async fn an_emitter_without_an_open_emitter_holds_nothing_to_finish() {
     let context = emitter_context();
     let mut connector = EmitterConnectorState::Unavailable {
-        retry_open: false,
+        retry_open: None,
         reason: "test emitter is unavailable".to_string(),
     };
 

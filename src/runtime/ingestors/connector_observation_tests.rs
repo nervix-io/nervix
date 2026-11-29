@@ -17,6 +17,10 @@ use super::{
     *,
 };
 
+#[derive(Debug, thiserror::Error)]
+#[error("the broker is gone")]
+struct ConnectorReadFailed;
+
 /// The rendered `source:` lines of the fixture's ingestor unit.
 fn source_lines(fixture: &UnfoldingDomain) -> Vec<String> {
     let unit = DomainNodeUnitRef::new(
@@ -132,7 +136,10 @@ async fn the_runtime_host_counts_every_observation_and_names_a_timed_out_tree_a_
         "total=2"
     ));
 
-    host.record_transient_error("the broker is gone".to_string(), Duration::from_millis(100));
+    host.record_transport_failure(
+        &Report::new(ConnectorReadFailed).change_context(IngestorError::Read { connector: "test" }),
+        Duration::from_millis(100),
+    );
     assert!(shows(
         &source_lines(&fixture),
         "nervix_ingestor_transient_failure",
@@ -146,7 +153,10 @@ async fn the_runtime_host_counts_every_observation_and_names_a_timed_out_tree_a_
         "",
         "value=0"
     ));
-    host.record_transient_error("the broker is gone".to_string(), Duration::from_millis(100));
+    host.record_transport_failure(
+        &Report::new(ConnectorReadFailed).change_context(IngestorError::Read { connector: "test" }),
+        Duration::from_millis(100),
+    );
     drop(host);
     assert!(
         shows(

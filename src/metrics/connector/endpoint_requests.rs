@@ -467,8 +467,8 @@ mod tests {
         let lines = metrics.describe_ingestor_interactions(&unit(&http));
         assert_eq!(
             lines.len(),
-            36,
-            "seven read lines, eleven endpoint lines and eighteen lifecycle lines"
+            39,
+            "seven read lines, eleven endpoint lines and twenty-one lifecycle lines"
         );
         assert!(lines[7].starts_with(
             "nervix_ingestor_endpoint_requests_total{domain=\"endpoint_requests\",ingestor=\"\
@@ -488,7 +488,7 @@ mod tests {
         );
         assert_eq!(
             metrics.describe_ingestor_interactions(&unit(&kafka)).len(),
-            25,
+            28,
             "an ingestor that reads no endpoint describes no request lines"
         );
 

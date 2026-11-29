@@ -768,8 +768,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   <d>`; then rows still unsent that long after their first failed attempt fail as `unavailable` /
   `publish` through `ON MESSAGE ERROR`, and `GIVE UP AFTER 0s` never retries. Suggest it only when
   the user would rather handle the rows than wait. Never write it on an ingestor's retry policy,
-  where it is a parse error. A destination refusing writes as configured is retried too, shown as
-  `misconfigured:` in `DESCRIBE EMITTER`. Read [Giving up](../../../docs/src/emitters.md#giving-up).
+  where it is a parse error. When an external setup prevents an operation, `DESCRIBE EMITTER`
+  and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the configured
+  maximum from the first failure. Read [Giving up](../../../docs/src/emitters.md#giving-up).
 - When an application receives constructed graph output, use `CREATE CLIENT CONSUMER EMITTER <name> FROM <relays> TO SCHEMA <output_schema>
   MODE ACK SEQUENTIAL|ACK PARALLEL MAX <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d>`.
   Follow route construction with required `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` and an

@@ -733,14 +733,24 @@ impl HttpRequestEmitter {
     /// A failure the endpoint or the proxy answered with a status keeps that status, so a request
     /// the emitter gives up on names it as `error.external_code`.
     fn publish_error(error: Report<HttpAttemptError>) -> Report<EmitterWriteError> {
+        Self::write_failure(
+            error,
+            EmitterWriteError::Publish {
+                connector: HTTP_EMITTER,
+            },
+        )
+    }
+
+    fn write_failure(
+        error: Report<HttpAttemptError>,
+        context: EmitterWriteError,
+    ) -> Report<EmitterWriteError> {
         let description = format!("{error:#}");
         let code = match error.current_context().status() {
             Some(status) => status_code(status),
             None => None,
         };
-        let mut failure = error.change_context(EmitterWriteError::Publish {
-            connector: HTTP_EMITTER,
-        });
+        let mut failure = error.change_context(context);
         if let Some(code) = code {
             failure = failure.attach(code);
         }
@@ -816,6 +826,18 @@ impl nervix_connector::HttpRequestEmitter for HttpRequestEmitter {
                             status: status.code(),
                         },
                         &response,
+                    ));
+                    return outcome;
+                }
+                Disposition::Misconfigured => {
+                    let error = Report::new(HttpAttemptError::Authentication {
+                        status: status.code(),
+                    });
+                    outcome.fail(Self::write_failure(
+                        error,
+                        EmitterWriteError::Misconfigured {
+                            connector: HTTP_EMITTER,
+                        },
                     ));
                     return outcome;
                 }

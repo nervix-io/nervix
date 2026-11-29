@@ -25,7 +25,7 @@
 use error_stack::Report;
 use http::{HeaderMap, Response, header::LOCATION};
 use nervix_connector::BackoffHint;
-use nervix_models::Timestamp;
+use nervix_models::{ConnectorOutcome, EmitterDeclaration as _, ExternalResponseCode, Timestamp};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -46,6 +46,7 @@ pub(super) enum Disposition {
     Rejected,
     AuthenticationFailure,
     RetryableFailure,
+    Misconfigured,
 }
 
 /// A complete final response head: its status, the back-off hint its one `Retry-After` value
@@ -115,9 +116,19 @@ impl FinalStatus {
     }
 
     pub(super) fn disposition(self) -> Disposition {
+        let answer = ExternalResponseCode::Number(u32::from(self.0));
+        if let Some(codes) = nervix_models::HttpRequestEmitter::CAPABILITIES.external_code
+            && let Some(outcome) = codes.outcome_of(answer)
+        {
+            return match outcome {
+                ConnectorOutcome::RecordRejection => Disposition::Rejected,
+                ConnectorOutcome::Transient => Disposition::RetryableFailure,
+                ConnectorOutcome::Misconfiguration => Disposition::Misconfigured,
+            };
+        }
         match self.0 {
             200..=299 => Disposition::Delivered,
-            401 | 403 | 407 => Disposition::AuthenticationFailure,
+            401 | 407 => Disposition::AuthenticationFailure,
             408 | 425 | 429 | 500..=599 => Disposition::RetryableFailure,
             _ => Disposition::Rejected,
         }
@@ -159,12 +170,13 @@ mod tests {
         for code in [101, 300, 304, 400, 404, 409, 413, 499] {
             assert_eq!(FinalStatus(code).disposition(), Disposition::Rejected);
         }
-        for code in [401, 403, 407] {
+        for code in [401, 407] {
             assert_eq!(
                 FinalStatus(code).disposition(),
                 Disposition::AuthenticationFailure
             );
         }
+        assert_eq!(FinalStatus(403).disposition(), Disposition::Misconfigured);
         for code in [408, 425, 429, 500, 503, 599] {
             assert_eq!(
                 FinalStatus(code).disposition(),

@@ -220,6 +220,7 @@ impl EmitterDeclaration for MySqlTableEmitter {
             space: "MySQL server error number and SQLSTATE",
             form: "the error number, then the SQLSTATE in parentheses, as MySQL writes an error",
             example: "1062 (23000)",
+            outcomes: &[],
         }),
         bounds: MYSQL_BOUNDS,
     };

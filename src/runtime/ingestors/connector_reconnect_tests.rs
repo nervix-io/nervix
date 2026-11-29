@@ -334,7 +334,7 @@ impl IngestorLoopServices for RedeliveryHost {
 
     fn mark_ready(&self) {}
     fn mark_unready(&self) {}
-    fn record_transient_error(&self, _reason: String, _retry_after: Duration) {}
+    fn record_transport_failure(&self, _error: &Report<IngestorError>, _retry_after: Duration) {}
     fn clear_transient_error(&self) {}
     // A lost connection fails acknowledgements and rejections, which the loop reports.
     fn report_error(&self, _message: String) {}

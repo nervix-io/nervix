@@ -198,13 +198,12 @@ broker's answer to its deletion, a `KAFKA TOPIC` for the answer to its consumer-
 under `OFFSET BY DOMAIN` for its offsets' state replicas, a `PULSAR TOPIC` for the broker's answer
 to its acknowledgement, a `NATS STREAM` for the server's answer to its acknowledgement, and a
 `RABBITMQ QUEUE` and an `MQTT TOPIC` for their acknowledgements to be written to the connection,
-which neither broker answers. An acknowledgement the transport fails to
-confirm, or a rejection it fails to take back, is an ingestor error that `DESCRIBE INGESTOR` shows as
-the transient error until a later acknowledgement is confirmed, and the messages are delivered
-again. `DESCRIBE INGESTOR`'s `source:` section and the matching Prometheus families count each
+which neither broker answers. If the transport fails to confirm an acknowledgement or take back
+a rejection, the messages are delivered again. `DESCRIBE INGESTOR` reports the failure until a
+later acknowledgement is confirmed. `DESCRIBE INGESTOR`'s `source:` section and the matching Prometheus families count each
 transport acknowledgement and rejection with its duration, each resume and suspension of the
 connector, the positions an ingestor stopped before its transport confirmed them, and whether the
-ingestor currently has a transient failure. A node that stops gracefully waits for its ingestors' outstanding confirmations before it
+ingestor currently has a failure. A node that stops gracefully waits for its ingestors' outstanding confirmations before it
 closes them; see [Shutdown And Recovery](shutdown.md#connector-contracts).
 
 ## Rate Limits

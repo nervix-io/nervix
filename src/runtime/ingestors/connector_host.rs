@@ -185,10 +185,10 @@ impl IngestorHostServices for RuntimeIngestorConnectorServices {
     fn record_transient_error(&self, reason: String, retry_after: Duration) {
         self.status().connection.fail_connector(
             reason,
-            Some(RuntimeReconnectStatus {
-                backoff: retry_after,
-                retry_at: Instant::now() + retry_after,
-            }),
+            Some(IngestorRetryStatus::new(
+                retry_after,
+                nervix_models::ConnectorOutcome::Transient,
+            )),
         );
     }
 

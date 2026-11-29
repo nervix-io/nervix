@@ -704,6 +704,7 @@ impl EmitterDeclaration for NatsStreamEmitter {
             space: "JetStream API error code",
             form: "a decimal number, the err_code of the server's JetStream error",
             example: "10060",
+            outcomes: &[],
         }),
         bounds: NATS_STREAM_EMITTER_BOUNDS,
     };

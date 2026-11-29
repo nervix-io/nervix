@@ -62,14 +62,16 @@ impl EmitterRetryCause {
 pub(crate) enum EmitterOpenOutcome {
     Succeeded,
     Failed,
+    Misconfigured,
 }
 
 impl EmitterOpenOutcome {
-    const ALL: [Self; 2] = [Self::Succeeded, Self::Failed];
+    const ALL: [Self; 3] = [Self::Succeeded, Self::Failed, Self::Misconfigured];
     const fn index(self) -> usize {
         match self {
             Self::Succeeded => 0,
             Self::Failed => 1,
+            Self::Misconfigured => 2,
         }
     }
 }
@@ -273,7 +275,7 @@ pub(super) struct OutcomeMetrics {
     retries: [IntCounter; 3],
     retry_wait: Counter,
     give_ups: IntCounter,
-    opens: [IntCounter; 2],
+    opens: [IntCounter; 3],
     pool_waits: IntCounter,
     pool_seconds: Counter,
     confirmation_timeouts: IntCounter,

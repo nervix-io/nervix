@@ -866,7 +866,7 @@ mod tests {
                 )
                 .expect("describe should succeed for scheduled ingestor");
             assert!(describe.running);
-            let reported = describe.transient_error.as_deref().is_some_and(|error| {
+            let reported = describe.connection_error.as_deref().is_some_and(|error| {
                 error.contains("MQTT client_id 'fixed-client' is shared by 2 instances")
             });
             if reported {
@@ -875,7 +875,7 @@ mod tests {
             assert!(
                 Instant::now() < deadline,
                 "describe should expose mqtt client_id conflict, got {:?}",
-                describe.transient_error
+                describe.connection_error
             );
             sleep(Duration::from_millis(20)).await;
         }
@@ -1031,7 +1031,7 @@ mod tests {
         assert!(!describe.running);
         assert!(!describe.ready);
         assert_eq!(
-            describe.transient_error.as_deref(),
+            describe.connection_error.as_deref(),
             Some(start_error),
             "the ingestor describes its own start report, without the build that failed on it"
         );
@@ -1062,7 +1062,7 @@ mod tests {
             )
             .expect("describe should represent the stopped ingestor");
         assert_eq!(
-            describe.transient_error.as_deref(),
+            describe.connection_error.as_deref(),
             Some(clock_error.as_str()),
             "an attempt that records no start failure for the ingestor leaves it describing the \
              domain's failed build, never the failure an earlier attempt recorded"

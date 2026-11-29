@@ -39,7 +39,7 @@ use meticulous::OptionExt as _;
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
 use nervix_models::{
-    ExternalErrorCode, FieldPath, HttpApplicationHeaders, HttpMethod, HttpTarget,
+    ConnectorOutcome, ExternalErrorCode, FieldPath, HttpApplicationHeaders, HttpMethod, HttpTarget,
     MessageErrorClass, MessageErrorOperation, PropertyType, RaisedMessageError, RejectedErrorClass,
     Timestamp,
 };
@@ -801,6 +801,13 @@ pub enum EmitterStagedCommit {
 }
 
 /// Why a connector could not initialize its emitter client.
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "a typed setup or initialization failure leaves no usable transport"
+    )
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EmitterOpenError {
     #[error("invalid {connector} emitter configuration")]
@@ -817,15 +824,31 @@ pub enum EmitterOpenError {
     },
 }
 
+impl EmitterOpenError {
+    pub fn outcome(&self) -> ConnectorOutcome {
+        match self {
+            Self::InvalidConfiguration { .. } | Self::MissingExternalEntity { .. } => {
+                ConnectorOutcome::Misconfiguration
+            }
+            Self::Initialize { .. } => ConnectorOutcome::Transient,
+        }
+    }
+}
+
 pub type EmitterStartResult<T> = Result<T, Report<EmitterOpenError>>;
 
 /// Why a connector could not complete an emitter operation.
 ///
-/// The host retries every variant on the emitter's declared retry policy, because none of them
-/// says anything is wrong with the records. [`EmitterWriteError::Misconfigured`] says the
-/// destination refused the write as the emitter is configured, which only an operator repairs, so
-/// the host shows it as a misconfiguration while it retries; under `GIVE UP AFTER` it ends like
-/// any other failure once the limit passes.
+/// These failures leave records unresolved. The host retries a misconfiguration at the declared
+/// maximum delay and every other failure on the ordinary backoff. The emitter's `GIVE UP AFTER`
+/// applies to all of them.
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "a failed write retains unanswered records for retry and keeps the typed cause"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum EmitterWriteError {
     #[error("{connector} emitter is not initialized")]
@@ -836,6 +859,17 @@ pub enum EmitterWriteError {
     Commit { connector: &'static str },
     #[error("{connector} emitter cannot accept this write as it is configured")]
     Misconfigured { connector: &'static str },
+}
+
+impl EmitterWriteError {
+    pub fn outcome(&self) -> ConnectorOutcome {
+        match self {
+            Self::Misconfigured { .. } => ConnectorOutcome::Misconfiguration,
+            Self::NotInitialized { .. } | Self::Publish { .. } | Self::Commit { .. } => {
+                ConnectorOutcome::Transient
+            }
+        }
+    }
 }
 
 pub type EmitterWriteResult<T> = Result<T, Report<EmitterWriteError>>;
@@ -883,14 +917,35 @@ pub enum EmitterResume {
 }
 
 /// A failure of a retained emitter's transport lifecycle.
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "a typed lifecycle failure records why the transport cannot complete the \
+                  operation"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum EmitterLifecycleError {
     #[error("failed to suspend {connector} emitter")]
     Suspend { connector: &'static str },
     #[error("failed to resume {connector} emitter")]
     Resume { connector: &'static str },
+    #[error("the external setup for the {connector} emitter's transport prevents resuming it")]
+    ResumeMisconfigured { connector: &'static str },
     #[error("failed to close {connector} emitter")]
     Close { connector: &'static str },
+}
+
+impl EmitterLifecycleError {
+    pub fn outcome(&self) -> ConnectorOutcome {
+        match self {
+            Self::ResumeMisconfigured { .. } => ConnectorOutcome::Misconfiguration,
+            Self::Suspend { .. } | Self::Resume { .. } | Self::Close { .. } => {
+                ConnectorOutcome::Transient
+            }
+        }
+    }
 }
 
 pub type EmitterLifecycleResult<T> = Result<T, Report<EmitterLifecycleError>>;

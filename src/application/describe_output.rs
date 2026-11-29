@@ -101,7 +101,8 @@ pub(in crate::application) fn runtime_ingestor_describe_to_envelope(
             .map(decode_rejection_to_envelope),
         oversized_payloads_total: summary.oversized_payloads_total,
         memory_backpressure_paused: summary.memory_backpressure_paused,
-        transient_error: summary.transient_error,
+        connection_error: summary.connection_error,
+        misconfigured: summary.misconfigured,
         reconnect_backoff: summary.reconnect_backoff,
         reconnect_wait_millis: summary.reconnect_wait_millis,
         server_backoff: summary.server_backoff,
@@ -157,7 +158,8 @@ pub(in crate::application) fn runtime_ingestor_describe_from_envelope(
                 .map(decode_rejection_from_envelope),
             oversized_payloads_total: summary.oversized_payloads_total,
             memory_backpressure_paused: summary.memory_backpressure_paused,
-            transient_error: summary.transient_error,
+            connection_error: summary.connection_error,
+            misconfigured: summary.misconfigured,
             reconnect_backoff: summary.reconnect_backoff,
             reconnect_wait_millis: summary.reconnect_wait_millis,
             server_backoff: summary.server_backoff,
@@ -504,9 +506,14 @@ pub(in crate::application) fn format_ingestor_describe_output(
         "inactive"
     };
     lines.push(format!("memory-backpressure: {memory_backpressure_state}"));
+    let (transient_error, misconfiguration) = if summary.misconfigured {
+        (None, summary.connection_error.as_deref())
+    } else {
+        (summary.connection_error.as_deref(), None)
+    };
     lines.push(format!(
         "transient error: {}",
-        summary.transient_error.as_deref().unwrap_or("-")
+        transient_error.unwrap_or("-")
     ));
     lines.push(format!(
         "reconnect backoff: {}",
@@ -521,6 +528,10 @@ pub(in crate::application) fn format_ingestor_describe_output(
     lines.push(format!(
         "server back-off: {}",
         summary.server_backoff.as_deref().unwrap_or("-")
+    ));
+    lines.push(format!(
+        "misconfigured: {}",
+        misconfiguration.unwrap_or("-")
     ));
 
     if let Some(IngestorEntity::Kafka(KafkaIngestor::Topic(KafkaTopicIngestor {
@@ -1899,7 +1910,8 @@ mod tests {
             last_decode_rejection: None,
             oversized_payloads_total: 0,
             memory_backpressure_paused: false,
-            transient_error: None,
+            connection_error: None,
+            misconfigured: false,
             reconnect_backoff: None,
             reconnect_wait_millis: None,
             server_backoff: None,
