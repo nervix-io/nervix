@@ -1445,10 +1445,8 @@ impl MembershipSnapshot {
         let mut mutations = Vec::new();
         let mut desired_voters = voters.clone();
         let mut refused_newcomers = BTreeMap::new();
-        // How many newcomers the membership can still take. A membership that already has more
-        // members keeps them and takes none.
-        let members = self.effective.membership().nodes().count();
-        let mut vacancies = largest_membership.checked_sub(members).unwrap_or(0);
+        // How many members there are, the newcomers this plan admits included.
+        let mut members = self.effective.membership().nodes().count();
         for node in candidates.into_values() {
             let run = node.identity();
             let is_member = self.node(&node.node_id).is_some();
@@ -1502,7 +1500,8 @@ impl MembershipSnapshot {
                 continue;
             }
             if !is_member {
-                if vacancies == 0 {
+                // A membership that is already larger keeps its members and takes no newcomer.
+                if members >= largest_membership {
                     // The run stops on this refusal once it reads it, so later reconciliations
                     // keep it while gossip still shows the run, whatever leaves the membership
                     // meanwhile.
@@ -1515,9 +1514,9 @@ impl MembershipSnapshot {
                     refused_newcomers.insert(run, refusal);
                     continue;
                 }
-                vacancies = vacancies
-                    .checked_sub(1)
-                    .verified("the membership was just found to take another member");
+                members = members
+                    .checked_add(1)
+                    .verified("a membership smaller than the largest has room for another member");
             }
 
             let advertised = endpoint.to_string();
