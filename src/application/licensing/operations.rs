@@ -22,9 +22,7 @@ struct CommittedLicensingRefusal {
 
 use super::{LicensingOperationError, activation_request_id, client, clock};
 use crate::application::{
-    command_result::CommandResult,
-    model_mutation::{command_error, command_ok},
-    session_service::SessionServiceImpl,
+    command_result::CommandResult, model_mutation::command_ok, session_service::SessionServiceImpl,
 };
 
 impl SessionServiceImpl {
@@ -92,8 +90,8 @@ impl SessionServiceImpl {
         reference: &CommandExecutionReference,
         identity: nervix_consensus::ClusterIdentity,
     ) -> CommandResult {
-        let _turn = self.inner.licensing_requests.foreground().await;
         let result = async {
+            let _turn = self.inner.licensing_requests.foreground().await;
             if let Some(result) = self.licensing_command_result(reference).await {
                 return result;
             }
@@ -118,7 +116,7 @@ impl SessionServiceImpl {
                 )
                 .await;
             drop(order);
-            begun.change_context(LicensingOperationError::Consensus)?;
+            begun.map_err(LicensingOperationError::proposal)?;
             if let Some(result) = self.licensing_command_result(reference).await {
                 return result;
             }
@@ -130,7 +128,7 @@ impl SessionServiceImpl {
         .await;
         match result {
             Ok(()) => command_ok("License cluster key rotated".to_owned()),
-            Err(error) => command_error(format!("{error:#}")),
+            Err(error) => self.licensing_failure_response("", &error).await,
         }
     }
 
@@ -141,7 +139,7 @@ impl SessionServiceImpl {
     ) -> CommandResult {
         match self.commit_license_release(reference, binding).await {
             Ok(()) => command_ok("License released; awaiting service confirmation".to_owned()),
-            Err(error) => command_error(format!("{error:#}")),
+            Err(error) => self.licensing_failure_response("", &error).await,
         }
     }
 
@@ -190,7 +188,7 @@ impl SessionServiceImpl {
                 clock::observe(self.inner.runtime.fault_injection()),
             )
             .await
-            .change_context(LicensingOperationError::Consensus)
+            .map_err(LicensingOperationError::proposal)
     }
 
     /// The request turn serializes resumption with foreground activation/refresh commands.
@@ -230,19 +228,25 @@ impl SessionServiceImpl {
                             kind.code(),
                         )
                         .await
-                        .change_context(LicensingOperationError::Consensus)?;
+                        .map_err(LicensingOperationError::proposal)?;
                 }
-                return Err(error.change_context(LicensingOperationError::Request));
+                return Err(LicensingOperationError::request(error));
             }
         };
         let received = self
-            .receive_licensing_response(response, &state, request_id, client.environment)
+            .receive_licensing_response(
+                Operation::RotateKey,
+                response,
+                &state,
+                request_id,
+                client.environment,
+            )
             .await?;
         self.inner
             .consensus
             .complete_cluster_key_rotation(request_id, received)
             .await
-            .change_context(LicensingOperationError::Consensus)?;
+            .map_err(|error| self.unapplied_answer(Operation::RotateKey, error))?;
         self.inner.licensing.record_request(
             Operation::RotateKey,
             crate::licensing::RequestEvent::Committed,
@@ -268,8 +272,14 @@ impl SessionServiceImpl {
         let response = client.perform(&state, operation, request_id).await;
         let decision = match response {
             Ok(response) => Some(
-                self.receive_licensing_response(response, &state, request_id, client.environment)
-                    .await?,
+                self.receive_licensing_response(
+                    Operation::Release,
+                    response,
+                    &state,
+                    request_id,
+                    client.environment,
+                )
+                .await?,
             ),
             Err(error)
                 if matches!(
@@ -281,13 +291,13 @@ impl SessionServiceImpl {
             {
                 None
             }
-            Err(error) => return Err(error.change_context(LicensingOperationError::Request)),
+            Err(error) => return Err(LicensingOperationError::request(error)),
         };
         self.inner
             .consensus
             .confirm_license_release(request_id, decision)
             .await
-            .change_context(LicensingOperationError::Consensus)?;
+            .map_err(|error| self.unapplied_answer(Operation::Release, error))?;
         self.inner.licensing.record_request(
             Operation::Release,
             crate::licensing::RequestEvent::Committed,
@@ -298,6 +308,7 @@ impl SessionServiceImpl {
 
     async fn receive_licensing_response(
         &self,
+        operation: Operation,
         response: DecisionResponse,
         state: &ClusterLicensingState,
         request_id: Uuid,
@@ -337,12 +348,14 @@ impl SessionServiceImpl {
             )
             .await
             .change_context(LicensingOperationError::Execution)??;
-        self.commit_licensing_trust(&received).await?;
+        self.commit_licensing_trust(operation, &received).await?;
         Ok(received)
     }
 
+    /// Commits the trust documents that came with the service's answer to `operation`.
     pub(super) async fn commit_licensing_trust(
         &self,
+        operation: Operation,
         received: &ReceivedLicenseDecision,
     ) -> Result<(), Report<LicensingOperationError>> {
         if self.licensing_state()?.record.trust != received.trust {
@@ -350,7 +363,7 @@ impl SessionServiceImpl {
                 .consensus
                 .install_license_trust(received.trust.clone())
                 .await
-                .change_context(LicensingOperationError::Consensus)?;
+                .map_err(|error| self.unapplied_answer(operation, error))?;
         }
         Ok(())
     }

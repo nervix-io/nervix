@@ -1159,7 +1159,9 @@ the request turn, an automatic refresh compares that requirement with the fresh 
 observation. A foreground response that already covers those decision, conditions and trust
 revisions satisfies the sync without another service request. A refused response commits nothing
 and covers nothing, so a sync that reports the decision the service issued for it still
-refreshes. An explicit refresh still runs.
+refreshes. Neither does a response the leader could not write because it lost its leadership or
+could not confirm its lease: an automatic refresh keeps its pending work and asks again. An explicit
+refresh still runs.
 A notification-revision gap, decision or trust event remains an invalidation, including a change
 that arrived after an in-flight response was issued; a due deadline or revoked signing key also
 continues to require refresh.

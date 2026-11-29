@@ -4237,10 +4237,17 @@ binding has reached its expiry. A stale admitted command cannot release a later 
 These conflicts change no identity, decision or grant. Service refusals retain their protocol
 problem kind; signature, trust and binding refusals retain the shared verifier's typed cause.
 
-When a leadership refusal interrupts the application of an admitted activation, the session
-classifies it from the typed consensus cause and recovers the command under its original reference.
-Definitive activation proposal failures retain the licensing operation context and record a cluster
-rejection.
+`LicensingOperationError::LeadershipLost` is the one class of an operation that ended because its
+node could not act as the leader: a proposal refused with `ConsensusError::LeadershipLost`, or a
+request to the licensing service whose leadership tenure ended before its answer arrived. It carries
+what the node observed about leadership and decides nothing about the operation. The session answers
+`REFRESH LICENSE`, and an `ACTIVATE LICENSE` not yet admitted, with a redirect; an admitted
+`ACTIVATE LICENSE`, `RELEASE LICENSE` or `ROTATE LICENSE CLUSTER KEY` stays pending and is recovered
+under its original reference. A leadership loss is never reported or counted as the cluster
+rejecting the service's answer, in an operator's command or in the leader's automatic refresh,
+release confirmation and resumed rotation, which log it at debug and are attempted again. Every
+other proposal failure is definitive, retains the licensing operation context and, for an answer the
+cluster refused, records a cluster rejection.
 
 Licensing limits no base feature: it refuses no domain creation, restore or node join, so no
 membership verdict, domain record or Raft response carries a licensing quota refusal.

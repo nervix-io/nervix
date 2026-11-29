@@ -265,7 +265,12 @@ fn report_attempt(completed: Option<Result<RequestAttempt, nervix_primitives::ta
         Some(Ok(RequestAttempt {
             result: Err(error), ..
         })) => {
-            tracing::warn!(error = %format_args!("{error:#}"), "licensing refresh failed")
+            if error.current_context().is_leadership_loss() {
+                // Nothing failed: the attempt is made again by a node that can act as the leader.
+                tracing::debug!(error = %format_args!("{error:#}"), "licensing attempt needs a node that can act as the leader");
+            } else {
+                tracing::warn!(error = %format_args!("{error:#}"), "licensing refresh failed");
+            }
         }
         Some(Err(error)) => {
             tracing::warn!(error = %error, "licensing refresh task ended unexpectedly")

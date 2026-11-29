@@ -160,11 +160,11 @@ pub use domain_mutation::{
 pub use domain_pause_recovery::OrphanedPauseRecovery;
 pub use domain_start::{DomainStart, DomainStartClock, DomainStartControl, DomainStartRefusal};
 pub use leadership::LeadershipObservation;
-#[cfg(any(test, feature = "testing"))]
-pub use lease_refusal::CommandWrite;
 use lease_refusal::LeaseRefusal;
 #[cfg(feature = "testing")]
 use lease_refusal::RefusalTarget;
+#[cfg(any(test, feature = "testing"))]
+pub use lease_refusal::{CommandWrite, LicensingWrite};
 pub use restore::{
     RestoreExecution, RestoreStateInstallationError, RestoreStateRetention, RestoreStepEffect,
     RestoredResource,
@@ -2694,7 +2694,7 @@ struct ConsensusState {
     interconnect_advertise_addr: NodeEndpoint,
     interconnect: Transport,
     connectivity: ConnectivityFault,
-    /// A test harness's refusal of one command execution's proposal; inert outside test builds.
+    /// A test harness's refusal of one proposal; inert outside test builds.
     lease_refusal: LeaseRefusal,
     membership_interruption: MembershipInterruption,
     raft_retention: RaftRetentionPolicy,
@@ -2844,19 +2844,20 @@ impl ConsensusTestProbe {
         self.inner.lease_refusal.delivered(&target).await
     }
 
-    /// Refuse this node's next license activation proposal as an unconfirmed leader lease.
-    pub async fn refuse_next_license_activation_as_lapsed_lease(&self) {
+    /// Refuse this node's next licensing `write` the way a leader whose lease lapsed refuses a
+    /// write; the proposal after it goes ahead.
+    pub async fn refuse_next_licensing_write_as_lapsed_lease(&self, write: LicensingWrite) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::LicenseActivation)
+            .arm(RefusalTarget::Licensing(write))
             .await;
     }
 
-    /// Whether this node's activation proposal reached the armed refusal.
-    pub async fn license_activation_refused_as_lapsed_lease(&self) -> bool {
+    /// Whether this node refused its licensing `write` as the refusal armed for it.
+    pub async fn licensing_write_refused_as_lapsed_lease(&self, write: LicensingWrite) -> bool {
         self.inner
             .lease_refusal
-            .delivered(&RefusalTarget::LicenseActivation)
+            .delivered(&RefusalTarget::Licensing(write))
             .await
     }
 

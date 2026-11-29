@@ -699,7 +699,13 @@ creation, Nervix adopts the matching activation through an authenticated refresh
 the newer signed decision commits or the service or cluster returns a typed refusal. The leader
 sends one licensing request at a time, so a refresh waits for a request in flight, an automatic
 refresh that retries an unreachable service included. A release that commits while the refresh
-waits ends it with `the cluster no longer holds the activation this refresh was for`.
+waits ends it with `the cluster no longer holds the activation this refresh was for`. When
+leadership moves, or the leader cannot confirm its authority to write, before the decision or its
+trust documents commit, the refresh decided nothing and is not failed: the node answers that it
+cannot act as the leader, and the client repeats the statement there or on the new leader. The
+repeat asks the licensing service again. The service may have issued a decision the cluster never
+stored; the repeat reports the decision the cluster holds, and the next one the service issues
+supersedes both.
 
 ```plexus
 ROTATE LICENSE CLUSTER KEY;
@@ -712,7 +718,10 @@ the current key authorizes the request and the pending key proves possession. On
 rotation completion installs both the next generation and its decision. A lost response replays
 the retained request identity and bytes, including across leadership changes, and a definitive
 service refusal abandons the pending key. Free and released clusters rotate locally without
-service access or service-issued trust documents.
+service access or service-issued trust documents. If leadership moves or the leader cannot confirm
+its authority while it writes a step of the rotation, the command stays pending under its execution
+reference and the rotation resumes from the step it committed, with the same request identity and
+one outcome.
 
 `RELEASE LICENSE` commits the free target policy before contacting the service. It returns after
 that local commit and waits for no other licensing request, not even an automatic refresh that
@@ -720,11 +729,14 @@ retries an unreachable service; `DESCRIBE LICENSE` reports `mode: released`, `po
 and `release: awaiting_confirmation` while the leader retries notification. A refresh of
 the released activation ends when the release commits, and its answer, should one arrive after
 the commit, applies nothing. Only a key rotation still pending is finished with the service first,
-so a release waits for that rotation. Existing grants
-retain their deadlines, reported as the typed `grants_until` timestamp. Confirmation does not
-restart or extend them. Once confirmation arrives and no grant remains, the mode becomes free.
-An expired ephemeral activation refuses release with `Expired`. Activation in released mode
-first finishes any outstanding notification, then creates a new activation with a new lifetime.
+so a release waits for that rotation. If leadership moves or the leader cannot confirm its authority
+before the release commits, the command stays pending under its execution reference and commits
+once; a confirmation the leader could not record is asked for again under the same request
+identity. Existing grants retain their deadlines, reported as the typed `grants_until` timestamp.
+Confirmation does not restart or extend them. Once confirmation arrives and no grant remains, the
+mode becomes free. An expired ephemeral activation refuses release with `Expired`. Activation in
+released mode first finishes any outstanding notification, then creates a new activation with a new
+lifetime.
 Local rotations remain available during a service outage; the pending release keeps its original
 signing capability until confirmation, even after several rotations and restart.
 

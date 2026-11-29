@@ -22,7 +22,8 @@ pub mod test_support;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_consensus::{
-    ActivationBinding, CommandExecutionEffect, ConsensusError, ReceivedLicenseDecision,
+    ActivationBinding, CommandExecutionEffect, ConsensusError, LeadershipObservation,
+    ReceivedLicenseDecision,
 };
 use nervix_execution::{CpuClass, MemoryClass};
 use nervix_licensing_protocol::{
@@ -50,8 +51,46 @@ pub(super) enum LicensingOperationError {
     Execution,
     #[error("licensing consensus proposal failed")]
     Consensus,
+    /// This node could not act as the leader the operation needs: it could not write one of the
+    /// operation's steps, or its leadership ended while the licensing service's answer was
+    /// outstanding. Neither the service nor the cluster refused anything, so a node that can write
+    /// as the leader repeats or resumes the operation.
+    #[error("this node could not act as the leader the licensing operation needs")]
+    LeadershipLost { observed: LeadershipObservation },
     #[error("the cluster no longer holds the activation this refresh was for")]
     Superseded,
+}
+
+impl LicensingOperationError {
+    /// The report of an operation whose proposal failed. A proposal refused because this node
+    /// cannot write as the leader keeps what the node observed about leadership.
+    fn proposal(report: Report<ConsensusError>) -> Report<Self> {
+        let context = match report.current_context() {
+            ConsensusError::LeadershipLost { observed } => Self::LeadershipLost {
+                observed: observed.clone(),
+            },
+            _ => Self::Consensus,
+        };
+        report.change_context(context)
+    }
+
+    /// The report of an operation whose request to the licensing service failed. A request that
+    /// ended with its leadership tenure keeps what this node observed about leadership.
+    fn request(report: Report<client::LicensingRequestError>) -> Report<Self> {
+        let context = match report.current_context() {
+            client::LicensingRequestError::Leadership { observed } => Self::LeadershipLost {
+                observed: observed.clone(),
+            },
+            _ => Self::Request,
+        };
+        report.change_context(context)
+    }
+
+    /// Whether the operation ended because this node could not act as the leader, which decides
+    /// nothing about the operation.
+    fn is_leadership_loss(&self) -> bool {
+        matches!(self, Self::LeadershipLost { .. })
+    }
 }
 
 /// What a refresh did with the activation it was for.
@@ -64,7 +103,23 @@ enum RefreshOutcome {
 }
 
 impl SessionServiceImpl {
+    /// The effect an `ACTIVATE LICENSE` is admitted with, or the answer of one that is not admitted.
     pub(in crate::application) async fn prepare_license_activation(
+        &self,
+        reference: &CommandExecutionReference,
+        activate: &ActivateLicense,
+    ) -> Result<CommandExecutionEffect, Box<super::command_result::CommandResult>> {
+        match self.request_license_activation(reference, activate).await {
+            Ok(effect) => Ok(effect),
+            Err(error) => {
+                let refused = self.licensing_failure_response("", &error).await;
+                Err(Box::new(refused))
+            }
+        }
+    }
+
+    /// Asks the licensing service for the activation and verifies the decision it answers with.
+    async fn request_license_activation(
         &self,
         reference: &CommandExecutionReference,
         activate: &ActivateLicense,
@@ -123,9 +178,9 @@ impl SessionServiceImpl {
                             request_id,
                         )
                         .await
-                        .change_context(LicensingOperationError::Request)?
+                        .map_err(LicensingOperationError::request)?
                 }
-                _ => return Err(error.change_context(LicensingOperationError::Request)),
+                _ => return Err(LicensingOperationError::request(error)),
             },
         };
         let environment = client.environment;
@@ -268,7 +323,7 @@ impl SessionServiceImpl {
             {
                 return Ok(RefreshOutcome::Superseded);
             }
-            Err(error) => return Err(error.change_context(LicensingOperationError::Request)),
+            Err(error) => return Err(LicensingOperationError::request(error)),
         };
         let environment = client.environment;
         let received_at = clock::observe(self.inner.runtime.fault_injection());
@@ -312,7 +367,8 @@ impl SessionServiceImpl {
                 return Err(error);
             }
         };
-        self.commit_licensing_trust(&received).await?;
+        let refresh = nervix_licensing_protocol::requests::Operation::Refresh;
+        self.commit_licensing_trust(refresh, &received).await?;
         // A release commits without the request turn. The decision applies in the order the
         // release's commit takes too, and only while the cluster still holds the activation it
         // refreshed, so a release that committed first is never reported as a refused decision.
@@ -330,7 +386,7 @@ impl SessionServiceImpl {
         match applied {
             Ok(()) => {
                 self.inner.licensing.record_request(
-                    nervix_licensing_protocol::requests::Operation::Refresh,
+                    refresh,
                     crate::licensing::RequestEvent::Committed,
                     clock::observe(self.inner.runtime.fault_injection()),
                 );
@@ -338,23 +394,58 @@ impl SessionServiceImpl {
                 Ok(RefreshOutcome::Done)
             }
             Err(error) => {
-                let context = if error
+                let error = if error
                     .downcast_ref::<nervix_consensus::LicenseDecisionError>()
                     .is_some()
                 {
-                    LicensingOperationError::Rejected
+                    error.change_context(LicensingOperationError::Rejected)
                 } else {
-                    LicensingOperationError::Consensus
+                    self.unapplied_answer(refresh, error)
                 };
-                let error = error.change_context(context);
-                self.report_license_rejection(
-                    nervix_licensing_protocol::requests::Operation::Refresh,
-                    clock::observe(self.inner.runtime.fault_injection()),
-                    &error,
-                );
+                if !error.current_context().is_leadership_loss() {
+                    self.report_license_rejection(
+                        refresh,
+                        clock::observe(self.inner.runtime.fault_injection()),
+                        &error,
+                    );
+                }
                 Err(error)
             }
         }
+    }
+
+    /// The report of a failed write that applies the licensing service's answer. When this node
+    /// could not write as the leader, the cluster decided nothing about the answer, so only the
+    /// connection that brought it is observed.
+    fn unapplied_answer(
+        &self,
+        operation: nervix_licensing_protocol::requests::Operation,
+        error: Report<ConsensusError>,
+    ) -> Report<LicensingOperationError> {
+        let error = LicensingOperationError::proposal(error);
+        if error.current_context().is_leadership_loss() {
+            self.inner.licensing.record_request(
+                operation,
+                crate::licensing::RequestEvent::Unapplied,
+                clock::observe(self.inner.runtime.fault_injection()),
+            );
+        }
+        error
+    }
+
+    /// The answer to a licensing command whose operation failed. A node that could not act as the
+    /// leader refuses the command, so its client repeats it, and a command already admitted stays
+    /// pending under its reference. Every other failure is definitive.
+    pub(in crate::application) async fn licensing_failure_response(
+        &self,
+        query: &str,
+        error: &Report<LicensingOperationError>,
+    ) -> super::command_result::CommandResult {
+        if let LicensingOperationError::LeadershipLost { observed } = error.current_context() {
+            tracing::debug!(error = %format_args!("{error:#}"), "licensing command needs a node that can act as the leader");
+            return self.not_leader_response(query, observed.clone()).await;
+        }
+        super::model_mutation::command_error(format!("{error:#}"))
     }
 
     fn report_license_rejection(
@@ -410,19 +501,17 @@ impl SessionServiceImpl {
                 super::model_mutation::command_ok("License activated".to_owned())
             }
             Err(error) => {
-                if let ConsensusError::LeadershipLost { observed } = error.current_context() {
-                    // The admitted command still owns the verified decision. Its recovery can
-                    // apply that decision once the leader has authority to write.
-                    tracing::debug!(error = %format_args!("{error:#}"), "deferring license activation after leadership refusal");
-                    return self.not_leader_response("", observed.clone()).await;
+                let error = LicensingOperationError::proposal(error);
+                // After a leadership refusal the admitted command still owns the verified decision.
+                // Its recovery can apply that decision once the leader has authority to write.
+                if !error.current_context().is_leadership_loss() {
+                    self.report_license_rejection(
+                        operation,
+                        clock::observe(self.inner.runtime.fault_injection()),
+                        &error,
+                    );
                 }
-                let error = error.change_context(LicensingOperationError::Consensus);
-                self.report_license_rejection(
-                    operation,
-                    clock::observe(self.inner.runtime.fault_injection()),
-                    &error,
-                );
-                super::model_mutation::command_error(format!("{error:#}"))
+                self.licensing_failure_response("", &error).await
             }
         }
     }
@@ -455,7 +544,62 @@ fn activation_request_id(
 
 #[cfg(test)]
 mod tests {
+    use nervix_models::ClusterNodeName;
+
     use super::*;
+
+    #[test]
+    fn an_operation_that_needs_a_leader_keeps_what_the_node_observed_about_leadership() {
+        let successor = ClusterNodeName::parse("node-2").assured("the test node name is valid");
+        for observed in [
+            LeadershipObservation::Leader(successor),
+            LeadershipObservation::NoLeader,
+            LeadershipObservation::UnconfirmedLease { term: 3 },
+        ] {
+            let refused =
+                LicensingOperationError::proposal(Report::new(ConsensusError::LeadershipLost {
+                    observed: observed.clone(),
+                }));
+            let ended = LicensingOperationError::request(Report::new(
+                client::LicensingRequestError::Leadership {
+                    observed: observed.clone(),
+                },
+            ));
+            for error in [refused, ended] {
+                let context = error.current_context();
+                assert!(context.is_leadership_loss(), "{error:#}");
+                assert!(
+                    matches!(context, LicensingOperationError::LeadershipLost { observed: kept } if kept == &observed),
+                    "{error:#}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_or_failed_operation_is_no_leadership_loss() {
+        let refused = LicensingOperationError::proposal(
+            Report::new(nervix_consensus::LicenseDecisionError::Binding).change_context(
+                ConsensusError::Conflict(nervix_consensus::ConsensusConflict::LicenseDecision {
+                    reason: nervix_consensus::LicenseDecisionError::Binding,
+                }),
+            ),
+        );
+        assert!(matches!(
+            refused.current_context(),
+            LicensingOperationError::Consensus
+        ));
+        assert!(!refused.current_context().is_leadership_loss());
+        let service =
+            LicensingOperationError::request(Report::new(client::LicensingRequestError::Refused {
+                kind: ProblemKind::LicenseKeyRevoked,
+            }));
+        assert!(matches!(
+            service.current_context(),
+            LicensingOperationError::Request
+        ));
+        assert!(!service.current_context().is_leadership_loss());
+    }
 
     #[test]
     fn activation_reference_is_checked_before_network_work() {

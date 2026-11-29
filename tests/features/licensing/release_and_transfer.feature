@@ -203,6 +203,100 @@ Feature: Cluster licensing release and transfer
       | 1            |
       | 3            |
 
+  Scenario Outline: A release its leader cannot write stays pending and completes once under its reference on <cluster_size> nodes
+    Given an HTTPS licensing test service is available
+    And a <cluster_size> node nervix cluster is started
+    When a persistent license is activated through the running quorum
+    Then the current leader node is saved as placeholder "release_leader"
+    # A leader also resumes a pending command on its own. Held on every node, that resumption leaves
+    # the release to this scenario's requests.
+    Given command reconciliation of execution reference "lapsed-release-{{test_id}}" pauses on node "node-1"
+    And command reconciliation of execution reference "lapsed-release-{{test_id}}" pauses on node "node-2"
+    And command reconciliation of execution reference "lapsed-release-{{test_id}}" pauses on node "node-3"
+    And node "{{release_leader}}" refuses its next "license release" proposal because it cannot confirm its lease
+    When this Plexus command request with execution reference "lapsed-release-{{test_id}}" begins executing in the background on the leader node
+      """
+      RELEASE LICENSE;
+      """
+    Then the background command request reports an unknown outcome because the leader could not confirm its lease
+    And node "{{release_leader}}" refused its "license release" proposal because it could not confirm its lease
+    And node "node-1" eventually describes this license without a selected domain
+      """
+      mode: activated
+      """
+    When this Plexus command request with execution reference "lapsed-release-{{test_id}}" is executed on the leader node
+      """
+      RELEASE LICENSE;
+      """
+    Then the last command request succeeded
+    And node "node-1" eventually describes this license without a selected domain
+      """
+      mode: free
+      policy: free
+      """
+    And the licensing service received one release request identity
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: The operator's client completes a release whose leader could not write the <refused> on <cluster_size> nodes
+    Given an HTTPS licensing test service is available
+    And a <cluster_size> node nervix cluster is started
+    # The leader confirms a release again after this pause, well inside the observation window.
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET LICENSING_RETRY_BACKOFF_MAX = 2s, LICENSING_REQUEST_TIMEOUT = 5s;
+      """
+    And a persistent license is activated through the running quorum
+    Then the current leader node is saved as placeholder "release_leader"
+    Given node "{{release_leader}}" refuses its next "<refused>" proposal because it cannot confirm its lease
+    When these Plexus commands are executed on the leader node
+      """
+      RELEASE LICENSE;
+      """
+    Then node "{{release_leader}}" refused its "<refused>" proposal because it could not confirm its lease
+    And node "node-1" eventually describes this license without a selected domain
+      """
+      mode: free
+      policy: free
+      """
+    And the licensing service received one release request identity
+    And node "{{release_leader}}" observability metric "nervix_licensing_requests_total" with labels eventually equals 0
+      """
+      operation="activation.release"
+      outcome="rejected_by_cluster"
+      """
+
+    Examples:
+      | cluster_size | refused              |
+      | 1            | license release      |
+      | 3            | license release      |
+      | 1            | release confirmation |
+      | 3            | release confirmation |
+
+  Scenario: A release completes once after leadership moves under it and the new leader cannot confirm its lease
+    Given an HTTPS licensing test service is available
+    And a 3 node nervix cluster is started
+    When a persistent license is activated through the running quorum
+    Then the current leader node is saved as placeholder "release_leader"
+    And a node other than placeholder "release_leader" is saved as placeholder "release_successor"
+    Given node "{{release_successor}}" refuses its next "license release" proposal because it cannot confirm its lease
+    And leadership moves from node "{{release_leader}}" to node "{{release_successor}}" under its next durably admitted command
+    When these Plexus commands are executed on the leader node
+      """
+      RELEASE LICENSE;
+      """
+    Then the leadership move under the durably admitted command completed
+    And node "{{release_successor}}" refused its "license release" proposal because it could not confirm its lease
+    And node "{{release_successor}}" eventually describes this license without a selected domain
+      """
+      mode: free
+      policy: free
+      """
+    And the licensing service received one release request identity
+
   Scenario Outline: The former cluster observes transfer and a rebuilt cluster activates anew on <cluster_size> nodes
     Given an HTTPS licensing test service is available
     And the licensing service allows one persistent activation
