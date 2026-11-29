@@ -823,6 +823,10 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
   if (restore !== null) {
     lines.push(...restoreReportLines(restore));
   }
+  const dropped = outcome.dropReport();
+  if (dropped !== null) lines.push(...dropReportLines(dropped));
+  const stopped = outcome.stopReport();
+  if (stopped !== null) lines.push(...stopReportLines(stopped));
   const state = outcome.state();
   if (state !== null) lines.push(...stateInspectionLines(state));
   const labels = outcome.entityLabels();
@@ -868,6 +872,76 @@ function restoreReportLines(report: wire.RestoreReport): string[] {
     lines.push(
       `RESTORE_STEP kind=${wire.RestoreStepKind[kind]} domain=${domain ?? 'none'} outcome=${wire.RestoreStepOutcome[outcome]}`,
     );
+  }
+  return lines;
+}
+
+/** Renders a reference to one entity as its kind and its name. */
+function entityText(entity: wire.NodeRef): string {
+  return `${wire.ModelKind[member(entity.kind())]}/${entity.name()}`;
+}
+
+/** Renders what dropping entities discarded, by entity and kind. */
+function dropReportLines(report: wire.DropReport): string[] {
+  const unreported: string[] = [];
+  for (let index = 0; index < report.unreportedLength(); index += 1) {
+    unreported.push(member(report.unreported(index)));
+  }
+  const lines = [`DROP unreported=${unreported.length === 0 ? 'none' : unreported.join(',')}`];
+  for (let index = 0; index < report.entitiesLength(); index += 1) {
+    const dropped = member(report.entities(index));
+    lines.push(`DROPPED entity=${entityText(member(dropped.entity()))}`);
+    for (let work = 0; work < dropped.discardedLength(); work += 1) {
+      const discarded = member(dropped.discarded(work));
+      lines.push(`DISCARDED kind=${wire.DiscardedWorkKind[member(discarded.kind())]} items=${discarded.items()}`);
+    }
+  }
+  return lines;
+}
+
+/** Renders how a stop ended and the request that enforced it. */
+function stopEndingText(report: wire.StopReport): string {
+  switch (report.endingType()) {
+    case wire.StopEnding.StopCompleted:
+      return 'completed';
+    case wire.StopEnding.StopEnforced: {
+      const enforced = member(report.ending(new wire.StopEnforced()) as wire.StopEnforced | null);
+      switch (enforced.byType()) {
+        case wire.StopRequest.LicensingStopRequest:
+          return 'enforced by=licensing';
+        case wire.StopRequest.OperatorStopRequest: {
+          const operator = member(enforced.by(new wire.OperatorStopRequest()) as wire.OperatorStopRequest | null);
+          return `enforced by=operator:${operator.executionReference()}`;
+        }
+        default:
+          throw new Error(`undeclared stop request ${enforced.byType()}`);
+      }
+    }
+    default:
+      throw new Error(`undeclared stop ending ${report.endingType()}`);
+  }
+}
+
+/** Renders how a stop ended and what each node's teardown cut. */
+function stopReportLines(report: wire.StopReport): string[] {
+  const lines = [`STOP domain=${report.domain()} ending=${stopEndingText(report)}`];
+  for (let index = 0; index < report.nodesLength(); index += 1) {
+    const node = member(report.nodes(index));
+    if (node.cutsType() === wire.NodeStopCuts.UnreportedStopCuts) {
+      lines.push(`STOP_NODE name=${node.node()} cuts=unreported`);
+      continue;
+    }
+    if (node.cutsType() !== wire.NodeStopCuts.ReportedStopCuts) {
+      throw new Error(`undeclared stop cuts ${node.cutsType()}`);
+    }
+    const reported = member(node.cuts(new wire.ReportedStopCuts()) as wire.ReportedStopCuts | null);
+    lines.push(`STOP_NODE name=${node.node()} cuts=${reported.cutsLength()}`);
+    for (let position = 0; position < reported.cutsLength(); position += 1) {
+      const cut = member(reported.cuts(position));
+      lines.push(
+        `STOP_CUT entity=${entityText(member(cut.entity()))} kind=${wire.StopCutKind[member(cut.kind())]} items=${cut.items()}`,
+      );
+    }
   }
   return lines;
 }

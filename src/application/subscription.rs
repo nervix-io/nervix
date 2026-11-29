@@ -91,7 +91,7 @@ use super::{
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult},
     model_mutation::{
         append_command_result, command_batch_result, command_error, command_ok,
-        command_results_message,
+        completed_batch_result,
     },
     session::outbound::{SessionOutbound, SubscriptionWithdrawal},
     session_service::SessionServiceImpl,
@@ -1295,11 +1295,7 @@ impl SessionServiceImpl {
                 .verified("the empty check above already returned");
         }
 
-        let message = command_results_message(&results);
-        CommandResult {
-            statements: results,
-            ..command_ok(message)
-        }
+        completed_batch_result(results, None)
     }
 
     pub(in crate::application) async fn subscription_target_from_schedule(
@@ -1763,12 +1759,7 @@ impl SessionServiceImpl {
         if results.is_empty() {
             return command_error("empty command".to_string());
         }
-        let message = command_results_message(&results);
-        CommandResult {
-            statements: results,
-            transaction,
-            ..command_ok(message)
-        }
+        completed_batch_result(results, transaction)
     }
 
     pub(in crate::application) async fn process_session_command_operations(
@@ -1863,12 +1854,7 @@ impl SessionServiceImpl {
         if results.is_empty() {
             return command_error("empty command".to_string());
         }
-        let message = command_results_message(&results);
-        CommandResult {
-            statements: results,
-            transaction,
-            ..command_ok(message)
-        }
+        completed_batch_result(results, transaction)
     }
 }
 

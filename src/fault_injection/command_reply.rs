@@ -280,6 +280,8 @@ impl CommandReplyScript {
             resource: None,
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         }
     }
 }

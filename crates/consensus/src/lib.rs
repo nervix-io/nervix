@@ -8941,6 +8941,8 @@ mod tests {
                     transaction_admission: None,
                     backup: None,
                     restore: None,
+                    drop_report: None,
+                    stop_report: None,
                 }),
             },
         );
@@ -10784,6 +10786,8 @@ mod tests {
             transaction_admission: None,
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         };
         for terminal in [result.clone(), result.clone()] {
             let response = apply_consensus_command(
@@ -11068,6 +11072,8 @@ mod tests {
                     transaction_admission: None,
                     backup: None,
                     restore: None,
+                    drop_report: None,
+                    stop_report: None,
                 }),
             },
         );

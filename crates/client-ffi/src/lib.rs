@@ -28,6 +28,7 @@ mod batch;
 mod batch_builder;
 mod cancel;
 mod clock_event;
+mod command_reports;
 mod connect_options;
 mod consumer;
 mod delivery;
@@ -142,10 +143,14 @@ pub use suggestions::{
 #[cfg(test)]
 mod tests;
 
+pub use command_reports::*;
 pub use entity_labels::*;
 pub use inspection::{
     nx_inspection_counts, nx_inspection_free, nx_inspection_json, nx_inspection_row_frame,
     nx_inspection_schema, nx_outcome_inspection,
 };
-pub use nervix_client_host::{EntityLabelViewKind, EntityLabelsInspection, Inspection};
+pub use nervix_client_host::{
+    DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection, Inspection,
+    StopCutKind, StopCutReason, StopEnding, StopReport,
+};
 pub use node_inspection::*;

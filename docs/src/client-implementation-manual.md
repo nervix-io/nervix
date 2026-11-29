@@ -1515,6 +1515,26 @@ identify a node the selector failed to evaluate. Follow the ordinary reply-trans
 a large result. The native bindings expose an independently retained node inspection with the
 ordered names and a JSON projection of the full verified envelope.
 
+## Reading Drop And Stop Reports
+
+Clients MUST preserve the typed `CommandOutcome.drop_report` and `CommandOutcome.stop_report`
+independently of the command's display message, and MUST NOT parse the message to reconstruct
+either. [Drop And Stop Reports](client-session-protocol.md#drop-and-stop-reports) says which commands
+carry one. Absence is not an empty report: a drop report is absent when the command dropped no entity
+that runs on nodes, while one that lists an entity with nothing discarded says the drop discarded
+nothing.
+
+For a drop report, keep every entity with its kind and name, every discarded kind with its full-width
+count, and the nodes that did not report. For a stop report, keep the domain, the ending with the
+request that enforced it, and every node with every one of its cuts, distinguishing a node that cut
+nothing from one that did not report. A node that did not report leaves its part unknown, never zero.
+Keep repeated cuts of one entity and kind apart: each counts another state of motion, and adding them
+up does not give a number of records.
+
+A retry under the same execution reference returns the report of the recorded outcome. The native
+bindings expose both as views that outlive the outcome, with the same enumeration values in every
+host.
+
 ## Reading Typed Materialized State
 
 Every `SHOW ... STATE` statement and `DESCRIBE LICENSE` return this envelope; [State

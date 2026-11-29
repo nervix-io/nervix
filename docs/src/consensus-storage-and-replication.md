@@ -569,8 +569,8 @@ Transaction commit plans and step effects hold no lifecycle step.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_39f2b0468233cb16_logs`, `raft_39f2b0468233cb16_meta`, `raft_39f2b0468233cb16_state` and
-`raft_39f2b0468233cb16_snapshots`, named by the stored-shape marker `39f2b0468233cb16` ([Keyspace
+`raft_18f132802586753f_logs`, `raft_18f132802586753f_meta`, `raft_18f132802586753f_state` and
+`raft_18f132802586753f_snapshots`, named by the stored-shape marker `18f132802586753f` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -609,7 +609,8 @@ committed node records under record-family tag `C`, each with the revision that 
 incarnation-bound capacity claim, including transport, DNS, database (each database's open-file limit included), consensus, engine, connector
 host, membership, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities, its detected properties and its tags. The boxed node record
 announcement keeps unrelated command variants within the inline payload-size bound. Its state metadata
-requires the current `ClusterState` encoding, 60. The state carries the endpoint pause response
+requires the current `ClusterState` encoding, 63. The state carries the drop report and the stop
+report a command's stored result keeps, the endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster
 parameters, the durable restore installation gate and the unit-keyed committed
 schedule in which a relay of a partitioned branch is scheduled as one unit per partition.

@@ -11,16 +11,17 @@ use std::convert::Infallible;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
-    CommandExecutionReference, DomainClockAuthority, DomainClockAuthorityRevision,
-    DomainClockState, DomainConfig, DomainName, DomainPace, DomainSchedule, DomainStartPoint,
-    DomainState, DomainStatus, DomainStop, DomainStopCause, DomainStopEnding, DomainStopReport,
-    DomainStopping, LicensingStopReason, Model, ModelName, NodeRef, NodeStopReport,
-    OperatorStopRequest, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
-    OwnershipStateReset, OwnershipStateResetCause, OwnershipTransition, PlacementGroupSchedule,
-    RequestedResourceVersion, ResolvedBranching, ResourceId, ResourceNodeState, ResourceNodeStatus,
-    ResourceReplicaKey, ResourceUpload, ResourceUploadIdentity, ResourceUploadKey,
-    ResourceUploadState, ResourceVersion, RestoreStateAuthority, ScheduledNode, SchemaFingerprint,
-    StopCut, StopCutKind, StopEnding, StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection,
+    CommandExecutionReference, DiscardedWork, DiscardedWorkKind, DomainClockAuthority,
+    DomainClockAuthorityRevision, DomainClockState, DomainConfig, DomainName, DomainPace,
+    DomainSchedule, DomainStartPoint, DomainState, DomainStatus, DomainStop, DomainStopCause,
+    DomainStopEnding, DomainStopReport, DomainStopping, DropReport, LicensingStopReason, Model,
+    ModelName, NodeRef, NodeStopReport, OperatorStopRequest, OwnershipStateComponent,
+    OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
+    OwnershipTransition, PlacementGroupSchedule, RequestedResourceVersion, ResolvedBranching,
+    ResourceId, ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey, ResourceUpload,
+    ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState, ResourceVersion,
+    RestoreStateAuthority, ScheduledNode, SchemaFingerprint, StopCut, StopCutKind, StopEnding,
+    StopReport, StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection,
     WasmStateRecoveryAdmission, WasmStateRecoveryOutcome, WasmStateResetPhase,
     WasmStateResetReason, WasmStateResetScope,
 };
@@ -976,6 +977,64 @@ impl Arbitrary<'_> {
             entity: self.name(),
             kind,
             items: self.entropy.any_u64(),
+        }
+    }
+
+    /// What the nodes discarded for up to three dropped entities: each discarded up to three kinds
+    /// of any size, or nothing, and up to three nodes did not report.
+    pub fn drop_report(&mut self) -> DropReport {
+        let mut dropped = Vec::new();
+        for _ in 0..self.entropy.count(3) {
+            dropped.push(NodeRef::new(self.model_kind(), self.name::<ModelName>()));
+        }
+        let mut report = DropReport::of(dropped.clone());
+        for entity in dropped {
+            for _ in 0..self.entropy.count(3) {
+                let kind = self.discarded_work_kind();
+                report.add(DiscardedWork {
+                    entity_kind: entity.kind,
+                    entity: entity.identifier.clone(),
+                    kind,
+                    items: self.entropy.any_u64(),
+                });
+            }
+        }
+        for _ in 0..self.entropy.count(3) {
+            let node = self.cluster_node();
+            report.unreported.insert(node);
+        }
+        report
+    }
+
+    /// Work of any kind a dropped entity can hold.
+    fn discarded_work_kind(&mut self) -> DiscardedWorkKind {
+        self.entropy.pick([
+            DiscardedWorkKind::UndeliveredRecords,
+            DiscardedWorkKind::HeldRows,
+            DiscardedWorkKind::WindowRows,
+            DiscardedWorkKind::WaitingRecords,
+            DiscardedWorkKind::WaitingMessages,
+            DiscardedWorkKind::RetainedPayloads,
+            DiscardedWorkKind::RelayMessages,
+            DiscardedWorkKind::UnprocessedMessages,
+        ])
+    }
+
+    /// How a stop of any domain ended, completed or enforced by any request, and what its teardown
+    /// cut.
+    pub fn stop_report(&mut self) -> StopReport {
+        let domain = self.name();
+        let ending = if self.entropy.flag() {
+            StopEnding::Completed
+        } else {
+            StopEnding::Enforced {
+                by: self.stop_request_id(),
+            }
+        };
+        StopReport {
+            domain,
+            ending,
+            teardown: self.domain_stop_report(),
         }
     }
 

@@ -230,6 +230,12 @@ impl WireValues<'_> {
         if self.arbitrary.entropy().flag() {
             command.state = Some(Box::new(self.wasm_state()));
         }
+        if self.arbitrary.entropy().flag() {
+            command.drop_report = Some(Box::new(self.arbitrary.drop_report()));
+        }
+        if self.arbitrary.entropy().flag() {
+            command.stop_report = Some(Box::new(self.arbitrary.stop_report()));
+        }
     }
 }
 

@@ -1407,6 +1407,8 @@ fn durable_command_result(
         transaction_admission: result.transaction_admission.clone(),
         backup,
         restore: result.restore.as_deref().cloned(),
+        drop_report: result.drop_report.as_deref().cloned(),
+        stop_report: result.stop_report.as_deref().cloned(),
     })
 }
 
@@ -1465,6 +1467,8 @@ fn command_result(result: CommandExecutionResult) -> CommandResult {
         transaction_admission: result.transaction_admission,
         backup: result.backup.map(|archive| Box::new(archive.summary)),
         restore: result.restore.map(Box::new),
+        drop_report: result.drop_report.map(Box::new),
+        stop_report: result.stop_report.map(Box::new),
         ..CommandResult::new(disposition, result.message)
     }
 }
@@ -1510,12 +1514,17 @@ fn statement_result(result: CommandExecutionStatementResult) -> CommandResult {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use std::collections::BTreeMap;
+
     #[cfg(feature = "testing")]
     use nervix_consensus::{ConsensusTestProbe, StorageBoundary};
     use nervix_models::{
-        CreateStatement, CreateUser, ImpactPlanningBasis, ResetWasmState, StateBranchSelection,
-        TransactionLifecycle, TransactionOperationAdmission, TransactionOperationNumber,
-        TransactionPosition, TransactionPreviewIdentity, WasmProcessorName,
+        ClusterNodeName, CreateStatement, CreateUser, DiscardedWork, DiscardedWorkKind,
+        DomainStopReport, DropReport, ImpactPlanningBasis, ModelKind, ModelName, NodeRef,
+        NodeStopReport, ResetWasmState, StateBranchSelection, StopCut, StopCutKind, StopEnding,
+        StopReport, StopRequestId, TransactionLifecycle, TransactionOperationAdmission,
+        TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity,
+        WasmProcessorName,
     };
     use nervix_recovery::Discarded as _;
 
@@ -2103,6 +2112,69 @@ mod tests {
             })
         );
         assert_eq!(command_result(durable), result);
+    }
+
+    #[test]
+    fn the_reports_of_a_drop_and_of_a_stop_survive_the_durable_record() {
+        let reorderer = NodeRef::new(
+            ModelKind::Reorderer,
+            ModelName::parse("held").assured("the test entity name is valid"),
+        );
+        let mut drop_report = DropReport::of([reorderer.clone()]);
+        drop_report.add(DiscardedWork {
+            entity_kind: reorderer.kind,
+            entity: reorderer.identifier.clone(),
+            kind: DiscardedWorkKind::HeldRows,
+            items: 12,
+        });
+        drop_report.unreported.insert(
+            ClusterNodeName::parse("node-3").assured("the test cluster node name is valid"),
+        );
+        let stop_report = StopReport {
+            domain: domain(),
+            ending: StopEnding::Enforced {
+                by: StopRequestId::Operator(test_execution_reference()),
+            },
+            teardown: DomainStopReport {
+                nodes: BTreeMap::from([(
+                    ClusterNodeName::parse("node-1").assured("the test cluster node name is valid"),
+                    NodeStopReport::Reported {
+                        cuts: vec![StopCut {
+                            entity_kind: reorderer.kind,
+                            entity: reorderer.identifier,
+                            kind: StopCutKind::Enforced,
+                            items: 3,
+                        }],
+                    },
+                )]),
+            },
+        };
+        let completed = || {
+            CommandResult::new(
+                CommandDisposition::Completed {
+                    already_existed: false,
+                },
+                "the answer's text".to_string(),
+            )
+        };
+        for result in [
+            CommandResult {
+                drop_report: Some(Box::new(drop_report)),
+                ..completed()
+            },
+            CommandResult {
+                stop_report: Some(Box::new(stop_report)),
+                ..completed()
+            },
+            completed(),
+        ] {
+            let durable = durable_command_result(&result, &holder())
+                .assured("a completed command has a terminal outcome");
+
+            assert_eq!(durable.drop_report.as_ref(), result.drop_report.as_deref());
+            assert_eq!(durable.stop_report.as_ref(), result.stop_report.as_deref());
+            assert_eq!(command_result(durable), result);
+        }
     }
 
     #[test]

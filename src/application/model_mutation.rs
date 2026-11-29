@@ -16,7 +16,7 @@
     )
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -26,10 +26,11 @@ use nervix_consensus::{
 };
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    DomainName, DomainSchedule, DomainStatus, ExecutionStepImpactReport, ImpactDiagnosticKind,
-    ModelKind, ModelName, NodeRef, OperationImpactReason, OperationImpactReport, PauseRequirement,
-    QuiesceLevel, RequestedResourceVersion, ResourceBindingImpact, Statement, TransactionOperation,
-    TransactionOperationNumber,
+    DomainName, DomainSchedule, DomainStatus, DropReport, ExecutionStepImpactReport,
+    ImpactDiagnosticKind, ModelKind, ModelName, NodeRef, OperationImpactReason,
+    OperationImpactReport, PauseRequirement, QuiesceLevel, RequestedResourceVersion,
+    ResourceBindingImpact, Statement, TransactionOperation, TransactionOperationNumber,
+    TransactionStatus,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use tracing::{error, info, warn};
@@ -40,7 +41,7 @@ use super::{
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult},
     completion::CompletionError,
     domain_lifecycle::DomainAlterError,
-    entity_drop::DropReport,
+    entity_drop::dropped_entity_text,
     entity_gate::{ClusterEntityGateScope, EntityGateParticipants},
     ownership_handoff::{mark_complete_ownership_transitions, planned_ownership_moves},
     schedule_planning::DomainSchedulePlanningSnapshot,
@@ -158,11 +159,28 @@ pub(in crate::application) fn command_batch_result(
         }
     };
     let message = command_results_message(&previous_results);
+    let drop_report = CommandResult::statement_drops(&previous_results);
     CommandResult {
         diagnostics,
         statements: previous_results,
         transaction,
+        drop_report,
         ..CommandResult::new(disposition, message)
+    }
+}
+
+/// The result of a multi-statement command whose statements all completed.
+pub(in crate::application) fn completed_batch_result(
+    statements: Vec<CommandResult>,
+    transaction: Option<TransactionStatus>,
+) -> CommandResult {
+    let message = command_results_message(&statements);
+    let drop_report = CommandResult::statement_drops(&statements);
+    CommandResult {
+        statements,
+        transaction,
+        drop_report,
+        ..command_ok(message)
     }
 }
 
@@ -229,8 +247,9 @@ struct ModelMutationOutcome<'a> {
     planned_relocations: usize,
     /// The resolved `VERSION LATEST` messages of the applied batch.
     latest_resolutions: &'a [String],
-    /// What the nodes discarded for the entities the batch's `DROP` statements removed.
-    drop_report: Option<&'a DropReport>,
+    /// What the nodes discarded for each entity the batch dropped. An entity a later statement of
+    /// the batch created again was not dropped, and has no report.
+    drops: Option<&'a DropReport>,
 }
 
 fn model_mutation_success_result(
@@ -242,8 +261,10 @@ fn model_mutation_success_result(
         classified_level,
         planned_relocations,
         latest_resolutions,
-        drop_report,
+        drops,
     } = outcome;
+    // Each dropped entity is reported by the first statement that drops it.
+    let mut drops = drops.cloned();
     let mut results = existing_results.to_vec();
     let mut first_applied = true;
     for mutation in applied {
@@ -282,12 +303,21 @@ fn model_mutation_success_result(
             }
             first_applied = false;
         }
-        if let (Some(report), Some(entity)) = (drop_report, &mutation.dropped)
-            && entity.kind.is_schedulable()
+        let mut drop_report = None;
+        if let (Some(drops), Some(entity)) = (&mut drops, &mutation.dropped)
+            && let Some(discarded) = drops.entities.remove(entity)
         {
-            append_command_output(&mut message, &report.entity_text(entity));
+            let report = DropReport {
+                entities: BTreeMap::from([(entity.clone(), discarded)]),
+                unreported: drops.unreported.clone(),
+            };
+            append_command_output(&mut message, &dropped_entity_text(&report, entity));
+            drop_report = Some(Box::new(report));
         }
-        results[mutation.index] = Some(command_ok(message));
+        results[mutation.index] = Some(CommandResult {
+            drop_report,
+            ..command_ok(message)
+        });
     }
     let results = results
         .into_iter()
@@ -304,11 +334,7 @@ fn model_mutation_success_result(
             .next()
             .verified("the length check observed the only model mutation result");
     }
-    let message = command_results_message(&results);
-    CommandResult {
-        statements: results,
-        ..command_ok(message)
-    }
+    completed_batch_result(results, None)
 }
 
 fn resource_usage_kind(kind: ModelKind) -> &'static str {
@@ -1560,6 +1586,7 @@ impl SessionServiceImpl {
             // The runtime revision whose HTTPS listener installation a direct batch confirms, once
             // its models are committed.
             let mut listener_revision = None;
+            let committed_drops = planned.drops().clone();
             if !is_noop {
                 rollback_plan = Some(planned.clone());
                 let _runtime_changes = match self.inner.registry.commit_planned(planned) {
@@ -1637,7 +1664,7 @@ impl SessionServiceImpl {
                             classified_level,
                             planned_relocations,
                             latest_resolutions: &latest_resolutions,
-                            drop_report: None,
+                            drops: None,
                         },
                     );
                     let effect = TransactionStepEffect::ReplaceDomainSchedule {
@@ -2094,17 +2121,18 @@ impl SessionServiceImpl {
             }
             // Every node destroyed the entities the batch dropped as it applied the revision the
             // batch published, so their reports are collected once that revision is applied.
-            let mut drops_runtime = false;
+            let mut dropped = Vec::new();
             for mutation in &applied {
                 if let Some(entity) = &mutation.dropped
                     && entity.kind.is_schedulable()
+                    && committed_drops.contains(entity)
                 {
-                    drops_runtime = true;
+                    dropped.push(entity.clone());
                 }
             }
-            let drop_report = match listener_revision {
-                Some(revision) if drops_runtime => {
-                    Some(Box::pin(self.collect_drop_report(&domain, revision)).await)
+            let drops = match listener_revision {
+                Some(revision) if !dropped.is_empty() => {
+                    Some(Box::pin(self.collect_drop_report(&domain, revision, &dropped)).await)
                 }
                 Some(_) | None => None,
             };
@@ -2115,7 +2143,7 @@ impl SessionServiceImpl {
                     classified_level,
                     planned_relocations,
                     latest_resolutions: &latest_resolutions,
-                    drop_report: drop_report.as_ref(),
+                    drops: drops.as_ref(),
                 },
             ));
         }
@@ -2130,7 +2158,7 @@ impl SessionServiceImpl {
                     classified_level: QuiesceLevel::Dynamic,
                     planned_relocations: 0,
                     latest_resolutions: &[],
-                    drop_report: None,
+                    drops: None,
                 },
             )
         };

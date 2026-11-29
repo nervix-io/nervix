@@ -1344,8 +1344,9 @@ fn command_execution_disposition(
 
 /// The result a command whose effect was `effect` finished with: a disposition its kind reports,
 /// any message and diagnostics, and the parts only its kind reports: the statement results,
-/// transaction status and admission of a transaction, the archive summary of a backup, and the
-/// report of a restore, each absent when the command ended before producing it.
+/// transaction status, admission and drop report of a transaction, the archive summary of a
+/// backup, the report of a restore, and the report of a stop, each absent when the command ended
+/// before producing it.
 fn command_execution_result(
     arbitrary: &mut Arbitrary<'_>,
     effect: &CommandExecutionEffect,
@@ -1362,6 +1363,8 @@ fn command_execution_result(
         transaction_admission: None,
         backup: None,
         restore: None,
+        drop_report: None,
+        stop_report: None,
     };
     match effect {
         CommandExecutionEffect::Transaction { .. }
@@ -1370,6 +1373,10 @@ fn command_execution_result(
             result.transaction = optional(arbitrary, transaction_status);
             result.transaction_admission =
                 optional(arbitrary, Arbitrary::transaction_operation_admission);
+            result.drop_report = optional(arbitrary, Arbitrary::drop_report);
+        }
+        CommandExecutionEffect::StopDomain { .. } => {
+            result.stop_report = optional(arbitrary, Arbitrary::stop_report);
         }
         CommandExecutionEffect::Statement { statement, .. } => {
             if let Statement::Backup(_) = statement.as_ref() {
@@ -1384,7 +1391,6 @@ fn command_execution_result(
         CommandExecutionEffect::CreateDomain { .. }
         | CommandExecutionEffect::AlterCluster { .. }
         | CommandExecutionEffect::EditAdministrativeLabels { .. }
-        | CommandExecutionEffect::StopDomain { .. }
         | CommandExecutionEffect::StartDomain { .. }
         | CommandExecutionEffect::CreateUser { .. }
         | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -2398,7 +2404,7 @@ fn seeded_bytes(seed: u64, length: usize) -> Vec<u8> {
 
 /// Every variant and shape of the transaction, commit plan, report and command execution records
 /// [`state_machine`] promises to reach, as [`RecordWalk`] names them.
-const EXPECTED_RECORDS: [&str; 54] = [
+const EXPECTED_RECORDS: [&str; 56] = [
     "ReplicatedTransaction::session",
     "ReplicatedTransaction::command",
     "ReplicatedTransaction::latest_preview",
@@ -2453,6 +2459,8 @@ const EXPECTED_RECORDS: [&str; 54] = [
     "CommandExecutionResult::transaction_admission",
     "CommandExecutionResult::backup",
     "CommandExecutionResult::restore",
+    "CommandExecutionResult::drop_report",
+    "CommandExecutionResult::stop_report",
 ];
 
 /// Walks generated revisions, asserting the rules the generators promise and recording every
@@ -2690,6 +2698,12 @@ impl RecordWalk {
         }
         if result.restore.is_some() {
             self.see("CommandExecutionResult::restore");
+        }
+        if result.drop_report.is_some() {
+            self.see("CommandExecutionResult::drop_report");
+        }
+        if result.stop_report.is_some() {
+            self.see("CommandExecutionResult::stop_report");
         }
     }
 }

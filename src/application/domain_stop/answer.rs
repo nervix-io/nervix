@@ -2,14 +2,15 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** The text that says how a stop ended, which request enforced it, what its teardown
-//!   cut per node and entity, and what a stopping domain waits for.
-//! - **Depends on.** The committed stop records and the owner's waits.
+//!   cut per node and entity, and what a stopping domain waits for. The answer of an ended stop is
+//!   read from the report the statement returns beside it.
+//! - **Depends on.** The stop report, the committed stop records and the owner's waits.
 //! - **Must not know.** How the stop drained, or the session protocol's encoding.
 
 use nervix_interconnect::domain_stop::StopWaitEntry;
 use nervix_models::{
-    DomainName, DomainStopCause, DomainStopEnding, DomainStopReport, DomainStopping,
-    NodeStopReport, StopCut, StopCutReason, StopEnding, StopRequestId,
+    DomainName, DomainStopCause, DomainStopReport, DomainStopping, NodeStopReport, StopCut,
+    StopCutReason, StopEnding, StopReport, StopRequestId,
 };
 
 use super::{NodeStopWaits, StopWaits};
@@ -98,13 +99,14 @@ fn requester_text(id: &StopRequestId, own: Option<&StopRequestId>) -> String {
     }
 }
 
-/// How the stop ended, as the answer of request `own` and the description of the stopped domain
-/// put it.
+/// How the stop ended and what its teardown cut, as the answer of request `own` and the
+/// description of the stopped domain put it. The cuts are absent until every node reported them.
 pub(in crate::application) fn ending_text(
-    ending: &DomainStopEnding,
+    ending: &StopEnding,
+    teardown: Option<&DomainStopReport>,
     own: Option<&StopRequestId>,
 ) -> String {
-    let how = match &ending.ending {
+    let how = match ending {
         StopEnding::Completed => "every message in motion finished".to_string(),
         StopEnding::Enforced { by } => format!(
             "{} enforced the stop and ended its tasks at once",
@@ -112,20 +114,16 @@ pub(in crate::application) fn ending_text(
         ),
     };
     let mut clauses = vec![how];
-    clauses.extend(cut_clauses(ending.report.as_ref()));
+    clauses.extend(cut_clauses(teardown));
     clauses.join("; ")
 }
 
-/// The answer of a request whose stop ended.
-pub(in crate::application) fn stopped_answer(
-    domain: &DomainName,
-    ending: &DomainStopEnding,
-    own: &StopRequestId,
-) -> String {
+/// The answer of request `own`, whose stop ended as `report` tells.
+pub(in crate::application) fn stopped_answer(report: &StopReport, own: &StopRequestId) -> String {
     format!(
         "stopped domain '{}': {}",
-        domain.as_str(),
-        ending_text(ending, Some(own))
+        report.domain.as_str(),
+        ending_text(&report.ending, Some(&report.teardown), Some(own))
     )
 }
 

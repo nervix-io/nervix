@@ -528,6 +528,18 @@ impl Outcome {
             .map(crate::node_inspection::NodeInspection::new)
     }
 
+    fn drop_report(&self) -> Option<crate::command_reports::DropReport> {
+        self.outcome
+            .drop_report()
+            .map(crate::command_reports::DropReport::new)
+    }
+
+    fn stop_report(&self) -> Option<crate::command_reports::StopReport> {
+        self.outcome
+            .stop_report()
+            .map(crate::command_reports::StopReport::new)
+    }
+
     fn entity_labels(&self) -> Option<crate::entity_labels::EntityLabelsInspection> {
         self.outcome
             .entity_labels()
@@ -758,6 +770,8 @@ impl Outcome {
         outcome.define_method("entity_labels", method!(Outcome::entity_labels, 0))?;
         outcome.define_method("state_inspection", method!(Outcome::state_inspection, 0))?;
         outcome.define_method("node_inspection", method!(Outcome::node_inspection, 0))?;
+        outcome.define_method("drop_report", method!(Outcome::drop_report, 0))?;
+        outcome.define_method("stop_report", method!(Outcome::stop_report, 0))?;
         outcome.define_method("message", method!(Outcome::message, 0))?;
         outcome.define_method(
             "execution_reference",

@@ -51,6 +51,42 @@ host_enum! { EntityLabelViewKind from EntityLabelViewKind {
     Staged = 2 as "STAGED",
 } }
 
+host_enum! { DiscardedWorkKind from DiscardedWorkKind {
+    UndeliveredRecords = 1 as "UNDELIVERED_RECORDS",
+    HeldRows = 2 as "HELD_ROWS",
+    WindowRows = 3 as "WINDOW_ROWS",
+    WaitingRecords = 4 as "WAITING_RECORDS",
+    WaitingMessages = 5 as "WAITING_MESSAGES",
+    RetainedPayloads = 6 as "RETAINED_PAYLOADS",
+    RelayMessages = 7 as "RELAY_MESSAGES",
+    UnprocessedMessages = 8 as "UNPROCESSED_MESSAGES",
+} }
+
+host_enum! { StopEnding from StopEnding {
+    Completed = 1 as "COMPLETED",
+    EnforcedByOperator = 2 as "ENFORCED_BY_OPERATOR",
+    EnforcedByLicensing = 3 as "ENFORCED_BY_LICENSING",
+} }
+
+host_enum! { StopCutKind from StopCutKind {
+    Enforced = 1 as "ENFORCED",
+    WindowAcknowledgements = 2 as "WINDOW_ACKNOWLEDGEMENTS",
+    ReordererRows = 3 as "REORDERER_ROWS",
+    CorrelatorRecords = 4 as "CORRELATOR_RECORDS",
+    RequiredWaitMessages = 5 as "REQUIRED_WAIT_MESSAGES",
+    EmitterUndelivered = 6 as "EMITTER_UNDELIVERED",
+    BranchLimitEntry = 7 as "BRANCH_LIMIT_ENTRY",
+    RelayBatches = 8 as "RELAY_BATCHES",
+    NodeBatches = 9 as "NODE_BATCHES",
+    IngestorPauseBuffer = 10 as "INGESTOR_PAUSE_BUFFER",
+} }
+
+host_enum! { StopCutReason from StopCutReason {
+    Enforcement = 1 as "ENFORCEMENT",
+    NotSavedYet = 2 as "NOT_SAVED_YET",
+    SessionEnded = 3 as "SESSION_ENDED",
+} }
+
 host_enum! { InspectionRejection from InspectionRejection {
     UnknownEntity = 1 as "UNKNOWN_ENTITY",
     NotMaterialized = 2 as "NOT_MATERIALIZED",
@@ -415,9 +451,31 @@ fn register_inspection_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+/// Adds the vocabulary the typed command reports use, in declaration order.
+fn register_report_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<DiscardedWorkKind>()?;
+    module.add_class::<StopEnding>()?;
+    module.add_class::<StopCutKind>()?;
+    module.add_class::<StopCutReason>()?;
+    Ok(())
+}
+
+/// Adds the vocabulary of producers and their submissions, in declaration order.
+fn register_producer_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<Admission>()?;
+    module.add_class::<Settlement>()?;
+    module.add_class::<SubmissionResult>()?;
+    module.add_class::<SubmissionRefusal>()?;
+    module.add_class::<BatchDefect>()?;
+    module.add_class::<ProcessingFailure>()?;
+    module.add_class::<Uncertainty>()?;
+    Ok(())
+}
+
 /// Adds every enumeration to the module.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     register_inspection_enums(module)?;
+    register_report_enums(module)?;
     module.add_class::<FailureKind>()?;
     module.add_class::<Disposition>()?;
     module.add_class::<UploadFailure>()?;
@@ -436,13 +494,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<OpenRefusal>()?;
     module.add_class::<ReopenReason>()?;
     module.add_class::<WindowKind>()?;
-    module.add_class::<Admission>()?;
-    module.add_class::<Settlement>()?;
-    module.add_class::<SubmissionResult>()?;
-    module.add_class::<SubmissionRefusal>()?;
-    module.add_class::<BatchDefect>()?;
-    module.add_class::<ProcessingFailure>()?;
-    module.add_class::<Uncertainty>()?;
+    register_producer_enums(module)?;
     module.add_class::<CompletionStatus>()?;
     module.add_class::<CompletionKind>()?;
     module.add_class::<Tls>()?;
