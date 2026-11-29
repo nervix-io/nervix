@@ -9,12 +9,16 @@
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
+use strum::AsRefStr;
 use thiserror::Error;
 
 use crate::{ClusterNodeIdentity, Timestamp};
 
 /// Why the licensing stop gate stops processing (specification §10.7). The only cause is the firm
 /// end of an ephemeral activation's lifetime: a persistent activation never stops processing.
+///
+/// Its declared name, `as_ref()`, is the one `DESCRIBE LICENSE` reports as the processing stop
+/// reason and the one its serialized `reason` tag carries.
 #[derive(
     Debug,
     Clone,
@@ -27,8 +31,10 @@ use crate::{ClusterNodeIdentity, Timestamp};
     Archive,
     RkyvSerialize,
     RkyvDeserialize,
+    AsRefStr,
 )]
 #[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
+#[strum(serialize_all = "snake_case")]
 pub enum LicensingStopReason {
     #[error("ephemeral activation expired at {expired_at}")]
     EphemeralExpired { expired_at: Timestamp },
@@ -51,8 +57,12 @@ pub struct LicensingConnectivityPublication {
 }
 
 /// Only the current observation travels through membership-scoped gossip; it grants no rights.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// Its declared name, `as_ref()`, is the connectivity state `DESCRIBE LICENSE` reports and the one
+/// its serialized `state` tag carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, AsRefStr)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+#[strum(serialize_all = "snake_case")]
 pub enum LicensingConnectionState {
     #[default]
     Unknown,
@@ -67,8 +77,11 @@ pub enum LicensingConnectionState {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How a request to the licensing service failed without an answer. Its declared name, `as_ref()`,
+/// is the connectivity failure `DESCRIBE LICENSE` reports and its serialized spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, AsRefStr)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum LicensingTransportFailure {
     Transport,
     Timeout,
@@ -108,5 +121,60 @@ pub struct RotateLicenseClusterKey;
 impl Drop for ActivateLicense {
     fn drop(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.license_key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use meticulous::ResultExt as _;
+
+    use super::*;
+
+    /// The string a serialized enum value carries under `tag`, or the value itself when untagged.
+    fn serialized_name(value: impl Serialize, tag: Option<&str>) -> String {
+        let serialized = serde_json::to_value(value).assured("licensing values serialize");
+        let name = match tag {
+            Some(tag) => &serialized[tag],
+            None => &serialized,
+        };
+        match name.as_str() {
+            Some(name) => name.to_owned(),
+            None => panic!("the serialized name is a string, found {name}"),
+        }
+    }
+
+    /// `DESCRIBE LICENSE` reports each state under its declared name, the spelling its serialized
+    /// form carries, so a program reading either reads one name.
+    #[test]
+    fn every_reported_licensing_name_is_its_serialized_spelling() {
+        let at = Timestamp::from_unix_nanos(1_700_000_000_000_000_000);
+        let stop = LicensingStopReason::EphemeralExpired { expired_at: at };
+        assert_eq!(stop.as_ref(), "ephemeral_expired");
+        assert_eq!(serialized_name(stop, Some("reason")), stop.as_ref());
+        let states = [
+            LicensingConnectionState::Unknown,
+            LicensingConnectionState::Reachable,
+            LicensingConnectionState::Unreachable {
+                since: at,
+                last_failure: LicensingTransportFailure::Timeout,
+            },
+            LicensingConnectionState::Refusing {
+                since: at,
+                last_refusal: nervix_licensing_vocabulary::ProblemCode::LicenseKeyRevoked,
+            },
+        ];
+        let mut names = Vec::with_capacity(states.len());
+        for state in states {
+            assert_eq!(serialized_name(state, Some("state")), state.as_ref());
+            names.push(state.as_ref().to_owned());
+        }
+        assert_eq!(names, ["unknown", "reachable", "unreachable", "refusing"]);
+        for (failure, name) in [
+            (LicensingTransportFailure::Transport, "transport"),
+            (LicensingTransportFailure::Timeout, "timeout"),
+        ] {
+            assert_eq!(failure.as_ref(), name);
+            assert_eq!(serialized_name(failure, None), name);
+        }
     }
 }

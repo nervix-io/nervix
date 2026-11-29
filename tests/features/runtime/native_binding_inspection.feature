@@ -46,6 +46,29 @@ Feature: Typed state inspection through the native host libraries
       """
       INSPECTION nodes names=node-1
       INSPECTION license rows=2
+      INSPECTION license summary mode STRING required public
+      INSPECTION license summary transitions_active U64 required public
+      INSPECTION license summary policy STRING required public
+      INSPECTION license summary cluster_uid STRING required public
+      INSPECTION license summary cluster_key STRING required public
+      INSPECTION license summary cluster_key_generation U64 required public
+      INSPECTION license summary licensing_time DATETIME required public
+      INSPECTION license summary processing STRING required public
+      INSPECTION license summary conditions_not_understood U64 required public
+      INSPECTION license capabilities condition STRING required public
+      INSPECTION license capabilities state STRING required public
+      INSPECTION license capabilities permitted_until DATETIME nullable public
+      INSPECTION license transitions transition_id STRING required public
+      INSPECTION license transitions condition STRING required public
+      INSPECTION license transitions started_at DATETIME required public
+      INSPECTION license transitions deadline DATETIME required public
+      INSPECTION license transitions effective_until DATETIME required public
+      INSPECTION license transitions previous_kind STRING required public
+      INSPECTION license transitions previous_value U64 nullable public
+      INSPECTION license transitions target_kind STRING required public
+      INSPECTION license transitions target_value U64 nullable public
+      INSPECTION license transitions usage_at_start U64 required public
+      INSPECTION license transitions acknowledged BOOL required public
       INSPECTION page rows=0
       INSPECTION refused not_materialized
       INSPECTION branched rows=2 pages=2

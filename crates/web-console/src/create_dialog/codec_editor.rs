@@ -12,7 +12,7 @@
 )]
 
 use leptos::prelude::*;
-use nervix_models::CodecEncoding;
+use nervix_models::{CodecEncoding, DurationRounding};
 use strum::IntoEnumIterator as _;
 
 use super::{
@@ -249,6 +249,30 @@ fn CodecTransformationEditor(signals: CreateSignals) -> impl IntoView {
     .into_any()
 }
 
+/// The rounding words a coarse duration unit takes, the exact rule without one first.
+const ROUNDING_CHOICES: [Option<DurationRounding>; 4] = [
+    None,
+    Some(DurationRounding::Round),
+    Some(DurationRounding::Ceil),
+    Some(DurationRounding::Floor),
+];
+
+/// The value a rounding choice's control carries: its keyword, or `none` for the exact rule.
+fn rounding_value(rounding: Option<DurationRounding>) -> String {
+    match rounding {
+        Some(rounding) => rounding.as_ref().to_string(),
+        None => "none".to_string(),
+    }
+}
+
+/// The label of a rounding choice: its keyword, or what the rule does without one.
+fn rounding_label(rounding: Option<DurationRounding>) -> String {
+    match rounding {
+        Some(rounding) => rounding.as_ref().to_string(),
+        None => "EXACT".to_string(),
+    }
+}
+
 /// The codec's ordered field encoding rules.
 #[component]
 fn CodecEncodingEditor(signals: CreateSignals) -> impl IntoView {
@@ -281,16 +305,33 @@ fn CodecEncodingEditor(signals: CreateSignals) -> impl IntoView {
                                     key=|encoding| encoding.as_ref().to_string()
                                     children=move |encoding| view! {
                                         <button type="button" data-value=encoding.as_ref().to_string()
-                                            class:active=move || signals.codec.get().encoding_rules.get(index).is_some_and(|rule| rule.encoding == encoding)
+                                            class:active=move || signals.codec.get().encoding_rules.get(index).is_some_and(|rule| rule.encoding.as_ref() == encoding.as_ref())
                                             disabled=pending
                                             on:click=move |_| {
                                                 signals.codec.update(|draft| {
-                                                    if let Some(rule) = draft.encoding_rules.get_mut(index) { rule.encoding = encoding; }
+                                                    if let Some(rule) = draft.encoding_rules.get_mut(index) { rule.select_encoding(encoding); }
                                                 });
                                                 signals.edit();
                                             }>{encoding.as_ref().to_string()}</button>
                                     } />
                             </div>
+                            <Show when=move || signals.codec.get().encoding_rules.get(index).is_some_and(|rule| rule.encoding.takes_rounding()) fallback=|| ()>
+                                <div class="create-codec-encoding-rounding create-mode-options" aria-label="Rounding">
+                                    <For each=|| { ROUNDING_CHOICES.to_vec() }
+                                        key=|rounding| rounding_value(*rounding)
+                                        children=move |rounding| view! {
+                                            <button type="button" data-value=rounding_value(rounding)
+                                                class:active=move || signals.codec.get().encoding_rules.get(index).is_some_and(|rule| rule.encoding.rounding() == rounding)
+                                                disabled=pending
+                                                on:click=move |_| {
+                                                    signals.codec.update(|draft| {
+                                                        if let Some(rule) = draft.encoding_rules.get_mut(index) { rule.select_rounding(rounding); }
+                                                    });
+                                                    signals.edit();
+                                                }>{rounding_label(rounding)}</button>
+                                        } />
+                                </div>
+                            </Show>
                             <button type="button" class="create-codec-encoding-remove" disabled=pending
                                 on:click=move |_| {
                                     signals.codec.update(|draft| {

@@ -209,14 +209,14 @@ pub use entity_labels::{
 mod wire;
 
 pub use transaction::{
-    FinishedTransaction, ReplicatedTransaction, TransactionActivity, TransactionApplicationOutcome,
-    TransactionApplyingStep, TransactionCommandResult, TransactionCommitAdmissionFailure,
-    TransactionCommitAdvance, TransactionCommitPlan, TransactionCommitPlanHeader,
-    TransactionCommitPlanStep, TransactionCommitProgress, TransactionCommitStepKind,
-    TransactionDiagnostic, TransactionEntityGatePlan, TransactionModelTransition,
-    TransactionMutationError, TransactionMutationResponse, TransactionOutcome,
-    TransactionQueueAdmission, TransactionQueueLimits, TransactionQueueRequest, TransactionState,
-    TransactionStatement, TransactionStatementRequest, TransactionStepEffect,
+    FinishedTransaction, PublishedTransactionDrop, ReplicatedTransaction, TransactionActivity,
+    TransactionApplicationOutcome, TransactionApplyingStep, TransactionCommandResult,
+    TransactionCommitAdmissionFailure, TransactionCommitAdvance, TransactionCommitPlan,
+    TransactionCommitPlanHeader, TransactionCommitPlanStep, TransactionCommitProgress,
+    TransactionCommitStepKind, TransactionDiagnostic, TransactionEntityGatePlan,
+    TransactionModelTransition, TransactionMutationError, TransactionMutationResponse,
+    TransactionOutcome, TransactionQueueAdmission, TransactionQueueLimits, TransactionQueueRequest,
+    TransactionState, TransactionStatement, TransactionStatementRequest, TransactionStepEffect,
     TransactionStepResult,
 };
 pub use transaction_plan::{
@@ -8116,6 +8116,7 @@ fn assert_count_command_archives(count: usize) {
         max_open_transactions: count,
     });
     let result = TransactionStepResult {
+        published_drop: None,
         impact: transaction::test_commit_plan(&id, 1).steps.remove(0).impact,
         result: TransactionCommandResult {
             success: true,
@@ -11438,6 +11439,7 @@ mod tests {
                 next_statement: 1,
                 at: nervix_models::Timestamp::from_unix_nanos(4),
                 result: Box::new(TransactionStepResult {
+                    published_drop: None,
                     impact: step_impact,
                     result: TransactionCommandResult {
                         success: true,
@@ -12218,6 +12220,7 @@ mod tests {
             next_statement: 1,
             at: nervix_models::Timestamp::from_unix_nanos(5),
             result: Box::new(TransactionStepResult {
+                published_drop: None,
                 impact: first_impact,
                 result: TransactionCommandResult {
                     success: true,
@@ -12365,6 +12368,7 @@ mod tests {
                 next_statement: 2,
                 at: nervix_models::Timestamp::from_unix_nanos(7),
                 result: Box::new(TransactionStepResult {
+                    published_drop: None,
                     impact: second_impact,
                     result: TransactionCommandResult {
                         success: false,

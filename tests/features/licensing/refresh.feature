@@ -13,7 +13,7 @@ Feature: Licensing refresh and committed deadline crossings
     Then the committed license decision is newer than placeholder "automatic_license"
     And node "node-1" eventually describes this license without a selected domain
       """
-      policy: licensed fresh
+      policy: licensed_fresh
       """
 
     Examples:
@@ -166,14 +166,14 @@ Feature: Licensing refresh and committed deadline crossings
     And the cluster licensing clock passes the "overdue" deadline
     Then node "node-1" eventually describes this license without a selected domain
       """
-      policy: licensed overdue
+      policy: licensed_overdue
       processing: running
       """
     And a licensing Warning notice saying "Licensing refresh is overdue" is observed
     When the cluster licensing clock passes the "valid_until" deadline
     Then node "node-1" eventually describes this license without a selected domain
       """
-      policy: lapsed freeze
+      policy: lapsed
       processing: running
       """
     And node "node-1" eventually reports status containing "{{domain}} status=Running"
@@ -182,7 +182,7 @@ Feature: Licensing refresh and committed deadline crossings
     When the cluster is restarted
     Then node "node-1" eventually describes this license without a selected domain
       """
-      policy: lapsed freeze
+      policy: lapsed
       """
     And node "node-1" eventually reports status containing "{{domain}} status=Running"
     And the current leader node is saved as placeholder "licensing_leader"
@@ -209,7 +209,7 @@ Feature: Licensing refresh and committed deadline crossings
       """
     Then node "node-1" eventually describes this license without a selected domain
       """
-      policy: licensed fresh
+      policy: licensed_fresh
       """
     And node "node-1" eventually reports raft voters "<voters_after>"
 

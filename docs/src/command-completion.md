@@ -433,12 +433,15 @@ tasks at once; one whose `CANCEL AFTER` acts fails with the cancelled answer. Se
 Domain](./domains-and-time.md#stopping-a-domain).
 A `DROP` of an entity that runs on nodes, alone or in a committed transaction, waits for the
 revision that drops it to be applied on the live nodes, then collects what each live node
-discarded as it destroyed the entity; a node that does not report before the domain drain timeout
-passes, has left or restarted since is named as not reporting. The answer, for each such entity,
-says what was discarded and that its state was removed, as text and as a typed drop report; the
-durable command record keeps both. A run that drops an entity and creates it again does not drop it
-and waits for no report of it. A committed transaction's own record does not keep the report, so a
-later `COMMIT` of the finished transaction answers from its record without it.
+discarded as it destroyed the entity. The answer names a node as not reporting if it missed the
+domain drain deadline, left or restarted, or replaced the earlier collected report during a later
+drop. For each dropped entity, the text and typed drop report say what was discarded and that its
+state was removed. The durable command record keeps both. A step that drops an entity and creates
+it again waits for no report of it. Each completed drop step retains the revision that dropped its
+entities and their names in statement order. When leadership changes before the command outcome is
+recorded, the successor collects the same report using those revisions, even if the transaction
+already finished. Nodes may include the drop in a later installation. The collection ends at the
+transaction's completion revision so a later command's discards cannot enter this report.
 Paced-domain clock authority is part of the same revision. TLS-changing model effects wait for
 every affected listener to install the configuration. Each node installs the TLS VHOSTs of a
 runtime revision before it reports that revision prepared, and the command then confirms the

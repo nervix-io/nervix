@@ -2842,13 +2842,19 @@ carries its domain and node reference. A cluster-license entity has neither a do
 name. `DESCRIBE LICENSE` uses the same page, unit, origin and Row-section contract, capturing one
 published policy revision and its committed usage. Its single unit belongs to the answering node,
 its origin's generation and revision are that policy revision and its stage is `stored`, and it
-carries no continuation. Its three sections are `summary`, `capabilities` and `transitions`. The
-`summary` includes the licensing mode, typed decision issue/receipt timestamps and the active
-transition count; `capabilities` reports each catalog capability's `state` (`enabled`, `disabled`
-or `permitted`) with a `permitted_until` deadline only for `permitted`; `transitions` reports one
-row per affected condition of each transition: its identity, the condition, start, deadline,
-effective deadline, previous and target quota, usage at the start and acknowledgement. Its datetime
-cells retain full timestamp precision. Counts include the rows of all three sections, and a client
+carries no continuation. Its three sections are `summary`, `capabilities` and `transitions`.
+Every fact is a typed column of its section: identifiers are strings, versions, revisions and
+counts unsigned integers, times datetimes, flags booleans and states their declared names, and no
+cell packs several facts or holds JSON. The one free-text cell is a rejected decision's rendered
+cause chain, `rejection`. The `summary` is one row holding the licensing mode, the policy, the
+cluster's public identity and, for an activation, its binding, its decision's facts and the
+service's connectivity, with the columns [Cluster Licensing](node-settings.md#cluster-licensing)
+lists; `capabilities` reports each catalog capability's `state` (`enabled`, `disabled` or
+`permitted`) with a `permitted_until` deadline only for `permitted`; `transitions` reports one row
+per affected condition of each transition: its identity, the condition, start, deadline, effective
+deadline, the previous and target quota each as a `bounded` or `unlimited` kind and a bound that is
+null for an unlimited quota, usage at the start and a boolean acknowledgement. Its datetime cells
+retain full timestamp precision. Counts include the rows of all three sections, and a client
 preserves every section through the generic inspection contract.
 
 Stateful processor reads use the same envelope. Deduplicators publish `keys`; windows publish

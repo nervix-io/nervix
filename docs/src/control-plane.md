@@ -353,7 +353,9 @@ is acquired. A confirmed recovery replans the command; an unconfirmed one keeps 
 lease available for retry. This leaves ordinary transaction cleanup and backup cuts unchanged.
 
 Finished transactions remain as small tombstones containing the outcome, step progress, errors,
-and executed quiesce levels. A tombstone also keeps the request identity, position, source digest
+and executed quiesce levels. Each completed drop step keeps the runtime revision it published and
+its effective drop targets so a successor can collect the report for the original change. A
+tombstone also keeps the request identity, position, source digest
 and admitted result of every statement the transaction accepted, without the statement itself. An
 exact repetition of an accepted append, including a command execution that resumes it after the
 transaction finished, is answered with that admitted result; an append the transaction never
