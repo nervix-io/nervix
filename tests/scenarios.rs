@@ -11058,6 +11058,22 @@ async fn given_leader_refuses_next_model_publication(
         .refuse_next_model_publication(domain, refusal);
 }
 
+#[given(
+    expr = "the refused pause release in domain {string} also forces the next domain drain to \
+            time out"
+)]
+async fn given_refused_pause_release_forces_next_domain_drain_to_time_out(
+    world: &mut ScenarioWorld,
+    domain: String,
+) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    world
+        .fault_injection
+        .force_drain_timeout_after_pause_release_refusal(&domain);
+}
+
 #[then(
     expr = "the refusal of the model publication in domain {string} and of its pause release was \
             delivered"
@@ -22087,6 +22103,14 @@ async fn then_only_open_transaction_id_is_saved_as_placeholder(
     placeholder: String,
 ) {
     save_only_transaction_id(world, placeholder, Some("OPEN"));
+}
+
+#[then(expr = "the only failed transaction id is saved as placeholder {string}")]
+async fn then_only_failed_transaction_id_is_saved_as_placeholder(
+    world: &mut ScenarioWorld,
+    placeholder: String,
+) {
+    save_only_transaction_id(world, placeholder, Some("FAILED"));
 }
 
 fn save_only_transaction_id(
