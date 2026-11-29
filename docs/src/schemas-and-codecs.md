@@ -94,7 +94,8 @@ CREATE SCHEMA attempt (
   and unary minus makes it negative, `-30s`. The same literal binds a `DURATION` branch key field in
   a subscription or a `DESCRIBE RELAY`, `WHERE (window = 5m)`, and names one in a
   [state read](state-inspection.md#selecting-branches), `FOR BRANCH KEY { window = 5m }`. Every unit
-  has a fixed length and a day is 24 hours, so no literal, function or codec reads months or years.
+  has a fixed length and a day is 24 hours, so no literal, duration function or codec counts months
+  or years.
 - **Reading one.** Text, the CLI, the web console and the JSON text of a row show a duration as its
   literal, `1h 30m`, zero as `0s` and a length below zero with a leading `-`, `-250ms`.
 - **Comparing.** Durations order by length, so a shorter one comes before a longer one and a
@@ -104,8 +105,10 @@ CREATE SCHEMA attempt (
 - **Calculating.** Durations add, subtract and negate, a duration moves a `DATETIME`, and the
   difference of two `DATETIME` values is a duration
   ([Duration And Datetime Arithmetic](filter-map-functions.md#duration-and-datetime-arithmetic)).
-  A duration is not a number: it takes no `*`, `/` or `%`, and `SUM`, `AVG` and the other numeric
-  aggregates refuse it.
+  [`date_bin`](filter-map-functions.md#datetime-functions) takes a duration literal as the width of
+  its bins. A duration is not a number: an expression takes no `*`, `/` or `%` of one, and `SUM`,
+  `AVG` and the other numeric aggregates refuse it. A Roto UDF can multiply and divide one by a
+  whole number ([Roto column operations](udfs.md#roto-column-operations)).
 - **Converting.** No implicit conversion, `AS` or `TRY_CAST` reads a duration from a number, text or
   `DATETIME`, or turns one into them. `duration_floor`, `duration_ceil` and `duration_round` count a
   duration's whole units, and `to_duration` makes one from a count of them, each with the unit and
