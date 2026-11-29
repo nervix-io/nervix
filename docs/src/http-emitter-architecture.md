@@ -317,9 +317,10 @@ failure while the next attempt is in flight.
 
 The first physical backoff is `BACKOFF`, doubles on repeated failures up to `MAX`, and resets
 after a flush completes. There is no attempt cap. On a retryable final status, exactly one valid
-`Retry-After` can extend the next wait: ASCII whole seconds, or an IMF-fixdate, RFC 850, or
-asctime HTTP date compared with actual UTC when received. A past date contributes zero. The host
-waits for the larger of this delay and its backoff, even if the server delay exceeds `MAX`.
+`Retry-After` can extend the next wait, read through the connector contract's one reading:
+ASCII whole seconds, or an IMF-fixdate, RFC 850, or asctime HTTP date compared with actual UTC
+when received. A past date contributes nothing. The host waits for the larger of this delay and
+its backoff, up to `MAX` and no further.
 Missing, repeated, malformed, or unrepresentable values (including a delay ending after the
 supported year 2262 timestamp range) add no delay, and an interim head or a
 terminal response cannot change this classification. The connector's
