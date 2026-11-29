@@ -100,7 +100,7 @@ use nervix_server::{
     FaultInjection, ModelPublicationRefusalKind, SchedulerMode, WasmStateResetRequestError,
     application::{
         InternalTransportMode, NODE_TAGS_OPTION, SettingOverride, ShutdownMoveOutcome,
-        run_server_process,
+        TerminalTeardownStep, run_server_process,
     },
     memory_pressure::MemoryPressureConfig,
     runtime::revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
@@ -223,6 +223,7 @@ mod client_producers;
 mod client_reply_kind;
 mod client_traffic;
 mod cluster_identity;
+mod command_reports;
 mod common;
 mod database_batches;
 #[cfg(feature = "deloxide")]
@@ -14694,6 +14695,39 @@ async fn then_node_is_still_saving_or_moving_after(
     );
 }
 
+/// Holds a stopping node to a step of terminal teardown that something it waits for keeps it on.
+#[then(expr = "within {string} the terminal teardown of node {string} is on the step {string}")]
+async fn then_terminal_teardown_is_on_step(
+    world: &mut ScenarioWorld,
+    limit: String,
+    node_id: String,
+    teardown_step: String,
+) {
+    let limit = parse_duration_text(&limit).expect("step duration must be a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    let expected = teardown_step
+        .parse::<TerminalTeardownStep>()
+        .unwrap_or_else(|error| {
+            panic!("unknown terminal teardown step '{teardown_step}': {error}")
+        });
+    let deadline = Instant::now() + limit;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let progress = world.cluster().node_stop_progress(&node_id);
+        if let Some(progress) = progress
+            && progress.teardown_step == Some(expected)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node_id}' was expected to be on the terminal teardown step '{expected}' \
+             within {limit:?}, but its shutdown stood {progress:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[when("all nodes are gracefully stopped")]
 async fn when_all_nodes_are_gracefully_stopped(world: &mut ScenarioWorld) {
     assert!(
@@ -19384,11 +19418,12 @@ async fn execute_command_request_with_reference_on_leader(
     world.last_command_disposition = Some(result.disposition.clone());
     if result.succeeded() {
         world.last_command_error = None;
-        world.last_command_output = Some(result.message);
+        world.last_command_output = Some(result.message.clone());
     } else {
         world.last_command_output = None;
-        world.last_command_error = Some(result.message);
+        world.last_command_error = Some(result.message.clone());
     }
+    world.last_client_outcome = Some(ClientCommandOutcome::from(result));
 }
 
 #[then("the last command request reports an expired execution reference")]
@@ -19609,7 +19644,8 @@ async fn then_background_command_request_succeeds(world: &mut ScenarioWorld) {
         result.message
     );
     world.last_command_error = None;
-    world.last_command_output = Some(result.message);
+    world.last_command_output = Some(result.message.clone());
+    world.last_client_outcome = Some(ClientCommandOutcome::from(result));
 }
 
 #[when(expr = "client {string} begins executing these Plexus commands in the background")]
@@ -21393,6 +21429,10 @@ async fn then_last_command_output_is_a_json_document_where(
     let document: serde_json::Value = serde_json::from_str(output).unwrap_or_else(|error| {
         panic!("the last command output is not one JSON document: {error}\n{output}")
     });
+    assert_json_values(&expected, &document);
+}
+
+fn assert_json_values(expected: &str, document: &serde_json::Value) {
     for line in expected.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -21406,7 +21446,7 @@ async fn then_last_command_output_is_a_json_document_where(
             .unwrap_or_else(|error| panic!("'{literal}' is not a JSON literal: {error}"));
         let actual = document
             .pointer(pointer)
-            .unwrap_or_else(|| panic!("the JSON document has no value at {pointer}: {output}"));
+            .unwrap_or_else(|| panic!("the JSON document has no value at {pointer}: {document}"));
         assert_eq!(actual, &expected_value, "JSON value at {pointer}");
     }
 }

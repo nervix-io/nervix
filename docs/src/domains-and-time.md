@@ -197,7 +197,11 @@ that cut nothing answers `stopped domain '<domain>': every message in motion fin
 one names the request that enforced it. A clause per reason then lists the cuts, each as
 `<node>: <kind> '<entity>': <what> (<count>)`: `cut by enforcement` for work in motion an
 enforcement ended, `cut because it cannot be saved yet` for the held kinds of step 3, and
-`discarded with the ingestor session` for what a paused ingestor's buffer retained.
+`discarded with the ingestor session` for what a paused ingestor's buffer retained. An entity that
+held work in several states of motion is listed once for each. The command's
+outcome carries the same facts as a typed [stop
+report](client-session-protocol.md#drop-and-stop-reports): the ending, the request that enforced it
+and every node's cuts, so a program reads what was cut without reading the answer's text.
 While the domain stops, `DESCRIBE DOMAIN` lists its stop requests and what the stop waits for per
 node and entity, and `SHOW CLUSTER STATUS` lists every stopping domain the same way under
 `[stops]`; what a stop waits for is known to its owner, the leader, so another node names the

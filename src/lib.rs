@@ -84,7 +84,7 @@ pub use fault_injection::{
     BackupCutBoundary, DomainResumeBoundary, FaultInjection, ForeignExecutionObservation,
     ModelPublicationRefusalKind, ObservedOwnershipHandoffReconciliations, RelayCapabilityRefusal,
     RestoreStagingKind, StandaloneTransactionBoundary, StartPlacementBoundary,
-    WasmCheckpointWindow, WasmStatePageOverflow, WasmStateResetRequestError,
+    WasmCheckpointWindow, WasmStatePageFault, WasmStateResetRequestError,
 };
 #[cfg(feature = "testing")]
 pub use registry::SchedulerMode;
@@ -132,15 +132,6 @@ impl ConfiguredFaultInjection {
     pub(crate) const fn holds_node_record_announcement(
         &self,
         _node: &nervix_models::ClusterNodeName,
-    ) -> bool {
-        false
-    }
-
-    pub(crate) const fn overflows_wasm_state_page_reply(
-        &self,
-        _domain: &nervix_models::DomainName,
-        _processor: &nervix_models::ModelName,
-        _page: &nervix_models::WasmUnitStatePage,
     ) -> bool {
         false
     }

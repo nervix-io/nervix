@@ -666,6 +666,20 @@ impl Outcome {
     }
 
     #[getter]
+    fn drop_report(&self) -> Option<crate::command_reports::DropReport> {
+        self.outcome
+            .drop_report()
+            .map(crate::command_reports::DropReport::new)
+    }
+
+    #[getter]
+    fn stop_report(&self) -> Option<crate::command_reports::StopReport> {
+        self.outcome
+            .stop_report()
+            .map(crate::command_reports::StopReport::new)
+    }
+
+    #[getter]
     fn entity_labels(&self) -> Option<crate::entity_labels::EntityLabelsInspection> {
         self.outcome
             .entity_labels()

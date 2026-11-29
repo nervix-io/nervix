@@ -175,6 +175,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Also held by the attached `RemoteDispatcher`, which must allocate correlation ids from the
     /// same registry the runtime resolves incoming acknowledgements against.
     pub(in crate::runtime) remote_dispatch: Arc<RemoteDispatchRegistry>,
+    /// Where the stop of what this runtime runs stands, published as each step begins. Only a
+    /// terminal teardown that outlives its node's shutdown timeout reads it.
+    pub(in crate::runtime) stop_step: watch::Sender<RuntimeStopStep>,
     /// Cancels remote acknowledgement watchers once this runtime has drained its domain tasks.
     pub(in crate::runtime) remote_ack_watcher_shutdown: CancellationToken,
     /// Owns acknowledgement progress tasks so none can retain an interconnect after shutdown.

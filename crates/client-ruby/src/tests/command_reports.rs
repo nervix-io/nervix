@@ -1,0 +1,198 @@
+//! The Ruby projection of a drop report and a stop report of every kind.
+//!
+//! Outside the layer order: a test harness.
+//! - **Owns.** Fixture reports, and the Ruby checks that read every fact of them.
+//! - **Depends on.** The production report classes, the host views and the vocabulary's reports.
+//! - **Must not know.** How a report was collected, or how it travels.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use magnus::{Error, Ruby, function, prelude::*};
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_client_core::{CommandDisposition, CommandExecutionReference, CommandOutcome};
+use nervix_client_host as host;
+use nervix_models::{
+    ClusterNodeName, DiscardedWorkKind, DomainName, DomainStopReport, DropReport, ModelKind,
+    ModelName, NodeRef, NodeStopReport, StopCut, StopCutKind, StopEnding, StopReport,
+    StopRequestId,
+};
+
+fn node(name: &str) -> ClusterNodeName {
+    ClusterNodeName::parse(name).assured("the fixture's cluster node name is valid")
+}
+
+fn entity(kind: ModelKind, name: &str) -> NodeRef {
+    NodeRef::new(
+        kind,
+        ModelName::parse(name).assured("the fixture's entity name is valid"),
+    )
+}
+
+fn outcome(drop_report: Option<DropReport>, stop_report: Option<StopReport>) -> host::Outcome {
+    host::Outcome::new(CommandOutcome {
+        execution_reference: None,
+        origin: None,
+        disposition: CommandDisposition::Completed {
+            already_existed: false,
+        },
+        message: String::new(),
+        diagnostics: Vec::new(),
+        statements: Vec::new(),
+        transaction: None,
+        transaction_admission: None,
+        inspection: None,
+        state: None,
+        entity_labels: None,
+        node_inspection: None,
+        resource: None,
+        subscription: None,
+        resource_upload: None,
+        backup: None,
+        restore: None,
+        drop_report: drop_report.map(Box::new),
+        stop_report: stop_report.map(Box::new),
+    })
+}
+
+/// A drop of a relay that held nothing and of a window that held work of every kind, which two
+/// nodes did not report.
+fn dropped() -> crate::command_reports::DropReport {
+    let mut held = BTreeMap::new();
+    for (items, kind) in [
+        (1, DiscardedWorkKind::UndeliveredRecords),
+        (2, DiscardedWorkKind::HeldRows),
+        (3, DiscardedWorkKind::WindowRows),
+        (4, DiscardedWorkKind::WaitingRecords),
+        (5, DiscardedWorkKind::WaitingMessages),
+        (6, DiscardedWorkKind::RetainedPayloads),
+        (7, DiscardedWorkKind::RelayMessages),
+        (u64::MAX, DiscardedWorkKind::UnprocessedMessages),
+    ] {
+        held.insert(kind, items);
+    }
+    let report = DropReport {
+        entities: BTreeMap::from([
+            (entity(ModelKind::Relay, "summaries"), BTreeMap::new()),
+            (entity(ModelKind::WindowProcessor, "counted"), held),
+        ]),
+        unreported: BTreeSet::from([node("node-2"), node("node-3")]),
+    };
+    let report = outcome(Some(report), None)
+        .drop_report()
+        .assured("the fixture's outcome carries the report");
+    crate::command_reports::DropReport::new(report)
+}
+
+/// A stop that ended as `ending` and cut work of every kind on one node, nothing on another, and an
+/// unknown amount on a third.
+fn stopped(ending: StopEnding) -> crate::command_reports::StopReport {
+    let mut cuts = Vec::new();
+    for (items, kind) in [
+        (1, StopCutKind::Enforced),
+        (2, StopCutKind::WindowAcknowledgements),
+        (3, StopCutKind::ReordererRows),
+        (4, StopCutKind::CorrelatorRecords),
+        (5, StopCutKind::RequiredWaitMessages),
+        (6, StopCutKind::EmitterUndelivered),
+        (7, StopCutKind::BranchLimitEntry),
+        (8, StopCutKind::RelayBatches),
+        (9, StopCutKind::NodeBatches),
+        (u64::MAX, StopCutKind::IngestorPauseBuffer),
+    ] {
+        cuts.push(StopCut {
+            entity_kind: ModelKind::Emitter,
+            entity: ModelName::parse("published").assured("the fixture's entity name is valid"),
+            kind,
+            items,
+        });
+    }
+    let report = StopReport {
+        domain: DomainName::parse("tenant").assured("the fixture's domain name is valid"),
+        ending,
+        teardown: DomainStopReport {
+            nodes: BTreeMap::from([
+                (node("node-1"), NodeStopReport::Reported { cuts }),
+                (
+                    node("node-2"),
+                    NodeStopReport::Reported { cuts: Vec::new() },
+                ),
+                (node("node-3"), NodeStopReport::Unreported),
+            ]),
+        },
+    };
+    let report = outcome(None, Some(report))
+        .stop_report()
+        .assured("the fixture's outcome carries the report");
+    crate::command_reports::StopReport::new(report)
+}
+
+fn completed() -> crate::command_reports::StopReport {
+    stopped(StopEnding::Completed)
+}
+
+fn enforced() -> crate::command_reports::StopReport {
+    let reference = CommandExecutionReference::parse("ruby-stop")
+        .assured("the fixture's execution reference is valid");
+    stopped(StopEnding::Enforced {
+        by: StopRequestId::Operator(reference),
+    })
+}
+
+fn licensing() -> crate::command_reports::StopReport {
+    stopped(StopEnding::Enforced {
+        by: StopRequestId::Licensing,
+    })
+}
+
+pub(super) fn check(ruby: &Ruby) -> Result<(), Error> {
+    let fixture = ruby.define_module("RubyCommandReportFixture")?;
+    fixture.define_singleton_method("dropped", function!(dropped, 0))?;
+    fixture.define_singleton_method("completed", function!(completed, 0))?;
+    fixture.define_singleton_method("enforced", function!(enforced, 0))?;
+    fixture.define_singleton_method("licensing", function!(licensing, 0))?;
+    ruby.eval::<magnus::Value>(
+        r#"
+nx = Nervix::Client
+dropped = RubyCommandReportFixture.dropped
+raise 'unreported nodes' unless dropped.unreported == %w[node-2 node-3]
+relay, window = dropped.entities
+raise 'every entity' unless dropped.entities.length == 2
+raise 'an entity that held nothing' unless [relay.kind, relay.name, relay.discarded] == ['RELAY', 'summaries', {}]
+raise 'entity identity' unless [window.kind, window.name] == ['WINDOW PROCESSOR', 'counted']
+kinds = nx::DiscardedWorkKind
+expected = {
+  kinds::UNDELIVERED_RECORDS => 1, kinds::HELD_ROWS => 2, kinds::WINDOW_ROWS => 3, kinds::WAITING_RECORDS => 4,
+  kinds::WAITING_MESSAGES => 5, kinds::RETAINED_PAYLOADS => 6, kinds::RELAY_MESSAGES => 7,
+  kinds::UNPROCESSED_MESSAGES => 2**64 - 1
+}
+raise 'every kind and count' unless window.discarded == expected
+endings = nx::StopEnding
+{
+  RubyCommandReportFixture.completed => [endings::COMPLETED, nil],
+  RubyCommandReportFixture.enforced => [endings::ENFORCED_BY_OPERATOR, 'ruby-stop'],
+  RubyCommandReportFixture.licensing => [endings::ENFORCED_BY_LICENSING, nil]
+}.each do |stopped, (ending, request)|
+  raise 'the stopped domain' unless stopped.domain == 'tenant'
+  raise 'the ending and its request' unless [stopped.ending, stopped.enforcing_request] == [ending, request]
+  raise 'every node' unless stopped.nodes.map(&:node) == %w[node-1 node-2 node-3]
+  first, second, third = stopped.nodes
+  raise 'a node that cut nothing' unless second.cuts == []
+  raise 'a node that did not report' unless third.cuts.nil?
+  cuts = nx::StopCutKind
+  reasons = nx::StopCutReason
+  expected = [
+    [cuts::ENFORCED, reasons::ENFORCEMENT, 1], [cuts::WINDOW_ACKNOWLEDGEMENTS, reasons::NOT_SAVED_YET, 2],
+    [cuts::REORDERER_ROWS, reasons::NOT_SAVED_YET, 3], [cuts::CORRELATOR_RECORDS, reasons::NOT_SAVED_YET, 4],
+    [cuts::REQUIRED_WAIT_MESSAGES, reasons::NOT_SAVED_YET, 5], [cuts::EMITTER_UNDELIVERED, reasons::NOT_SAVED_YET, 6],
+    [cuts::BRANCH_LIMIT_ENTRY, reasons::NOT_SAVED_YET, 7], [cuts::RELAY_BATCHES, reasons::NOT_SAVED_YET, 8],
+    [cuts::NODE_BATCHES, reasons::NOT_SAVED_YET, 9], [cuts::INGESTOR_PAUSE_BUFFER, reasons::SESSION_ENDED, 2**64 - 1]
+  ]
+  raise 'every cut' unless first.cuts.map { |cut| [cut.kind, cut.reason, cut.items] } == expected
+  raise 'every cut entity' unless first.cuts.all? { |cut| [cut.entity_kind, cut.entity] == %w[EMITTER published] }
+end
+GC.start
+raise 'a view outlives its report' unless window.discarded.length == 8
+"#,
+    )?;
+    Ok(())
+}

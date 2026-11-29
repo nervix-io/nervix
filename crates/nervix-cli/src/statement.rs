@@ -957,6 +957,8 @@ mod tests {
             resource_upload: None,
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         };
         let runner = StatementRunner::for_arguments(Repetition::default());
         assert_eq!(

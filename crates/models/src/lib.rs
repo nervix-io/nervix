@@ -283,7 +283,8 @@ pub use domain_clock::{
 pub use domain_stop::{
     DomainStop, DomainStopCause, DomainStopEnding, DomainStopReport, DomainStopping,
     LICENSING_STOP_ENFORCE_AFTER, NodeStopReport, OperatorStopRequest, StopCut, StopCutKind,
-    StopCutReason, StopEnding, StopRequest, StopRequestAdmission, StopRequestId, StopWithdrawal,
+    StopCutReason, StopEnding, StopReport, StopRequest, StopRequestAdmission, StopRequestId,
+    StopWithdrawal,
 };
 pub use duration_text::{DurationTextError, DurationTextUnit, parse_duration_text};
 pub use duration_value::{
@@ -305,7 +306,7 @@ pub use emitter_envelope::{
 pub use emitter_instances::{
     EmitterInstances, EmitterInstancingCapability, SingleEmitterReason, SingleInstanceRefusal,
 };
-pub use entity_drop::{DiscardedWork, DiscardedWorkKind};
+pub use entity_drop::{DiscardedWork, DiscardedWorkKind, DropReport};
 pub use entity_labels::*;
 pub use execution_unit::{Unit, UnitIndexError, UnitKind};
 pub use expression::{
@@ -447,7 +448,7 @@ pub use settings::{
     ClusterParameters, Prerequisites, SHORTEST_POSITIVE_DURATION, Setting, SettingClass,
     SettingDefinition,
 };
-pub use show_wasm_state::ShowWasmProcessorState;
+pub use show_wasm_state::{ShowWasmProcessorState, WasmStateInspectionFormat};
 pub use state_branch_selection::{
     ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
 };

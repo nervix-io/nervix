@@ -180,6 +180,8 @@ fn foreign_execution_reply(request_id: RequestId) -> EncodedFrame<ServerFrame> {
             resource: None,
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         })),
     })
 }

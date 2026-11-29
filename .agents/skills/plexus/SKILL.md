@@ -1032,7 +1032,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `Command Completion` defines recovery and retained failures.
   See the reset section in `Runtime Nodes` and `Command Completion` before suggesting it.
 - To inspect WASM guest-state progress, use
-  `SHOW WASM PROCESSOR <processor> STATE [FOR ...] [LIMIT <n> [AFTER '<continuation>']] [FORMAT TEXT|JSON];`.
+  `SHOW WASM PROCESSOR <processor> STATE [FOR ...] [LIMIT <n> [AFTER '<continuation>']] [FORMAT TEXT|JSONL];`.
   Read each unit's reset phase, generation and readiness beside every selected branch's checkpoint
   revision, stage and replica counts and the guest's description of that checkpoint, whose values
   are always withheld; follow a returned continuation with `AFTER` to page the rest.

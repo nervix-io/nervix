@@ -1023,7 +1023,11 @@ then destroyed as above.
 The answer reports, for every dropped entity that runs on nodes, what the nodes discarded, summed
 by kind, and that its state was removed, such as `emitter 'published' discarded undelivered
 records (2), state removed` or `deduplicator 'dedup_txns' discarded nothing, state removed`. A node
-that did not report in time, has left, or restarted after the drop is named as not reporting.
+that did not report in time, has left, or restarted after the drop is named as not reporting. The
+command's outcome carries the same facts as a typed [drop
+report](client-session-protocol.md#drop-and-stop-reports), so a program reads what was discarded
+without reading the answer's text. A model run that drops an entity and creates it again leaves it
+as it was or changes it and does not drop it, so its answer reports nothing for that entity.
 
 `ACTIVATE LICENSE PERSISTENT WITH KEY '<credential>';` and
 `ACTIVATE LICENSE EPHEMERAL WITH KEY '<credential>';` activate a cluster on its leader without

@@ -28,11 +28,12 @@ use nervix_consensus::{
     TransactionStepEffect, TransactionStepResult,
 };
 use nervix_models::{
-    CanonicalImpactSet, CommandExecutionReference, DomainLifecycleCommand, DomainName,
-    DomainSchedule, DomainState, DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage,
-    ImpactPlanningBasis, Model, ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName,
-    ResourceUploads, Statement, TransactionOperationAdmission, TransactionOperationNumber,
-    TransactionPosition, TransactionPreviewIdentity, TransactionStatus, UserName,
+    CanonicalImpactSet, CommandExecutionReference, ConfigurationTransition, DomainLifecycleCommand,
+    DomainName, DomainSchedule, DomainState, DomainStatus, ExecutionStepImpactReport,
+    ImpactNodeCoverage, ImpactPlanningBasis, Model, ModelIndex, NodeRef, OwnershipMoveImpact,
+    ResourceId, ResourceName, ResourceUploads, Statement, TransactionOperationAdmission,
+    TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
+    UserName,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::sync::{
@@ -45,6 +46,7 @@ use tracing::{info, warn};
 use super::{
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult, OutcomeUnknownCause},
     domain_clock::{current_timestamp, subtract_timestamp_duration},
+    entity_drop::dropped_entity_text,
     model_mutation::{
         LatestResolutionReport, append_command_output, command_error, command_ok,
         command_ok_already_existed, quiesce_level_message, rebind_resource_message,
@@ -636,20 +638,41 @@ fn finished_transaction_attachment(
     })
 }
 
-/// The entities that run on nodes which `statements` drop, in written order: a committed run's
-/// answer reports what the nodes discarded for each of them.
+/// The entities that run on nodes which `statements` drop, in written order. A committed run
+/// reports what the nodes discarded for each of them it dropped, as [`committed_drops`] tells.
 pub(in crate::application) fn dropped_running_entities<'a>(
     statements: impl IntoIterator<Item = &'a Statement>,
-) -> Vec<nervix_models::NodeRef> {
+) -> Vec<NodeRef> {
     let mut dropped = Vec::new();
     for statement in statements {
         if let Statement::Drop(drop) = statement
             && drop.kind.is_schedulable()
         {
-            dropped.push(nervix_models::NodeRef::new(drop.kind, drop.name.clone()));
+            dropped.push(NodeRef::new(drop.kind, drop.name.clone()));
         }
     }
     dropped
+}
+
+/// The entities among `dropped` that a committed step of `transaction` dropped, in the order
+/// `dropped` lists them. A step that drops an entity and creates it again leaves it as it was or
+/// changes it, and does not drop it.
+fn committed_drops(transaction: &ReplicatedTransaction, dropped: &[NodeRef]) -> Vec<NodeRef> {
+    let mut removed = BTreeSet::new();
+    for step in transaction.commit_results() {
+        for impact in &step.impact.planned().effects.changed_configuration {
+            if let ConfigurationTransition::Dropped { node } = &impact.transition {
+                removed.insert(node.clone());
+            }
+        }
+    }
+    let mut committed = Vec::new();
+    for entity in dropped {
+        if removed.contains(entity) {
+            committed.push(entity.clone());
+        }
+    }
+    committed
 }
 
 pub(in crate::application) fn is_queueable_transaction_statement(statement: &Statement) -> bool {
@@ -1697,7 +1720,7 @@ impl SessionServiceImpl {
         };
         // Every node records what it discarded for the entities the transaction drops under the
         // runtime revision that dropped them, which comes after this one. A finished transaction
-        // keeps no statements, so the dropped entities are read before the commit.
+        // keeps no statements, so the entities they drop are read before the commit.
         let revision_before_commit = self.inner.consensus.current_runtime_revision().await;
         let dropped = dropped_running_entities(
             started
@@ -1786,13 +1809,13 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Adds to a committed transaction's answer what the nodes discarded for every running entity
-    /// in `dropped`, which its `DROP` statements removed and the nodes recorded under a runtime
-    /// revision after `revision_before_commit`.
+    /// Adds to a committed transaction's answer, as text and as its drop report, what the nodes
+    /// discarded for every running entity of `dropped`, which its `DROP` statements name, that it
+    /// did drop. The nodes recorded it under a runtime revision after `revision_before_commit`.
     async fn report_transaction_drops(
         &self,
         transaction: &ReplicatedTransaction,
-        dropped: &[nervix_models::NodeRef],
+        dropped: &[NodeRef],
         revision_before_commit: u64,
         result: &mut CommandResult,
     ) {
@@ -1804,13 +1827,19 @@ impl SessionServiceImpl {
         {
             return;
         }
+        let dropped = committed_drops(transaction, dropped);
+        if dropped.is_empty() {
+            return;
+        }
         let first_revision = revision_before_commit
             .checked_add(1)
             .assured("a committed runtime revision stays below u64::MAX");
-        let report = Box::pin(self.collect_drop_report(&transaction.domain, first_revision)).await;
-        for entity in dropped {
-            append_command_output(&mut result.message, &report.entity_text(entity));
+        let report =
+            Box::pin(self.collect_drop_report(&transaction.domain, first_revision, &dropped)).await;
+        for entity in &dropped {
+            append_command_output(&mut result.message, &dropped_entity_text(&report, entity));
         }
+        result.drop_report = Some(Box::new(report));
     }
 
     pub(in crate::application) async fn execute_replicated_commit(

@@ -686,6 +686,23 @@ reasons when a value is undetected. A selector that matches no nodes returns an 
 selector error on an individual node leaves its diagnostic on the outcome. See
 [Selecting nodes](placement.md#selecting-nodes).
 
+## Read Drop And Stop Reports
+
+`CommandOutcome::drop_report` says what dropping entities discarded, after a `DROP` or the `COMMIT` of
+a transaction that dropped some. Its `entities` map holds every dropped entity that runs on nodes,
+with a count per `DiscardedWorkKind`; an entity with an empty map discarded nothing. `unreported`
+names the nodes whose discards are not known. The field is `None` when the command dropped no entity
+that runs on nodes.
+
+`CommandOutcome::stop_report` says how the stop a `STOP` requested ended. Its `StopEnding` is
+`Completed`, or `Enforced` by a `StopRequestId`: an operator's execution reference or the licensing
+stop. Its `teardown` maps every node that ran the domain to the `StopCut`s its teardown made, or to
+`NodeStopReport::Unreported`. `StopCutKind::reason` says why a kind is cut. The field is `None` for
+every other command, and for a `STOP` that was refused or cancelled.
+
+The outcome's message renders the same values, so a program reads the fields and shows the message.
+An outcome recovered under its execution reference keeps both.
+
 ## Transaction Handles And Attach
 
 `SHOW LABELS ON <entity> FORMAT TEXT|JSON` also returns
@@ -830,6 +847,11 @@ with its request reference, scope, phase, reason, generation and readiness, the 
 selected entries, checkpoint stages and recovery outcomes, and the returned `branches` in branch
 order. Each branch entry names its opaque fingerprint, absent for the unbranched execution, and
 carries its current-lifetime checkpoint, its recorded recovery, or both.
+
+Use `Client::execute_with_wasm_state_records` to consume each typed record as it arrives without
+assembling a page. The callback runs on the session reader, so keep it short. A terminal refusal
+ends the call and leaves the records the callback received available. Each branch record has a
+continuation for the next read. `FORMAT JSONL` renders one complete JSON object per record.
 
 `DESCRIBE LICENSE;` returns the same typed envelope with `StateInspectionEntity::ClusterLicense`
 and its `summary`, `capabilities` and `transitions` sections, including when no domain is

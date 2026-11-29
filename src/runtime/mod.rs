@@ -391,6 +391,8 @@ mod state_replication;
 mod state_snapshot_exchange;
 mod state_snapshot_transfer;
 mod state_store;
+mod stop_step;
+pub(crate) use stop_step::RuntimeStopStep;
 mod subscription_interests;
 mod subscription_predicate;
 #[cfg(test)]
@@ -769,7 +771,9 @@ use wasm_state::{
     CapturedWasmCheckpoint, CompletedWasmCheckpoint, LocallyDurableWasmCheckpoint,
     ReplicatedWasmProcessorState, RestorableGuestState, WasmCheckpointBoundary, WasmGuestState,
 };
-pub(crate) use wasm_state_description::{WasmDescriptionSize, WasmDescriptionSource};
+pub(crate) use wasm_state_description::{
+    WasmDescriptionPlan, WasmDescriptionSize, WasmDescriptionSource,
+};
 use wasm_state_recovery::RaisedWasmStateRecoveries;
 pub(crate) use wasm_state_recovery::WasmStateRecoveryRequest;
 pub(crate) use wasm_state_reset::WasmStateResetPreparation;

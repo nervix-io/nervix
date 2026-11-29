@@ -226,6 +226,7 @@ mod state_replication_requests;
 mod statement_grammar;
 mod statement_routing;
 mod subscription;
+mod teardown_report;
 mod termination_signals;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
@@ -249,9 +250,10 @@ pub use scheduling::{ReplicaCount, SchedulingSettings};
 use service_tasks::ServiceTasks;
 pub use shutdown::{
     ShutdownCoordinator, ShutdownDeadline, ShutdownMoveOutcome, ShutdownOutcome, ShutdownPhase,
-    ShutdownPhaseOutcome, ShutdownRequest, ShutdownRequestOutcome, ShutdownSettings,
-    ShutdownTimeout,
+    ShutdownPhaseOutcome, ShutdownProgress, ShutdownRequest, ShutdownRequestOutcome,
+    ShutdownSettings, ShutdownTimeout, TerminalTeardownStep,
 };
+use teardown_report::TerminalTeardownReport;
 use tracing::{Instrument as _, debug, error, info, warn};
 pub use transaction::{
     TransactionBounds, TransactionIdleTimeout, TransactionLimits, TransactionMaxOpen,
@@ -267,6 +269,7 @@ use crate::{
         EntityGateLease, OwnershipHandoffError, OwnershipHandoffResult, Runtime,
         RuntimeEnvironment, RuntimeEvent,
     },
+    task_shutdown::JoinShutdown as _,
 };
 
 /// One live peer whose advertised interconnect endpoint this health round can reach.
@@ -899,6 +902,9 @@ impl Application {
             .control_plane
             .restore_staging_sweep_interval();
         let mut background_tasks = Vec::new();
+        // The node's failure detection, once initialization has started it: the one background task
+        // that outlives the others, until the runtime has stopped.
+        let mut failure_detection = None;
         background_tasks.push(nervix_primitives::task::spawn(
             licensing
                 .clone()
@@ -1696,8 +1702,12 @@ impl Application {
         let mut health_topology = cluster.subscribe_live_node_states().await;
         let local_node_id = node_id;
         let mut awaiting_initial_bootstrap_peer = has_bootstrap_candidates;
-        let health_shutdown = shutdown.clone();
-        background_tasks.push(nervix_primitives::task::spawn(async move {
+        // This is the node's failure detection: nothing else publishes which peers are live. The
+        // runtime's stop relies on it, since a delivery that stop ends may wait for its receiver to
+        // be judged gone, so it outlives every other background task and ends once the runtime has
+        // stopped.
+        let health_shutdown = shutdown_coordinator.runtime_support_token();
+        failure_detection = Some(nervix_primitives::task::spawn(async move {
             if health_shutdown.run_until_cancelled(sleep(startup_delay)).await.is_none() { return; }
             loop {
                 nervix_primitives::task::consume_budget().await;
@@ -2856,8 +2866,16 @@ impl Application {
             None => ShutdownMoveOutcome::NowhereToMove,
         };
         shutdown_coordinator.begin_terminal_teardown(moves);
+        // A teardown still running past the shutdown timeout names the step it stays on. The task
+        // ends with the teardown.
+        let teardown_report = nervix_primitives::task::spawn(
+            TerminalTeardownReport::new(shutdown_coordinator.clone(), runtime.stop_steps())
+                .run()
+                .in_current_span(),
+        );
 
         let grace_period = shutdown_coordinator.task_grace_period();
+        // Failure detection is not among them: it stops only once the runtime has, below.
         let background_task_shutdowns = background_tasks.into_iter().map(|task| {
             await_background_task_shutdown(task, "application background task", grace_period)
         });
@@ -2868,20 +2886,37 @@ impl Application {
         }
         // A service task spawned since the node turned off ends before it starts; this reaps any
         // still tracked, so none outlives the runtime.
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::ServiceTasks);
         service.inner.service_tasks.wait_stopped().await;
         // An installation of the committed state that a background or service task, or a request
         // handler, began still runs in a task of the runtime admission, which holds the
         // installation turn until the installation ends. Taking the turn waits for the last one,
         // and keeping it means none begins afterwards, so the runtime never stops in the middle of
         // an installation.
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Installations);
         runtime_admission.finish_installations().await;
         // The services below own this node's remaining tasks, connections, and storage, and
         // stopping them is what releases those, so each stop runs to completion rather than being
         // abandoned. A stop that hangs is ended by the platform supervising the node.
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Runtime);
         runtime.shutdown().await;
+        // Failure detection judged the node's peers while the runtime stopped, since a delivery the
+        // runtime ended may have waited for it to judge a peer gone. Nothing waits for it any more.
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::FailureDetection);
+        if let Some(failure_detection) = failure_detection {
+            let outcome = await_background_task_shutdown(
+                failure_detection,
+                "failure detection",
+                grace_period,
+            )
+            .await;
+            terminal_teardown_outcome = terminal_teardown_outcome.combine(outcome);
+        }
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Consensus);
         ApplicationStartup::stop_consensus(&consensus, &fault_injection).await;
         // Gossip is the last thing the node gives up: its peers must hear that it is terminating
         // before it goes silent.
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Membership);
         cluster
             .let_terminating_advertisement_propagate(
                 terminating,
@@ -2892,10 +2927,12 @@ impl Application {
             .shutdown()
             .await
             .change_context(AppError::ShutdownCluster);
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Interconnect);
         interconnect
             .shutdown(Some(startup::teardown_ceiling(grace_period)))
             .await;
 
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Storage);
         let executor = runtime.executor().clone();
         #[cfg(feature = "testing")]
         let stopping_fault_injection = fault_injection.clone();
@@ -2921,6 +2958,10 @@ impl Application {
                 terminal_teardown_outcome.combine(ShutdownPhaseOutcome::Abandoned);
         }
         shutdown_coordinator.finish(terminal_teardown_outcome);
+        // The teardown has ended, so the report of it has too.
+        teardown_report
+            .join_after_shutdown("terminal teardown report")
+            .await;
 
         let refused_join = join_refusal.borrow().clone();
         if let Some(refusal) = refused_join {

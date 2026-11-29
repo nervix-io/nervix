@@ -230,6 +230,7 @@ impl Runtime {
                     settings.data_plane.delivery_capacity().arch_into(),
                     settings.data_plane.relay_memory_recheck,
                 )),
+                stop_step: watch::channel(RuntimeStopStep::NotStopping).0,
                 remote_ack_watcher_shutdown: CancellationToken::new(),
                 remote_ack_watcher_tasks: TaskTracker::new(),
                 state_replication_tasks: Default::default(),
@@ -1186,6 +1187,7 @@ impl Runtime {
         emitter_finish_deadline: Instant,
         stop: ExecutionsStop,
     ) {
+        self.publish_stop_step(RuntimeStopStep::ClientIngestorEndpoints);
         self.end_client_ingestor_endpoints(ClientProducerEndReason::ShuttingDown)
             .await;
         let domains = self
@@ -1195,10 +1197,16 @@ impl Runtime {
             .map(|entry| entry.key().clone())
             .collect::<Vec<_>>();
         for domain in &domains {
+            self.publish_stop_step(RuntimeStopStep::Ingestors {
+                domain: domain.clone(),
+            });
             self.stop_domain_ingestors(domain, stop.route_stop(self, domain))
                 .await;
         }
         for domain in &domains {
+            self.publish_stop_step(RuntimeStopStep::Execution {
+                domain: domain.clone(),
+            });
             if let Some((_, mut execution)) = self.inner.executions.remove(domain) {
                 execution.routing.deactivate();
                 self.stop_domain_execution_ending_routes(
@@ -1222,6 +1230,7 @@ impl Runtime {
             ExecutionsStop::TerminalTeardown,
         ))
         .await;
+        self.publish_stop_step(RuntimeStopStep::SnapshotWrites);
         // Every branch task has ended, in time or at a stop grace, and the snapshot task of each
         // deduplicator and window branch is writing what its branch published last. Those tasks
         // hold this runtime and its storage, so the runtime waits for each of them here, while
@@ -1233,6 +1242,7 @@ impl Runtime {
         // lease that a handoff left held until a deadline past this node's stop would otherwise
         // keep its hold, and the ingestor controls and metrics that hold retains, after the node
         // stopped.
+        self.publish_stop_step(RuntimeStopStep::EntityGates);
         self.inner.entity_gate_tasks.close();
         self.inner.entity_gate_tasks.wait().await;
         self.inner.domain_routings.clear();
@@ -1243,10 +1253,12 @@ impl Runtime {
             readiness.retire();
         }
         self.inner.ingestor_readiness.clear();
+        self.publish_stop_step(RuntimeStopStep::RemoteAcknowledgementWatchers);
         self.inner.remote_ack_watcher_shutdown.cancel();
         self.inner.remote_ack_watcher_tasks.close();
         self.inner.remote_ack_watcher_tasks.wait().await;
         self.inner.remote_dispatch.shutdown();
+        self.publish_stop_step(RuntimeStopStep::CheckpointAnnouncements);
         self.inner.state_replication_tasks.close();
         self.inner.state_replication_tasks.wait().await;
         self.inner.relay_branch_presences.clear();
@@ -1257,6 +1269,16 @@ impl Runtime {
         self.inner.restored_materialized_stream_states.clear();
         self.inner.replicated_window_processor_states.clear();
         self.inner.replicated_branch_aggregated_states.clear();
+        self.publish_stop_step(RuntimeStopStep::Stopped);
+    }
+
+    /// Where the stop of what this runtime runs stands, as each step begins.
+    pub(crate) fn stop_steps(&self) -> watch::Receiver<RuntimeStopStep> {
+        self.inner.stop_step.subscribe()
+    }
+
+    fn publish_stop_step(&self, step: RuntimeStopStep) {
+        self.inner.stop_step.send_replace(step);
     }
 
     pub(in crate::runtime) async fn await_shutdown_task(

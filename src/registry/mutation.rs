@@ -349,6 +349,12 @@ impl PlannedMutations {
         self.models_to_persist.is_empty() && self.drops_in_batch.is_empty()
     }
 
+    /// The nodes the batch removes from the domain. A node a later statement of the batch creates
+    /// again is not one of them.
+    pub(crate) fn drops(&self) -> &HashSet<NodeRef> {
+        &self.drops_in_batch
+    }
+
     /// Whether the batch creates, changes, or drops a VHOST, whose hostnames and TLS binding every
     /// node's HTTPS listener presents. The changed set is the batch's own diff, so this walks it
     /// once rather than looking a key up.

@@ -23,7 +23,7 @@ use crate::{
         inferencer_ref, into_parse_error, kw, kw_phrase2, lex_input, reorderer_ref, suggest_from,
         wasm_processor_ref, window_processor_ref,
     },
-    state_inspection_clauses::state_inspection_clauses,
+    state_inspection_clauses::{state_inspection_clauses, wasm_state_inspection_clauses},
 };
 
 pub fn show_processor_state_parser<'src>()
@@ -94,7 +94,7 @@ pub fn show_wasm_processor_state_parser<'src>()
         .ignore_then(kw_phrase2(Identifier::Wasm, Identifier::Processor))
         .ignore_then(wasm_processor_ref())
         .then_ignore(kw(Identifier::State))
-        .then(state_inspection_clauses())
+        .then(wasm_state_inspection_clauses())
         .map(|(processor, clauses)| ShowWasmProcessorState {
             processor,
             selection: clauses.selection,
@@ -290,10 +290,25 @@ mod tests {
 #[cfg(test)]
 mod wasm_state_tests {
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_models::{InspectionFormat, StateBranchSelection, Statement};
+    use nervix_models::{StateBranchSelection, Statement, WasmStateInspectionFormat};
 
     use super::{parse_show_wasm_processor_state, suggest_show_wasm_processor_state};
     use crate::statement::{parse_statement, suggest_statement};
+
+    #[test]
+    fn wasm_state_read_uses_json_lines_for_machine_output() {
+        let text = "SHOW WASM PROCESSOR counting_guest STATE FORMAT JSONL;";
+        let statement = parse_statement(text).assured("JSONL selects streamed JSON records");
+        assert_eq!(
+            statement.to_canonical_plexus().assured("typed statement"),
+            text
+        );
+        let format_position = "SHOW WASM PROCESSOR counting_guest STATE FORMAT ";
+        assert!(
+            suggest_statement(format_position, format_position.len()).contains(&"JSONL".to_owned())
+        );
+        assert!(parse_statement("SHOW DEDUPLICATOR seen STATE FORMAT JSONL;").is_err());
+    }
 
     #[test]
     fn wasm_processor_state_reads_take_every_shared_clause() {
@@ -304,7 +319,7 @@ mod wasm_state_tests {
         ] {
             let text = format!(
                 "SHOW WASM PROCESSOR counting_guest STATE {selector} LIMIT 2 AFTER \
-                 'opaque-position' FORMAT JSON;"
+                 'opaque-position' FORMAT JSONL;"
             );
             let statement =
                 parse_statement(&text).assured("the clauses are in their declared order");
@@ -312,7 +327,7 @@ mod wasm_state_tests {
                 panic!("a WASM processor state read");
             };
             assert_eq!(show.processor.as_str(), "counting_guest");
-            assert_eq!(show.format, InspectionFormat::Json);
+            assert_eq!(show.format, WasmStateInspectionFormat::Jsonl);
             assert!(show.selection.is_some());
             let page = show.page.as_ref().assured("a page was requested");
             assert_eq!(page.limit.get(), 2);
@@ -329,13 +344,13 @@ mod wasm_state_tests {
             .assured("keywords are case insensitive");
         assert_eq!(show.selection, None);
         assert_eq!(show.page, None);
-        assert_eq!(show.format, InspectionFormat::Text);
+        assert_eq!(show.format, WasmStateInspectionFormat::Text);
         let show = parse_show_wasm_processor_state(
             "SHOW WASM PROCESSOR counting_guest STATE FOR UNBRANCHED FORMAT TEXT;",
         )
         .assured("an unbranched selection with an explicit text format");
         assert_eq!(show.selection, Some(StateBranchSelection::Unbranched));
-        assert_eq!(show.format, InspectionFormat::Text);
+        assert_eq!(show.format, WasmStateInspectionFormat::Text);
     }
 
     #[test]
@@ -346,7 +361,7 @@ mod wasm_state_tests {
             "AFTER 'position'",
             "LIMIT 1 AFTER 3",
             "FOR BRANCH KEY {}",
-            "FORMAT JSON LIMIT 1",
+            "FORMAT JSONL LIMIT 1",
             "FOR UNBRANCHED FOR ALL BRANCHES",
             "FORMAT XML",
         ] {
@@ -389,7 +404,7 @@ mod wasm_state_tests {
                 "SHOW WASM PROCESSOR counting_guest STATE FOR ",
                 "BRANCH KEY",
             ),
-            ("SHOW WASM PROCESSOR counting_guest STATE FORMAT ", "JSON"),
+            ("SHOW WASM PROCESSOR counting_guest STATE FORMAT ", "JSONL"),
             ("SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 ", "AFTER"),
         ] {
             let suggestions = suggest_statement(prefix, prefix.len());

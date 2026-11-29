@@ -3,10 +3,10 @@
 //! Layer: vocabulary.
 //! - **Owns.** The cause a stop records, the requests a stopping domain serves (each operator's,
 //!   by the execution reference it was requested under, and the licensing stop gate's), how the
-//!   stop that ended a domain ended, what its teardown cut, and the transitions of the domain record
-//!   that keep them.
-//! - **Depends on.** The licensing stop reason, the wait limit clause, node and model names, and
-//!   serialization.
+//!   stop that ended a domain ended, what its teardown cut, the report a stop's answer makes of
+//!   them, and the transitions of the domain record that keep them.
+//! - **Depends on.** The licensing stop reason, the wait limit clause, node, domain and model names,
+//!   and serialization.
 //! - **Must not know.** Consensus application, lifecycle execution, draining or policy evaluation.
 
 use std::{collections::BTreeMap, time::Duration};
@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
 
 use crate::{
-    ClusterNodeName, CommandExecutionReference, DomainStatus, LicensingStopReason, ModelKind,
-    ModelName, Timestamp, WaitLimit,
+    ClusterNodeName, CommandExecutionReference, DomainName, DomainStatus, LicensingStopReason,
+    ModelKind, ModelName, Timestamp, WaitLimit,
 };
 
 /// How long the licensing stop waits for the work in motion before it ends the domain's tasks by
@@ -347,7 +347,9 @@ pub enum StopCutReason {
     SessionEnded,
 }
 
-/// One entity's cut of one kind on one node.
+/// One cut of one entity's work on one node. An entity that held work in several states of motion,
+/// such as a publish on the wire beside records waiting for the next flush, has a cut of the same
+/// kind for each of them, and one record can be part of more than one.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -411,6 +413,17 @@ impl DomainStopEnding {
             report: Some(DomainStopReport::default()),
         }
     }
+}
+
+/// What a stop's answer reports: the domain it stopped, how the stop ended and what its teardown
+/// cut.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct StopReport {
+    pub domain: DomainName,
+    pub ending: StopEnding,
+    pub teardown: DomainStopReport,
 }
 
 /// The stop a domain is in while it stops, or the stop that ended it while it stays stopped.
