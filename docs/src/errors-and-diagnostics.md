@@ -723,8 +723,9 @@ revision restores the save under the active clock at `START`.
 Before a schemaful codec is accepted, the registry refuses a wire field that cannot carry its
 internal field with `RegistryError::IncompatibleSchema`, naming the codec and the field: a type
 mismatch, an AVRO array nested to another depth than the internal `ARRAY` and `VEC` levels, a
-`DATETIME` or `BYTES` value or list element that travels as text without its `ENCODE` rule, or a
-`BASE64` rule on bytes the format carries natively. A rule whose field's innermost elements are not
+`DATETIME` or `BYTES` value or list element that travels as text without its `ENCODE` rule, a
+`DURATION` value or list element without a duration rule its wire type carries, or a `BASE64` rule
+on bytes the format carries natively. A rule whose field's innermost elements are not
 of the rule's type is the registry's `InvalidModel` refusal of the codec.
 
 Codec compilation, decoding and encoding return `CodecError` reports. The codec context names the
@@ -734,7 +735,11 @@ wire field or `ON INGESTION` program; a `FieldDecodeError` or `FieldEncodeError`
 does not fit its field; a `SyslogDecodeError` or `SyslogEncodeError` for a syslog frame; the Arrow
 builder's `RuntimeSchemaError`; or the CBOR, Avro, simd-json, protobuf or UTF-8 error that failed.
 Schemaful CBOR rejects a tagged item, a non-text map key, and a duplicate map key with a typed
-`FieldDecodeError` beneath the codec and field context. A CBOR value that cannot fit an internal
+`FieldDecodeError` beneath the codec and field context. A `DURATION` its rule cannot read carries
+`RuntimeSchemaError::DurationValue` with the conversion's `Iso8601Refusal` or `ReadRefusal`
+beneath, and one its rule cannot write fails its own row with `FieldEncodeError::DurationWrite`, or
+the JSON writer's `JsonWriteError::Duration`, above the `WriteRefusal` that names the unit; neither
+report holds the value. A CBOR value that cannot fit an internal
 Arrow field carries `RuntimeSchemaError::CborValueTypeMismatch` with its CBOR kind and expected
 internal type. CBOR header inspection retains a typed read, syntax or depth cause if it cannot
 finish on a payload the value decoder otherwise accepts.
@@ -760,7 +765,9 @@ the codec and field when one is known and never attach the rejected payload valu
 
 Registry validation checks each `ENCODE` rule against its internal field and declared wire
 representation. `RFC3339` applies to datetime text, and `BASE64` to byte text in JSON or AVRO
-strings; a CBOR or AVRO native `bytes` field accepts no rule. A refusal names the codec and field,
+strings; a CBOR or AVRO native `bytes` field accepts no rule. `ISO8601` applies to duration text,
+and `NANOS`, `MICROS`, `MILLIS` and `SECONDS` to a duration in each format's integer or float
+type or in a JSON or CBOR array; the grammar takes a rounding word only after a coarse unit. A refusal names the codec and field,
 including unknown fields, duplicate rules and incompatible types. Canonical base64 decoding retains
 the typed binary-builder failure beneath the codec's field context without including the encoded
 input.

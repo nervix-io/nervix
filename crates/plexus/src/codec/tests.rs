@@ -264,6 +264,141 @@ fn parses_base64_field_encoding() {
 }
 
 #[test]
+fn parses_every_duration_rule_and_the_rounding_words_of_the_coarse_ones() {
+    let cases = [
+        ("ISO8601", CodecEncoding::Iso8601),
+        ("iso8601", CodecEncoding::Iso8601),
+        ("NANOS", CodecEncoding::Nanos),
+        ("MICROS", CodecEncoding::Micros { rounding: None }),
+        ("millis", CodecEncoding::Millis { rounding: None }),
+        ("SECONDS", CodecEncoding::Seconds { rounding: None }),
+        (
+            "MICROS CEIL",
+            CodecEncoding::Micros {
+                rounding: Some(DurationRounding::Ceil),
+            },
+        ),
+        (
+            "MILLIS FLOOR",
+            CodecEncoding::Millis {
+                rounding: Some(DurationRounding::Floor),
+            },
+        ),
+        (
+            "Seconds round",
+            CodecEncoding::Seconds {
+                rounding: Some(DurationRounding::Round),
+            },
+        ),
+    ];
+    for (spelling, encoding) in cases {
+        let input = format!(
+            "CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed \
+             ENCODE wait AS {spelling}, id_stamp AS RFC3339;"
+        );
+        let parsed = parse_create_codec(&input).assured("a duration rule parses");
+        assert_eq!(
+            parsed.encoding_rules,
+            vec![
+                CodecEncodingRule {
+                    field: FieldName::parse("wait").assured("valid field name"),
+                    encoding,
+                },
+                CodecEncodingRule {
+                    field: FieldName::parse("id_stamp").assured("valid field name"),
+                    encoding: CodecEncoding::Rfc3339,
+                },
+            ],
+            "{spelling}"
+        );
+    }
+}
+
+#[rstest]
+#[case::nanos_carries_every_value(
+    "CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed ENCODE wait \
+     AS NANOS ROUND;"
+)]
+#[case::iso8601_carries_every_value(
+    "CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed ENCODE wait \
+     AS ISO8601 FLOOR;"
+)]
+#[case::a_text_rule_takes_no_rounding(
+    "CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed ENCODE stamp \
+     AS RFC3339 CEIL;"
+)]
+#[case::one_rounding_word(
+    "CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed ENCODE wait \
+     AS SECONDS ROUND FLOOR;"
+)]
+#[case::a_rounding_word_is_no_rule(
+    "CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed ENCODE wait \
+     AS ROUND;"
+)]
+fn refuses_a_rounding_word_where_no_coarse_unit_precedes_it(#[case] input: &str) {
+    assert!(parse_create_codec(input).is_err(), "{input}");
+}
+
+#[rstest]
+#[case::every_rule_after_as(
+    "CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed ENCODE wait \
+     AS ",
+    &["RFC3339", "BASE64", "ISO8601", "NANOS", "MICROS", "MILLIS", "SECONDS"],
+    &["ROUND", "CEIL", "FLOOR"]
+)]
+// A rule is complete without its rounding word, and a complete statement has no expectations, so
+// the word completes once its first letter is typed, as every optional trailing word does.
+#[case::round_after_seconds(
+    "CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed ENCODE wait \
+     AS SECONDS R",
+    &["ROUND"],
+    &["RFC3339"]
+)]
+#[case::ceil_after_millis(
+    "CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed ENCODE wait \
+     AS MILLIS C",
+    &["CEIL"],
+    &[]
+)]
+#[case::floor_after_micros(
+    "CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed ENCODE wait \
+     AS MICROS F",
+    &["FLOOR"],
+    &[]
+)]
+#[case::no_rounding_word_after_nanos(
+    "CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed ENCODE wait \
+     AS NANOS R",
+    &[],
+    &["ROUND"]
+)]
+#[case::no_rounding_word_after_iso8601(
+    "CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed ENCODE wait \
+     AS ISO8601 F",
+    &[],
+    &["FLOOR"]
+)]
+fn completes_duration_rules_and_their_rounding_words(
+    #[case] input: &str,
+    #[case] expected: &[&str],
+    #[case] unexpected: &[&str],
+) {
+    let suggestions = suggest_create_codec(input, input.len());
+    for label in expected {
+        assert!(
+            suggestions.iter().any(|suggestion| suggestion == label),
+            "{label} after {input:?}: {suggestions:?}"
+        );
+    }
+    for label in unexpected {
+        assert!(
+            !suggestions.iter().any(|suggestion| suggestion == label),
+            "{label} after {input:?}: {suggestions:?}"
+        );
+    }
+}
+
+#[test]
 fn parses_create_codec_with_rfc3339_datetime_encoding() {
     let tokens = to_tokens(
         "CREATE WIRE JSON CODEC orders_codec FROM WIRE SCHEMA orders_wire TO SCHEMA orders ENCODE \

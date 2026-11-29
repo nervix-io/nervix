@@ -1,7 +1,8 @@
 //! Schemaful CBOR wire values and their direct Arrow conversion.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** CBOR value validation, typed Arrow decoding and native byte-string encoding.
+//! - **Owns.** CBOR value validation, typed Arrow decoding and native byte-string encoding, a
+//!   `DURATION` read from and written as the text, integer or float its field's rule selects.
 //! - **Depends on.** Compiled codec models, Arrow builders and ciborium.
 //! - **Must not know.** Domains, graph placement, connector lifecycle or JSON interchange.
 
@@ -13,7 +14,7 @@
     )
 )]
 
-use std::{io, io::Cursor};
+use std::{cell::RefCell, io, io::Cursor};
 
 use ahash::{HashMap, HashMapExt as _, HashSetExt as _};
 use arch_into::ArchInto as _;
@@ -29,7 +30,8 @@ use ciborium::value::Value;
 use ciborium_ll::{Decoder as CborDecoder, Header as CborHeader};
 use error_stack::{Report, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
-use nervix_models::{CborType, ParseAsType, WireSchemaStrictness};
+use nervix_duration_interchange::{Form as DurationForm, WireValue, Written};
+use nervix_models::{CborType, CodecEncodingRule, ParseAsType, WireSchemaStrictness};
 use serde::{
     Serialize, Serializer,
     ser::{SerializeMap, SerializeSeq},
@@ -37,9 +39,9 @@ use serde::{
 
 use super::{
     ArrowCodecRow, ArrowCodecSequence, ArrowCodecValue, CborHeaderScanError, CodecContractError,
-    CodecError, CompiledCodec, FieldDecodeError, RuntimeRecordBatchBuilder, RuntimeSchemaError,
-    RuntimeValueLocationRef, close_partial_fixed_size_list, close_partial_list,
-    sequence_element_data_type, typed_arrow_builder,
+    CodecError, CompiledCodec, FieldDecodeError, FieldEncodeError, RuntimeRecordBatchBuilder,
+    RuntimeSchemaError, RuntimeValueLocationRef, close_partial_fixed_size_list, close_partial_list,
+    duration, sequence_element_data_type, typed_arrow_builder,
 };
 
 #[derive(Debug, Clone)]
@@ -52,26 +54,51 @@ pub(super) struct CompiledCborWireSchema {
 struct CompiledCborWireField {
     ty: CborType,
     optional: bool,
+    /// The form a `DURATION` field, or each element of a list of them, takes in this wire type.
+    duration: Option<DurationForm>,
 }
 
 impl CompiledCborWireSchema {
-    pub(super) fn compile(schema: nervix_models::WireSchemaRef<'_, CborType>) -> Self {
+    pub(super) fn compile(
+        schema: nervix_models::WireSchemaRef<'_, CborType>,
+        encoding_rules: &[CodecEncodingRule],
+    ) -> Self {
+        let rules = duration::FieldRules::new(encoding_rules);
         Self {
             strictness: schema.strictness,
             fields: schema
                 .fields
                 .iter()
                 .map(|field| {
+                    let name = field.name.as_str();
+                    let duration = match field.ty {
+                        CborType::Text => rules.duration_form(name, duration::DurationWire::Text),
+                        CborType::Integer => {
+                            rules.duration_form(name, duration::DurationWire::Integer)
+                        }
+                        CborType::Float => rules.duration_form(name, duration::DurationWire::Float),
+                        CborType::Array => {
+                            rules.duration_form(name, duration::DurationWire::Untyped)
+                        }
+                        CborType::Boolean | CborType::Bytes => None,
+                    };
                     (
-                        field.name.as_str().to_string(),
+                        name.to_string(),
                         CompiledCborWireField {
                             ty: field.ty,
                             optional: field.optional,
+                            duration,
                         },
                     )
                 })
                 .collect(),
         }
+    }
+
+    /// The form the field named `field` gives its `DURATION` values.
+    fn duration_form(&self, field: &str) -> Option<DurationForm> {
+        let wire_field = self.fields.get(field)?;
+        wire_field.duration
     }
 }
 
@@ -261,7 +288,7 @@ pub(super) fn decode(
             ));
         }
         builder
-            .append_cbor_value(value)
+            .append_cbor_value(value, wire_field.duration)
             .change_context_lazy(|| codec.parse_field(&field.name))?;
     }
     Ok(())
@@ -426,73 +453,150 @@ fn drain_text(
 
 pub(super) fn write_row<W: io::Write>(
     codec: &CompiledCodec,
+    wire_schema: &CompiledCborWireSchema,
     row: &ArrowCodecRow<'_>,
     output: &mut W,
 ) -> error_stack::Result<(), CodecError> {
-    ciborium::into_writer(&CborRow(row), output).map_err(|source| {
-        Report::new(CodecError::CborEncode {
-            codec: codec.name.as_str().to_string(),
-            source,
-        })
-    })
+    let refusal = RefCell::new(None);
+    let written = ciborium::into_writer(
+        &CborRow {
+            row,
+            wire_schema,
+            refusal: &refusal,
+        },
+        output,
+    );
+    let Err(source) = written else {
+        return Ok(());
+    };
+    // A value the row refused left its typed report beside the serializer, which can only carry
+    // text; it is the failure, and the writer's error only says where it stopped.
+    if let Some(report) = refusal.into_inner() {
+        return Err(report);
+    }
+    Err(Report::new(CodecError::CborEncode {
+        codec: codec.name.as_str().to_string(),
+        source,
+    }))
 }
 
-struct CborRow<'a, 'b>(&'a ArrowCodecRow<'b>);
+/// The typed report of the first value a row refused while serde serialized it.
+type RowRefusal<'a> = &'a RefCell<Option<Report<CodecError>>>;
+
+struct CborRow<'a, 'b> {
+    row: &'a ArrowCodecRow<'b>,
+    wire_schema: &'a CompiledCborWireSchema,
+    refusal: RowRefusal<'a>,
+}
 
 impl Serialize for CborRow<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
-        for (index, field) in self.0.codec.schema.fields.iter().enumerate() {
-            let value = self.0.value(index);
+        for (index, field) in self.row.codec.schema.fields.iter().enumerate() {
+            let value = self.row.value(index);
             if value.is_null() && field.optional {
                 continue;
             }
-            map.serialize_entry(&field.name, &CborArrowValue(value))?;
+            let value = CborArrowValue {
+                value,
+                duration: self.wire_schema.duration_form(&field.name),
+                refusal: self.refusal,
+            };
+            map.serialize_entry(&field.name, &value)?;
         }
         map.end()
     }
 }
 
-struct CborArrowValue<'a>(ArrowCodecValue<'a>);
+struct CborArrowValue<'a> {
+    value: ArrowCodecValue<'a>,
+    duration: Option<DurationForm>,
+    refusal: RowRefusal<'a>,
+}
 
-impl Serialize for CborArrowValue<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.0.is_null() {
-            return Err(serde::ser::Error::custom(format!(
-                "field '{}' contains null at row {}",
-                self.0.field, self.0.row_index
-            )));
+impl CborArrowValue<'_> {
+    /// Keeps `report` as the row's failure and gives serde an error that stops the row.
+    fn refuse<E: serde::ser::Error>(&self, report: Report<CodecError>) -> E {
+        let mut refusal = self.refusal.borrow_mut();
+        if refusal.is_none() {
+            *refusal = Some(report);
         }
-        match self.0.ty {
-            ParseAsType::Bytes => {
-                let array = self
-                    .0
-                    .typed::<arrow_array::BinaryArray>()
-                    .map_err(serde::ser::Error::custom)?;
-                serializer.serialize_bytes(array.value(self.0.row_index))
-            }
-            ParseAsType::Array { .. } | ParseAsType::Vec { .. } => {
-                let sequence = self.0.sequence().map_err(serde::ser::Error::custom)?;
-                CborArrowSequence(sequence).serialize(serializer)
-            }
-            _ => self.0.serialize(serializer),
+        E::custom("the row holds a value its codec refuses")
+    }
+
+    /// This `DURATION` as the text, integer or float its form writes.
+    fn serialize_duration<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let nanoseconds = match self.value.duration_nanoseconds() {
+            Ok(nanoseconds) => nanoseconds,
+            Err(report) => return Err(self.refuse(report)),
+        };
+        let Some(form) = self.duration else {
+            return Err(self.refuse(
+                self.value
+                    .encode_failure(FieldEncodeError::DurationRuleMissing),
+            ));
+        };
+        match form.write(nanoseconds) {
+            Ok(Written::Text(text)) => serializer.collect_str(&text),
+            Ok(Written::Whole(whole)) => serializer.serialize_i64(whole),
+            Ok(Written::Float(float)) => serializer.serialize_f64(float),
+            Err(refusal) => Err(self.refuse(self.value.duration_refusal(refusal))),
         }
     }
 }
 
-struct CborArrowSequence<'a>(ArrowCodecSequence<'a>);
+impl Serialize for CborArrowValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.value.is_null() {
+            return Err(serde::ser::Error::custom(format!(
+                "field '{}' contains null at row {}",
+                self.value.field, self.value.row_index
+            )));
+        }
+        match self.value.ty {
+            ParseAsType::Bytes => {
+                let array = self
+                    .value
+                    .typed::<arrow_array::BinaryArray>()
+                    .map_err(serde::ser::Error::custom)?;
+                serializer.serialize_bytes(array.value(self.value.row_index))
+            }
+            ParseAsType::Duration => self.serialize_duration(serializer),
+            ParseAsType::Array { .. } | ParseAsType::Vec { .. } => {
+                let sequence = self.value.sequence().map_err(serde::ser::Error::custom)?;
+                CborArrowSequence {
+                    sequence,
+                    duration: self.duration,
+                    refusal: self.refusal,
+                }
+                .serialize(serializer)
+            }
+            _ => self.value.serialize(serializer),
+        }
+    }
+}
+
+struct CborArrowSequence<'a> {
+    sequence: ArrowCodecSequence<'a>,
+    duration: Option<DurationForm>,
+    refusal: RowRefusal<'a>,
+}
 
 impl Serialize for CborArrowSequence<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(self.0.rows.len()))?;
-        for row_index in self.0.rows.clone() {
-            sequence.serialize_element(&CborArrowValue(ArrowCodecValue {
-                codec: self.0.codec,
-                array: self.0.array,
-                ty: self.0.element,
-                field: self.0.field,
-                row_index,
-            }))?;
+        let mut sequence = serializer.serialize_seq(Some(self.sequence.rows.len()))?;
+        for row_index in self.sequence.rows.clone() {
+            sequence.serialize_element(&CborArrowValue {
+                value: ArrowCodecValue {
+                    codec: self.sequence.codec,
+                    array: self.sequence.array,
+                    ty: self.sequence.element,
+                    field: self.sequence.field,
+                    row_index,
+                },
+                duration: self.duration,
+                refusal: self.refusal,
+            })?;
         }
         sequence.end()
     }
@@ -511,11 +615,23 @@ fn integer_as<T: TryFrom<i128>>(value: &Value) -> Option<T> {
     T::try_from(i128::from(*integer)).ok()
 }
 
+/// The wire value a CBOR item holds for a `DURATION`: text, an integer, or a float, a half or single
+/// float read as the binary64 value it is. Any other item is not a duration's wire value.
+fn duration_wire_value(value: &Value) -> Option<WireValue<'_>> {
+    match value {
+        Value::Text(text) => Some(WireValue::Text(text)),
+        Value::Integer(whole) => Some(WireValue::Whole(i128::from(*whole))),
+        Value::Float(float) => Some(WireValue::Float(*float)),
+        _ => None,
+    }
+}
+
 pub(super) fn append_to_arrow(
     builder: &mut dyn ArrayBuilder,
     ty: &ParseAsType,
     expected: &ArrowDataType,
     value: &Value,
+    duration: Option<DurationForm>,
     location: &RuntimeValueLocationRef<'_>,
 ) -> error_stack::Result<(), RuntimeSchemaError> {
     let incompatible = || {
@@ -576,9 +692,19 @@ pub(super) fn append_to_arrow(
                 None
             }
         ),
-        ParseAsType::Duration => Err(Report::new(RuntimeSchemaError::CodecDuration {
-            location: location.to_runtime_location(),
-        })),
+        ParseAsType::Duration => {
+            let Some(wire_value) = duration_wire_value(value) else {
+                return Err(incompatible());
+            };
+            duration::append_duration(
+                builder,
+                expected,
+                duration,
+                wire_value,
+                location,
+                incompatible,
+            )
+        }
         ParseAsType::F32 => append_primitive!(
             Float32Builder,
             if let Value::Float(v) = value {
@@ -622,6 +748,7 @@ pub(super) fn append_to_arrow(
                     element,
                     element_expected,
                     value,
+                    duration,
                     &element_location,
                 ) {
                     close_partial_fixed_size_list(builder, element, len.get().arch_into());
@@ -649,6 +776,7 @@ pub(super) fn append_to_arrow(
                     element,
                     element_expected,
                     value,
+                    duration,
                     &element_location,
                 ) {
                     close_partial_list(builder);

@@ -66,10 +66,10 @@ pub(crate) enum GeneratedDomain {
     /// batches and remote relay payloads.
     Arrow,
     /// The values the schemaful `JSON` codec promises to preserve. A non-finite float
-    /// has no JSON spelling, and no codec carries a `DURATION`.
+    /// has no JSON spelling; a `DURATION` travels under a rule that carries every value exactly.
     Json,
-    /// Every value an Arrow batch of a codec's schema holds: every Arrow value but a `DURATION`,
-    /// which no codec carries. The schemaful `CBOR` codec promises to preserve each of them.
+    /// Every value an Arrow batch of a codec's schema holds, a `DURATION` under a rule that
+    /// carries every value exactly. The schemaful `CBOR` codec promises to preserve each of them.
     Codec,
     /// The values the schemaful `AVRO` codec promises to preserve. A field holds only a type an
     /// Avro wire type binds, at every list depth, and a field name is an Avro name.
@@ -81,8 +81,7 @@ impl GeneratedDomain {
     /// field of its type would, so the Avro domain admits a list only of what a field may hold.
     fn admits_field_type(self, ty: &ParseAsType) -> bool {
         match self {
-            Self::Arrow => true,
-            Self::Json | Self::Codec => !ty.holds_duration(),
+            Self::Arrow | Self::Json | Self::Codec => true,
             Self::Avro => matches!(
                 ty.innermost_element(),
                 ParseAsType::Bool
@@ -92,6 +91,7 @@ impl GeneratedDomain {
                     | ParseAsType::F64
                     | ParseAsType::String
                     | ParseAsType::Datetime
+                    | ParseAsType::Duration
                     | ParseAsType::Bytes
             ),
         }
@@ -159,9 +159,9 @@ impl GeneratedDomain {
         self.codec_bound(ty)
     }
 
-    /// `ty` with its innermost element replaced by a type this codec domain binds: a `DURATION`,
-    /// which no codec carries, by `I64`, and in the Avro domain a narrow or unsigned integer by the
-    /// signed integer an Avro `int` or `long` binds, since Avro declares neither at any depth.
+    /// `ty` with its innermost element replaced by a type this codec domain binds: in the Avro
+    /// domain a narrow or unsigned integer by the signed integer an Avro `int` or `long` binds,
+    /// since Avro declares neither at any depth.
     fn codec_bound(self, ty: ParseAsType) -> ParseAsType {
         match ty {
             ParseAsType::Array { element, len } => ParseAsType::Array {
@@ -171,7 +171,6 @@ impl GeneratedDomain {
             ParseAsType::Vec { element } => ParseAsType::Vec {
                 element: Box::new(self.codec_bound(*element)),
             },
-            ParseAsType::Duration => ParseAsType::I64,
             ParseAsType::U8 | ParseAsType::I8 | ParseAsType::U16 | ParseAsType::I16
                 if self == Self::Avro =>
             {
