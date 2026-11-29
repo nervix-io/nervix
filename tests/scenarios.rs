@@ -17651,6 +17651,14 @@ async fn when_ingestor_leaves_fault_mode(world: &mut ScenarioWorld, ingestor: St
     world.cluster().clear_ingestor_fault_on_all_nodes(&ingestor);
 }
 
+#[when(expr = "ingestor {string} has its credentials refused by the test peer")]
+async fn when_ingestor_credentials_are_refused(world: &mut ScenarioWorld, ingestor: String) {
+    let ingestor = expand_placeholders(world, &ingestor);
+    world
+        .cluster()
+        .refuse_ingestor_credentials_on_all_nodes(&ingestor);
+}
+
 #[given(expr = "node {string} eventually reports leader {string}")]
 #[then(expr = "node {string} eventually reports leader {string}")]
 async fn then_node_eventually_reports_leader(
@@ -28587,6 +28595,39 @@ async fn then_within_duration_describe_ingestor_on_leader_contains(
             expected.trim()
         );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(expr = "within {string} DESCRIBE INGESTOR {string} on every node contains")]
+async fn then_within_duration_describe_ingestor_on_every_node_contains(
+    world: &mut ScenarioWorld,
+    duration: String,
+    ingestor: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let ingestor = expand_placeholders(world, &ingestor);
+    let expected = expand_placeholders(world, docstring(step));
+    let command = format!("DESCRIBE INGESTOR {ingestor};");
+    let deadline = Instant::now() + duration;
+
+    for node in world.cluster().node_ids() {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let output = run_plexus_commands_on_node(world, &node, &command)
+                .await
+                .expect("describe ingestor command must succeed");
+            if output.contains(expected.trim()) {
+                world.last_command_output = Some(output);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "DESCRIBE INGESTOR {ingestor} on {node} did not show {}. Last output: {output}",
+                expected.trim()
+            );
+            nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 }
 

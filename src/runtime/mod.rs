@@ -559,7 +559,9 @@ pub(in crate::runtime) use ingestor_quiesce::{
     BufferedIngestMetadata, BufferedIngestPayload, IngestorQuiesceCause, IngestorQuiesceControl,
     IngestorQuiesceIntake, MemoryPressurePause,
 };
-use ingestor_quiesce::{IngestorInstanceReadiness, IngestorStatus, RuntimeReconnectStatus};
+use ingestor_quiesce::{
+    IngestorInstanceReadiness, IngestorRetryStatus, IngestorStatus, RuntimeReconnectStatus,
+};
 use ingestor_start::IngestorRuntime;
 use kafka_offset_state::{
     KafkaOffsetOriginatorSlot, KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment,

@@ -546,6 +546,9 @@ The fingerprint also covers the `server back-off:` text of an emitter's dataflow
 an ingestor description: the field an outside system stated its back-off hint in and the wait it
 asked for.
 
+The ingestor description carries the connection failure and its misconfiguration status together.
+Either node renders the same reason and retry interval on the corresponding inspection lines.
+
 The fingerprint also covers the `DURATION` type: the Models that declare it or write a duration
 literal, and the duration values branch keys, relay payloads, materialized records and other
 runtime values carry between nodes as signed nanoseconds.

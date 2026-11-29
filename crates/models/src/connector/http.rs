@@ -733,6 +733,10 @@ impl EmitterDeclaration for HttpRequestEmitter {
             space: "HTTP status code",
             form: "three decimal digits",
             example: "422",
+            outcomes: &[crate::ExternalOutcomeDeclaration {
+                answer: crate::ExternalResponseCode::Number(403),
+                outcome: crate::ConnectorOutcome::Misconfiguration,
+            }],
         }),
         bounds: HTTP_REQUEST_EMITTER_BOUNDS,
     };

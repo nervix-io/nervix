@@ -31,6 +31,7 @@ pub enum MemberAnswer {
 pub enum PublishAnswer {
     ConfirmAll,
     Fail,
+    Misconfigured,
     DeliverFirstThenFail,
     RejectFirst,
     Members(Vec<MemberAnswer>),
@@ -77,6 +78,11 @@ impl PublishScript {
             PublishAnswer::Fail => outcome.fail(Report::new(EmitterWriteError::Publish {
                 connector: "scripted",
             })),
+            PublishAnswer::Misconfigured => {
+                outcome.fail(Report::new(EmitterWriteError::Misconfigured {
+                    connector: "scripted",
+                }));
+            }
             PublishAnswer::RetryAfter(delay) => {
                 let failure = Report::new(EmitterWriteError::Publish {
                     connector: "scripted",

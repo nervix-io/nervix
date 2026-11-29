@@ -833,6 +833,7 @@ impl EmitterDeclaration for MqttTopicEmitter {
             form: "a decimal number, the reason code byte of the broker's PUBACK, PUBREC or \
                    PUBCOMP",
             example: "135",
+            outcomes: &[],
         }),
         bounds: MQTT_EMITTER_BOUNDS,
     };

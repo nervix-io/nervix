@@ -50,7 +50,7 @@ async fn emitter_outcomes_count_every_typed_finish_and_its_exact_deadline() {
     assert_eq!(observations.lock().finishes, [deadline; 4]);
     let mut unavailable = EmitterConnectorState::Unavailable {
         reason: "not acquired".to_owned(),
-        retry_open: false,
+        retry_open: None,
     };
     assert!(matches!(
         unavailable.finish_transport(&context, deadline).await,

@@ -668,7 +668,8 @@ pub struct IngestorDescribeEnvelope {
     pub last_decode_rejection: Option<DecodeRejectionEnvelope>,
     pub oversized_payloads_total: u64,
     pub memory_backpressure_paused: bool,
-    pub transient_error: Option<String>,
+    pub connection_error: Option<String>,
+    pub misconfigured: bool,
     pub reconnect_backoff: Option<String>,
     pub reconnect_wait_millis: Option<u64>,
     /// The outside system's back-off hint the unit honours for its transient error: the field it

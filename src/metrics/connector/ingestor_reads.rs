@@ -659,8 +659,8 @@ mod tests {
             metrics
                 .describe_ingestor_interactions(&entity(units[0]))
                 .len(),
-            25,
-            "seven read lines and eighteen acknowledgement and lifecycle lines"
+            28,
+            "seven read lines and twenty-one acknowledgement and lifecycle lines"
         );
         metrics.remove_ingestor_unit(&domain, &name, units[0], Some(&node));
         assert!(
@@ -674,7 +674,7 @@ mod tests {
             metrics
                 .describe_ingestor_interactions(&entity(units[1]))
                 .len(),
-            25
+            28
         );
         let recreated =
             metrics.register_ingestor_reads(&domain, &name, units[0], Some(&node), kind);

@@ -74,6 +74,7 @@ mod forced_recovery;
 mod handoff_gate_link;
 mod health_links;
 mod ingestor_fault;
+pub(crate) use ingestor_fault::IngestorCredentialsRefused;
 mod interest_visibility;
 mod licensing;
 mod listener_accept;
@@ -245,9 +246,8 @@ struct FaultInjectionState {
     emitter_faults: DashMap<String, EmitterFaultMode, RandomState>,
     /// Construction counts only for emitters explicitly observed by a scenario.
     observed_emitter_opens: DashMap<EmitterName, usize, RandomState>,
-    /// The ingestors a scenario holds failed, each with how often its task rechecks whether it may
-    /// run again.
-    failed_ingestors: DashMap<String, Duration, RandomState>,
+    /// The failures a scenario holds at the ingestor's intake or resume boundary.
+    failed_ingestors: DashMap<String, ingestor_fault::IngestorFault, RandomState>,
     unavailable_emitter_clients: DashMap<String, (), RandomState>,
     /// One-shot, emitter-scoped emitter stalls: the next write of the emitter keeps the emitter's answers
     /// for this many of its records, and the answers for the rest are lost.

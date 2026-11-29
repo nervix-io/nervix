@@ -35,7 +35,7 @@ use async_trait::async_trait;
 use error_stack::Report;
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
-use nervix_models::{PositionClass, Timestamp};
+use nervix_models::{ConnectorOutcome, PositionClass, Timestamp};
 use nervix_primitives::{
     sync::{Arc, CancellationToken, StdArc},
     time::Instant,
@@ -268,6 +268,14 @@ pub enum IngestorResume {
 }
 
 /// Why a connector could not complete an ingestor operation.
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "the ingestor reports a typed transport failure or the rejection of one decoded \
+                  message"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum IngestorError {
     #[error("failed to open {connector} ingestor")]
@@ -288,6 +296,25 @@ pub enum IngestorError {
     Resume { connector: &'static str },
     #[error("failed to close {connector} ingestor")]
     Close { connector: &'static str },
+    /// The external setup prevents this operation. The report retains the typed cause.
+    #[error("the external setup for the {connector} ingestor prevents this operation")]
+    Misconfigured { connector: &'static str },
+}
+
+impl IngestorError {
+    pub fn outcome(&self) -> ConnectorOutcome {
+        match self {
+            Self::Decode { .. } => ConnectorOutcome::RecordRejection,
+            Self::Misconfigured { .. } => ConnectorOutcome::Misconfiguration,
+            Self::Open { .. }
+            | Self::Read { .. }
+            | Self::Acknowledge { .. }
+            | Self::Reject { .. }
+            | Self::Suspend { .. }
+            | Self::Resume { .. }
+            | Self::Close { .. } => ConnectorOutcome::Transient,
+        }
+    }
 }
 
 pub type IngestorResult<T> = Result<T, Report<IngestorError>>;
@@ -547,12 +574,18 @@ pub enum IngestorSettlementOperation {
 pub enum IngestorSettlementOutcome {
     Succeeded,
     Failed,
+    Misconfigured,
 }
 
 impl<T> From<&IngestorResult<T>> for IngestorSettlementOutcome {
     fn from(settled: &IngestorResult<T>) -> Self {
         match settled {
             Ok(_) => Self::Succeeded,
+            Err(error)
+                if error.current_context().outcome() == ConnectorOutcome::Misconfiguration =>
+            {
+                Self::Misconfigured
+            }
             Err(_) => Self::Failed,
         }
     }
@@ -568,6 +601,8 @@ pub enum IngestorResumeOutcome {
     Waiting,
     /// The resume failed.
     Failed,
+    /// The external setup must change before the connector can resume.
+    Misconfigured,
 }
 
 impl From<&IngestorResult<IngestorResume>> for IngestorResumeOutcome {
@@ -575,6 +610,11 @@ impl From<&IngestorResult<IngestorResume>> for IngestorResumeOutcome {
         match resumed {
             Ok(IngestorResume::Ready) => Self::Ready,
             Ok(IngestorResume::Waiting { .. }) => Self::Waiting,
+            Err(error)
+                if error.current_context().outcome() == ConnectorOutcome::Misconfiguration =>
+            {
+                Self::Misconfigured
+            }
             Err(_) => Self::Failed,
         }
     }
@@ -679,7 +719,7 @@ pub trait IngestorLoopServices: Send + 'static {
     async fn wait_until_active(&mut self) -> bool;
     fn mark_ready(&self);
     fn mark_unready(&self);
-    fn record_transient_error(&self, reason: String, retry_after: Duration);
+    fn record_transport_failure(&self, error: &Report<IngestorError>, retry_after: Duration);
     fn clear_transient_error(&self);
     fn report_error(&self, message: String);
     /// Observes how one acknowledgement wait ended, before the loop confirms or rejects its
@@ -813,8 +853,8 @@ impl IngestorLoopHost {
         self.services.mark_unready();
     }
 
-    pub fn record_transient_error(&self, reason: String, retry_after: Duration) {
-        self.services.record_transient_error(reason, retry_after);
+    pub fn record_transport_failure(&self, error: &Report<IngestorError>, retry_after: Duration) {
+        self.services.record_transport_failure(error, retry_after);
     }
 
     pub fn clear_transient_error(&self) {

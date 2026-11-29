@@ -618,8 +618,8 @@ due staged commit, including each retry. It never counts one attempt per record.
 - `transient`: an existing retryable publish failure, a stop deadline or shutdown while stalled,
   or cancellation of an attempt before it has a definitive answer
 - `misconfigured`: the destination refused the write as the emitter is configured, which the host
-  retries on the emitter's retry policy like a `transient` failure while `DESCRIBE EMITTER` shows
-  the refusal on its `misconfigured:` line
+  retries at the emitter's retry maximum while `DESCRIBE EMITTER` shows the refusal on its
+  `misconfigured:` line
 - `violation`: a terminal preparation or connector-contract failure, including an unknown or
   repeated record answer
 
@@ -654,7 +654,7 @@ The two wait counters preserve fractional seconds.
 | `nervix_emitter_retries_total` | `cause="publish\|connect\|commit"` | Successfully scheduled retry deferrals and inline retry waits, classified by the typed operation being retried. |
 | `nervix_emitter_retry_wait_seconds_total` | None | Sum of the delays actually scheduled for those retries, rather than elapsed time or a suggested backoff. |
 | `nervix_emitter_give_ups_total` | None | Units of work the host stopped retrying because the emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) passed since their first failed attempt: each buffered batch whose remaining rows failed as `unavailable`, and each staged commit whose rows the emitter dropped. A unit given up together with another because they share a retained payload counts once of its own. |
-| `nervix_emitter_opens_total` | `outcome="succeeded\|failed"` | Initial transport acquisition and every retained transport reacquisition. Failed local preparation counts once; successful local preparation delegates the outcome to acquisition. A ready instance requires no new acquisition. A cancelled acquisition counts as failed. |
+| `nervix_emitter_opens_total` | `outcome="succeeded\|failed\|misconfigured"` | Initial transport acquisition and every retained transport reacquisition. Failed local preparation counts once; successful local preparation delegates the outcome to acquisition. A ready instance requires no new acquisition. A cancelled acquisition counts as failed. A typed refusal of the setup counts as misconfigured. |
 | `nervix_emitter_pool_waits_total` | None | Pending pooled-connection borrows that ended by success, failure or cancellation, attributed to the borrowing emitter. A borrow ready on its first poll contributes zero. |
 | `nervix_emitter_pool_wait_seconds_total` | None | Elapsed monotonic wall seconds of those pending borrows, including failed and cancelled waits. |
 | `nervix_emitter_confirmation_timeouts_total` | None | Host publish or commit attempts whose typed report contains `ConfirmationWindowError::AnswerTimedOut`, counted once per attempt. |
@@ -833,12 +833,12 @@ with its full selector and `total`, `count` and `sum_seconds` for the duration h
 | Family | Additional labels | Meaning |
 | --- | --- | --- |
 | `nervix_ingestor_ack_outcomes_total` | `outcome="acknowledged\|failed\|timed_out\|shutdown"` | One per acknowledgement wait the ingestor settled: a batch under batch settlement, or each delivery a RabbitMQ `ACK PARALLEL` ingestor settles individually. `failed` is a tree the graph failed, such as an emitter that refused a record; `timed_out` is a tree that reported no progress for the ingestor's `ACK TIMEOUT`; `shutdown` is a wait that the ingestor's stop ended. |
-| `nervix_ingestor_transport_acknowledgements_total` | `operation="acknowledge\|reject"`, `outcome="succeeded\|failed"` | Every acknowledgement or rejection of read positions the ingestor's transport completed, including a rejection the host retries after resuming. |
+| `nervix_ingestor_transport_acknowledgements_total` | `operation="acknowledge\|reject"`, `outcome="succeeded\|failed\|misconfigured"` | Every acknowledgement or rejection of read positions the ingestor's transport completed, including a rejection the host retries after resuming. |
 | `nervix_ingestor_transport_acknowledgement_duration_seconds` | `operation="acknowledge\|reject"` | Elapsed wall seconds of each of those transport operations, such as a Kafka consumer-group commit or an SQS deletion, failed operations included. |
-| `nervix_ingestor_resumes_total` | `outcome="ready\|waiting\|failed"` | Every resume of the ingestor's connector that completed: ready to read, waiting for an external assignment, or failed. A resume a stop or a quiesce change ended before it completed is not counted. |
+| `nervix_ingestor_resumes_total` | `outcome="ready\|waiting\|failed\|misconfigured"` | Every completed resume of the ingestor's connector. It can become ready, wait for an external assignment, fail, or receive a typed refusal of the setup. A resume that was cancelled before completion does not count. |
 | `nervix_ingestor_suspends_total` | `cause="quiesce\|read_failure\|rejection"` | Every suspension of a ready connector: by a quiesce that suspends intake, by a read that failed and left the connector needing a resume, or because a rejection failed and the transport must be reopened before the same positions are read again. A connector asking for a resume without a failed read, such as after a Kafka domain-offset reassignment, counts only its resume. |
 | `nervix_ingestor_unconfirmed_stop_positions_total` | None | Positions the ingestor read whose acknowledgement trees had not all resolved when it stopped, including a batch that still waited for the node's extension workers. A transport that keeps positions presents them again by its own redelivery contract. |
-| `nervix_ingestor_transient_failure` | None | `1` while the current task has a published transient failure, which `DESCRIBE INGESTOR` shows as its transient error, otherwise `0`. Ending the task resets the observation to `0`; an ending predecessor cannot clear its replacement. |
+| `nervix_ingestor_transient_failure` | None | `1` while the current task has a published failure, otherwise `0`. `DESCRIBE INGESTOR` shows its cause on the corresponding status line. Ending the task resets the observation to `0`; an ending predecessor cannot clear its replacement. |
 
 Broker ingestors record every family. Paced ingestors acknowledge nothing on a transport, so they
 record resumes, suspensions and the transient failure. An endpoint answers its sender and a client
@@ -926,12 +926,16 @@ Below it, `transient error:` shows the failure the emitter is retrying, and `rec
 `reconnect wait:` show the retry's delay and what remains of it. `server back-off:` shows the delay
 the destination asked for with that failure and the field it stated it in, such as
 `Retry-After 1h` or `gRPC RetryInfo 2s`, or `-`; the retry waits it only up to its `MAX`, so
-`reconnect backoff:` can read shorter. `misconfigured:` follows them and
-shows, in place of `transient error:`, a destination that refuses the writes as the emitter is
-configured, which it retries on the same policy until an operator repairs the setup; of those two
-lines, the one that does not apply reads `-`. `give up in:` shows how long remains before the
+`reconnect backoff:` can read shorter. `misconfigured:` shows why the external setup prevents
+the operation. The emitter retries that failure at its policy's maximum. The status line that
+does not apply reads `-`. `give up in:` shows how long remains before the
 emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) gives up the oldest unit it retries, in
 milliseconds, or `-` when no unit's clock runs.
+
+`DESCRIBE INGESTOR` reports transient transport errors and setup refusals on the corresponding
+`transient error:` and `misconfigured:` lines. It shows the active retry interval and remaining
+wait. A setup refusal uses the ingestor's retry maximum or, for a paced ingestor or a broker
+ingestor without its own retry policy, the node's `runtime-reconnect-max`.
 
 `DESCRIBE INGESTOR` also reports the declared `quiesce:` policy, current `quiesce state:`, all
 four quiesce values and the node's `nervix_ingestor_transport_redeliveries_total`,

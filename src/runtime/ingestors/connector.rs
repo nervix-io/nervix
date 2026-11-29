@@ -34,7 +34,7 @@ use nervix_connector::{
     IngestorSettlementOutcome, IngestorSuspendCause, PacedIngestorConnector, ParsedRetryPolicy,
     next_retry_delay, physical_time::actual_utc_now,
 };
-use nervix_models::{DomainClockPeriod, IngestAcknowledgement, PositionClass};
+use nervix_models::{ConnectorOutcome, DomainClockPeriod, IngestAcknowledgement, PositionClass};
 use nervix_primitives::sync::CancellationToken;
 
 use super::{
@@ -67,6 +67,12 @@ use read::{
 
 #[path = "connector_poll.rs"]
 mod poll;
+
+#[path = "connector_paced.rs"]
+mod paced;
+#[cfg(test)]
+use paced::{PacedIngestorAction, prepare_paced_ingestor};
+use paced::{PacedIngestorLoopServices, run_paced_ingestor};
 
 #[path = "connector_paced_wait.rs"]
 mod paced_wait;
@@ -759,9 +765,17 @@ impl RuntimeIngestorHost {
     /// Publishes a failed poll's `reason`, with the back-off hint its answer stated, which defers
     /// the next poll and inspection shows.
     fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>) {
-        self.status
-            .connection
-            .record_error_hinted(reason.clone(), hint);
+        let status = &self.status.connection;
+        if status.snapshot().is_some_and(|failure| {
+            failure
+                .retry
+                .as_ref()
+                .is_some_and(|retry| retry.outcome == ConnectorOutcome::Misconfiguration)
+        }) {
+            status.fail_hinted(reason.clone(), None, hint);
+        } else {
+            status.record_error_hinted(reason.clone(), hint);
+        }
         self.report_error(reason);
     }
 
@@ -1738,13 +1752,13 @@ impl IngestorLoopServices for RuntimeIngestorHost {
         self.readiness.mark_unready();
     }
 
-    fn record_transient_error(&self, reason: String, retry_after: Duration) {
+    fn record_transport_failure(&self, error: &Report<IngestorError>, retry_after: Duration) {
         self.status.connection.fail(
-            reason,
-            Some(RuntimeReconnectStatus {
-                backoff: retry_after,
-                retry_at: Instant::now() + retry_after,
-            }),
+            ingestor_failure_reason(error),
+            Some(IngestorRetryStatus::new(
+                retry_after,
+                error.current_context().outcome(),
+            )),
         );
     }
 
@@ -2057,304 +2071,6 @@ impl RuntimeIngestorHost {
     }
 }
 
-#[async_trait]
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        recurring,
-        reason = "the retained paced ingestor host handles every poll and acknowledgement"
-    )
-)]
-trait PacedIngestorLoopServices: IngestorLoopServices {
-    fn record_poll(&self, outcome: IngestorReadOutcome, elapsed: Duration);
-    /// Takes in the messages `poll` returned, in intake batches of at most `intake_batch`
-    /// messages, each an ingest group of its own.
-    async fn intake_poll(
-        &mut self,
-        poll: IngestorPoll,
-        intake_batch: NonZeroUsize,
-    ) -> IngestorIntakeResult<bool>;
-    fn should_skip_poll(&self) -> bool;
-    /// Publishes a failed poll's or resume's `reason`, with the back-off hint a poll's answer
-    /// stated.
-    fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>);
-}
-
-#[async_trait]
-impl PacedIngestorLoopServices for RuntimeIngestorHost {
-    fn record_poll(&self, outcome: IngestorReadOutcome, elapsed: Duration) {
-        self.interactions.reads.poll(outcome, elapsed);
-    }
-
-    async fn intake_poll(
-        &mut self,
-        poll: IngestorPoll,
-        intake_batch: NonZeroUsize,
-    ) -> IngestorIntakeResult<bool> {
-        RuntimeIngestorHost::intake_poll(self, poll, intake_batch).await
-    }
-
-    fn should_skip_poll(&self) -> bool {
-        self.quiesce.should_skip_poll()
-    }
-
-    fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>) {
-        RuntimeIngestorHost::record_poll_error(self, reason, hint);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PacedIngestorAction {
-    Poll,
-    Restart,
-    Stop,
-}
-
-async fn prepare_paced_ingestor<C, H>(
-    connector: &mut C,
-    host: &mut H,
-    connector_host: &IngestorHost,
-    ready: &mut bool,
-    failed_poll: &mut bool,
-    shutdown: &mut watch::Receiver<bool>,
-    error_retry: Duration,
-) -> PacedIngestorAction
-where
-    C: IngestorConnector,
-    H: PacedIngestorLoopServices,
-{
-    if !host.wait_until_active().await {
-        return PacedIngestorAction::Stop;
-    }
-    if host.should_suspend_intake() {
-        flush_paced_ingestor(host).await;
-        if *ready {
-            host.record_suspend(IngestorSuspendCause::Quiesce);
-            if let Err(error) = connector.suspend().await {
-                host.report_error(format!("{error:#}"));
-            }
-            *ready = false;
-            host.mark_unready();
-        }
-        let keep_running = nervix_primitives::select! {
-            changed = shutdown.changed() => !(changed.is_err() || *shutdown.borrow()),
-            _ = host.wait_until_not_suspended() => true,
-        };
-        return if keep_running {
-            PacedIngestorAction::Restart
-        } else {
-            PacedIngestorAction::Stop
-        };
-    }
-
-    if !*ready || connector.needs_resume() {
-        if *ready && *failed_poll {
-            // The failed poll left the ready connector needing a resume.
-            host.record_suspend(IngestorSuspendCause::ReadFailure);
-        }
-        *failed_poll = false;
-        flush_paced_ingestor(host).await;
-        let resumed = connector.resume(connector_host).await;
-        host.record_resume(IngestorResumeOutcome::from(&resumed));
-        match resumed {
-            Ok(IngestorResume::Ready) => {
-                *ready = true;
-                host.mark_ready();
-                host.clear_transient_error();
-            }
-            Ok(IngestorResume::Waiting { retry_after }) => {
-                *ready = false;
-                host.mark_unready();
-                return if wait_for_paced_retry(host, shutdown, retry_after).await {
-                    PacedIngestorAction::Restart
-                } else {
-                    PacedIngestorAction::Stop
-                };
-            }
-            Err(error) => {
-                *ready = false;
-                host.mark_unready();
-                host.record_poll_error(format!("{error:#}"), None);
-                return if wait_for_paced_retry(host, shutdown, error_retry).await {
-                    PacedIngestorAction::Restart
-                } else {
-                    PacedIngestorAction::Stop
-                };
-            }
-        }
-    }
-
-    PacedIngestorAction::Poll
-}
-
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        recurring,
-        reason = "the retained paced ingestor handles every poll, retry and acknowledgement"
-    )
-)]
-async fn run_paced_ingestor<C, H, D>(
-    mut connector: C,
-    mut host: H,
-    mut cadence: D,
-    intake_batch: NonZeroUsize,
-    mut shutdown: watch::Receiver<bool>,
-    error_retry: Duration,
-) where
-    C: PacedIngestorConnector,
-    H: PacedIngestorLoopServices,
-    D: PacedIngestorCadence,
-{
-    let cadence_cancellation = CancellationToken::new();
-    let connector_host = nervix_primitives::expect_lint!(
-        nervix::lifecycle_call,
-        "the paced loop takes its connector's handle once, before its first resume; every resume \
-         and poll reuses it",
-        host.connector_host()
-    );
-    let mut ready = false;
-    let mut failed_poll = false;
-    // The instant the last failed poll's answer asked the next poll to wait for, until that next
-    // poll's beat takes it.
-    let mut deferral: Option<Instant> = None;
-
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let preparation = prepare_paced_ingestor(
-            &mut connector,
-            &mut host,
-            &connector_host,
-            &mut ready,
-            &mut failed_poll,
-            &mut shutdown,
-            error_retry,
-        )
-        .await;
-        match preparation {
-            PacedIngestorAction::Poll => {}
-            PacedIngestorAction::Restart => continue,
-            PacedIngestorAction::Stop => break,
-        }
-
-        match host.replay_buffered().await {
-            Ok(true) => {
-                flush_paced_ingestor(&mut host).await;
-                continue;
-            }
-            Ok(false) => {}
-            Err(error) => host.report_error(format!("{error:#}")),
-        }
-
-        let due_at = nervix_primitives::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-                continue;
-            }
-            _ = host.wait_for_quiesce_change() => {
-                continue;
-            }
-            due_at = cadence.next(&cadence_cancellation) => due_at,
-        };
-        let due_at = match due_at {
-            Ok(due_at) => due_at,
-            Err(error) => {
-                host.report_error(format!("could not advance ingestor cadence: {error:#}"));
-                break;
-            }
-        };
-        let deferred = defer_paced_poll(
-            &mut host,
-            &mut cadence,
-            &cadence_cancellation,
-            &mut shutdown,
-            deferral.take(),
-            due_at,
-        )
-        .await;
-        let due_at = match deferred {
-            DeferredPoll::Poll(due_at) => due_at,
-            DeferredPoll::Restart => continue,
-            DeferredPoll::Stop => break,
-        };
-        if host.should_skip_poll() {
-            continue;
-        }
-
-        let started_at = Instant::now();
-        let poll = nervix_primitives::select! {
-            changed = shutdown.changed() => {
-                host.record_poll(IngestorReadOutcome::Interrupted, started_at.elapsed());
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-                continue;
-            }
-            _ = host.wait_for_quiesce_change() => {
-                host.record_poll(IngestorReadOutcome::Interrupted, started_at.elapsed());
-                continue;
-            }
-            poll = connector.poll(&connector_host, due_at) => poll,
-        };
-        let elapsed = started_at.elapsed();
-        let poll = match poll {
-            Ok(poll) => {
-                let outcome = if poll.messages.is_empty() {
-                    IngestorReadOutcome::Empty
-                } else {
-                    IngestorReadOutcome::Delivered
-                };
-                host.record_poll(outcome, elapsed);
-                failed_poll = false;
-                poll
-            }
-            Err(error) => {
-                host.record_poll(IngestorReadOutcome::Failed, elapsed);
-                // An answer asking to slow down defers the next poll to the instant it named, and
-                // inspection shows the wait and its source until a poll succeeds.
-                let hint = error.downcast_ref::<BackoffHint>().copied();
-                deferral = paced_poll_deferral(hint);
-                host.record_poll_error(format!("{error:#}"), hint);
-                failed_poll = true;
-                continue;
-            }
-        };
-        host.clear_transient_error();
-        match host.intake_poll(poll, intake_batch).await {
-            Ok(true) => flush_paced_ingestor(&mut host).await,
-            Ok(false) => {}
-            // The ingestor stopped while the poll waited, which is no failure; the loop sees the
-            // stop at its next turn.
-            Err(error) if error.current_context().stopped() => {}
-            Err(error) => host.report_error(format!("{error:#}")),
-        }
-    }
-
-    flush_paced_ingestor(&mut host).await;
-    if let Err(error) = nervix_primitives::expect_lint!(
-        nervix::lifecycle_call,
-        "terminal ingestor teardown closes its exact connector instance after the polling loop \
-         ends",
-        connector.close()
-    )
-    .await
-    {
-        host.report_error(format!("{error:#}"));
-    }
-    host.mark_unready();
-}
-
-async fn flush_paced_ingestor<H>(host: &mut H)
-where
-    H: IngestorLoopServices,
-{
-    if let Err(error) = host.flush().await {
-        host.report_error(format!("{error:#}"));
-    }
-}
-
 /// Runs a request-scoped ingestor until shutdown.
 ///
 /// Its requests are admitted and dispatched on the request path through the intake the ingestor
@@ -2410,9 +2126,21 @@ pub(super) async fn run_request_ingestor<C>(
 
 enum BatchDisposition<P> {
     Accepted,
-    Retry,
-    RetryRejection(Vec<P>),
+    Retry(BatchRetry<P>),
     Shutdown,
+}
+
+struct BatchRetry<P> {
+    pending_rejection: Option<Vec<P>>,
+    misconfiguration: Option<Report<IngestorError>>,
+}
+
+impl<P> BatchRetry<P> {
+    fn keep_misconfiguration(&mut self, error: Report<IngestorError>) {
+        if error.current_context().outcome() == ConnectorOutcome::Misconfiguration {
+            self.misconfiguration = Some(error);
+        }
+    }
 }
 
 /// How the loop settles the positions of one batch on the transport.
@@ -2422,6 +2150,17 @@ struct BatchSettlement {
     /// How long the loop waits before it retries the batch, which the transient status of a
     /// confirmation or a rejection that failed states.
     retry_after: Duration,
+    max_backoff: Duration,
+}
+
+impl BatchSettlement {
+    fn record_failure(self, host: &IngestorLoopHost, error: &Report<IngestorError>) {
+        host.record_transport_failure(
+            error,
+            ingestor_failure_delay(error, self.retry_after, self.max_backoff),
+        );
+        host.report_error(format!("{error:#}"));
+    }
 }
 
 #[cfg_attr(
@@ -2457,6 +2196,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
     let mut ready = false;
     // Whether the latest read failed, which suspends a connector that then needs a resume.
     let mut read_failed = false;
+    let mut resume_misconfigured = false;
     let mut pending_rejection: Option<Vec<C::Position>> = None;
 
     loop {
@@ -2490,6 +2230,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
             continue;
         }
 
+        let ordinary_retry = ingestor_retry_delay(retry_delay, error_retry);
         if !ready || connector.needs_resume() {
             if ready && read_failed {
                 // The failed read left the ready connector needing a resume.
@@ -2522,7 +2263,11 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                     }
                     if pending_rejection.is_none() {
                         host.mark_ready();
+                        if resume_misconfigured {
+                            host.clear_transient_error();
+                        }
                     }
+                    resume_misconfigured = false;
                     // A quiesce released while the ingestor was resuming was not waited on by
                     // anything, so the iteration starts over and replays what it buffered
                     // before the loop blocks on the next batch.
@@ -2539,8 +2284,11 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                 Err(error) => {
                     ready = false;
                     host.mark_unready();
-                    let delay = ingestor_retry_delay(retry_delay, error_retry);
-                    host.record_transient_error(ingestor_failure_reason(&error), delay);
+                    resume_misconfigured =
+                        error.current_context().outcome() == ConnectorOutcome::Misconfiguration;
+                    let delay =
+                        ingestor_failure_delay(&error, ordinary_retry, retry_policy.max_backoff);
+                    host.record_transport_failure(&error, delay);
                     host.report_error(format!("{error:#}"));
                     if !wait_for_retry(&mut host, &mut shutdown, delay).await {
                         break;
@@ -2565,8 +2313,9 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                 started_at.elapsed(),
             );
             if let Err(error) = rejected {
-                let delay = ingestor_retry_delay(retry_delay, error_retry);
-                host.record_transient_error(ingestor_failure_reason(&error), delay);
+                let delay =
+                    ingestor_failure_delay(&error, ordinary_retry, retry_policy.max_backoff);
+                host.record_transport_failure(&error, delay);
                 host.report_error(format!("{error:#}"));
                 pending_rejection = Some(positions);
                 host.record_suspend(IngestorSuspendCause::Rejection);
@@ -2598,8 +2347,12 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                     AllowanceHoldEnd::Returned | AllowanceHoldEnd::Restarting => continue,
                     AllowanceHoldEnd::Stopping => break,
                     AllowanceHoldEnd::Failed(error) => {
-                        let delay = ingestor_retry_delay(retry_delay, error_retry);
-                        host.record_transient_error(ingestor_failure_reason(&error), delay);
+                        let delay = ingestor_failure_delay(
+                            &error,
+                            ordinary_retry,
+                            retry_policy.max_backoff,
+                        );
+                        host.record_transport_failure(&error, delay);
                         host.report_error(format!("{error:#}"));
                         if !wait_for_retry(&mut host, &mut shutdown, delay).await {
                             break;
@@ -2627,8 +2380,10 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
             ReadOutcome::ResumeRequired => {
                 ready = false;
                 host.mark_unready();
-                let delay = ingestor_retry_delay(retry_delay, error_retry);
-                if !end.wait_for_retry(&mut host, &mut shutdown, delay).await {
+                if !end
+                    .wait_for_retry(&mut host, &mut shutdown, ordinary_retry)
+                    .await
+                {
                     break;
                 }
                 retry_delay = next_retry_delay(retry_delay, retry_policy, retry_settings);
@@ -2637,8 +2392,9 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
             ReadOutcome::Closed => break,
             ReadOutcome::Failed(error) => {
                 read_failed = true;
-                let delay = ingestor_retry_delay(retry_delay, error_retry);
-                host.record_transient_error(ingestor_failure_reason(&error), delay);
+                let delay =
+                    ingestor_failure_delay(&error, ordinary_retry, retry_policy.max_backoff);
+                host.record_transport_failure(&error, delay);
                 host.report_error(format!("{error:#}"));
                 if !end.wait_for_retry(&mut host, &mut shutdown, delay).await {
                     break;
@@ -2651,27 +2407,30 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
         // What a cancelled read returns is taken in before the loop acts on the quiesce change or
         // the stop that cancelled it.
         if !messages.is_empty() {
-            let retry_after = ingestor_retry_delay(retry_delay, error_retry);
-            match handle_batch(&mut connector, &mut host, policy, retry_after, messages).await {
+            match handle_batch(&mut connector, &mut host, policy, ordinary_retry, messages).await {
                 BatchDisposition::Accepted => {
                     retry_delay = retry_policy.backoff;
                 }
-                BatchDisposition::Retry => {
-                    let delay = ingestor_retry_delay(retry_delay, error_retry);
-                    if !end.wait_for_retry(&mut host, &mut shutdown, delay).await {
-                        break;
+                BatchDisposition::Retry(retry) => {
+                    if let Some(positions) = retry.pending_rejection {
+                        pending_rejection = Some(positions);
+                        host.record_suspend(IngestorSuspendCause::Rejection);
+                        if let Err(error) = connector.suspend().await {
+                            host.report_error(format!("{error:#}"));
+                        }
+                        ready = false;
+                        host.mark_unready();
                     }
-                    retry_delay = next_retry_delay(retry_delay, retry_policy, retry_settings);
-                }
-                BatchDisposition::RetryRejection(positions) => {
-                    pending_rejection = Some(positions);
-                    host.record_suspend(IngestorSuspendCause::Rejection);
-                    if let Err(error) = connector.suspend().await {
-                        host.report_error(format!("{error:#}"));
-                    }
-                    ready = false;
-                    host.mark_unready();
-                    let delay = ingestor_retry_delay(retry_delay, error_retry);
+                    let delay = match retry.misconfiguration {
+                        Some(error) => {
+                            let delay = retry_policy.max_backoff;
+                            // Another position may have settled in the same batch. Publish the
+                            // failure of the work the batch still needs to retry.
+                            host.record_transport_failure(&error, delay);
+                            delay
+                        }
+                        None => ordinary_retry,
+                    };
                     if !end.wait_for_retry(&mut host, &mut shutdown, delay).await {
                         break;
                     }
@@ -2745,6 +2504,7 @@ where
     let settlement = BatchSettlement {
         position_class: policy.position_class,
         retry_after,
+        max_backoff: policy.retry.max_backoff,
     };
     if let (IngestorSettlement::Individual, IngestorAckPolicy::Parallel { timeout, .. }) =
         (C::SETTLEMENT, policy.acknowledgement)
@@ -2869,9 +2629,10 @@ where
         host.clear_transient_error();
         return BatchDisposition::Accepted;
     };
-    host.record_transient_error(ingestor_failure_reason(&error), settlement.retry_after);
-    host.report_error(format!("{error:#}"));
-    reject_batch(connector, host, settlement, positions).await
+    settlement.record_failure(host, &error);
+    let mut retry = reject_positions(connector, host, settlement, positions).await;
+    retry.keep_misconfiguration(error);
+    BatchDisposition::Retry(retry)
 }
 
 /// Rejects `positions` so the ingestor presents them again, and decides by the ingestor's position
@@ -2888,6 +2649,18 @@ async fn reject_batch<C>(
 where
     C: BrokerIngestorConnector,
 {
+    BatchDisposition::Retry(reject_positions(connector, host, settlement, positions).await)
+}
+
+async fn reject_positions<C>(
+    connector: &mut C,
+    host: &mut IngestorLoopHost,
+    settlement: BatchSettlement,
+    positions: Vec<C::Position>,
+) -> BatchRetry<C::Position>
+where
+    C: BrokerIngestorConnector,
+{
     let started_at = Instant::now();
     let rejected = connector.reject(&positions).await;
     host.record_transport_settlement(
@@ -2895,18 +2668,19 @@ where
         IngestorSettlementOutcome::from(&rejected),
         started_at.elapsed(),
     );
-    let Err(error) = rejected else {
-        return BatchDisposition::Retry;
+    let mut retry = BatchRetry {
+        pending_rejection: None,
+        misconfiguration: None,
     };
-    host.record_transient_error(ingestor_failure_reason(&error), settlement.retry_after);
-    host.report_error(format!("{error:#}"));
-    match settlement.position_class {
-        PositionClass::Replayable | PositionClass::BrokerRedelivered => {
-            BatchDisposition::RetryRejection(positions)
-        }
+    if let Err(error) = rejected {
+        settlement.record_failure(host, &error);
+        retry.keep_misconfiguration(error);
         // An ingestor without positions has nothing a later rejection could name.
-        PositionClass::None => BatchDisposition::Retry,
+        if settlement.position_class != PositionClass::None {
+            retry.pending_rejection = Some(positions);
+        }
     }
+    retry
 }
 
 async fn flush_for_lifecycle(host: &mut IngestorLoopHost) {
@@ -2917,6 +2691,18 @@ async fn flush_for_lifecycle(host: &mut IngestorLoopHost) {
 
 fn ingestor_retry_delay(delay: Duration, minimum: Duration) -> Duration {
     delay.max(minimum)
+}
+
+fn ingestor_failure_delay(
+    error: &Report<IngestorError>,
+    ordinary: Duration,
+    maximum: Duration,
+) -> Duration {
+    reconnect_backoff::connector_retry_delay(
+        error.current_context().outcome() == ConnectorOutcome::Misconfiguration,
+        ordinary,
+        maximum,
+    )
 }
 
 async fn wait_for_retry(

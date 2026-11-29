@@ -486,6 +486,7 @@ impl EmitterDeclaration for RabbitMqQueueEmitter {
             space: "AMQP reply code",
             form: "a decimal number, the reply code of the broker's basic.return or channel close",
             example: "312",
+            outcomes: &[],
         }),
         bounds: RABBITMQ_QUEUE_EMITTER_BOUNDS,
     };
@@ -547,6 +548,7 @@ impl EmitterDeclaration for RabbitMqExchangeEmitter {
             space: "AMQP reply code",
             form: "a decimal number, the reply code of the broker's basic.return or channel close",
             example: "312",
+            outcomes: &[],
         }),
         bounds: RABBITMQ_EXCHANGE_EMITTER_BOUNDS,
     };

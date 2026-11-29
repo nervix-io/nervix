@@ -74,7 +74,8 @@ impl SessionServiceImpl {
                     .inner
                     .runtime
                     .ingestors_paused_for_memory_pressure(),
-                transient_error: None,
+                connection_error: None,
+                misconfigured: false,
                 reconnect_backoff: None,
                 reconnect_wait_millis: None,
                 server_backoff: None,

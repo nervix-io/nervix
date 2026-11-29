@@ -49,7 +49,7 @@ def declarations():
             "envelope": [], "properties": [], "value_contract": None,
             "external_code": {"space": "librdkafka error name",
                               "form": "upper-case words joined by underscores",
-                              "example": "MSG_SIZE_TOO_LARGE"},
+                              "example": "MSG_SIZE_TOO_LARGE", "outcomes": []},
             "bounds": {
                 "buffers": [],
                 "waits": [{"wait": "produce request", "bound": "`timeout_ms`; unbounded when omitted"}],
@@ -77,6 +77,15 @@ def reasons():
 
 
 class ConnectorMatrixTests(unittest.TestCase):
+    def test_external_outcomes_follow_the_compiled_declaration(self):
+        surface = declarations()
+        surface["emit"][0]["external_code"]["outcomes"] = [
+            {"answer": "403", "outcome": "misconfigured"},
+            {"answer": "08006", "outcome": "transient"},
+        ]
+        text = matrix.render_matrix(surface, reasons())
+        self.assertIn("| External outcomes | `403`: misconfigured<br>`08006`: transient |", text)
+
     def test_payload_facts_render_the_declared_required_counts(self):
         surface = declarations()
         surface["ingest"][0]["payload"] = ["payload.bytes: U64", "payload.rows: U64"]

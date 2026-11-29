@@ -919,13 +919,12 @@ configuration still fails startup, in the startup preflight, as `PreflightError:
 ### Connectors
 
 A connector reports through the contract's own contexts and keeps its integration's error beneath
-them. `IngestorError` names the connector and the operation that failed: opening, reading,
-acknowledging, rejecting, suspending, resuming or closing. `EmitterOpenError` separates an invalid
-configuration and a missing external entity from a failed initialization. `EmitterWriteError`
-separates a failed publish or commit from a destination that refuses the write as the emitter is
-configured; the host retries both on the emitter's retry policy, because neither says anything is
-wrong with the records, and shows the second as the emitter's misconfiguration until an operator
-repairs it or `GIVE UP AFTER` passes. `EmitterFinishError` reports a finish that did not send
+them. `IngestorError` names the connector and the failed operation or reports a setup problem
+through `Misconfigured`. `EmitterOpenError`, `EmitterLifecycleError` and `EmitterWriteError` let
+the host distinguish setup problems from transient failures. The host keeps unresolved work,
+publishes the cause of a setup problem under `misconfigured:` in `DESCRIBE`, and uses the maximum
+retry delay from the first failure. A transient failure uses the ordinary retry schedule.
+`GIVE UP AFTER` still applies to emitters. `EmitterFinishError` reports a finish that did not send
 everything the emitter's client still held when the emitter stopped: `Unsent` when the deadline passed,
 with the count of records the client still held, and `Flush` when the client failed while it sent
 them. The host does not retry a finish; a stop that asked for it fails, and teardown records it as
@@ -2445,8 +2444,8 @@ warning instead of inventing per-record rejections. An OTLP/gRPC export the rece
 — a timeout, a lost connection, an unreadable answer — is an infrastructure failure the host
 retries, whatever code tonic reports for it. An answered status other than `INVALID_ARGUMENT`,
 `RESOURCE_EXHAUSTED` or a code the OTLP specification lists as retryable is a misconfiguration
-failure, which the host retries on the emitter's retry policy like an outage while `DESCRIBE
-EMITTER` shows it on its `misconfigured:` line.
+failure. The host retries it at the emitter's retry maximum and `DESCRIBE EMITTER` shows it on its
+`misconfigured:` line.
 
 The shared HTTP client builder adds `HttpClientConfigError::Tls` above the
 `TlsClientConfigError` the common rustls configuration owner returns. HTTP polling, Prometheus,
@@ -2475,13 +2474,13 @@ An HTTP endpoint's complete final `2xx` headers deliver the record. Other `3xx`/
 except `401`, `403`, `407`, `408`, `425` and `429` and a redirect the client follows, reject only
 their record with class `refused` and operation `publish`; `101` has the same outcome. The rejection message includes the numeric
 status but no evaluated destination, headers or body. The exception statuses and `5xx` keep the
-request pending as infrastructure failures; `401`, `403` and `407` name authentication or
-authorization in their typed cause. DNS, connection, TLS, timeout, malformed or oversized response
+request pending. `403` reports the permission refusal as a misconfiguration. `401` and `407`
+report transient authentication failures with their status. DNS, connection, TLS, timeout, malformed or oversized response
 headers, invalid final framing, loss before complete final headers, and a declared proxy that
 cannot be reached or refuses its tunnel are infrastructure failures as well. The connector reports
 them without a request URL or sensitive response value. The emitter
 host owns their retry schedule and keeps the prepared request and ACK lease while they are pending.
-A valid `Retry-After` on a retained status can only lengthen that schedule, and only up to the
+A valid `Retry-After` on a transient status can only lengthen that schedule, and only up to the
 retry policy's `MAX`: it never turns a delivered or rejected record into a retry, and an invalid one
 is ignored rather than reported.
 

@@ -114,7 +114,8 @@ pub(crate) struct IngestorDescribe {
     /// client's message size bound.
     pub(crate) oversized_payloads_total: u64,
     pub(crate) memory_backpressure_paused: bool,
-    pub(crate) transient_error: Option<String>,
+    pub(crate) connection_error: Option<String>,
+    pub(crate) misconfigured: bool,
     pub(crate) reconnect_backoff: Option<String>,
     pub(crate) reconnect_wait_millis: Option<u64>,
     /// The outside system's back-off hint the unit honours for its transient error: the field it
@@ -828,8 +829,8 @@ impl Runtime {
                 .filter(|entry| entry.key().entity == entity)
                 .find_map(|entry| entry.connection.failures());
             DataflowNodeTransientState::from_failures(failures, |retry| TransientRetry {
-                reconnect: retry,
-                misconfigured: false,
+                reconnect: &retry.reconnect,
+                misconfigured: retry.outcome == nervix_models::ConnectorOutcome::Misconfiguration,
                 give_up_at: None,
             })
         } else if kind.eq_ignore_ascii_case("EMITTER") {
@@ -957,8 +958,8 @@ impl Runtime {
                 .get(&key)
                 .and_then(|status| status.connection.failures()),
             |retry| TransientRetry {
-                reconnect: retry,
-                misconfigured: false,
+                reconnect: &retry.reconnect,
+                misconfigured: retry.outcome == nervix_models::ConnectorOutcome::Misconfiguration,
                 give_up_at: None,
             },
         );
@@ -1012,7 +1013,7 @@ impl Runtime {
             // An ingestor that did not start describes its own start report. One that recorded no
             // failure of its own is not running because its domain's execution failed to build,
             // and describes that build's failure.
-            let transient_error = if let Some(error) = transient.error.clone() {
+            let connection_error = if let Some(error) = transient.error.clone() {
                 Some(error)
             } else {
                 self.inner
@@ -1031,7 +1032,8 @@ impl Runtime {
                 last_decode_rejection: last_decode_rejection.clone(),
                 oversized_payloads_total,
                 memory_backpressure_paused,
-                transient_error,
+                connection_error,
+                misconfigured: transient.misconfigured,
                 reconnect_backoff: transient.reconnect_backoff.clone(),
                 reconnect_wait_millis: transient.reconnect_wait_millis,
                 server_backoff: transient.server_backoff.clone(),
@@ -1052,7 +1054,8 @@ impl Runtime {
                 last_decode_rejection: last_decode_rejection.clone(),
                 oversized_payloads_total,
                 memory_backpressure_paused,
-                transient_error: transient.error.clone(),
+                connection_error: transient.error.clone(),
+                misconfigured: transient.misconfigured,
                 reconnect_backoff: transient.reconnect_backoff.clone(),
                 reconnect_wait_millis: transient.reconnect_wait_millis,
                 server_backoff: transient.server_backoff.clone(),
@@ -1096,7 +1099,8 @@ impl Runtime {
             last_decode_rejection,
             oversized_payloads_total,
             memory_backpressure_paused,
-            transient_error: transient.error.clone(),
+            connection_error: transient.error.clone(),
+            misconfigured: transient.misconfigured,
             reconnect_backoff: transient.reconnect_backoff.clone(),
             reconnect_wait_millis: transient.reconnect_wait_millis,
             server_backoff: transient.server_backoff.clone(),
@@ -1689,11 +1693,11 @@ mod tests {
         assert!(!describe.running);
         assert!(
             describe
-                .transient_error
+                .connection_error
                 .as_deref()
                 .is_some_and(|error| error.contains("ingestor start failed")),
             "describe should expose domain instantiation error, got {:?}",
-            describe.transient_error
+            describe.connection_error
         );
     }
 

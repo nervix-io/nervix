@@ -583,7 +583,8 @@ impl IngestorLoopServices for RecordingHost {
 
     fn mark_ready(&self) {}
     fn mark_unready(&self) {}
-    fn record_transient_error(&self, reason: String, _retry_after: Duration) {
+    fn record_transport_failure(&self, error: &Report<IngestorError>, _retry_after: Duration) {
+        let reason = ingestor_failure_reason(error);
         panic!("a gathering read recorded an unexpected transient error: {reason}");
     }
     fn clear_transient_error(&self) {}

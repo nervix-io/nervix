@@ -203,6 +203,7 @@ impl EmitterDeclaration for MongoDbCollectionEmitter {
             space: "MongoDB error code",
             form: "a decimal number",
             example: "11000",
+            outcomes: &[],
         }),
         bounds: MONGODB_BOUNDS,
     };

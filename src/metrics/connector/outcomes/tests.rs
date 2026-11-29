@@ -106,8 +106,12 @@ fn emitter_outcomes_register_every_child_at_zero_with_only_bounded_dimensions() 
     assert_eq!(families, 13);
     // The rejection family holds one child for each of the six classes of the REJECTED group,
     // `destination_limit` among them beside the `limit` it refines.
-    assert_eq!(samples, 24);
-    assert_eq!(handle.describe_lines().len(), 39);
+    assert_eq!(samples, 25);
+    assert_eq!(
+        sample(&metrics, OPENS, &[("outcome", "misconfigured")]),
+        0.0
+    );
+    assert_eq!(handle.describe_lines().len(), 40);
 }
 
 /// Each unit of work the host gives up counts once, and an empty give-up counts nothing.

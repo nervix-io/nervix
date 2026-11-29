@@ -183,7 +183,8 @@ impl IngestorLoopServices for ChannelHost {
 
     fn mark_ready(&self) {}
     fn mark_unready(&self) {}
-    fn record_transient_error(&self, reason: String, _retry_after: Duration) {
+    fn record_transport_failure(&self, error: &Report<IngestorError>, _retry_after: Duration) {
+        let reason = ingestor_failure_reason(error);
         panic!("channel ingestor had an unexpected transient error: {reason}");
     }
     fn clear_transient_error(&self) {}
@@ -215,6 +216,10 @@ impl IngestorLoopServices for ChannelHost {
 
 #[async_trait]
 impl PacedIngestorLoopServices for ChannelHost {
+    fn maximum_retry_delay(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+
     fn record_poll(&self, _outcome: nervix_connector::IngestorReadOutcome, _elapsed: Duration) {}
 
     /// The channel double takes in a whole poll at once: the checks drive polls of one message.
@@ -894,7 +899,8 @@ impl IngestorLoopServices for GraphHost {
 
     fn mark_ready(&self) {}
     fn mark_unready(&self) {}
-    fn record_transient_error(&self, reason: String, _retry_after: Duration) {
+    fn record_transport_failure(&self, error: &Report<IngestorError>, _retry_after: Duration) {
+        let reason = ingestor_failure_reason(error);
         panic!("the check's transport confirms every acknowledgement, but it failed: {reason}");
     }
     fn clear_transient_error(&self) {}
@@ -1141,7 +1147,8 @@ impl IngestorLoopServices for RefusingGraphHost {
 
     fn mark_ready(&self) {}
     fn mark_unready(&self) {}
-    fn record_transient_error(&self, reason: String, _retry_after: Duration) {
+    fn record_transport_failure(&self, error: &Report<IngestorError>, _retry_after: Duration) {
+        let reason = ingestor_failure_reason(error);
         panic!("the check's transport confirms every acknowledgement, but it failed: {reason}");
     }
     fn clear_transient_error(&self) {}

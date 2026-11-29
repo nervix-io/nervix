@@ -638,7 +638,7 @@ class InventoryTests(unittest.TestCase):
             "wasm-stored-checkpoints-malformed": 6,
             "backup-partition-topology": 3,
             "benchmark-metrics-report": 1,
-            "ingestor-describe-envelope": 31,
+            "ingestor-describe-envelope": 32,
             "plexus-model": 83,
             "plexus-archive-model": 87,
             "plexus-statement": 95,

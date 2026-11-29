@@ -346,9 +346,9 @@ The shared variables are:
   duplicate on this path.
 - `RETRY POLICY BACKOFF <duration> MAX <duration> [GIVE UP AFTER <duration>]` is required by every
   mode. Infrastructure retry delays begin at `BACKOFF`, double on each attempt, and cap at `MAX`. A
-  server-requested delay, such as an HTTP rate-limit interval, can extend an individual delay up to
-  `MAX` and no further, and only after a transient answer: a misconfigured destination's delay
-  extends nothing. `DESCRIBE EMITTER` shows the delay the server asked for and the field it was
+  server-requested delay, such as an HTTP rate-limit interval, can extend an individual transient
+  delay up to `MAX`. A misconfigured destination waits `MAX` from the first failure and ignores
+  server-requested delays. `DESCRIBE EMITTER` shows the delay the server asked for and the field it was
   stated in on its `server back-off:` line, such as `server back-off: Retry-After 1h`, beside the
   `reconnect backoff:` it actually waits. Without `GIVE UP AFTER`, retries
   continue with backpressure until the external system recovers or an operator repairs its
@@ -402,12 +402,10 @@ MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s GIVE UP A
   presented again, and writing `GIVE UP AFTER` on it is a parse error, as
   [Delivery Modes](ingestors.md#delivery-modes) explains.
 
-A destination that refuses the writes as it is configured, such as an OTLP receiver answering with
-a status the protocol never asks a client to retry, is retried on the same policy as an outage:
-nothing is wrong with the rows, so none of them fails while the emitter waits for an operator to
-repair the setup. `DESCRIBE EMITTER` shows the reason on its `misconfigured:` line instead of
-`transient error:`, and the connector-interaction metrics count those attempts as
-`misconfigured`. Under `GIVE UP AFTER` the limit counts the wait like any other.
+A destination that refuses the writes as it is configured, such as an HTTP service answering
+`403`, leaves the rows pending. The emitter waits the retry policy's `MAX` from the first failure.
+`DESCRIBE EMITTER` shows the reason on its `misconfigured:` line, and the connector-interaction
+metrics count those attempts as `misconfigured`. `GIVE UP AFTER` still counts the wait.
 
 `DESCRIBE EMITTER` writes the clause on its `mode:` line and shows `give up in:` with how long
 remains before the emitter gives up the oldest unit it retries, or `-` while no unit's clock runs.
@@ -586,6 +584,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads and declared headers; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | HTTP status code: three decimal digits; for example `422` |
+| External outcomes | `403`: misconfigured |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | a request and the redirects it follows: for each, name resolution within half of what is left, each address's connection within an equal share of what is left after it, the proxy's TLS and tunnel, TLS, writing it and its final response headers: `timeout_ms`; required |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused.<br>Redirects and proxies require the client's explicit opt-in. |
@@ -749,8 +748,8 @@ record, including `202` and `204`; a stalled or failed body after those headers 
 delivery. The emitter never waits for a body or uses bodies and trailers as graph data.
 
 `408`, `425`, `429`, and `500`–`599` retain the current request and all later work for host retry.
-`401`, `403`, and `407` do the same and report an authentication or authorization infrastructure
-failure. DNS, connection, TLS, send, timeout, malformed response and loss before complete final
+`401` and `407` retain the work and report a transient authentication failure. A `403` retains
+the work and reports a permission refusal as misconfigured. DNS, connection, TLS, send, timeout, malformed response and loss before complete final
 headers are also infrastructure failures, and so are a declared proxy that cannot be reached and a
 tunnel the proxy refuses. Other `300`–`499` statuses and `101` reject only their record through
 `ON MESSAGE ERROR`; later records proceed after that policy completes. A redirect the client does
@@ -812,10 +811,10 @@ its record through `ON MESSAGE ERROR`; neither is sent again, even when its flus
 that are retried. The retry resends the unresolved requests exactly as they were first sent, ahead
 of any request prepared later.
 
-Retries wait on the declared physical backoff: the first waits `BACKOFF`, each later one twice the
-previous wait up to `MAX`, and a flush that completes resets the wait to `BACKOFF`. There is no
-attempt limit; retrying continues until the request resolves or the emitter stops. A retryable
-status (`408`, `425`, `429`, `500`–`599`, `401`, `403` or `407`) whose final headers carry exactly
+Transient retries start at `BACKOFF` and grow up to `MAX`. A `403` waits `MAX` from the first
+failure. A completed flush resets the backoff. The emitter retains unresolved work until it
+resolves, the emitter stops or `GIVE UP AFTER` applies. A transient
+status (`408`, `425`, `429`, `500`–`599`, `401` or `407`) whose final headers carry exactly
 one valid `Retry-After` field asks for a delay of its own: whole seconds, or an HTTP date in
 IMF-fixdate, RFC 850 or asctime form, compared with actual UTC when the response arrives. A date
 already past asks for no delay. The next attempt waits for the longer of that delay and the
@@ -901,13 +900,15 @@ body: codec
 Header invocations appear in `SHOW CREATE EMITTER` rather than in `DESCRIBE`.
 
 While a request is pending after a failed attempt — waiting out its backoff or `Retry-After`,
-or sent again and not yet answered — `DESCRIBE EMITTER` reports that failure as its
-[transient error](metrics-and-observability.md#emitter-outcomes-and-lifecycle), with the `reconnect backoff` the retry waited and the `reconnect wait` still
+or sent again and not yet answered — `DESCRIBE EMITTER` reports that failure on its
+[`transient error:` or `misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle),
+with the `reconnect backoff` the retry waited and the `reconnect wait` still
 left, and the `server back-off` its `Retry-After` asked for, and the node reports it as a runtime
 event. It clears once the pending request is delivered.
 The failure names its cause and, for a response, its status, such as
 `HTTP endpoint answered with retryable status 503`,
 `HTTP endpoint answered with authentication or authorization status 401`,
+`HTTP endpoint answered with authentication or authorization status 403`,
 `HTTP request timed out before complete final response headers`, or
 `HTTP TLS handshake failed: invalid peer certificate: UnknownIssuer`. A DNS, connection, TLS, send
 or response-header failure keeps the cause beneath it, such as the resolver's
