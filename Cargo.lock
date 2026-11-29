@@ -6856,7 +6856,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nervix-branch-instances"
+name = "nervix-branches"
 version = "0.1.0-dev"
 dependencies = [
  "ahash",
@@ -8404,7 +8404,7 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-backup",
  "nervix-bounded-write",
- "nervix-branch-instances",
+ "nervix-branches",
  "nervix-checkpoint-replication",
  "nervix-client-core",
  "nervix-client-wire",

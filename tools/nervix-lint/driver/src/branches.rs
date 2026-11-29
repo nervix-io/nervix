@@ -55,8 +55,8 @@ impl Definition {
             | "imbl::ord::map::GenericOrdMap"
             | "rpds::map::hash_trie_map::HashTrieMap"
             | "rpds::map::red_black_tree_map::RedBlackTreeMap"
-            | "nervix_branch_instances::registry::BranchInstanceRegistry"
-            | "nervix_branch_instances::membership::OwnedBranches" => Some(Collection::Keyed),
+            | "nervix_branches::registry::BranchInstanceRegistry"
+            | "nervix_branches::membership::OwnedBranches" => Some(Collection::Keyed),
             "alloc::vec::Vec"
             | "alloc::collections::vec_deque::VecDeque"
             | "alloc::collections::linked_list::LinkedList"
@@ -73,8 +73,8 @@ impl Definition {
             | "slab::Slab"
             | "sorted_vec::SortedVec"
             | "sorted_vec::SortedSet"
-            | "nervix_branch_instances::membership::BranchPresence"
-            | "nervix_branch_instances::membership::BranchMembership" => Some(Collection::Indexed),
+            | "nervix_branches::membership::BranchPresence"
+            | "nervix_branches::membership::BranchMembership" => Some(Collection::Indexed),
             _ => None,
         };
         let branch = match path {

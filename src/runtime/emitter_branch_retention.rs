@@ -20,7 +20,7 @@ use ahash::HashSet;
 use error_stack::{Report, ResultExt as _};
 use futures_util::pin_mut;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_branch_instances::BranchInstanceRegistry;
+use nervix_branches::BranchInstanceRegistry;
 use nervix_connector::physical_time::{PhysicalDeadline, PhysicalDeadlineCapability};
 use nervix_models::{MessageErrorClass, RelayName, Timestamp, Unit};
 use nervix_primitives::{sync::watch, time::Instant};

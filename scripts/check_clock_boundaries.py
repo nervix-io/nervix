@@ -25,7 +25,7 @@ ACTUAL_UTC_READ = "actual_utc_now"
 # and every integration crate under `crates/connectors`.
 PHYSICAL_TIME_ROOTS = (
     "src/runtime",
-    "crates/branch-instances/src",
+    "crates/branches/src",
     "crates/checkpoint-replication/src",
     "crates/connector/src",
     "crates/connectors/*/src",

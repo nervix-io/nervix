@@ -2,7 +2,7 @@
 description = "Concrete branch instance lifetimes and the branch membership their owner publishes"
 edition.workspace = true
 license-file.workspace = true
-name = "nervix-branch-instances"
+name = "nervix-branches"
 version.workspace = true
 
 [lints]
