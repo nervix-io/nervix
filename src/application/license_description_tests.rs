@@ -107,7 +107,11 @@ fn released(
             identity: activated.identity.clone(),
             request_id,
             released_at,
-            grants_until: None,
+            grants_until: transitions
+                .iter()
+                .map(|transition| transition.deadline)
+                .max()
+                .map(signed),
             transitions: StoredLicenseTransitions::new(transitions, test_fixture::limits())
                 .assured("one fixture transition fits every document bound"),
             confirmation: ReleaseConfirmation::Confirmed,
@@ -255,6 +259,12 @@ const SHARED_SUMMARY: [Column<'static>; 9] = [
     Column::required("conditions_not_understood", ParseAsType::U64),
 ];
 
+const RELEASE_SUMMARY: [Column<'static>; 3] = [
+    Column::required("release", ParseAsType::String),
+    Column::required("released_at", ParseAsType::Datetime),
+    Column::required("grants_until", ParseAsType::Datetime),
+];
+
 const ACTIVATION_SUMMARY: [Column<'static>; 6] = [
     Column::required("service", ParseAsType::String),
     Column::required("activation_id", ParseAsType::String),
@@ -305,6 +315,29 @@ const TRANSITIONS: [Column<'static>; 11] = [
     Column::required("acknowledged", ParseAsType::Bool),
 ];
 
+/// The summary of an activation whose decision verified, with connectivity that has no cause.
+fn verified_schema() -> Vec<Column<'static>> {
+    let mut schema = Vec::from(SHARED_SUMMARY);
+    schema.extend(ACTIVATION_SUMMARY);
+    schema.extend(VERIFIED_SUMMARY);
+    schema.extend(DECISION_SUMMARY);
+    schema.extend(CONNECTIVITY_SUMMARY);
+    schema
+}
+
+/// Adds `columns` to `schema` right after the column named `previous`.
+fn insert_after(
+    schema: &mut Vec<Column<'static>>,
+    previous: &str,
+    columns: impl IntoIterator<Item = Column<'static>>,
+) {
+    let position = schema
+        .iter()
+        .position(|column| column.name == previous)
+        .assured("the schema lists the column the others follow");
+    schema.splice(position + 1..position + 1, columns);
+}
+
 #[test]
 fn a_verified_activation_reports_each_fact_in_a_typed_column() {
     let (state, decision) = activated();
@@ -321,14 +354,9 @@ fn a_verified_activation_reports_each_fact_in_a_typed_column() {
         None,
     );
 
-    let mut schema = Vec::from(SHARED_SUMMARY);
-    schema.extend(ACTIVATION_SUMMARY);
-    schema.extend(VERIFIED_SUMMARY);
-    schema.extend(DECISION_SUMMARY);
-    schema.extend(CONNECTIVITY_SUMMARY);
     assert_eq!(
         columns(&batch),
-        schema,
+        verified_schema(),
         "one typed column per fact, in order"
     );
     assert_eq!(batch.num_rows(), 1);
@@ -448,6 +476,17 @@ fn an_unverifiable_decision_reports_its_rejection_as_free_text_and_no_signed_fac
         format!("{:#}", Report::new(LicenseDecisionError::Trust)),
         "the rejection's rendered cause chain stays one free-text cell"
     );
+
+    state.verification = None;
+    let policy = policy_of(&state);
+    let batch = summary(&state, &policy, LicensingConnectivity::default(), None);
+    assert_eq!(text(&batch, "policy"), "degraded");
+    assert_eq!(text(&batch, "verification"), "unverifiable");
+    assert_eq!(text(&batch, "warning"), "decision_unverifiable");
+    assert!(
+        batch.column_by_name("rejection").is_none(),
+        "a decision that has no verification result has no rejection to report"
+    );
 }
 
 #[test]
@@ -540,15 +579,24 @@ fn an_expired_ephemeral_activation_reports_stopped_processing_and_its_reason_by_
         Some(expired_at),
         "the instant the stop reason names is the activation's typed expiry"
     );
-    let names: Vec<&str> = columns(&batch)
-        .into_iter()
-        .map(|column| column.name)
-        .collect();
-    let processing = names
-        .iter()
-        .position(|name| *name == "processing")
-        .assured("the summary reports processing");
-    assert_eq!(names[processing + 1], "processing_stop_reason");
+    let mut schema = verified_schema();
+    insert_after(
+        &mut schema,
+        "processing",
+        [Column::required(
+            "processing_stop_reason",
+            ParseAsType::String,
+        )],
+    );
+    insert_after(
+        &mut schema,
+        "activation_created_at",
+        [Column::required(
+            "ephemeral_expires_at",
+            ParseAsType::Datetime,
+        )],
+    );
+    assert_eq!(columns(&batch), schema);
 }
 
 #[test]
@@ -568,6 +616,14 @@ fn a_release_reports_its_confirmation_by_name_and_each_transition_quota_as_kind_
         time(&batch, "released_at"),
         Some(state.record.licensing_time)
     );
+    assert_eq!(
+        time(&batch, "grants_until"),
+        Some(signed(transition.deadline)),
+        "a released grant holds until its transition's deadline"
+    );
+    let mut schema = verified_schema();
+    insert_after(&mut schema, "conditions_not_understood", RELEASE_SUMMARY);
+    assert_eq!(columns(&batch), schema);
 
     let transitions = transitions_batch(&policy);
     assert_eq!(
