@@ -756,7 +756,7 @@ Choose checks relevant to the configured graph:
 - `SHOW CREATE <kind> <name>;` confirms the stored canonical definition.
 - `DESCRIBE RELAY <relay>;` reports the relay owner and optional materialized-state replicas, or
   one owner line per partition of a partitioned relay;
-  `DESCRIBE RELAY <relay> WHERE (...);` is owner-authoritative for concrete branch state and names
+  `DESCRIBE RELAY <relay> WHERE (...);` is owner-authoritative for branch state and names
   the key's partition and its owner.
 - `SHOW RELAY <relay> MATERIALIZED STATE;` inspects materialized data and placement, masking
   `SENSITIVE` payload fields and branch-key fields on both the owner and other nodes.
@@ -779,9 +779,9 @@ Choose checks relevant to the configured graph:
 - The observability server's `/metrics` endpoint reports raw graph-edge counters and histograms,
   including batch-size resolution for tuning collection and flush boundaries. Read `Metrics And
   Observability` for the current histogram buckets. The endpoint also reports
-  `nervix_branch_instances` per domain, parametrizer, and physical node, plus
+  `nervix_branches` per domain, parametrizer, and physical node, plus
   `nervix_branch_evictions_total` split by `reason="lru"` or `reason="ttl"`.
-- A server error, negative acknowledgement or log names a concrete branch as `branch <fingerprint>`
+- A server error, negative acknowledgement or log names a branch as `branch <fingerprint>`
   or `unbranched`, never by key values. Match the fingerprint to the one
   `SHOW WASM PROCESSOR <processor> STATE` and `DESCRIBE BACKUP` print, and read key values from a
   subscription, which masks `SENSITIVE` key fields.

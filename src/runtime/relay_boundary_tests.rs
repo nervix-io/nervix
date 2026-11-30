@@ -755,10 +755,7 @@ async fn concrete_relay_reuses_branch_collapse_for_runtime_consumers() {
         domain: domain.clone(),
         relay: relay.clone(),
         services,
-        key: Some(concrete_branch_key([(
-            named("user_id"),
-            RuntimeValue::U32(52),
-        )])),
+        key: branch_key([(named("user_id"), RuntimeValue::U32(52))]),
     });
     let (acks, completion) = AckSet::root();
     let batch = RelayRecordBatch::single(
@@ -1549,8 +1546,7 @@ async fn a_remote_payload_that_does_not_decode_names_its_defect() {
             one_row(),
             vec![None],
             RemoteRelayDecodeError::BranchKey,
-            "failed to decode the remote branch key: a concrete branch key names at least one \
-             field",
+            "failed to decode the remote branch key: a branch key names at least one field",
         ),
         (
             nervix_models::RemoteBranchKey::Unbranched,
@@ -1930,7 +1926,7 @@ async fn a_detached_consumer_joining_during_attached_backpressure_receives_the_b
         test_runtime_row([("value".into(), RuntimeValue::I64(1))]),
         AckSet::empty(),
     )
-    .expect("the fixture batch preserves its concrete branch");
+    .expect("the fixture batch preserves its branch");
     let mut attached = services.add_local_unit_runtime_consumer(AckMode::Attached, unit);
     services
         .dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Owner, unit, &batch)

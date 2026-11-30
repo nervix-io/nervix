@@ -3,7 +3,7 @@
 //! Layer: vocabulary.
 //! - **Owns.** Explicit branch selectors, their literal fields and exact schema resolution.
 //! - **Depends on.** Schema field names, scalar literals, fingerprints and branch declarations.
-//! - **Must not know.** Parsing, branch instances, coordination, or checkpoint storage.
+//! - **Must not know.** Parsing, branches, coordination, or checkpoint storage.
 
 #![cfg_attr(
     nervix_lint,
@@ -288,7 +288,7 @@ mod tests {
         for (literal, ty, expected) in cases {
             let mut branching = tenant_branch();
             let ResolvedBranching::Branched { schema, .. } = &mut branching else {
-                panic!("the fixture declares a concrete branch schema");
+                panic!("the fixture declares a branch schema");
             };
             schema.fields[0].ty = ty;
             let selected = StateBranchSelection::Branch(vec![StateBranchField {
@@ -299,7 +299,7 @@ mod tests {
             .resolve(&branching)
             .assured("the literal exactly matches the declared field type");
             let ResolvedStateBranchSelection::Branch { fields, .. } = selected else {
-                panic!("the selected scope remains a concrete branch");
+                panic!("the selected scope remains a branch");
             };
             assert_eq!(fields[0].value, expected);
         }
@@ -312,7 +312,7 @@ mod tests {
         let ninety_seconds = Literal::Duration(DurationValue::from_nanoseconds(90_000_000_000));
         let mut durations = tenant_branch();
         let ResolvedBranching::Branched { schema, .. } = &mut durations else {
-            panic!("the fixture declares a concrete branch schema");
+            panic!("the fixture declares a branch schema");
         };
         schema.fields[0].ty = ParseAsType::Duration;
         let selected = StateBranchSelection::Branch(vec![StateBranchField {
@@ -322,7 +322,7 @@ mod tests {
         .resolve(&durations)
         .assured("a DURATION literal matches a DURATION branch key field");
         let ResolvedStateBranchSelection::Branch { fingerprint, .. } = selected else {
-            panic!("the selected scope remains a concrete branch");
+            panic!("the selected scope remains a branch");
         };
         // The canonical key text holds the literal a runtime DURATION key value renders as.
         assert_eq!(
@@ -350,7 +350,7 @@ mod tests {
         }
         let mut integers = tenant_branch();
         let ResolvedBranching::Branched { schema, .. } = &mut integers else {
-            panic!("the fixture declares a concrete branch schema");
+            panic!("the fixture declares a branch schema");
         };
         schema.fields[0].ty = ParseAsType::I64;
         let refusal = StateBranchSelection::Branch(vec![StateBranchField {
@@ -376,7 +376,7 @@ mod tests {
     fn non_finite_floating_branch_values_are_invalid() {
         let mut branching = tenant_branch();
         let ResolvedBranching::Branched { schema, .. } = &mut branching else {
-            panic!("the fixture declares a concrete branch schema");
+            panic!("the fixture declares a branch schema");
         };
         schema.fields[0].ty = ParseAsType::F64;
         let selection = StateBranchSelection::Branch(vec![StateBranchField {

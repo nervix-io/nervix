@@ -1443,7 +1443,7 @@ mod tests {
             )
             .expect("a whole relay schedules its single unit");
         let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
-        let template = BranchInstanceTemplate {
+        let template = BranchTemplate {
             revision: ProcessorPlanRevision::new(),
             owner: NodeUnitRef::new(
                 NodeRef::new(
@@ -1455,7 +1455,7 @@ mod tests {
             root_relay: root_relay.clone(),
             parametrizer: None,
             branch_ttl: None,
-            branch_max_instances: None,
+            branch_max_branches: None,
             error_policies: ErrorPolicies::handled_by_log(),
             relays: [(
                 root_relay.clone(),
@@ -1516,7 +1516,7 @@ mod tests {
             named("tenant_partition"),
             IngestorRouteTemplate {
                 branch: template,
-                ack_boundary: BranchInstanceAckBoundary::Reingestor(AckMode::Attached),
+                ack_boundary: BranchAckBoundary::Reingestor(AckMode::Attached),
                 flush_policy: RuntimeFlushPolicy::Immediate {
                     minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
                 },
@@ -1681,7 +1681,7 @@ mod tests {
             )
             .expect("a whole relay schedules its single unit");
         let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
-        let template = BranchInstanceTemplate {
+        let template = BranchTemplate {
             revision: ProcessorPlanRevision::new(),
             owner: NodeUnitRef::new(
                 NodeRef::new(
@@ -1693,7 +1693,7 @@ mod tests {
             root_relay: root_relay.clone(),
             parametrizer: None,
             branch_ttl: None,
-            branch_max_instances: None,
+            branch_max_branches: None,
             error_policies: ErrorPolicies::handled_by_log(),
             relays: [(
                 root_relay.clone(),
@@ -1707,7 +1707,7 @@ mod tests {
             wasm_state_reset: None,
             partition_transition: None,
         };
-        let mut instances = BranchInstanceRegistry::new();
+        let mut instances = BranchRegistry::new();
         let (branch_sender, _) = mpsc::channel(1);
         let route_task = IngestorRouteTask {
             remote_ack_timing: runtime.remote_ack_timing().clone(),
@@ -1716,7 +1716,7 @@ mod tests {
             ingestor: named("tenant_partition"),
             template: IngestorRouteTemplate {
                 branch: template.clone(),
-                ack_boundary: BranchInstanceAckBoundary::Reingestor(AckMode::Detached),
+                ack_boundary: BranchAckBoundary::Reingestor(AckMode::Detached),
                 flush_policy: RuntimeFlushPolicy::Immediate {
                     minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
                 },
@@ -1865,7 +1865,7 @@ mod tests {
             domain.clone(),
             named("tenant_partition"),
             IngestorRouteTemplate {
-                branch: BranchInstanceTemplate {
+                branch: BranchTemplate {
                     revision: ProcessorPlanRevision::new(),
                     owner: NodeUnitRef::new(
                         NodeRef::new(
@@ -1877,7 +1877,7 @@ mod tests {
                     root_relay: relay.clone(),
                     parametrizer: None,
                     branch_ttl: Some(Duration::from_secs(30)),
-                    branch_max_instances: None,
+                    branch_max_branches: None,
                     error_policies: ErrorPolicies::handled_by_log(),
                     relays: [(
                         relay.clone(),
@@ -1891,7 +1891,7 @@ mod tests {
                     wasm_state_reset: None,
                     partition_transition: None,
                 },
-                ack_boundary: BranchInstanceAckBoundary::Reingestor(AckMode::Attached),
+                ack_boundary: BranchAckBoundary::Reingestor(AckMode::Attached),
                 flush_policy: RuntimeFlushPolicy::Immediate {
                     minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
                 },

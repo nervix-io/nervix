@@ -275,7 +275,7 @@ impl LoweredBranchConstruction {
 
 /// Where the ACK of a record an entrypoint route writes ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BranchInstanceAckBoundary {
+pub(crate) enum BranchAckBoundary {
     /// The record keeps the ACK of the source message an ingestor received.
     Preserve,
     /// The record ends the ACK of the relay message a reingestor read, as its attachment declares.
@@ -287,7 +287,7 @@ pub(crate) enum BranchInstanceAckBoundary {
 pub(in crate::registry) struct EntrypointOwner<'a> {
     kind: ModelKind,
     identifier: &'a ModelName,
-    ack_boundary: BranchInstanceAckBoundary,
+    ack_boundary: BranchAckBoundary,
     general_error_policy: GeneralErrorPolicy,
 }
 
@@ -309,7 +309,7 @@ impl<'a> EntrypointOwner<'a> {
         Self {
             kind: ModelKind::Ingestor,
             identifier,
-            ack_boundary: BranchInstanceAckBoundary::Preserve,
+            ack_boundary: BranchAckBoundary::Preserve,
             general_error_policy: ingestor.general_error_policy.clone(),
         }
     }
@@ -323,7 +323,7 @@ impl<'a> EntrypointOwner<'a> {
         Self {
             kind: ModelKind::Reingestor,
             identifier,
-            ack_boundary: BranchInstanceAckBoundary::Reingestor(reingestor.mode),
+            ack_boundary: BranchAckBoundary::Reingestor(reingestor.mode),
             general_error_policy: GeneralErrorPolicy::Log,
         }
     }
@@ -338,7 +338,7 @@ pub(crate) struct RouteBranchRetention {
     pub(crate) ttl: Duration,
     /// How many branches the relay keeps before it evicts one, when its branch declaration bounds
     /// them.
-    pub(crate) max_instances: Option<NonZeroUsize>,
+    pub(crate) max_branches: Option<NonZeroUsize>,
 }
 
 impl RouteBranchRetention {
@@ -351,7 +351,7 @@ impl RouteBranchRetention {
         Self {
             parametrizer: parametrizer.clone(),
             ttl,
-            max_instances: relay.retention.branch_capacity,
+            max_branches: relay.retention.branch_capacity,
         }
     }
 }
@@ -402,7 +402,7 @@ pub(crate) struct PlannedEntryRoute {
     pub(crate) relay: RelayName,
     pub(crate) construction: LoweredConstruction,
     pub(crate) branch: PlannedRouteBranch,
-    pub(crate) ack_boundary: BranchInstanceAckBoundary,
+    pub(crate) ack_boundary: BranchAckBoundary,
     pub(crate) flush_policy: FlushPolicy,
     pub(crate) error_policies: ErrorPolicies,
 }
@@ -778,7 +778,7 @@ mod tests {
         RouteBranchRetention {
             parametrizer: parametrizer_name_for_relay("by_value"),
             ttl: Duration::from_secs(300),
-            max_instances: None,
+            max_branches: None,
         }
     }
 
@@ -813,7 +813,7 @@ mod tests {
         let route = only_route(&unbranched.ingestor.routes);
         assert_eq!(route.relay, named("events"));
         assert_eq!(route.branch, PlannedRouteBranch::Unbranched);
-        assert_eq!(route.ack_boundary, BranchInstanceAckBoundary::Preserve);
+        assert_eq!(route.ack_boundary, BranchAckBoundary::Preserve);
         assert_eq!(
             route.construction.set_operations(),
             vec![MessageErrorOperation::Inherit]
@@ -842,7 +842,7 @@ mod tests {
         ));
         assert_eq!(
             route.ack_boundary,
-            BranchInstanceAckBoundary::Reingestor(nervix_models::AckMode::Attached)
+            BranchAckBoundary::Reingestor(nervix_models::AckMode::Attached)
         );
     }
 
@@ -857,7 +857,7 @@ mod tests {
             ttl: "90s".to_string(),
             partitions: nervix_models::ParametrizerPartitions::ONE,
             eviction: Some(ParametrizerEviction::Lru {
-                max_instances: NonZeroU64::new(8)
+                max_branches: NonZeroU64::new(8)
                     .assured("the fixture's branch capacity is a nonzero literal"),
             }),
         }));
@@ -883,7 +883,7 @@ mod tests {
             Some(&RouteBranchRetention {
                 parametrizer: parametrizer_name_for_relay("by_value"),
                 ttl: Duration::from_secs(90),
-                max_instances: NonZeroUsize::new(8),
+                max_branches: NonZeroUsize::new(8),
             })
         );
     }

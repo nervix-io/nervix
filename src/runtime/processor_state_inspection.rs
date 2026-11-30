@@ -520,7 +520,7 @@ impl SelectedStateBranches {
     /// its own registry without waiting for any branch, so input dispatch is not held behind the
     /// branches' answers.
     ///
-    /// A read of one concrete branch compares fingerprints over the unit's live branches: the
+    /// A read of one branch compares fingerprints over the unit's live branches: the
     /// fingerprint is the only identity the request carries, and the visit is the one a read of all
     /// branches makes, bounded by the processor's branch count.
     ///
@@ -538,7 +538,7 @@ impl SelectedStateBranches {
         selection: StateInspectionBranchSelection,
     ) -> Self {
         let mut branches = Vec::new();
-        for (key, slot) in instances.instances() {
+        for (key, slot) in instances.branches() {
             if slot.live().is_none() {
                 continue;
             }

@@ -634,7 +634,7 @@ pub(crate) enum RegistryError {
     },
     #[error(
         "window processor '{processor}' in domain '{domain}' route '{route}' uses a sketch and \
-         requires its branch to declare MAX INSTANCES"
+         requires its parametrizer to declare MAX BRANCHES"
     )]
     WindowSketchRequiresBranchLimit {
         domain: DomainName,

@@ -119,13 +119,13 @@ Feature: Branch activity sampling
       """
       DESCRIBE RELAY left_events WHERE (user_id = 42);
       """
-    And within "30s" node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And within "30s" node "node-1" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
       physical_node_id="node-1"
       """
-    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
@@ -153,13 +153,13 @@ Feature: Branch activity sampling
       """
       DESCRIBE RELAY left_events WHERE (user_id = 7);
       """
-    And within "30s" node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And within "30s" node "node-1" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
       physical_node_id="node-1"
       """
-    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
@@ -187,13 +187,13 @@ Feature: Branch activity sampling
       """
 
     When physical time passes for "3s"
-    Then within "30s" node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 0
+    Then within "30s" node "node-1" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
       physical_node_id="node-1"
       """
-    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"

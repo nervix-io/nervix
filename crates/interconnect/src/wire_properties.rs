@@ -520,7 +520,7 @@ fn registration(arbitrary: &mut Arbitrary<'_>) -> RemoteAckRegistration {
 
 /// A branch key as the wire carries it, or none. The wire carries whatever a peer wrote, so a
 /// field may hold any name, any datetime text and any float bit pattern; the receiving runtime
-/// validates the key against what a concrete branch is.
+/// validates the key against what a branch is.
 fn branch_key(arbitrary: &mut Arbitrary<'_>) -> nervix_models::RemoteBranchKey {
     if !arbitrary.entropy().flag() {
         return nervix_models::RemoteBranchKey::Unbranched;

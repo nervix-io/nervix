@@ -39,7 +39,7 @@ pub(super) struct ActivatedDomainSurfaces {
     pub(super) endpoint_routes: HashMap<EndpointName, EndpointRoute>,
 }
 
-/// Every relay that keeps branch instances: each relay a planned ingestor or reingestor route
+/// Every relay that keeps branches: each relay a planned ingestor or reingestor route
 /// writes into a branch, and every relay a branched processor reads or writes.
 pub(super) fn branch_relays_from_plans(
     specs: &BranchedNodeSpecs,
@@ -223,7 +223,7 @@ impl Runtime {
                 domain.clone(),
                 IngestorName::from(identifier),
                 template,
-                self.inner.branch_instance_expiration_scan_interval,
+                self.inner.branch_expiration_scan_interval,
             );
             senders.insert(root_relay, runtime.sender());
             runtimes.push(runtime);
@@ -859,7 +859,7 @@ impl Runtime {
                     &shutdown_tx,
                     template,
                     inputs,
-                    self.inner.branch_instance_expiration_scan_interval,
+                    self.inner.branch_expiration_scan_interval,
                 ),
             );
         }

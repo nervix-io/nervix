@@ -1,7 +1,7 @@
 //! Relay subscription publication and retained-branch visibility tests.
 //!
 //! Layer: test harness.
-//! - **Owns.** Subscriber teardown, attachment and concrete-branch inspection regressions.
+//! - **Owns.** Subscriber teardown, attachment and branch inspection regressions.
 //! - **Depends on.** The production relay boundary and its shared native fixtures.
 //! - **Must not know.** External transport drivers or client presentation behavior.
 
@@ -153,7 +153,7 @@ async fn a_subscriber_cannot_attach_to_a_relay_this_node_does_not_declare() {
 }
 
 #[nervix_primitives::test]
-async fn the_console_lists_the_concrete_branches_the_relay_owner_holds() {
+async fn the_console_lists_the_branches_the_relay_owner_holds() {
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);

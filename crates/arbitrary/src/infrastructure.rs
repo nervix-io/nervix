@@ -59,7 +59,7 @@ impl Arbitrary<'_> {
         let partitions = self.branch_partitions();
         let eviction = if self.entropy.flag() {
             Some(ParametrizerEviction::Lru {
-                max_instances: self.positive_u64(),
+                max_branches: self.positive_u64(),
             })
         } else {
             None

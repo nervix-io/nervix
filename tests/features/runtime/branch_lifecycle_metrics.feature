@@ -1,7 +1,7 @@
 Feature: Branch lifecycle metrics
 
   # Keep TTL beyond the complete suite budget so a delayed assertion cannot choose TTL first.
-  Scenario Outline: Prometheus reports live and LRU-evicted branch instances
+  Scenario Outline: Prometheus reports live and LRU-evicted branches
     Given branched relay expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -28,7 +28,7 @@ Feature: Branch lifecycle metrics
       );
 
       CREATE PARAMETRIZER by_metric_users
-        SCHEMA user_id_branch TTL 1h MAX INSTANCES 1 EVICT LRU;
+        SCHEMA user_id_branch TTL 1h MAX BRANCHES 1 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -63,7 +63,7 @@ Feature: Branch lifecycle metrics
       """
       "user_id":42
       """
-    And node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 1
+    And node "node-1" observability metric "nervix_branches" with labels eventually equals 1
       """
       domain="{{domain}}"
       parametrizer="by_metric_users"
@@ -84,7 +84,7 @@ Feature: Branch lifecycle metrics
       physical_node_id="node-1"
       reason="lru"
       """
-    And node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 1
+    And node "node-1" observability metric "nervix_branches" with labels eventually equals 1
       """
       domain="{{domain}}"
       parametrizer="by_metric_users"
@@ -98,7 +98,7 @@ Feature: Branch lifecycle metrics
 
 
   # The live gauge is asserted above; here only expiry and its terminal zero are observed.
-  Scenario Outline: Prometheus reports TTL-expired branch instances
+  Scenario Outline: Prometheus reports TTL-expired branches
     Given branched relay expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -125,7 +125,7 @@ Feature: Branch lifecycle metrics
       );
 
       CREATE PARAMETRIZER by_metric_users
-        SCHEMA user_id_branch TTL 5s MAX INSTANCES 1 EVICT LRU;
+        SCHEMA user_id_branch TTL 5s MAX BRANCHES 1 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -167,7 +167,7 @@ Feature: Branch lifecycle metrics
       physical_node_id="node-1"
       reason="ttl"
       """
-    And node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And node "node-1" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_metric_users"

@@ -2,7 +2,7 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** The immutable window snapshot codec, bounded Arrow and typed snapshot sections,
-//!   and restoration against a concrete branch lifetime.
+//!   and restoration against a branch lifetime.
 //! - **Depends on.** The shared replicated branch-state owner, window accumulator plans, Arrow
 //!   row views, and the bulk executor.
 //! - **Must not know.** Plexus text, connector protocols, control-plane transactions, or ACK state.
@@ -449,7 +449,7 @@ async fn encode_window_processor_snapshot_within(
     revision: u64,
     executor: &Executor,
 ) -> Result<Vec<u8>, Report<WindowSnapshotError>> {
-    // An empty forced-recovery checkpoint has no concrete branch lifetime. The nested Arrow
+    // An empty forced-recovery checkpoint has no branch lifetime. The nested Arrow
     // container requires a numeric generation, but the outer `None` makes restore return before
     // those empty sections are opened; only the outer typed incarnation selects behavior.
     let branch_generation = snapshot.incarnation.unwrap_or_default();

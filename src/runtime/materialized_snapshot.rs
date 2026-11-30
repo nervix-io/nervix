@@ -279,7 +279,7 @@ struct SealedRecordIdentities {
     identities: Vec<SealedRecordIdentity>,
 }
 
-/// One record's typed concrete branch identity and the watermarks it was materialized with. An
+/// One record's typed branch identity and the watermarks it was materialized with. An
 /// absent branch is the unbranched record, never every branch.
 #[derive(Debug, Clone, PartialEq, Archive, RkyvSerialize, RkyvDeserialize)]
 struct SealedRecordIdentity {
@@ -1156,7 +1156,7 @@ impl RestoredMaterializedSnapshot {
         }
     }
 
-    /// Apply the relay's one-record-per-concrete-branch contract after decoding the shared
+    /// Apply the relay's one-record-per-branch contract after decoding the shared
     /// columnar container. A window's retained-row container permits repeated keys instead.
     pub(in crate::runtime) async fn open_relay(
         executor: &Executor,

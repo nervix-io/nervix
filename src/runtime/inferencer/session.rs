@@ -1,4 +1,4 @@
-//! The one native ONNX session of a concrete branch's inferencer, and the model run every
+//! The one native ONNX session of a branch's inferencer, and the model run every
 //! inferencer makes for each admitted batch.
 //!
 //! Layer: data plane.
@@ -55,7 +55,7 @@ use super::{
 };
 use crate::{registry::InferencerStatePlan, runtime_schema::RuntimeRecordBatch};
 
-/// The definition every concrete branch of one inferencer shares: its tensor ports, its execution
+/// The definition every branch of one inferencer shares: its tensor ports, its execution
 /// mode, the working memory its sessions keep, the Arrow schema of its public outputs, and the
 /// initial generation of its `STATE`.
 #[derive(Clone)]
@@ -208,7 +208,7 @@ struct BoundSession {
     state_outputs: Vec<usize>,
 }
 
-/// One concrete branch's model: its native session, loaded on the first admitted batch, and the
+/// One branch's model: its native session, loaded on the first admitted batch, and the
 /// tensors it carries when the inferencer declares `STATE`.
 ///
 /// The branch task owns both. A run moves the session into its admitted job and the job hands it

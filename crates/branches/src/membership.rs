@@ -1,12 +1,12 @@
 //! The branch membership one owner task publishes for the observers of its branches.
 //!
 //! Layer: data plane.
-//! - **Owns.** Keeping an owner's published membership equal to its live branch instances,
+//! - **Owns.** Keeping an owner's published membership equal to its live branches,
 //!   publishing it as one immutable value whenever it changes, and the owner lifetimes that stop a
 //!   replaced owner from publishing over its successor.
-//! - **Depends on.** The branch instance registry, vocabulary timestamps, the primitive publication
+//! - **Depends on.** The branch registry, vocabulary timestamps, the primitive publication
 //!   boundary, and persistent hash sets.
-//! - **Must not know.** What a branch instance holds, who observes the membership, relays,
+//! - **Must not know.** What a branch holds, who observes the membership, relays,
 //!   payloads, or Plexus.
 
 #![cfg_attr(
@@ -29,9 +29,9 @@ use nervix_primitives::{
     sync::{Arc, StdArc},
 };
 
-use crate::{BranchInstanceRegistry, GetOrCreateBranchInstance};
+use crate::{BranchRegistry, GetOrCreateBranch};
 
-/// The concrete branches of one membership. A persistent set shares its structure with the
+/// The branches of one membership. A persistent set shares its structure with the
 /// membership it was derived from, so admitting or releasing one branch copies only the path to
 /// that branch rather than every branch the owner holds.
 type BranchSet<K> = GenericHashSet<K, ahash::RandomState, DefaultSharedPtr>;
@@ -61,7 +61,7 @@ impl OwnerLifetime {
 pub struct BranchMembership<K> {
     /// The owner lifetime that published this membership; absent before any owner claimed it.
     owner: Option<OwnerLifetime>,
-    /// Whether the owner admitted unbranched work, which has no concrete branch.
+    /// Whether the owner admitted unbranched work, which has no branch.
     unbranched: bool,
     branches: BranchSet<K>,
 }
@@ -102,12 +102,12 @@ where
         }
     }
 
-    /// The concrete branches the owner holds, in no particular order.
+    /// The branches the owner holds, in no particular order.
     pub fn branches(&self) -> impl Iterator<Item = &K> {
         self.branches.iter()
     }
 
-    /// How many concrete branches the owner holds.
+    /// How many branches the owner holds.
     pub fn branch_count(&self) -> usize {
         self.branches.len()
     }
@@ -184,7 +184,7 @@ where
     }
 }
 
-/// The branch instances one owner task holds, and the membership it publishes for them.
+/// The branches one owner task holds, and the membership it publishes for them.
 ///
 /// Every change to the instances goes through this owner, which updates its membership in the same
 /// step and publishes it once for each step that changed it. A batch for a branch the owner already
@@ -195,13 +195,13 @@ where
     K: Clone + Eq + Hash,
 {
     presence: Arc<BranchPresence<K>>,
-    instances: BranchInstanceRegistry<K, V>,
+    instances: BranchRegistry<K, V>,
     membership: BranchMembership<K>,
 }
 
 /// What admitting one batch did to an owner's branches.
 pub struct BranchAdmission<K, V> {
-    /// The state of the batch's concrete branch. Unbranched work has none.
+    /// The state of the batch's branch. Unbranched work has none.
     pub branch: Option<Arc<V>>,
     /// The branches released to stay within capacity, least recently used first.
     pub evicted: Vec<(K, Arc<V>)>,
@@ -217,7 +217,7 @@ where
         let owner = presence.claim();
         Self {
             presence,
-            instances: BranchInstanceRegistry::new(),
+            instances: BranchRegistry::new(),
             membership: BranchMembership::empty(Some(owner)),
         }
     }
@@ -270,9 +270,9 @@ where
         key: &K,
         now: Timestamp,
         create: impl FnOnce(&K, u64) -> Result<V, E>,
-    ) -> Result<GetOrCreateBranchInstance<V>, E> {
+    ) -> Result<GetOrCreateBranch<V>, E> {
         if let Some(state) = self.instances.touch(key, now) {
-            return Ok(GetOrCreateBranchInstance {
+            return Ok(GetOrCreateBranch {
                 state,
                 created: false,
             });

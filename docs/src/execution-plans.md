@@ -131,7 +131,7 @@ both use the same schedule-to-revision planning boundary.
 | --- | --- | --- |
 | Domain activation | Compiled schemas; wire formats and codecs; relay schema, branch retention, capacity, and materialized-state presence; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
 | Entrypoints | Ingestor connector, client, codec, ACK and quiesce contracts; ordered routes, filters, branch construction, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
-| Processor specifications | Node topology, exact branch policy, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per concrete branch |
+| Processor specifications | Node topology, exact branch policy, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per branch |
 | Resources | Pinned lookup file and codec, UDF program, generator source and ordered routes, WASM module file and scheduled assignment | Load the named local version, build lookup indexes, prepare modules, and start branch-local generator or processor work |
 | Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, and error policies | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
 | Message errors | Source and optional partial-output schemas, target relay and branch, route flush contract, and ordered `SET` program | Bind once for the installed revision; execute it for failed records using their captured state |
@@ -158,7 +158,7 @@ Every inferencer lowers to one processor template and one branch operation, with
 The state specification records its validated port pairs, fixed element counts, initial
 expressions and static tensor bytes per branch. Node-local binding prepares each inferencer's
 shared definition before publishing the processor template, materializing the initial tensors of
-one that carries state. Each concrete branch starts with that immutable initial generation and
+one that carries state. Each branch starts with that immutable initial generation and
 exclusively owns its successors. Admission runs the model once per admitted batch before
 output-route buffering, one message at a time in arrival order or one call per group of equally
 shaped messages; native state outputs become the next invocation's inputs without an Arrow round
@@ -328,7 +328,7 @@ it has no dispatcher. Binding does not derive that identity again from transport
 The routing snapshot also retains each materialized relay's installed-state publication and the
 domain's relay-state epoch. Assignments are registered before these handles are staged; a missing
 required publication is an installation invariant failure. A materialized origination capability
-moves once into its concrete branch runtime or scheduled relay-state task. That task owns the
+moves once into its branch runtime or scheduled relay-state task. That task owns the
 mutable selections, while dependency readers, generators and captures retain immutable row views.
 Lazy branch installation binds every materialized relay independently within an unchanged routing
 epoch; having installed one relay does not suppress another. Eviction withdraws the branch's
@@ -558,7 +558,7 @@ incoming-branch materialized dependencies before attaching relay inputs. Initial
 swap, reassignment, memory-pressure resume, and Kafka domain-offset placement all use those
 typed contracts. Entrypoint route plans carry either an unbranched destination or a program that
 constructs its key. Each reingestor destination parametrization is validated against every input
-relay's parametrization before planning. Branch state remains local to each concrete branch.
+relay's parametrization before planning. Branch state remains local to each branch.
 Transport headers remain connector-owned and enter a relay only when copied into schema-backed
 fields.
 

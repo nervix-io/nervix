@@ -1046,7 +1046,7 @@ impl Runtime {
                     &shutdown_tx,
                     template,
                     inputs,
-                    self.inner.branch_instance_expiration_scan_interval,
+                    self.inner.branch_expiration_scan_interval,
                 ),
             );
         }

@@ -17,7 +17,7 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX INSTANCES 100 EVICT LRU;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
 
       CREATE PARAMETRIZER by_tenant_single
         SCHEMA tenant_branch TTL 5m PARTITIONS 1;
@@ -31,7 +31,7 @@ Feature: Relay partitions
       """
     Then the last command output contains
       """
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX INSTANCES 100 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
       """
     When these Plexus commands are executed on node "<reader>"
       """
@@ -56,7 +56,7 @@ Feature: Relay partitions
       """
     Then the last command output contains
       """
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX INSTANCES 100 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
       """
 
     Examples:
@@ -507,7 +507,7 @@ Feature: Relay partitions
       | 1            | node-1 |
       | 3            | node-2 |
 
-  Scenario Outline: MAX INSTANCES EVICT LRU and the branch TTL are enforced by each partition owner on its own keys
+  Scenario Outline: MAX BRANCHES EVICT LRU and the branch TTL are enforced by each partition owner on its own keys
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -531,7 +531,7 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX INSTANCES 1 EVICT LRU;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX BRANCHES 1 EVICT LRU;
 
       CREATE PARAMETRIZER by_tenant_short
         SCHEMA tenant_branch TTL 3s PARTITIONS 2;
@@ -572,7 +572,11 @@ Feature: Relay partitions
 
       START;
       """
-    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "<reader>" contains
+      """
+      max branches: 1
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"eta","seq":1}
       """

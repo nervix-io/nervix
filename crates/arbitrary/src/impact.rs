@@ -350,7 +350,7 @@ impl Arbitrary<'_> {
 
     /// Which concrete executions of a node an impact covers: the unbranched one, every one, every
     /// key of a declared branch, or one through three fingerprinted keys of it.
-    pub fn concrete_branch_coverage(&mut self) -> ConcreteBranchCoverage {
+    pub fn branch_coverage(&mut self) -> ConcreteBranchCoverage {
         match self.entropy.byte() % 4 {
             0 => ConcreteBranchCoverage::Unbranched,
             1 => ConcreteBranchCoverage::All,
@@ -373,7 +373,7 @@ impl Arbitrary<'_> {
     /// An execution node with the concrete executions an impact covers.
     pub fn execution_node_coverage(&mut self) -> ImpactNodeCoverage {
         let node = self.execution_node_ref();
-        let branches = self.concrete_branch_coverage();
+        let branches = self.branch_coverage();
         ImpactNodeCoverage::execution(node, branches)
     }
 
@@ -448,7 +448,7 @@ impl Arbitrary<'_> {
         let mut gate_boundaries = Vec::with_capacity(gate_count);
         for _ in 0..gate_count {
             let relay = self.name::<RelayName>();
-            let branches = self.concrete_branch_coverage();
+            let branches = self.branch_coverage();
             let attribution = self.impact_attribution(operations);
             gate_boundaries.push(AttributedGateBoundary {
                 boundary: ImpactGateBoundary { relay, branches },

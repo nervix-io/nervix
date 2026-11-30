@@ -47,7 +47,7 @@ pub(in crate::runtime) mod stored_branch;
 use stored_branch::StoredBranchCheckpoint;
 
 use super::{
-    BranchInstanceSnapshotEntry, BranchKey, CapturedDeduplicatorKeyspace, CapturedWindow,
+    BranchKey, BranchSnapshotEntry, CapturedDeduplicatorKeyspace, CapturedWindow,
     MaterializedGeneration, OwnershipHandoffError, OwnershipHandoffResult,
     ProcessorCheckpointPurpose, ReplicatedKafkaOffsetState, ReplicatedMaterializedRelayState,
     Runtime, RuntimeStateKind, RuntimeStatePlacement, ScheduledNodeTask,
@@ -387,8 +387,8 @@ pub struct BackupBranchLifecycleEntry {
     pub incarnation: u64,
 }
 
-impl From<BranchInstanceSnapshotEntry<Option<BranchKey>>> for BackupBranchLifecycleEntry {
-    fn from(branch: BranchInstanceSnapshotEntry<Option<BranchKey>>) -> Self {
+impl From<BranchSnapshotEntry<Option<BranchKey>>> for BackupBranchLifecycleEntry {
+    fn from(branch: BranchSnapshotEntry<Option<BranchKey>>) -> Self {
         Self {
             key: BranchKey::to_remote_key(&branch.key),
             last_ingestion: branch.last_ingestion,
@@ -1582,8 +1582,8 @@ mod tests {
         }
     }
 
-    fn branch(tenant: &str, incarnation: u64) -> BranchInstanceSnapshotEntry<Option<BranchKey>> {
-        BranchInstanceSnapshotEntry {
+    fn branch(tenant: &str, incarnation: u64) -> BranchSnapshotEntry<Option<BranchKey>> {
+        BranchSnapshotEntry {
             key: super::super::string_branch_key("tenant", tenant),
             last_ingestion: Timestamp::from_unix_nanos(
                 1_000 + i64::try_from(incarnation).assured("a small incarnation fits"),

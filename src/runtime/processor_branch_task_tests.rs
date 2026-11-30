@@ -29,8 +29,8 @@ use crate::{
     runtime_schema::{RuntimeValue, compile_schema, test_runtime_row},
 };
 
-fn reset_target_template(entity_kind: ModelKind, branched: bool) -> BranchInstanceTemplate {
-    BranchInstanceTemplate {
+fn reset_target_template(entity_kind: ModelKind, branched: bool) -> BranchTemplate {
+    BranchTemplate {
         revision: ProcessorPlanRevision::new(),
         owner: NodeUnitRef::new(
             NodeRef::new(entity_kind, named::<ModelName>("counting_guest")),
@@ -39,7 +39,7 @@ fn reset_target_template(entity_kind: ModelKind, branched: bool) -> BranchInstan
         root_relay: named("counted_input_events"),
         parametrizer: branched.then(|| named("by_tenant")),
         branch_ttl: None,
-        branch_max_instances: None,
+        branch_max_branches: None,
         error_policies: ErrorPolicies::handled_by_log(),
         relays: HashMap::default(),
         processors: HashMap::default(),
@@ -51,7 +51,7 @@ fn reset_target_template(entity_kind: ModelKind, branched: bool) -> BranchInstan
 #[test]
 fn reset_target_keys_enforce_processor_kind_branching_and_fingerprint() {
     let processor = named::<ModelName>("counting_guest");
-    let instances = BranchInstanceRegistry::new();
+    let instances = BranchRegistry::new();
     let alpha =
         string_branch_key("tenant", "alpha").expect("the fixture branch key must be present");
     let alpha_scope = WasmStateResetScope::Branch(alpha.fingerprint());
@@ -306,7 +306,7 @@ mod accepted_work_shuttle {
     enum End {
         StopGrace,
         TtlEviction,
-        MaxInstancesEviction,
+        MaxBranchesEviction,
     }
 
     /// The CPU future and branch task handle are production owners. Ending the registry
@@ -317,7 +317,7 @@ mod accepted_work_shuttle {
     fn shuttle_accepted_branch_wait_cancellation_races_worker_room_and_eviction() {
         nervix_model_harness::shuttle::check_interleavings(|| {
             shuttle::future::block_on(async {
-                for end in [End::StopGrace, End::TtlEviction, End::MaxInstancesEviction] {
+                for end in [End::StopGrace, End::TtlEviction, End::MaxBranchesEviction] {
                     nervix_primitives::task::consume_budget().await;
                     let executor = single_worker_executor();
                     let filled = FilledCpuClass::fill_with_bulk_charge(
@@ -341,7 +341,7 @@ mod accepted_work_shuttle {
                                 assert_eq!(expired.len(), 1);
                                 drop(expired);
                             }
-                            End::MaxInstancesEviction => {
+                            End::MaxBranchesEviction => {
                                 let successor = string_branch_key("tenant", "successor");
                                 drop(instances.insert_restored(successor, at, 2,
                                     ProcessorBranchSlot::Released(crate::runtime::processor_partition_moves::ReleasedProcessorBranch {
@@ -409,7 +409,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             sensitive: false,
         }],
     }));
-    let template = Arc::new(BranchInstanceTemplate {
+    let template = Arc::new(BranchTemplate {
         revision: ProcessorPlanRevision::new(),
         owner: NodeUnitRef::new(
             NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("dedup_users")),
@@ -418,7 +418,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
         root_relay: named("orders"),
         parametrizer: None,
         branch_ttl: None,
-        branch_max_instances: None,
+        branch_max_branches: None,
         error_policies: ErrorPolicies::handled_by_log(),
         relays: [(
             named("projected_orders"),
@@ -542,7 +542,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
     .await;
     assert_eq!(instances.states().len(), 2);
 
-    shutdown_all_processor_branch_instances(
+    shutdown_all_processor_branches(
         &runtime,
         &domain,
         &named::<ModelName>("dedup_users"),

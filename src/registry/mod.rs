@@ -75,7 +75,7 @@ pub(crate) use entity_gate::{
 #[cfg(test)]
 pub(crate) use entrypoint_plan::EntrypointPlanError;
 pub(crate) use entrypoint_plan::{
-    BranchInstanceAckBoundary, EntrypointPlans, InheritedBranchProjection, LoweredConstruction,
+    BranchAckBoundary, EntrypointPlans, InheritedBranchProjection, LoweredConstruction,
     LoweredFilter, PlannedEntryRoute, PlannedRouteBranch,
 };
 /// What the decisions layer exposes. Everything else this module and its submodules declare is

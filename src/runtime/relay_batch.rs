@@ -180,7 +180,7 @@ impl RelayRecordBatch {
         self.batch.batch()
     }
 
-    /// The concrete branch of every row, in row order.
+    /// The branch of every row, in row order.
     pub(crate) fn branch_keys(&self) -> &[Option<BranchKey>] {
         &self.keys
     }

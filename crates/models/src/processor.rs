@@ -281,11 +281,11 @@ pub struct DescribeInferencer {
     pub name: InferencerName,
 }
 
-/// What a concrete branch's model keeps, from one run to the next, of the memory a run computes
+/// What a branch's model keeps, from one run to the next, of the memory a run computes
 /// in: the intermediate tensors between the model's operators and the tensors it answers with.
 ///
 /// Every inferencer states it with `WORKING MEMORY`; the language gives it no default. Each
-/// concrete branch runs its own copy of the model, so the policy applies once per branch.
+/// branch runs its own copy of the model, so the policy applies once per branch.
 #[derive(
     Debug,
     Clone,

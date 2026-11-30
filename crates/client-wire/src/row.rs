@@ -619,7 +619,7 @@ impl<'a> RowBatchView<'a> {
         Self { batch }
     }
 
-    /// The concrete branch the rows belong to, or `None` for an unbranched relay.
+    /// The branch the rows belong to, or `None` for an unbranched relay.
     pub fn branch_key(&self) -> Option<CellsView<'a>> {
         self.batch.branch_key().map(|branch_key| CellsView {
             cells: branch_key.cells(),

@@ -2033,12 +2033,12 @@ impl CreateParametrizer {
     }
 }
 
-/// The 64-bit seed a concrete branch key is partitioned by: the first eight bytes of the key's
+/// The 64-bit seed a branch key is partitioned by: the first eight bytes of the key's
 /// fingerprint, read little-endian.
 ///
 /// It depends on the key's fields alone, never on the branch, relay or domain a key appears in, so
 /// every node reads the same seed for the same key and a key lands in the same partition of every
-/// relay its branch branches.
+/// relay that uses its parametrizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PartitionSeed(u64);
 
@@ -2105,13 +2105,13 @@ pub enum AlterParametrizerError {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum ParametrizerEviction {
-    Lru { max_instances: NonZeroU64 },
+    Lru { max_branches: NonZeroU64 },
 }
 
 impl ParametrizerEviction {
-    pub const fn max_instances(&self) -> NonZeroU64 {
+    pub const fn max_branches(&self) -> NonZeroU64 {
         match self {
-            Self::Lru { max_instances } => *max_instances,
+            Self::Lru { max_branches } => *max_branches,
         }
     }
 }

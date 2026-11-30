@@ -511,7 +511,7 @@ async fn node_admission_fence_recovers_after_reopen() -> TestResult {
 }
 
 /// A WASM processor's guest-state generations are committed control-plane state. The transitions a
-/// domain mutation publishes, for one concrete branch and then for every branch, are exactly what the
+/// domain mutation publishes, for one branch and then for every branch, are exactly what the
 /// store recovers after a restart, and a publication that does not hold the domain mutation lease
 /// changes neither the stored generations nor anything else.
 #[nervix_primitives::test]

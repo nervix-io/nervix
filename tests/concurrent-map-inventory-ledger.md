@@ -88,7 +88,7 @@ initializations and snapshot failures performs no map lookup. The last retained 
 its exact cache identity and Prometheus labels under one entry guard. Resolving a dead weak entry
 withdraws its labels before registering a replacement; retirement compares weak identities so a
 delayed destructor cannot withdraw that replacement. Entries are bounded by live unit/reporting
-lifetimes, and no concrete branch key is a label or cache key. The standalone warning-cadence
+lifetimes, and no branch key is a label or cache key. The standalone warning-cadence
 mutex never nests another guard or crosses a wait.
 
 `MessageErrorMetrics::nodes` in `src/metrics/message_errors.rs` is a lifecycle-only weak cache of
@@ -164,7 +164,7 @@ Dispositions:
 
 ## Relay branch presence
 
-The relay owner task holds its branch instances and a persistent set of their keys. It publishes
+The relay owner task holds its branches and a persistent set of their keys. It publishes
 complete membership when a branch appears, is evicted or expires, or the owner starts or stops.
 An established branch's batch takes no lock and publishes nothing. The presence handle lives in
 the relay's boundary services and state placement. Observer reads load the immutable publication.
@@ -318,7 +318,7 @@ the task in its next round. See
 | `IngestorQuiesceControl::buffer` (`Mutex<IngestorQuiesceBuffer>`) | locked only after the published decision selects buffering; a drain locks it to take the oldest payload out for delivery and again to end that delivery | per record, only while quiesced or draining what a quiesce retained | one exact unit host and its endpoints; a delivery borrows that unit control until it ends | `MAX SIZE` per instance, counting a payload out for delivery; no guard crosses an await | retain: bounded protocol (retained-payload buffer) |
 | `RelayConsumerQueue::batches` (`ConcurrentQueue`) | one push per batch per consumer; one receiver pops | per batch | receiver owns its queue | lock-free, bounded by admitted count | retain: bounded protocol (relay fan-out queue) |
 | `RelayConsumerFanout::unit_audiences` (`Mutex<BTreeMap>`) | first audience registration per declared relay unit; reused during execution rebuild and consumer installation; selected-unit drain observation reads transit and dedicated queue counts | lifecycle and drain observation | the relay fan-out caches fixed audience handles; services retain them directly for delivery; fan-out teardown disposes of the registry | no await under the guard; bounded by declared unit identities; no record, batch or state-poll lookup | retain: lifecycle registration and drain observation |
-| `DeduplicatorKeyspace::recent_keys` (`ExpiryMap`), `BranchInstanceRegistry`, `WasmAckMap` | their one task mutates them through `&mut self` | per record, single owner | branch or task owner | no locks | retain: single owner |
+| `DeduplicatorKeyspace::recent_keys` (`ExpiryMap`), `BranchRegistry`, `WasmAckMap` | their one task mutates them through `&mut self` | per record, single owner | branch or task owner | no locks | retain: single owner |
 
 Endpoint `MODE ACK` creates one acknowledgement root per admitted request through the binding's
 retained domain/ingestor tracker pair; request dispatch does not acquire either lifecycle registry.
@@ -371,7 +371,7 @@ it adds no map or lock and does not change relay-frame or ACK protocol maps.
 | `IngestorReadFamilies::scopes` | one typed exact-unit registration, ordered operator inspection and unit withdrawal | lifecycle, observer | read/poll, acknowledgement-settlement and lifecycle loops retain atomic children; raw payload accounting, poll and transport timing reach no map; the transient-failure gauge samples a task-bound projection at scrape time | one scope per registered unit/node/entity kind; observers clone handles before formatting; retirement removes exact-unit children, unregisters the unit's failure collector and leaves siblings | retain: lifecycle registry |
 | `EventFamilies::ingestors` | exact-unit registration and operator inspection | lifecycle, observer | connector construction resolves a declared event once; recording keeps the resolved atomic child and reaches no registry | only units declaring events create entries; one child per declared enum identity and unit/node/entity kind; histories remain process-local after unit retirement; observers clone handles and release the shard guard before sampling rates | retain: lifecycle registry |
 | `MetricSeries::branch_counters`, `branch_histograms` | `entry` per branch appearance; removed only with a relay | lifecycle, observer | branch recorders keep the series | processor branch series are never removed | retain: lifecycle registry (unbounded growth recorded under follow-up findings) |
-| `MetricSeries::branch_instance_references` | reference count per branch create, remove and detach | lifecycle | key rebuilt per event | removed at zero | retain: bounded protocol (per-key reference count) |
+| `MetricSeries::branch_references` | reference count per branch create, remove and detach | lifecycle | key rebuilt per event | removed at zero | retain: bounded protocol (per-key reference count) |
 | `HistogramSeries::rolling_histograms` mutex | one lock per recording through a retained handle | per batch | shared by every branch of a node | bounded accumulator, no await | retain: bounded protocol (documented accumulator fence) |
 | Prometheus `MetricVec` children (`RwLock<HashMap>`) | resolve client outcome, emitter destination attempts and payload preparation/work, quiesce, source host, MQTT read-ahead overflow, subscription and persistent-command refusal children at owner startup; `DESCRIBE INGESTOR` resolves the ingestor's counters it reports | lifecycle, observer | task or node metrics retain children; the MQTT driver receives its overflow counter from cold composition; increments and owner-balanced work updates perform no label resolution | third-party metric registry reached only at registration and describe | retain: lifecycle registry |
 | `InterconnectionCollector::sources` | installed once; read per scrape | observer | write-once | read lock per scrape | retain: observer |

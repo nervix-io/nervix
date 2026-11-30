@@ -193,10 +193,10 @@ impl SessionServiceImpl {
             format!("schema: {}", declaration.schema.as_str()),
             format!("ttl: {}", declaration.ttl),
         ];
-        if let Some(nervix_models::ParametrizerEviction::Lru { max_instances }) =
+        if let Some(nervix_models::ParametrizerEviction::Lru { max_branches }) =
             &declaration.eviction
         {
-            lines.push(format!("max instances: {max_instances}"));
+            lines.push(format!("max branches: {max_branches}"));
         }
         if declaration.partitions.is_inherited() {
             lines.push(format!("partition declaration: {}", declaration.partitions));

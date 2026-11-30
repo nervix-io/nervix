@@ -35,7 +35,7 @@ fn admit(
         .assured(INFALLIBLE)
 }
 
-/// The concrete branches of `membership`, ordered for comparison.
+/// The branches of `membership`, ordered for comparison.
 fn branches(membership: &BranchMembership<u8>) -> BTreeSet<u8> {
     membership.branches().copied().collect()
 }
@@ -329,7 +329,7 @@ enum Operation {
     Release { owner: u8 },
 }
 
-/// The concrete branch keys the property draws from: few enough that sequences recreate branches.
+/// The branch keys the property draws from: few enough that sequences recreate branches.
 const PROPERTY_KEYS: u8 = 6;
 
 impl Operation {

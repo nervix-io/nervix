@@ -91,7 +91,7 @@ withdrawn when that owner ends, as when the partition moves to another node.
 
 Processor input, output, latency and branch-aggregated series carry the processor unit's partition.
 `DESCRIBE` gathers those series from each unit's execution owner; state replicas do not repeat a
-sibling owner's series. Concrete branch keys remain outside the Prometheus label set.
+sibling owner's series. Branch keys remain outside the Prometheus label set.
 
 Example `DESCRIBE INGESTOR` edge metric section:
 
@@ -115,9 +115,8 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   `DESCRIBE` track batch sizes through 65,536 messages.
 - `nervix_delivery_latency_seconds`: histogram of delivery latency between graph nodes
 - `nervix_relay_buffer_len`: histogram of runtime relay buffer occupancy in queued batches
-- `nervix_branch_instances`: current concrete branch keys with at least one runtime instance on the
-  physical node
-- `nervix_branch_evictions_total`: total concrete branches evicted on the physical node, split by
+- `nervix_branches`: live branches with at least one runtime part on the physical node
+- `nervix_branch_evictions_total`: total branches evicted on the physical node, split by
   `reason="lru"` or `reason="ttl"`
 - `nervix_message_errors_total{domain,node_kind,node,class,operation}`: total message errors each
   graph node handled, every record a route's `ON MESSAGE ERROR` received and every payload an
@@ -967,7 +966,7 @@ Graph-edge histogram `DESCRIBE` lines do not include raw `count` / `sum` values 
 
 Relay buffer summaries use `relay_buffer_len`. The percentile values are queued batch slots
 observed in the single buffer on the relay owner, and `capacity=<n>` shows that buffer's declared
-bound. A branched relay can hold interleaved concrete branches in the same owner buffer, so
+bound. A branched relay can hold interleaved branches in the same owner buffer, so
 `DESCRIBE RELAY` reports observed lengths as percentiles instead of rendering a separate current
 depth per branch. The fixed one-batch producer and consumer-node dispatch slots are not additional
 relay-buffer metric series.
@@ -979,7 +978,7 @@ A `-` value means the derived value is not available. This is common for domain-
 Every inferencer execution unit registers its four state families at zero when it starts, including
 a stateless unit. They use the processor label set with `target_kind="INFERENCER"`,
 `direction="state"`, and `relay`, `peer_kind` and `peer` set to `-`. The unit supplies `partition`
-and `instance`; concrete branch keys are never labels. State replicas do not register another
+and `instance`; branch keys are never labels. State replicas do not register another
 execution owner's series. The series are withdrawn when their unit and retained reporting handles
 end.
 
@@ -1004,14 +1003,14 @@ is read to produce the summary.
 
 ## Branch Lifecycle Signals
 
-Prometheus exposes branch lifecycle state without a concrete branch-key label:
+Prometheus exposes branch lifecycle state without a branch-key label:
 
-- `nervix_branch_instances{domain,parametrizer,physical_node_id}` is a gauge of live concrete branch
+- `nervix_branches{domain,parametrizer,physical_node_id}` is a gauge of live branch
   keys on that physical node. A key is counted once even when multiple local graph nodes hold
   runtime state for it.
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
   once when branch eviction begins on that physical node, even if multiple local graph nodes hold
-  the key. `reason="lru"` is a `MAX INSTANCES ... EVICT LRU` capacity eviction; `reason="ttl"` is
+  the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction; `reason="ttl"` is
   idle expiration.
 - `nervix_branch_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch the
   parametrizer executes in on that physical node: `1` until its first partition count change, then one more for
@@ -1034,7 +1033,7 @@ state only for runtime nodes whose assignment changed; a drain, failover, or col
 consolidation leaves unaffected owners continuous. Lifecycle metrics are live process-local
 Prometheus state and are not persisted or replicated.
 
-Concrete branch-local inspection remains available through `DESCRIBE RELAY <relay> WHERE (...)`.
+Branch-local inspection remains available through `DESCRIBE RELAY <relay> WHERE (...)`.
 `DESCRIBE` does not provide a common branch inventory or eviction history. Prometheus deliberately
 has no branch-key label. See
 [Capacity Planning For Branched Graphs](capacity-planning.md) for the cost model.
@@ -1067,7 +1066,7 @@ state. When a state-replica slot exists, a live former primary becomes the first
 after the move.
 
 Only moved runtime nodes cross that boundary. Internal `DESCRIBE` and edge metrics for unaffected
-nodes and concrete branches remain continuous during drain, graceful-shutdown drain, and placement
+nodes and branches remain continuous during drain, graceful-shutdown drain, and placement
 consolidation. There is no shutdown-specific metric family: a draining node is identified by its
 phase log records and by `terminating: true` in its status, as described in
 [Shutdown And Recovery](shutdown.md#observability). A timed-out precommit handoff leaves the schedule and metric authority unchanged.

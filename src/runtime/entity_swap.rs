@@ -73,7 +73,7 @@ pub(super) struct ProcessorUnitAttach {
 
 /// The replacement a processor unit starts where it runs on this node.
 struct ProcessorReplacementPlan {
-    template: BranchInstanceTemplate,
+    template: BranchTemplate,
     spec: Arc<BranchedProcessorNodeSpec>,
     /// Whether the unit holds only keys the previous partition count placed in it.
     holding: bool,
@@ -1008,7 +1008,7 @@ impl Runtime {
             plan.template,
             inputs,
             unit_swap.take_handoffs(),
-            self.inner.branch_instance_expiration_scan_interval,
+            self.inner.branch_expiration_scan_interval,
         );
         execution.node_tasks.insert(owner, task);
         unit_swap.record_replacement(mode, registered);
