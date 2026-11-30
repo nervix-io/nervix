@@ -22,7 +22,7 @@ Feature: Pulsar emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_pulsar_ingress SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_pulsar_ingress;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_pulsar_ingress;
         CREATE PULSAR CLIENT pulsar_main
         CONFIG {
           'addr' = '{{pulsar_addr}}'
@@ -32,7 +32,7 @@ Feature: Pulsar emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_pulsar_ingress
+        PARAMETRIZED BY by_pulsar_ingress
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -91,7 +91,7 @@ Feature: Pulsar emission
         TO SCHEMA notification;
       CREATE SCHEMA user_id_branch ( user_id I64 );
       CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -103,7 +103,7 @@ Feature: Pulsar emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_kafka_notifications
+          PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -174,8 +174,8 @@ Feature: Pulsar emission
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer, event_at string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event
         ENCODE event_at AS RFC3339;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge event-time-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -183,7 +183,7 @@ Feature: Pulsar emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -275,7 +275,7 @@ Feature: Pulsar emission
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge delayed-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -283,7 +283,7 @@ Feature: Pulsar emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -352,7 +352,7 @@ Feature: Pulsar emission
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge resent-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -360,7 +360,7 @@ Feature: Pulsar emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -413,7 +413,7 @@ Feature: Pulsar emission
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge altered-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -421,7 +421,7 @@ Feature: Pulsar emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -517,8 +517,8 @@ Feature: Pulsar emission
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge delay-limit-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -526,7 +526,7 @@ Feature: Pulsar emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -587,8 +587,8 @@ Feature: Pulsar emission
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge last-time-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -597,7 +597,7 @@ Feature: Pulsar emission
         TIMESTAMP NOW
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

@@ -22,7 +22,7 @@ Feature: RabbitMQ emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -33,7 +33,7 @@ Feature: RabbitMQ emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -96,7 +96,7 @@ Feature: RabbitMQ emission
         TO SCHEMA notification;
       CREATE SCHEMA user_id_branch ( user_id I64 );
       CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -108,7 +108,7 @@ Feature: RabbitMQ emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_kafka_notifications
+          PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -171,7 +171,7 @@ Feature: RabbitMQ emission
       CREATE WIRE JSON CODEC returned_event_codec
         FROM WIRE SCHEMA returned_event_wire
         TO SCHEMA returned_event;
-      CREATE RELAY returned_events SCHEMA returned_event UNBRANCHED;
+      CREATE RELAY returned_events SCHEMA returned_event UNPARAMETRIZED;
       CREATE VHOST edge returned-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT returned_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR returned_ingestor
@@ -180,7 +180,7 @@ Feature: RabbitMQ emission
         TIMESTAMP NOW
         TO returned_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

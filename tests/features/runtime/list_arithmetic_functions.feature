@@ -23,17 +23,17 @@ Feature: Explicit element-wise list arithmetic
         selected <element> OPTIONAL
       );
       CREATE JAQ JSON CODEC source_codec TO SCHEMA source WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY sources SCHEMA source UNBRANCHED;
-      CREATE RELAY results SCHEMA result UNBRANCHED;
+      CREATE RELAY sources SCHEMA source UNPARAMETRIZED;
+      CREATE RELAY results SCHEMA result UNPARAMETRIZED;
       CREATE VHOST edge arithmetic-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT source_ingress ON edge PATH '/arithmetic';
       CREATE HTTP ENDPOINT INGESTOR ingestor_node
         FROM source_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
-        TO sources INHERIT ALL UNBRANCHED
+        TO sources INHERIT ALL UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION arithmetic FROM sources UNBRANCHED
+      CREATE JUNCTION arithmetic FROM sources UNPARAMETRIZED
         TO results
           SET id = input.id,
               added = list_add(input.items, input.other),
@@ -85,18 +85,18 @@ Feature: Explicit element-wise list arithmetic
       CREATE SCHEMA result (id STRING, value <list_type> OPTIONAL);
       CREATE SCHEMA failure (input_id STRING, reason STRING);
       CREATE JAQ JSON CODEC source_codec TO SCHEMA source WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY sources SCHEMA source UNBRANCHED;
-      CREATE RELAY results SCHEMA result UNBRANCHED;
-      CREATE RELAY failures SCHEMA failure UNBRANCHED;
+      CREATE RELAY sources SCHEMA source UNPARAMETRIZED;
+      CREATE RELAY results SCHEMA result UNPARAMETRIZED;
+      CREATE RELAY failures SCHEMA failure UNPARAMETRIZED;
       CREATE VHOST edge arithmetic-errors-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT source_ingress ON edge PATH '/arithmetic';
       CREATE HTTP ENDPOINT INGESTOR ingestor_node
         FROM source_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
-        TO sources INHERIT ALL UNBRANCHED
+        TO sources INHERIT ALL UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION arithmetic FROM sources UNBRANCHED
+      CREATE JUNCTION arithmetic FROM sources UNPARAMETRIZED
         TO results SET id = input.id, value = <expression>
           FLUSH IMMEDIATE
           ON MESSAGE ERROR SEND TO failures SET input_id = input.id, reason = error.message;
@@ -142,17 +142,17 @@ Feature: Explicit element-wise list arithmetic
       CREATE SCHEMA source (first I64, second I64);
       CREATE SCHEMA result (matrix <matrix_type>, combined <vector_type>);
       CREATE JAQ JSON CODEC source_codec TO SCHEMA source WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY sources SCHEMA source UNBRANCHED;
-      CREATE RELAY results SCHEMA result UNBRANCHED;
+      CREATE RELAY sources SCHEMA source UNPARAMETRIZED;
+      CREATE RELAY results SCHEMA result UNPARAMETRIZED;
       CREATE VHOST edge arithmetic-shapes-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT source_ingress ON edge PATH '/arithmetic';
       CREATE HTTP ENDPOINT INGESTOR ingestor_node
         FROM source_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
-        TO sources INHERIT ALL UNBRANCHED
+        TO sources INHERIT ALL UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION arithmetic FROM sources UNBRANCHED
+      CREATE JUNCTION arithmetic FROM sources UNPARAMETRIZED
         TO results
           SET matrix = list_mul_scalar([[input.first, input.second], [input.second, input.first]], 2),
               combined = list_add(vec(input.first, input.second), [input.second, input.first])
@@ -185,12 +185,12 @@ Feature: Explicit element-wise list arithmetic
       """
       CREATE SCHEMA source (items <vector_type>, other <float_type>, fixed <array_type>, wide <wide_type>, nested <nested_type>, scale I64, secret_scale I64 SENSITIVE, secret <vector_type> SENSITIVE);
       CREATE SCHEMA result (value <vector_type>);
-      CREATE RELAY sources SCHEMA source UNBRANCHED;
-      CREATE RELAY results SCHEMA result UNBRANCHED;
+      CREATE RELAY sources SCHEMA source UNPARAMETRIZED;
+      CREATE RELAY results SCHEMA result UNPARAMETRIZED;
       """
     When these Plexus commands fail with "<reason>"
       """
-      CREATE JUNCTION invalid_arithmetic FROM sources UNBRANCHED
+      CREATE JUNCTION invalid_arithmetic FROM sources UNPARAMETRIZED
         TO results SET value = <expression>
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """

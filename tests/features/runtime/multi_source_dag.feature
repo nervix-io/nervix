@@ -26,12 +26,12 @@ Feature: Multi-source DAG routing
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY kafka_ingress SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY kafka_ingress SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE IF NOT EXISTS PARAMETRIZER by_rabbit_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY rabbit_ingress SCHEMA notification BRANCHED BY by_rabbit_notifications;
-        CREATE RELAY kafka_projected SCHEMA notification BRANCHED BY by_kafka_notifications;
-        CREATE RELAY rabbit_projected SCHEMA notification BRANCHED BY by_kafka_notifications;
-        CREATE RELAY shared_dispatch SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY rabbit_ingress SCHEMA notification PARAMETRIZED BY by_rabbit_notifications;
+        CREATE RELAY kafka_projected SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
+        CREATE RELAY rabbit_projected SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
+        CREATE RELAY shared_dispatch SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -50,7 +50,7 @@ Feature: Multi-source DAG routing
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO kafka_ingress
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -60,7 +60,7 @@ Feature: Multi-source DAG routing
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO rabbit_ingress
         INHERIT ALL
-        BRANCHED BY by_rabbit_notifications
+        PARAMETRIZED BY by_rabbit_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -68,7 +68,7 @@ Feature: Multi-source DAG routing
         CREATE DEDUPLICATOR kafka_branch FROM kafka_ingress
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         TO kafka_projected
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -76,14 +76,14 @@ Feature: Multi-source DAG routing
         CREATE REINGESTOR rabbit_branch FROM rabbit_ingress
         TO rabbit_projected
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG;
         CREATE DEDUPLICATOR kafka_shared FROM kafka_projected
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         TO shared_dispatch
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -91,7 +91,7 @@ Feature: Multi-source DAG routing
         CREATE DEDUPLICATOR rabbit_shared FROM rabbit_projected
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         TO shared_dispatch
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB

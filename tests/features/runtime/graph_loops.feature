@@ -15,26 +15,26 @@ Feature: A domain's graph has no loops
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA rec ( k STRING, v I64 );
-      CREATE RELAY a SCHEMA rec UNBRANCHED;
-      CREATE RELAY b SCHEMA rec UNBRANCHED;
-      CREATE RELAY c SCHEMA rec UNBRANCHED;
-      CREATE RELAY sa SCHEMA rec UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY a SCHEMA rec UNPARAMETRIZED;
+      CREATE RELAY b SCHEMA rec UNPARAMETRIZED;
+      CREATE RELAY c SCHEMA rec UNPARAMETRIZED;
+      CREATE RELAY sa SCHEMA rec UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       """
     # A node that writes into the relay it reads.
     When these Plexus commands fail with "the graph of domain '{{domain}}' would contain a loop: RELAY 'a' → JUNCTION 'self_junction' → RELAY 'a'"
       """
-      CREATE JUNCTION self_junction FROM a UNBRANCHED
+      CREATE JUNCTION self_junction FROM a UNPARAMETRIZED
         TO a INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "the graph of domain '{{domain}}' would contain a loop: RELAY 'a' → REINGESTOR 'self_reingestor' → RELAY 'a'"
       """
       CREATE REINGESTOR self_reingestor FROM a
-        TO a INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO a INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     # A node whose error route sends a failed row back into the relay it reads.
     And these Plexus commands fail with "the graph of domain '{{domain}}' would contain a loop: RELAY 'a' → JUNCTION 'error_junction' →[error route] RELAY 'a'"
       """
-      CREATE JUNCTION error_junction FROM a UNBRANCHED
+      CREATE JUNCTION error_junction FROM a UNPARAMETRIZED
         TO b INHERIT ALL FLUSH IMMEDIATE
           ON MESSAGE ERROR SEND TO a SET k = input.k, v = input.v;
       """
@@ -48,13 +48,13 @@ Feature: A domain's graph has no loops
         MATCH EARLIEST
         MAX TIME 30s
         ON CORRELATION TIMEOUT SEND TO a, DROP
-        UNBRANCHED
+        UNPARAMETRIZED
         TO c SET k = left.k, v = right.v FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     # A node that writes into the relay whose state it reads.
     And these Plexus commands fail with "the graph of domain '{{domain}}' would contain a loop: RELAY 'sa' →[state read] JUNCTION 'state_junction' → RELAY 'sa'"
       """
-      CREATE JUNCTION state_junction FROM a UNBRANCHED
+      CREATE JUNCTION state_junction FROM a UNPARAMETRIZED
         USING MATERIALIZED STATE sa REQUIRED SKIP
         TO sa INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
@@ -63,7 +63,7 @@ Feature: A domain's graph has no loops
       CREATE GENERATOR state_generator
         USING MATERIALIZED STATE sa
         EACH 1s
-        UNBRANCHED
+        UNPARAMETRIZED
         TO sa SET k = relay_state.sa.k, v = relay_state.sa.v
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
@@ -71,9 +71,9 @@ Feature: A domain's graph has no loops
     And these Plexus commands fail with "the graph of domain '{{domain}}' would contain a loop: RELAY 'a' → JUNCTION 'forward' → RELAY 'b' → JUNCTION 'backward' → RELAY 'a'"
       """
       BEGIN;
-      CREATE JUNCTION forward FROM a UNBRANCHED
+      CREATE JUNCTION forward FROM a UNPARAMETRIZED
         TO b INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION backward FROM b UNBRANCHED
+      CREATE JUNCTION backward FROM b UNPARAMETRIZED
         TO a INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       COMMIT;
       """
@@ -81,19 +81,19 @@ Feature: A domain's graph has no loops
       """
       BEGIN;
       CREATE REINGESTOR ring_out FROM a
-        TO b INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO b INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE REINGESTOR ring_back FROM b
-        TO a INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO a INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       COMMIT;
       """
     # Nothing of the refused statements was created: every name is still free.
     When these Plexus commands are executed on the leader node
       """
-      CREATE JUNCTION self_junction FROM a UNBRANCHED
+      CREATE JUNCTION self_junction FROM a UNPARAMETRIZED
         TO c INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE REINGESTOR self_reingestor FROM a
-        TO c INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION error_junction FROM a UNBRANCHED
+        TO c INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE JUNCTION error_junction FROM a UNPARAMETRIZED
         TO b INHERIT ALL FLUSH IMMEDIATE
           ON MESSAGE ERROR SEND TO c SET k = input.k, v = input.v;
       CREATE CORRELATOR timeout_correlator
@@ -103,25 +103,25 @@ Feature: A domain's graph has no loops
         MATCH EARLIEST
         MAX TIME 30s
         ON CORRELATION TIMEOUT SEND TO c, DROP
-        UNBRANCHED
+        UNPARAMETRIZED
         TO c SET k = left.k, v = right.v FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION state_junction FROM a UNBRANCHED
+      CREATE JUNCTION state_junction FROM a UNPARAMETRIZED
         USING MATERIALIZED STATE sa REQUIRED SKIP
         TO c INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE GENERATOR state_generator
         USING MATERIALIZED STATE sa
         EACH 1s
-        UNBRANCHED
+        UNPARAMETRIZED
         TO c SET k = relay_state.sa.k, v = relay_state.sa.v
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION forward FROM a UNBRANCHED
+      CREATE JUNCTION forward FROM a UNPARAMETRIZED
         TO b INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION backward FROM b UNBRANCHED
+      CREATE JUNCTION backward FROM b UNPARAMETRIZED
         TO c INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE REINGESTOR ring_out FROM a
-        TO b INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO b INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE REINGESTOR ring_back FROM b
-        TO c INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO c INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
 
     Examples:
@@ -140,16 +140,16 @@ Feature: A domain's graph has no loops
       CREATE SCHEMA rec ( k STRING, v I64 );
       CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( k string, v integer );
       CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
-      CREATE RELAY a SCHEMA rec UNBRANCHED;
-      CREATE RELAY b SCHEMA rec UNBRANCHED;
+      CREATE RELAY a SCHEMA rec UNPARAMETRIZED;
+      CREATE RELAY b SCHEMA rec UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-graph-loops.example.com;
       CREATE HTTP ENDPOINT loop_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR loop_ingestor
         FROM loop_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
-        TO a INHERIT ALL UNBRANCHED
+        TO a INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION forward FROM a UNBRANCHED
+      CREATE JUNCTION forward FROM a UNPARAMETRIZED
         TO b INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION b_subscription TO b;
       START;

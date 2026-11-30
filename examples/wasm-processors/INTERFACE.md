@@ -275,7 +275,7 @@ The shape is:
 
 `branch_key` is the branch key of the branch-local WASM instance as its
 canonical JSON text, for example `{"tenant":"alpha"}`. It is absent for the
-explicit unbranched instance of an unbranched processor.
+explicit unparametrized instance of an unparametrized processor.
 
 `input_schema` and every entry in `output_schemas` use the `nervix-wasm` ABI
 schema contract:

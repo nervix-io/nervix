@@ -115,7 +115,7 @@ Feature: ClickHouse declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLICKHOUSE CLIENT checked CONFIG {
         'addr' = 'http://127.0.0.1:8123',
         'timeout_ms' = '5000'
@@ -164,7 +164,7 @@ Feature: ClickHouse declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLICKHOUSE CLIENT checked CONFIG {
         'addr' = 'http://127.0.0.1:8123',
         'timeout_ms' = '5000'
@@ -191,7 +191,7 @@ Feature: ClickHouse declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLICKHOUSE CLIENT checked CONFIG {
         'addr' = 'http://127.0.0.1:8123',
         'timeout_ms' = '5000'

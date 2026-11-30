@@ -11,13 +11,13 @@ Feature: Endpoint responses during quiesce
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE WIRE JSON CODEC next_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge paused-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming
         FROM intake MODE ACK MAX 8 ACK TIMEOUT 20s
         ON QUIESCE BUFFER MAX SIZE 30B RESPOND AFTER RESUME DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
@@ -101,13 +101,13 @@ Feature: Endpoint responses during quiesce
       CREATE SCHEMA event ( value I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge stop-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming
         FROM intake MODE ACK MAX 8 ACK TIMEOUT 2m
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
@@ -173,12 +173,12 @@ Feature: Endpoint responses during quiesce
       CREATE SCHEMA event (value I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge ack-mode-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM intake MODE ACK MAX 2 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail
       """
@@ -209,12 +209,12 @@ Feature: Endpoint responses during quiesce
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE WIRE JSON CODEC next_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge unacked-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 20B RESPOND <clause> DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
@@ -265,13 +265,13 @@ Feature: Endpoint responses during quiesce
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE WIRE JSON CODEC next_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge abandoned-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming
         FROM intake MODE ACK MAX 1 ACK TIMEOUT <deadline>
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
@@ -321,7 +321,7 @@ Feature: Endpoint responses during quiesce
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE WIRE JSON CODEC next_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge ws-pause-{{test_id}}.example.com;
       CREATE SIGNALING PROTOCOL ws_ack FORMAT JSON
         ON CONNECT ACCEPT DATA SEND JAQ '{"ready":true}' WAIT JAQ '.ready == true' TIMEOUT 30s;
@@ -329,7 +329,7 @@ Feature: Endpoint responses during quiesce
       CREATE WEBSOCKETS ENDPOINT INGESTOR incoming
         FROM intake MODE ACK MAX 8 ACK TIMEOUT 20s
         ON QUIESCE BUFFER MAX SIZE 64B RESPOND AFTER RESUME DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
@@ -422,12 +422,12 @@ Feature: Endpoint responses during quiesce
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE WIRE JSON CODEC next_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge ws-buffer-{{test_id}}.example.com;
       CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/events';
       CREATE WEBSOCKETS ENDPOINT INGESTOR incoming FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 20B RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;

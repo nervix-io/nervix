@@ -42,10 +42,10 @@ Feature: List conversions
       CREATE JAQ JSON CODEC raw_list_batch_codec
         TO SCHEMA raw_list
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY raw_lists SCHEMA raw_list UNBRANCHED;
-      CREATE RELAY tolerant_lists SCHEMA tolerant_list UNBRANCHED;
-      CREATE RELAY strict_lists SCHEMA strict_list UNBRANCHED;
-      CREATE RELAY list_errors SCHEMA list_error UNBRANCHED;
+      CREATE RELAY raw_lists SCHEMA raw_list UNPARAMETRIZED;
+      CREATE RELAY tolerant_lists SCHEMA tolerant_list UNPARAMETRIZED;
+      CREATE RELAY strict_lists SCHEMA strict_list UNPARAMETRIZED;
+      CREATE RELAY list_errors SCHEMA list_error UNPARAMETRIZED;
       CREATE VHOST edge list-conversions-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT list_ingress ON edge PATH '/lists';
       CREATE HTTP ENDPOINT INGESTOR list_ingestor
@@ -53,13 +53,13 @@ Feature: List conversions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING raw_list_batch_codec
         TO raw_lists
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION convert_lists
         FROM raw_lists
-        UNBRANCHED
+        UNPARAMETRIZED
         TO tolerant_lists
           SET id = input.id,
               counts = input.counts AS <f32_vec>,
@@ -159,9 +159,9 @@ Feature: List conversions
       CREATE JAQ JSON CODEC routed_list_batch_codec
         TO SCHEMA routed_list
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY routed_lists SCHEMA routed_list UNBRANCHED;
-      CREATE RELAY routed_totals SCHEMA routed_total UNBRANCHED;
-      CREATE RELAY routed_errors SCHEMA routed_error UNBRANCHED;
+      CREATE RELAY routed_lists SCHEMA routed_list UNPARAMETRIZED;
+      CREATE RELAY routed_totals SCHEMA routed_total UNPARAMETRIZED;
+      CREATE RELAY routed_errors SCHEMA routed_error UNPARAMETRIZED;
       CREATE VHOST edge list-arms-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT routed_ingress ON edge PATH '/routed-lists';
       CREATE HTTP ENDPOINT INGESTOR routed_list_ingestor
@@ -169,13 +169,13 @@ Feature: List conversions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routed_list_batch_codec
         TO routed_lists
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_lists
         FROM routed_lists
-        UNBRANCHED
+        UNPARAMETRIZED
         TO routed_totals
           SET id = input.id,
               total = CASE
@@ -235,8 +235,8 @@ Feature: List conversions
       CREATE JAQ JSON CODEC integer_grid_batch_codec
         TO SCHEMA integer_grid
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY integer_grids SCHEMA integer_grid UNBRANCHED;
-      CREATE RELAY transformed_grids SCHEMA transformed_grid UNBRANCHED;
+      CREATE RELAY integer_grids SCHEMA integer_grid UNPARAMETRIZED;
+      CREATE RELAY transformed_grids SCHEMA transformed_grid UNPARAMETRIZED;
       CREATE VHOST edge list-inference-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/grids';
       CREATE HTTP ENDPOINT INGESTOR integer_grid_ingestor
@@ -244,7 +244,7 @@ Feature: List conversions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING integer_grid_batch_codec
         TO integer_grids
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -253,7 +253,7 @@ Feature: List conversions
         FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED
         INPUTS { "matrix" <tensor_type>[2, 3] = input.rows AS <f32_grid> }
         OUTPUT SCHEMA { "transformed" <tensor_type>[2, 3] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO transformed_grids
           SET transformed = transformed
           FLUSH IMMEDIATE
@@ -300,54 +300,54 @@ Feature: List conversions
         wide_grid <i64_wide_grid> OPTIONAL,
         payloads <bytes_vec> OPTIONAL
       );
-      CREATE RELAY list_sources SCHEMA list_source UNBRANCHED;
-      CREATE RELAY converted_values SCHEMA converted_value UNBRANCHED;
+      CREATE RELAY list_sources SCHEMA list_source UNPARAMETRIZED;
+      CREATE RELAY converted_values SCHEMA converted_value UNPARAMETRIZED;
       """
     And these Plexus commands fail with "an ARRAY or VEC value converts only to an ARRAY or VEC type"
       """
-      CREATE JUNCTION list_to_text FROM list_sources UNBRANCHED
+      CREATE JUNCTION list_to_text FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, text = <open>input.counts AS STRING<close>
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "an ARRAY or VEC value converts only to an ARRAY or VEC type"
       """
-      CREATE JUNCTION array_to_number FROM list_sources UNBRANCHED
+      CREATE JUNCTION array_to_number FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, number = <open>input.pair AS I64<close>
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "only an ARRAY or VEC value converts to an ARRAY or VEC type"
       """
-      CREATE JUNCTION text_to_list FROM list_sources UNBRANCHED
+      CREATE JUNCTION text_to_list FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, texts = <open>input.id AS <text_vec><close>
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "an ARRAY or VEC value nested 1 deep converts only to a type nested 1 deep, found one nested 2 deep"
       """
-      CREATE JUNCTION deeper_list FROM list_sources UNBRANCHED
+      CREATE JUNCTION deeper_list FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, nested = <open>input.counts AS <i64_rows><close>
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "an ARRAY of length 2 never converts to an ARRAY of length 3"
       """
-      CREATE JUNCTION longer_array FROM list_sources UNBRANCHED
+      CREATE JUNCTION longer_array FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, triple = <open>input.pair AS <i64_triple><close>
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "an ARRAY of length 3 never converts to an ARRAY of length 4"
       """
-      CREATE JUNCTION wider_grid FROM list_sources UNBRANCHED
+      CREATE JUNCTION wider_grid FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, wide_grid = <open>input.grid AS <i64_wide_grid><close>
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions"
       """
-      CREATE JUNCTION bytes_to_text FROM list_sources UNBRANCHED
+      CREATE JUNCTION bytes_to_text FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, texts = <open>input.chunks AS <text_vec><close>
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions"
       """
-      CREATE JUNCTION numbers_to_bytes FROM list_sources UNBRANCHED
+      CREATE JUNCTION numbers_to_bytes FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, payloads = <open>input.counts AS <bytes_vec><close>
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """

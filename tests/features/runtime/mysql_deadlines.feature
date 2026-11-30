@@ -13,12 +13,12 @@ Feature: MySQL operation deadlines
       CREATE SCHEMA notification ( user_id I64, action STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge deadline-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{mysql_addr}}', 'timeout_ms' = '3000'
@@ -73,7 +73,7 @@ Feature: MySQL operation deadlines
     When these Plexus statements are executed on the leader node
       """
       CREATE SCHEMA notification ( user_id I64 );
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'mysql://{{mysql_peer}}/nervix',
         'timeout_ms' = '1000'
@@ -110,12 +110,12 @@ Feature: MySQL operation deadlines
       CREATE SCHEMA notification ( user_id I64, action STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge deadline-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{mysql_addr}}', 'timeout_ms' = '3000'

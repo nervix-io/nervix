@@ -20,16 +20,16 @@ public final class NoticeTests {
         String ingestor = prefix + "_in", scorer = prefix + "_scorer";
         // A notice reaches the sessions open when it is published, so this one opens before the row is sent.
         try (var session = cluster.connect()) {
-            completed(session, "CREATE RELAY " + readings + " SCHEMA suite_row UNBRANCHED;");
-            completed(session, "CREATE RELAY " + ratios + " SCHEMA suite_row UNBRANCHED;");
+            completed(session, "CREATE RELAY " + readings + " SCHEMA suite_row UNPARAMETRIZED;");
+            completed(session, "CREATE RELAY " + ratios + " SCHEMA suite_row UNPARAMETRIZED;");
             completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " FROM SCHEMA suite_row "
                 + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-                + "TIMESTAMP NOW TO " + readings + " INHERIT ALL UNBRANCHED FLUSH IMMEDIATE "
+                + "TIMESTAMP NOW TO " + readings + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE "
                 + "ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
             // ANCHOR: logged_error
             // The divisor is always zero, so the junction fails every row with an `evaluation` error, and
             // its route's LOG policy publishes that error as a runtime notice to every session of every node.
-            completed(session, "CREATE JUNCTION " + scorer + " FROM " + readings + " UNBRANCHED TO " + ratios
+            completed(session, "CREATE JUNCTION " + scorer + " FROM " + readings + " UNPARAMETRIZED TO " + ratios
                 + " INHERIT ALL SET amount = input.amount / (input.amount - input.amount) "
                 + "FLUSH IMMEDIATE ON MESSAGE ERROR LOG;");
             try (var producer = cluster.producer(session, ingestor); var schema = producer.schema();

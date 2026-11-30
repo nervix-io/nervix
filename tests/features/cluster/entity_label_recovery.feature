@@ -163,7 +163,7 @@ Feature: Entity labels through faults and recovery
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA labelled_event ( value U32 ) LABELS { 'owner' = 'Operations', 'empty' = '' };
-      CREATE RELAY labelled_events SCHEMA labelled_event UNBRANCHED LABELS { 'purpose' = 'audit' };
+      CREATE RELAY labelled_events SCHEMA labelled_event UNPARAMETRIZED LABELS { 'purpose' = 'audit' };
       CREATE RESOURCE labelled_resource LABELS { 'owner' = 'Operations' };
       """
     When these Plexus commands are executed on the active session
@@ -334,7 +334,7 @@ Feature: Entity labels through faults and recovery
       """
       CREATE UNPACED DOMAIN {{domain}} LABELS { 'owner' = 'Operations' };
       CREATE SCHEMA labelled_event ( value U32 ) LABELS { 'owner' = 'Operations', 'empty' = '' };
-      CREATE RELAY labelled_events SCHEMA labelled_event UNBRANCHED LABELS { 'generation' = 'first', 'owner' = 'Operations' };
+      CREATE RELAY labelled_events SCHEMA labelled_event UNPARAMETRIZED LABELS { 'generation' = 'first', 'owner' = 'Operations' };
       CREATE RESOURCE labelled_resource LABELS { 'owner' = 'Operations' };
       CREATE USER labelled_user WITH PASSWORD 'example-password' LABELS { 'owner' = 'Operations' };
       """
@@ -347,7 +347,7 @@ Feature: Entity labels through faults and recovery
       SET LABELS ON SCHEMA labelled_event { 'owner' = 'Platform', 'stage' = 'edited' };
       SET LABELS ON SCHEMA labelled_event { 'empty' DROP };
       DROP RELAY labelled_events;
-      CREATE RELAY labelled_events SCHEMA labelled_event UNBRANCHED LABELS { 'generation' = 'second' };
+      CREATE RELAY labelled_events SCHEMA labelled_event UNPARAMETRIZED LABELS { 'generation' = 'second' };
       SET LABELS ON RESOURCE labelled_resource { 'owner' = 'Platform' };
       SET LABELS ON DOMAIN {{domain}} { 'owner' = 'Platform' };
       SET LABELS ON USER labelled_user { 'owner' = 'Platform', 'audited' = '' };
@@ -417,7 +417,7 @@ Feature: Entity labels through faults and recovery
       """
       CREATE UNPACED DOMAIN {{domain}} LABELS { 'owner' = 'Operations' };
       CREATE SCHEMA labelled_event ( value U32 ) LABELS { 'owner' = 'Operations', 'empty' = '' };
-      CREATE RELAY labelled_events SCHEMA labelled_event UNBRANCHED LABELS { 'generation' = 'first' };
+      CREATE RELAY labelled_events SCHEMA labelled_event UNPARAMETRIZED LABELS { 'generation' = 'first' };
       CREATE RESOURCE labelled_resource LABELS { 'owner' = 'Operations' };
       CREATE USER labelled_user WITH PASSWORD 'example-password' LABELS { 'owner' = 'Operations' };
       """
@@ -433,7 +433,7 @@ Feature: Entity labels through faults and recovery
       SET LABELS ON SCHEMA labelled_event { 'step' = '3' };
       SET LABELS ON SCHEMA labelled_event { 'empty' DROP };
       DROP RELAY labelled_events;
-      CREATE RELAY labelled_events SCHEMA labelled_event UNBRANCHED LABELS { 'generation' = 'second' };
+      CREATE RELAY labelled_events SCHEMA labelled_event UNPARAMETRIZED LABELS { 'generation' = 'second' };
       SET LABELS ON RESOURCE labelled_resource { 'step' = '1' };
       SET LABELS ON RESOURCE labelled_resource { 'step' = '2' };
       SET LABELS ON DOMAIN {{domain}} { 'step' = '1' };
@@ -627,7 +627,7 @@ Feature: Entity labels through faults and recovery
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA labelled_event ( value U32 ) LABELS { 'owner' = 'Operations' };
-      CREATE RELAY labelled_events SCHEMA labelled_event UNBRANCHED LABELS { 'owner' = 'Operations' };
+      CREATE RELAY labelled_events SCHEMA labelled_event UNPARAMETRIZED LABELS { 'owner' = 'Operations' };
       RELOCATE RELAY labelled_events ONTO NODE {{owner}} IGNORE PREFERENCES;
       """
     Given client "editor" is connected to node "{{leader}}"
@@ -692,8 +692,8 @@ Feature: Entity labels through faults and recovery
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY distinct_events SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY distinct_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
         'session.timeout.ms' = '6000',
@@ -705,11 +705,11 @@ Feature: Entity labels through faults and recovery
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 2 PER 1s BURST 2
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR distinct_ids FROM events
-        DEDUPLICATE ON input.id MAX TIME 5m BRANCHED BY tenants
+        DEDUPLICATE ON input.id MAX TIME 5m PARAMETRIZED BY tenants
         TO distinct_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION observations TO distinct_events;
       START;
@@ -816,14 +816,14 @@ Feature: Entity labels through faults and recovery
       CREATE SCHEMA result ( tenant STRING OPTIONAL, note STRING OPTIONAL );
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m;
-      CREATE RELAY raw_metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY filtered_metrics SCHEMA result BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA result PARAMETRIZED BY by_tenant;
       CREATE CLIENT PRODUCER INGESTOR metric_in
         FROM SCHEMA metric
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO raw_metrics INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO raw_metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
@@ -832,7 +832,7 @@ Feature: Entity labels through faults and recovery
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET tenant = branch.tenant, note = coalesce(note, "even")
         ON MESSAGE ERROR LOG

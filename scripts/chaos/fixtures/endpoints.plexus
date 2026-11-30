@@ -25,14 +25,14 @@ CREATE VHOST chaos_edge chaos-edge.example;
 
 CREATE HTTP ENDPOINT chaos_edge_ingress ON chaos_edge PATH '/events';
 
-CREATE RELAY chaos_edge_http SCHEMA chaos_edge_record UNBRANCHED CAPACITY 1;
+CREATE RELAY chaos_edge_http SCHEMA chaos_edge_record UNPARAMETRIZED CAPACITY 1;
 
 CREATE HTTP ENDPOINT INGESTOR chaos_edge_http_source
   FROM chaos_edge_ingress MODE ACK MAX 64 ACK TIMEOUT 10s ON QUIESCE REJECT RETRY AFTER 1s
   DECODE USING chaos_edge_json
   TO chaos_edge_http
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;

@@ -218,7 +218,7 @@ impl SessionServiceImpl {
         }
         let SubscriptionTarget {
             relay: ack_model,
-            branching,
+            parametrization,
             ..
         } = target;
         let schedule = self.inner.consensus.current_schedule().await;
@@ -230,20 +230,19 @@ impl SessionServiceImpl {
         } else {
             None
         };
-        let filter =
-            match validate_subscription_bindings(&ack_model.name, &branching, &describe.bindings) {
-                Ok(filter) => filter,
-                Err(message) => {
-                    return command_error(format!("{message:#}"));
-                }
-            };
-        let key = match branch_key_from_filter(&branching, &filter) {
-            Ok(key) => key,
-            Err(message) => {
-                return command_error(format!("{message:#}"));
-            }
+        let filter = match validate_subscription_bindings(
+            &ack_model.name,
+            &parametrization,
+            &describe.bindings,
+        ) {
+            Ok(filter) => filter,
+            Err(message) => return command_error(format!("{message:#}")),
         };
-        let unit = match RelayPartitioning::of(Some(&branching)).unit_of(&key) {
+        let key = match branch_key_from_filter(&parametrization, &filter) {
+            Ok(key) => key,
+            Err(message) => return command_error(format!("{message:#}")),
+        };
+        let unit = match RelayPartitioning::of(Some(&parametrization)).unit_of(&key) {
             Ok(unit) => unit,
             Err(error) => return command_error(format!("{error:#}")),
         };
@@ -346,11 +345,13 @@ impl SessionServiceImpl {
         target: SubscriptionTarget,
     ) -> CommandResult {
         let SubscriptionTarget {
-            relay, branching, ..
+            relay,
+            parametrization,
+            ..
         } = target;
         if relay.materialized_state.is_some() {
             return self
-                .describe_materialized_relay(domain, &relay, &branching)
+                .describe_materialized_relay(domain, &relay, &parametrization)
                 .await;
         }
         let schedule = self.inner.consensus.current_schedule().await;
@@ -368,7 +369,7 @@ impl SessionServiceImpl {
             Err(message) => return command_error(format!("{message:#}")),
         };
         command_ok(append_metrics_lines(
-            format_relay_describe_output(&relay, &branching, scheduled),
+            format_relay_describe_output(&relay, &parametrization, scheduled),
             metrics,
         ))
     }
@@ -391,25 +392,26 @@ impl SessionServiceImpl {
             })?;
         let Some(SubscriptionTarget {
             relay: ack_model,
-            branching,
+            parametrization,
             ..
         }) = target
         else {
             return Err(RemoteOperationFailure::Unavailable { subject });
         };
 
-        let filter = validate_subscription_bindings(&ack_model.name, &branching, &request.bindings)
-            .map_err(|reason| RemoteOperationFailure::Failed {
-                subject: subject.clone(),
-                reason: format!("{reason:#}"),
-            })?;
-        let key = branch_key_from_filter(&branching, &filter).map_err(|reason| {
+        let filter =
+            validate_subscription_bindings(&ack_model.name, &parametrization, &request.bindings)
+                .map_err(|reason| RemoteOperationFailure::Failed {
+                    subject: subject.clone(),
+                    reason: format!("{reason:#}"),
+                })?;
+        let key = branch_key_from_filter(&parametrization, &filter).map_err(|reason| {
             RemoteOperationFailure::Failed {
                 subject: subject.clone(),
                 reason: format!("{reason:#}"),
             }
         })?;
-        let unit = RelayPartitioning::of(Some(&branching))
+        let unit = RelayPartitioning::of(Some(&parametrization))
             .unit_of(&key)
             .map_err(|reason| RemoteOperationFailure::Failed {
                 subject: subject.clone(),
@@ -2699,16 +2701,16 @@ mod tests {
             .test_command(
                 CommandRequest {
                     query: "BEGIN; CREATE SCHEMA placement_event ( id I64 ); CREATE RELAY \
-                            placement_input SCHEMA placement_event UNBRANCHED; CREATE RELAY \
-                            placement_middle SCHEMA placement_event UNBRANCHED; CREATE RELAY \
-                            placement_output SCHEMA placement_event UNBRANCHED; CREATE JUNCTION \
-                            corridor_source FROM placement_input UNBRANCHED TO placement_middle \
-                            INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG; CREATE JUNCTION \
-                            corridor_emitter FROM placement_middle UNBRANCHED TO placement_output \
-                            INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG; CREATE PLACEMENT \
-                            weak_glue FROM corridor_source TO corridor_emitter REQUIRE COLOCATION \
-                            RANK 2; CREATE PLACEMENT strong_cut FROM corridor_source TO \
-                            corridor_emitter NEUTRAL RANK 1; COMMIT;"
+                            placement_input SCHEMA placement_event UNPARAMETRIZED; CREATE RELAY \
+                            placement_middle SCHEMA placement_event UNPARAMETRIZED; CREATE RELAY \
+                            placement_output SCHEMA placement_event UNPARAMETRIZED; CREATE \
+                            JUNCTION corridor_source FROM placement_input UNPARAMETRIZED TO \
+                            placement_middle INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG; \
+                            CREATE JUNCTION corridor_emitter FROM placement_middle UNPARAMETRIZED \
+                            TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG; \
+                            CREATE PLACEMENT weak_glue FROM corridor_source TO corridor_emitter \
+                            REQUIRE COLOCATION RANK 2; CREATE PLACEMENT strong_cut FROM \
+                            corridor_source TO corridor_emitter NEUTRAL RANK 1; COMMIT;"
                         .to_string(),
                     domain: Some(named("default")),
                     execution_reference: test_execution_reference(),

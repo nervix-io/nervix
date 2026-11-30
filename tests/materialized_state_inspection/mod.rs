@@ -44,8 +44,8 @@ fn observed_rows(state: &StateInspection) -> Vec<Value> {
                     .display_lines(&section.schema)
                     .assured("verified cells conform")
                 {
-                    let (branch, payload) = if let Some(branched) = line.strip_prefix("key=") {
-                        let (branch, payload) = branched
+                    let (branch, payload) = if let Some(parametrized) = line.strip_prefix("key=") {
+                        let (branch, payload) = parametrized
                             .split_once(" payload=")
                             .assured("the shared Row presentation separates key and fields");
                         (
@@ -306,12 +306,15 @@ fn counts(world: &mut ScenarioWorld, returned: usize, complete: u64) {
     let rows = observed_rows(state);
     assert_eq!(page.counts.rows, complete);
     assert_eq!(rows.len(), returned);
-    let branched = page
+    let parametrized = page
         .units
         .iter()
         .flat_map(|unit| &unit.sections)
         .any(|section| section.schema.branch.is_some());
-    assert_eq!(page.counts.branches, if branched { complete } else { 0 });
+    assert_eq!(
+        page.counts.branches,
+        if parametrized { complete } else { 0 }
+    );
     assert_eq!(page.counts.bytes == 0, complete == 0);
     assert_eq!(
         serde_json::from_str::<Value>(&state.to_json()).assured("typed JSON")["counts"]["rows"],

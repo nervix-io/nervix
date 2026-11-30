@@ -37,8 +37,8 @@ Feature: Branch namespace
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
       CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification_in BRANCHED BY by_mqtt_notifications;
-      CREATE RELAY projected_notifications SCHEMA notification_out BRANCHED BY by_mqtt_notifications;
+      CREATE RELAY notifications SCHEMA notification_in PARAMETRIZED BY by_mqtt_notifications;
+      CREATE RELAY projected_notifications SCHEMA notification_out PARAMETRIZED BY by_mqtt_notifications;
 
       CREATE MQTT CLIENT mqtt_main
         CONFIG {
@@ -52,7 +52,7 @@ Feature: Branch namespace
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_mqtt_notifications
+          PARAMETRIZED BY by_mqtt_notifications
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
@@ -62,7 +62,7 @@ Feature: Branch namespace
         FROM notifications
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         TO projected_notifications
           INHERIT ALL EXCEPT active
           SET branch_tenant = branch.tenant,
@@ -113,9 +113,9 @@ Feature: Branch namespace
         id STRING,
         total I64
       );
-      CREATE RELAY left_records SCHEMA correlation_side UNBRANCHED;
-      CREATE RELAY right_records SCHEMA correlation_side UNBRANCHED;
-      CREATE RELAY correlated_records SCHEMA correlation_result UNBRANCHED;
+      CREATE RELAY left_records SCHEMA correlation_side UNPARAMETRIZED;
+      CREATE RELAY right_records SCHEMA correlation_side UNPARAMETRIZED;
+      CREATE RELAY correlated_records SCHEMA correlation_result UNPARAMETRIZED;
       CREATE CORRELATOR explicit_scopes
         LEFT FROM left_records
         RIGHT FROM right_records
@@ -123,7 +123,7 @@ Feature: Branch namespace
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
-        UNBRANCHED
+        UNPARAMETRIZED
         TO correlated_records
           SET id = left.id,
               total = left.score + right.score
@@ -140,7 +140,7 @@ Feature: Branch namespace
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
-        UNBRANCHED
+        UNPARAMETRIZED
         TO correlated_records
           SET id = left.id,
               total = left.score + right.score
@@ -174,10 +174,10 @@ Feature: Branch namespace
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
       CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
 
       CREATE IF NOT EXISTS PARAMETRIZER by_copy_notifications SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY copied_notifications SCHEMA notification BRANCHED BY by_copy_notifications;
+      CREATE RELAY copied_notifications SCHEMA notification PARAMETRIZED BY by_copy_notifications;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -188,14 +188,14 @@ Feature: Branch namespace
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG; CREATE REINGESTOR copy_notifications FROM notifications
         TO copied_notifications
         INHERIT ALL
-        BRANCHED BY by_copy_notifications
+        PARAMETRIZED BY by_copy_notifications
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG;

@@ -95,14 +95,14 @@ impl SessionServiceImpl {
         else {
             return Some(ResolvedParametrizerPartitions::ONE);
         };
-        let Some(branching) = &relay.resolved_branching else {
+        let Some(parametrization) = &relay.resolved_parametrization else {
             return Some(ResolvedParametrizerPartitions::ONE);
         };
-        if branching.is_awaiting_topology() {
+        if parametrization.is_awaiting_topology() {
             None
         } else {
             Some(
-                branching
+                parametrization
                     .partitions()
                     .unwrap_or(ResolvedParametrizerPartitions::ONE),
             )

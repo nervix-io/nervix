@@ -68,7 +68,7 @@ Feature: Emitter batch containers
         WITH JAQ TRANSFORMATIONS
           ON EMITTING '{seq: .seq, note: .note}'
           ON EMITTING BATCH '{count: length, records: .}';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -76,7 +76,7 @@ Feature: Emitter batch containers
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -218,7 +218,7 @@ Feature: Emitter batch containers
         WITH JAQ TRANSFORMATIONS
           ON EMITTING '{id: .seq}'
           ON EMITTING BATCH '[.[], .[]]';
-      CREATE RELAY events SCHEMA rich_event UNBRANCHED;
+      CREATE RELAY events SCHEMA rich_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -226,7 +226,7 @@ Feature: Emitter batch containers
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -319,8 +319,8 @@ Feature: Emitter batch containers
         MESSAGE 'nervix.test.EventBatch'
         TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.events[] | {seq: .seq, note: .note}';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY echoed SCHEMA echoed_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY echoed SCHEMA echoed_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -328,7 +328,7 @@ Feature: Emitter batch containers
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING json_batch_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -357,7 +357,7 @@ Feature: Emitter batch containers
         TO echoed
         INHERIT ALL
         SET path = 'json'
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -369,7 +369,7 @@ Feature: Emitter batch containers
         TO echoed
         INHERIT ALL
         SET path = 'protobuf'
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -421,8 +421,8 @@ Feature: Emitter batch containers
         WITH JAQ TRANSFORMATIONS
           ON EMITTING 'if .seq == 7 then error("unencodable") else {seq: .seq, note: .note} end'
           ON EMITTING BATCH 'if length == 2 then {pad: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", records: .} else . end';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -430,7 +430,7 @@ Feature: Emitter batch containers
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -500,8 +500,8 @@ Feature: Emitter batch containers
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE JAQ <format> CODEC failing_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON EMITTING '.' ON EMITTING BATCH '<program>';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -509,7 +509,7 @@ Feature: Emitter batch containers
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -576,7 +576,7 @@ Feature: Emitter batch containers
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA syslog_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY syslog_events SCHEMA syslog_event UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -584,7 +584,7 @@ Feature: Emitter batch containers
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO syslog_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

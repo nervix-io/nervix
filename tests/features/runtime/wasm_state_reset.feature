@@ -8,7 +8,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -77,7 +77,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -138,7 +138,7 @@ Feature: Coordinated WASM processor state reset
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
     And WASM reset generation publications for domain "{{domain}}" fail
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     Then domain "{{domain}}" has WASM reset publication failure state pending
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
@@ -192,7 +192,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -229,7 +229,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And a 3 node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -272,7 +272,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -304,7 +304,7 @@ Feature: Coordinated WASM processor state reset
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a <placement> branched state-counting WASM reset graph is running
+    And a <placement> parametrized state-counting WASM reset graph is running
     And node "node-1" eventually reports leader "node-1"
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
@@ -331,8 +331,8 @@ Feature: Coordinated WASM processor state reset
       | cluster_size | replica_count | placement        | command                                                                         | error                                                            |
       | 1            | 0             | node-1-owned     | RESET WASM PROCESSOR missing_guest STATE FOR BRANCH KEY { tenant = 'alpha' };   | does not exist                                                   |
       | 3            | 1             | non-node-1-owned | RESET WASM PROCESSOR missing_guest STATE FOR BRANCH KEY { tenant = 'alpha' };   | does not exist                                                   |
-      | 1            | 0             | node-1-owned     | RESET WASM PROCESSOR counting_guest STATE FOR UNBRANCHED;                       | invalid branch scope                                             |
-      | 3            | 1             | non-node-1-owned | RESET WASM PROCESSOR counting_guest STATE FOR UNBRANCHED;                       | invalid branch scope                                             |
+      | 1            | 0             | node-1-owned     | RESET WASM PROCESSOR counting_guest STATE FOR UNPARAMETRIZED;                   | invalid branch scope                                             |
+      | 3            | 1             | non-node-1-owned | RESET WASM PROCESSOR counting_guest STATE FOR UNPARAMETRIZED;                   | invalid branch scope                                             |
       | 1            | 0             | node-1-owned     | RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 7 };        | state branch key field 'tenant' requires an exact STRING literal |
       | 3            | 1             | non-node-1-owned | RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 7 };        | state branch key field 'tenant' requires an exact STRING literal |
       | 1            | 0             | node-1-owned     | RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { absent = 'alpha' };  | state branch key fields do not match the declared branch schema  |
@@ -344,11 +344,11 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running on host "wasm-kept-{{test_id}}.example.com"
+    And a parametrized state-counting WASM reset graph is running on host "wasm-kept-{{test_id}}.example.com"
     And the active domain is saved as placeholder "kept_domain"
     And client "operator" is connected to the leader node
     And the active domain is "{{kept_domain}}_reset"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     And the active domain is saved as placeholder "reset_domain"
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
@@ -432,7 +432,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     And the active domain is saved as placeholder "reset_domain"
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
@@ -485,7 +485,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -526,18 +526,18 @@ Feature: Coordinated WASM processor state reset
       | 1            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: Plexus unbranched reset starts one fresh guest lifetime
+  Scenario Outline: Plexus unparametrized reset starts one fresh guest lifetime
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And an unbranched state-counting WASM reset graph is running
+    And an unparametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"root","sequence":1}
       """
     When these Plexus commands are executed through the client on the leader node
       """
-      RESET WASM PROCESSOR counting_guest STATE FOR UNBRANCHED;
+      RESET WASM PROCESSOR counting_guest STATE FOR UNPARAMETRIZED;
       """
     And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
@@ -550,7 +550,7 @@ Feature: Coordinated WASM processor state reset
       """
     Then within "10s" the relay subscription receives payloads containing all fragments
       """
-      "tenant":"unbranched" | "note":"even"
+      "tenant":"unparametrized" | "note":"even"
       """
 
     Examples:
@@ -562,7 +562,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -648,7 +648,7 @@ Feature: Coordinated WASM processor state reset
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a node-1-owned branched state-counting WASM reset graph is running
+    And a node-1-owned parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -710,7 +710,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -749,17 +749,17 @@ Feature: Coordinated WASM processor state reset
       | 1            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: Resetting an unbranched WASM processor starts one explicit fresh lifetime
+  Scenario Outline: Resetting an unparametrized WASM processor starts one explicit fresh lifetime
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And an unbranched state-counting WASM reset graph is running
+    And an unparametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"root","sequence":1}
       """
     Then the relay subscription does not receive a payload within "1500ms"
-    When WASM processor "counting_guest" unbranched state is reset
+    When WASM processor "counting_guest" unparametrized state is reset
     And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"root","sequence":2}
@@ -771,7 +771,7 @@ Feature: Coordinated WASM processor state reset
       """
     Then within "10s" the relay subscription receives payloads containing all fragments
       """
-      "tenant":"unbranched" | "note":"even"
+      "tenant":"unparametrized" | "note":"even"
       """
 
     Examples:
@@ -784,7 +784,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has timeout-buffering WASM processor fixture resource directory "wasm_processor"
-    And a branched timeout-buffering WASM reset graph is running
+    And a parametrized timeout-buffering WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -827,7 +827,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a 1 node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -865,7 +865,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a 1 node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -905,7 +905,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a 1 node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -916,7 +916,7 @@ Feature: Coordinated WASM processor state reset
       """
     Then the last command error contains
       """
-      reset target does not match WASM processor 'counting_guest' branching
+      reset target does not match WASM processor 'counting_guest' parametrization
       """
     When WASM processor "counting_guest" state is reset for branch
       """
@@ -974,14 +974,14 @@ Feature: Coordinated WASM processor state reset
       STOP;
       """
     Given node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running in the existing domain
+    And a parametrized state-counting WASM reset graph is running in the existing domain
     When WASM processor "counting_guest" state reset through node "node-1" for branch fails
       """
       {"unexpected":"alpha"}
       """
     Then the last command error contains
       """
-      reset target does not match WASM processor 'counting_guest' branching
+      reset target does not match WASM processor 'counting_guest' parametrization
       """
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
@@ -1009,7 +1009,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And a 3 node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -1086,7 +1086,7 @@ Feature: Coordinated WASM processor state reset
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a non-node-1-owned branched state-counting WASM reset graph is running
+    And a non-node-1-owned parametrized state-counting WASM reset graph is running
     When these Plexus commands are executed on the leader node
       """
       SHOW CLUSTER STATUS;
@@ -1185,8 +1185,8 @@ Feature: Coordinated WASM processor state reset
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY raw_metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY filtered_metrics SCHEMA metric BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE VHOST edge guest-reset-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -1194,7 +1194,7 @@ Feature: Coordinated WASM processor state reset
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -1205,7 +1205,7 @@ Feature: Coordinated WASM processor state reset
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET value = value, tenant = tenant
         ON MESSAGE ERROR LOG
@@ -1258,7 +1258,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has guest-requested-reset WASM processor fixture resource directory "wasm_processor"
-    And an unbranched timeout-buffering WASM reset graph is running
+    And an unparametrized timeout-buffering WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"root","sequence":1}
@@ -1271,7 +1271,7 @@ Feature: Coordinated WASM processor state reset
       """
     Then within "15s" the relay subscription receives payloads containing all fragments
       """
-      "tenant":"unbranched" | "note":"released"
+      "tenant":"unparametrized" | "note":"released"
       """
 
     Examples:
@@ -1299,8 +1299,8 @@ Feature: Coordinated WASM processor state reset
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY raw_metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY filtered_metrics SCHEMA metric BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE VHOST edge guest-reset-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -1308,7 +1308,7 @@ Feature: Coordinated WASM processor state reset
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -1319,7 +1319,7 @@ Feature: Coordinated WASM processor state reset
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET value = value, tenant = tenant
         ON MESSAGE ERROR LOG
@@ -1356,7 +1356,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -1410,7 +1410,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -1460,7 +1460,7 @@ Feature: Coordinated WASM processor state reset
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -1536,7 +1536,7 @@ Feature: Coordinated WASM processor state reset
         "processors/filter_even.wasm": "not a WebAssembly module"
       }
       """
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -1596,7 +1596,7 @@ Feature: Coordinated WASM processor state reset
         "processors/filter_even.wasm": "not a WebAssembly module"
       }
       """
-    And a branched state-counting WASM reset graph with a second usage of its resource is running
+    And a parametrized state-counting WASM reset graph with a second usage of its resource is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -1700,7 +1700,7 @@ Feature: Coordinated WASM processor state reset
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}

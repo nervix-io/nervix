@@ -189,7 +189,7 @@ impl CompiledEnvelope {
             return Self::compile(emitter, plan, schemas, context).map(Some);
         }
         let mut sources = BTreeMap::new();
-        for (relay, branching) in &plan.sources {
+        for (relay, parametrization) in &plan.sources {
             let compiled = Self::compile(
                 emitter,
                 plan,
@@ -198,7 +198,7 @@ impl CompiledEnvelope {
                     output: schemas.output.clone(),
                 },
                 RuntimeVmCompileContext {
-                    current_branching: branching,
+                    current_parametrization: parametrization,
                     ..context
                 },
             )?;
@@ -213,7 +213,7 @@ impl CompiledEnvelope {
                     computed,
                     partitioning: plan
                         .partition_from_branch
-                        .then(|| RelayPartitioning::of(Some(branching))),
+                        .then(|| RelayPartitioning::of(Some(parametrization))),
                 },
             );
         }
@@ -291,7 +291,7 @@ impl CompiledEnvelope {
                 &computed.program,
                 &local_namespaces,
                 context.available_materialized_streams,
-                context.current_branching,
+                context.current_parametrization,
             )
             .change_context_lazy(|| EmitterEnvelopeError::MaterializedState {
                 emitter: emitter.clone(),

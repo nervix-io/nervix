@@ -147,8 +147,8 @@ ALTER PARAMETRIZER <name>
 ALTER RELAY <name>
   SET CAPACITY <n> |
   SET SCHEMA <schema> |
-  SET BRANCHED BY <parametrizer> |
-  SET UNBRANCHED |
+  SET PARAMETRIZED BY <parametrizer> |
+  SET UNPARAMETRIZED |
   SET MATERIALIZED STATE LAST BY TIMESTAMP |
   DROP MATERIALIZED STATE
   [, ...];
@@ -163,7 +163,7 @@ ALTER JUNCTION <name>
   SET FILTER WHERE <expr> |
   DROP FILTER WHERE |
   SET ATTACHED | SET DETACHED |
-  SET BRANCHED BY <parametrizer> | SET UNBRANCHED |
+  SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ...
   [, ...];
@@ -175,7 +175,7 @@ ALTER DEDUPLICATOR <name>
   SET|DROP COLLECT ... |
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
-  SET BRANCHED BY <parametrizer> | SET UNBRANCHED |
+  SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ...
   [, ...];
@@ -187,7 +187,7 @@ ALTER REORDERER <name>
   SET|DROP COLLECT ... |
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
-  SET BRANCHED BY <parametrizer> | SET UNBRANCHED |
+  SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ...
   [, ...];
@@ -238,13 +238,13 @@ ALTER REINGESTOR <name>
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
-  ADD|DROP|REPLACE ROUTE TO <relay> <construction> BRANCHED BY <parametrizer>|UNBRANCHED ...
+  ADD|DROP|REPLACE ROUTE TO <relay> <construction> PARAMETRIZED BY <parametrizer>|UNPARAMETRIZED ...
   [, ...];
 
 ALTER GENERATOR <name>
   SET MATERIALIZED STATE <relay> |
   SET EACH <duration> |
-  SET BRANCHED BY <parametrizer> | SET UNBRANCHED |
+  SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|REPLACE ROUTE ...
   [, ...];
 
@@ -706,7 +706,7 @@ CREATE HTTP ENDPOINT INGESTOR notifications_in
     INHERIT ALL EXCEPT raw
     SET amount = message.amount + 1,
         normalized = lower(input.raw)
-    BRANCHED BY by_tenant SET tenant = message.tenant
+    PARAMETRIZED BY by_tenant SET tenant = message.tenant
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -739,7 +739,7 @@ Generators use a narrower surface:
 CREATE GENERATOR synth_notifications
   USING MATERIALIZED STATE notifications
   EACH 100ms
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO generated_notifications
     SET user_id = relay_state.notifications.user_id,
         amount = relay_state.notifications.amount
@@ -977,7 +977,7 @@ RELOCATE <selection> ONTO NODE <node_id>
   [FOR <kind> <name> FOLLOW PREFERENCES | IGNORE PREFERENCES ...];
 ```
 
-`<state clauses>` are, in this order, an optional selector, `FOR ALL BRANCHES`, `FOR UNBRANCHED` or
+`<state clauses>` are, in this order, an optional selector, `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED` or
 `FOR BRANCH KEY { <field> = <literal>, ... }`, an optional `LIMIT <n> [AFTER '<continuation>']` and
 an optional `FORMAT TEXT | JSON`. Every state read returns one typed envelope; see
 [Inspect Materialized State](relay.md#inspect-materialized-state) for the clauses and

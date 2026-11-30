@@ -176,8 +176,8 @@ fn plan_domain(
         }
         let mut epochs = schedule.partition_epochs.clone();
         for node in schedule.nodes.values() {
-            if let Some(branching) = &node.resolved_branching
-                && let (Some(parametrizer), Some(partitions)) = (branching.parametrizer(), branching.partitions()) {
+            if let Some(parametrization) = &node.resolved_parametrization
+                && let (Some(parametrizer), Some(partitions)) = (parametrization.parametrizer(), parametrization.partitions()) {
                 epochs.entry(parametrizer.clone()).or_insert(nervix_models::ParametrizerPartitionEpoch {
                     number: nervix_models::PartitionEpochNumber::FIRST, partitions, transition: None,
                 });
@@ -537,7 +537,7 @@ mod tests {
     }
 
     const PROD_MODELS: &str = "
-        CREATE RELAY orders SCHEMA order_event UNBRANCHED;
+        CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
         CREATE SCHEMA order_event ( id U64, amount I64 );
     ";
 

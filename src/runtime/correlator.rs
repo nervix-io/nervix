@@ -195,7 +195,7 @@ impl CorrelatorOutputCompileContext<'_> {
                 &original_parsed,
                 &local_namespaces,
                 self.runtime.available_materialized_streams,
-                self.runtime.current_branching,
+                self.runtime.current_parametrization,
             )
             .change_context_lazy(invalid_output)?;
         bindings.extend(materialized_bindings);
@@ -1537,14 +1537,14 @@ mod tests {
             ("status", ParseAsType::String),
             ("score", ParseAsType::I64),
         ]);
-        let branching = test_branching(&[("tenant", ParseAsType::String)]);
+        let parametrization = test_parametrization(&[("tenant", ParseAsType::String)]);
         let state_schema = test_schema(&[("status", ParseAsType::String)]);
         let materialized_specs = HashMap::from_iter([(
             named("profiles"),
             RuntimeMaterializedRelaySpec::new(
                 state_schema.arrow_schema(),
                 VmSchemaSensitivity::default(),
-                branching.clone(),
+                parametrization.clone(),
             ),
         )]);
         let program = CorrelatorOutputCompileContext {
@@ -1564,7 +1564,7 @@ mod tests {
                 settings: offloaded_vm_settings(),
                 available_materialized_streams: &materialized_specs,
                 available_lookups: &HashMap::default(),
-                current_branching: &branching,
+                current_parametrization: &parametrization,
                 udfs: None,
             },
         }
@@ -1771,7 +1771,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &materialized_streams,
                 available_lookups: &lookups,
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         };

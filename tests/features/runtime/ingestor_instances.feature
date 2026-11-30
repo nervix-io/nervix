@@ -21,7 +21,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT broker
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -31,7 +31,7 @@ Feature: Ingestor instances are independent placement units
         OFFSET BY CONSUMER GROUP 'instance_group_{{test_id}}' START AT EARLIEST INSTANCES 3
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -83,7 +83,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE MQTT CLIENT broker
         CONFIG {
           'addr' = '{{mqtt_addr}}'
@@ -92,7 +92,7 @@ Feature: Ingestor instances are independent placement units
         FROM broker TOPIC 'instance_input_{{test_id}}' INSTANCES 3 SESSION CLEAN QOS 0
         MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -148,7 +148,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RABBITMQ CLIENT broker
         CONFIG {
           'addr' = '{{rabbitmq_addr}}'
@@ -157,7 +157,7 @@ Feature: Ingestor instances are independent placement units
         FROM broker QUEUE 'instance_input_{{test_id}}' INSTANCES 3
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -214,7 +214,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE SQS CLIENT broker
         CONFIG {
           'endpoint' = '{{sqs_endpoint}}',
@@ -226,7 +226,7 @@ Feature: Ingestor instances are independent placement units
         FROM broker QUEUE 'instance_input_{{test_id}}' INSTANCES 3
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -281,7 +281,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE NATS CLIENT broker
         CONFIG {
           'addr' = '{{nats_addr}}'
@@ -290,7 +290,7 @@ Feature: Ingestor instances are independent placement units
         FROM broker SUBJECT 'instance_input_{{test_id}}' QUEUE GROUP 'instance_group_{{test_id}}' INSTANCES 3
         MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -342,7 +342,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE PULSAR CLIENT broker
         CONFIG {
           'addr' = '{{pulsar_addr}}'
@@ -351,7 +351,7 @@ Feature: Ingestor instances are independent placement units
         FROM broker TOPIC 'instance_input_{{test_id}}' SUBSCRIPTION 'instance_group_{{test_id}}' PROVISIONED TYPE SHARED INSTANCES 3
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -409,7 +409,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT broker
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -419,7 +419,7 @@ Feature: Ingestor instances are independent placement units
         OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -476,7 +476,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT broker
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -486,7 +486,7 @@ Feature: Ingestor instances are independent placement units
         OFFSET BY CONSUMER GROUP 'instance_group_{{test_id}}' START AT EARLIEST INSTANCES 3
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -543,7 +543,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT broker
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -553,7 +553,7 @@ Feature: Ingestor instances are independent placement units
         OFFSET BY CONSUMER GROUP 'instance_group_{{test_id}}' START AT EARLIEST INSTANCES 3
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -599,7 +599,7 @@ Feature: Ingestor instances are independent placement units
       """
       CREATE <entity> INGESTOR single_source
         <input> INSTANCES 2 MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
 
@@ -634,7 +634,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE PULSAR CLIENT broker CONFIG { 'addr' = 'pulsar://127.0.0.1:6650' };
       """
     When these Plexus statements fail with "reads through one consumer, so it refuses INSTANCES"
@@ -643,7 +643,7 @@ Feature: Ingestor instances are independent placement units
         FROM broker TOPIC 'events' SUBSCRIPTION 'readers' PROVISIONED
         TYPE <kind> INSTANCES 2 MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
 
@@ -663,9 +663,9 @@ Feature: Ingestor instances are independent placement units
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
       CREATE PARAMETRIZER by_other SCHEMA tenant_key TTL 5m PARTITIONS 2;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY other_events SCHEMA event BRANCHED BY by_other;
-      CREATE RELAY plain_events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY other_events SCHEMA event PARAMETRIZED BY by_other;
+      CREATE RELAY plain_events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       """
     When these Plexus statements fail with "INSTANCES PER TRANSPORT PARTITION requires constructing routes to one branch"
@@ -678,11 +678,11 @@ Feature: Ingestor instances are independent placement units
       """
 
     Examples:
-      | nodes | routes                                                                                                                                                                                    |
-      | 1     | TO plain_events INHERIT ALL UNBRANCHED                                                                                                                                                    |
-      | 3     | TO plain_events INHERIT ALL UNBRANCHED                                                                                                                                                    |
-      | 1     | TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE ON MESSAGE ERROR LOG TO other_events INHERIT ALL BRANCHED BY by_other SET tenant = message.tenant |
-      | 3     | TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE ON MESSAGE ERROR LOG TO other_events INHERIT ALL BRANCHED BY by_other SET tenant = message.tenant |
+      | nodes | routes                                                                                                                                                                                            |
+      | 1     | TO plain_events INHERIT ALL UNPARAMETRIZED                                                                                                                                                        |
+      | 3     | TO plain_events INHERIT ALL UNPARAMETRIZED                                                                                                                                                        |
+      | 1     | TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE ON MESSAGE ERROR LOG TO other_events INHERIT ALL PARAMETRIZED BY by_other SET tenant = message.tenant |
+      | 3     | TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE ON MESSAGE ERROR LOG TO other_events INHERIT ALL PARAMETRIZED BY by_other SET tenant = message.tenant |
 
   Scenario Outline: Kafka transport-partition readers require domain offsets
     Given a <nodes> node nervix cluster is started
@@ -694,7 +694,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       """
     When these Plexus statements fail with "KAFKA TOPIC INSTANCES PER TRANSPORT PARTITION requires OFFSET BY DOMAIN"
@@ -703,7 +703,7 @@ Feature: Ingestor instances are independent placement units
         OFFSET BY CONSUMER GROUP 'readers' START AT EARLIEST INSTANCES PER TRANSPORT PARTITION
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
 
@@ -722,7 +722,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE <connector> CLIENT broker CONFIG { <config> };
       """
     When these Plexus statements fail with "invalid integer 'PER'"
@@ -730,7 +730,7 @@ Feature: Ingestor instances are independent placement units
       CREATE <entity> INGESTOR spread_ingestor
         FROM broker <source> INSTANCES PER TRANSPORT PARTITION <after>
         <mode> DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
 
@@ -763,7 +763,7 @@ Feature: Ingestor instances are independent placement units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE PULSAR CLIENT broker
         CONFIG {
           'addr' = '{{pulsar_addr}}'
@@ -773,7 +773,7 @@ Feature: Ingestor instances are independent placement units
         TYPE <subscription_type> INSTANCES PER TRANSPORT PARTITION
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """

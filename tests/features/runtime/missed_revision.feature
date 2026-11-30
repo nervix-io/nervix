@@ -29,9 +29,9 @@ Feature: A node plans each domain's change from the revision that domain runs
         TO SCHEMA lag_event;
       CREATE SCHEMA lag_tenant ( tenant STRING );
       CREATE PARAMETRIZER by_lag_tenant SCHEMA lag_tenant TTL 1h;
-      CREATE RELAY lag_events SCHEMA lag_event BRANCHED BY by_lag_tenant;
-      CREATE RELAY lag_checked_events SCHEMA lag_event BRANCHED BY by_lag_tenant;
-      CREATE RELAY lag_unique_events SCHEMA lag_event BRANCHED BY by_lag_tenant;
+      CREATE RELAY lag_events SCHEMA lag_event PARAMETRIZED BY by_lag_tenant;
+      CREATE RELAY lag_checked_events SCHEMA lag_event PARAMETRIZED BY by_lag_tenant;
+      CREATE RELAY lag_unique_events SCHEMA lag_event PARAMETRIZED BY by_lag_tenant;
       CREATE KAFKA CLIENT lag_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -43,7 +43,7 @@ Feature: A node plans each domain's change from the revision that domain runs
         ON QUIESCE SUSPEND DECODE USING lag_event_codec
         TO lag_events
           INHERIT ALL
-          BRANCHED BY by_lag_tenant
+          PARAMETRIZED BY by_lag_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -55,18 +55,18 @@ Feature: A node plans each domain's change from the revision that domain runs
         ON QUIESCE SUSPEND DECODE USING lag_event_codec
         TO lag_events
           INHERIT ALL
-          BRANCHED BY by_lag_tenant
+          PARAMETRIZED BY by_lag_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION lag_check FROM lag_events
-        BRANCHED BY by_lag_tenant
+        PARAMETRIZED BY by_lag_tenant
         TO lag_checked_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE DEDUPLICATOR lag_dedup FROM lag_checked_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
-        BRANCHED BY by_lag_tenant
+        PARAMETRIZED BY by_lag_tenant
         TO lag_unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE KAFKA TOPIC EMITTER lag_output
         FROM lag_unique_events
@@ -88,13 +88,13 @@ Feature: A node plans each domain's change from the revision that domain runs
       """
       CREATE UNPACED DOMAIN {{failing_domain}};
       CREATE SCHEMA late_event ( event_id STRING, content STRING );
-      CREATE RELAY late_events SCHEMA late_event UNBRANCHED;
-      CREATE RELAY late_unique_events SCHEMA late_event UNBRANCHED;
+      CREATE RELAY late_events SCHEMA late_event UNPARAMETRIZED;
+      CREATE RELAY late_unique_events SCHEMA late_event UNPARAMETRIZED;
       CREATE DEDUPLICATOR late_dedup
         FROM late_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO late_unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """

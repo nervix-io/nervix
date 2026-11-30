@@ -8,7 +8,7 @@ Feature: Typed WASM processor state inspection
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -105,7 +105,7 @@ Feature: Typed WASM processor state inspection
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -187,7 +187,7 @@ Feature: Typed WASM processor state inspection
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -231,11 +231,11 @@ Feature: Typed WASM processor state inspection
       | 3            | 1             |
 
   @wasm_state_inspection
-  Scenario Outline: An unbranched processor reports one unbranched entry
+  Scenario Outline: An unparametrized processor reports one unparametrized entry
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And an unbranched state-counting WASM reset graph is running
+    And an unparametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -246,7 +246,7 @@ Feature: Typed WASM processor state inspection
       """
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE FOR UNBRANCHED LIMIT 1 FORMAT JSONL;
+      SHOW WASM PROCESSOR counting_guest STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSONL;
       """
     Then the last WASM state read contains these facts
       """
@@ -337,7 +337,7 @@ Feature: Typed WASM processor state inspection
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     Given client "reader" is connected to node "node-1"
     When client "reader" submits this Plexus command request
       """
@@ -346,7 +346,7 @@ Feature: Typed WASM processor state inspection
     Then the typed WASM state read refuses with "unknown_entity"
     When client "reader" submits this Plexus command request
       """
-      SHOW WASM PROCESSOR counting_guest STATE FOR UNBRANCHED FORMAT JSONL;
+      SHOW WASM PROCESSOR counting_guest STATE FOR UNPARAMETRIZED FORMAT JSONL;
       """
     Then the typed WASM state read refuses with "invalid_selection"
     When client "reader" submits this Plexus command request

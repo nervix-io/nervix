@@ -16,7 +16,7 @@ Feature: JAQ codec unfolding
       CREATE JAQ JSON CODEC order_lines_codec
         TO SCHEMA order_line
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY order_lines SCHEMA order_line UNBRANCHED;
+      CREATE RELAY order_lines SCHEMA order_line UNPARAMETRIZED;
       CREATE VHOST edge unfold-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT order_lines_endpoint ON edge PATH '/order-lines';
       CREATE HTTP ENDPOINT INGESTOR order_lines_ingestor
@@ -24,7 +24,7 @@ Feature: JAQ codec unfolding
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_lines_codec
         TO order_lines
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -64,7 +64,7 @@ Feature: JAQ codec unfolding
       CREATE JAQ JSON CODEC order_line_stream_codec
         TO SCHEMA order_line
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY order_lines SCHEMA order_line UNBRANCHED;
+      CREATE RELAY order_lines SCHEMA order_line UNPARAMETRIZED;
       CREATE VHOST edge unfold-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT order_lines_endpoint ON edge PATH '/order-lines';
       CREATE HTTP ENDPOINT INGESTOR order_lines_ingestor
@@ -72,7 +72,7 @@ Feature: JAQ codec unfolding
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_line_stream_codec
         TO order_lines
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -112,7 +112,7 @@ Feature: JAQ codec unfolding
       CREATE JAQ JSON CODEC events_codec
         TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge unfold-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events_ingestor
@@ -120,7 +120,7 @@ Feature: JAQ codec unfolding
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING events_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -173,7 +173,7 @@ Feature: JAQ codec unfolding
       CREATE JAQ JSON CODEC flood_codec
         TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION 'if .flood then range(65537) | {user_id: .} else . end';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge unfold-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT flood_endpoint ON edge PATH '/flood';
       CREATE HTTP ENDPOINT INGESTOR flood_ingestor
@@ -181,7 +181,7 @@ Feature: JAQ codec unfolding
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING flood_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -228,7 +228,7 @@ Feature: JAQ codec unfolding
       CREATE JAQ JSON CODEC selected_events_codec
         TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[] | select(.keep)';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -240,7 +240,7 @@ Feature: JAQ codec unfolding
         ON QUIESCE SUSPEND DECODE USING selected_events_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -293,8 +293,8 @@ Feature: JAQ codec unfolding
       CREATE JAQ JSON CODEC split_events_codec
         TO SCHEMA split_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY delivered_events SCHEMA split_event UNBRANCHED;
-      CREATE RELAY held_events SCHEMA split_event UNBRANCHED;
+      CREATE RELAY delivered_events SCHEMA split_event UNPARAMETRIZED;
+      CREATE RELAY held_events SCHEMA split_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -307,13 +307,13 @@ Feature: JAQ codec unfolding
         TO delivered_events
           INHERIT ALL
           WHERE message.target = 'delivered'
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         TO held_events
           INHERIT ALL
           WHERE message.target = 'held'
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -378,8 +378,8 @@ Feature: JAQ codec unfolding
       CREATE JAQ JSON CODEC split_events_codec
         TO SCHEMA split_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY delivered_events SCHEMA split_event UNBRANCHED;
-      CREATE RELAY held_events SCHEMA split_event UNBRANCHED;
+      CREATE RELAY delivered_events SCHEMA split_event UNPARAMETRIZED;
+      CREATE RELAY held_events SCHEMA split_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -392,13 +392,13 @@ Feature: JAQ codec unfolding
         TO delivered_events
           INHERIT ALL
           WHERE message.target = 'delivered'
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         TO held_events
           INHERIT ALL
           WHERE message.target = 'held'
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -458,7 +458,7 @@ Feature: JAQ codec unfolding
         WITH JAQ TRANSFORMATIONS ON INGESTION '.events[]';
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY tenant_events SCHEMA sourced_tenant_event BRANCHED BY by_tenant;
+      CREATE RELAY tenant_events SCHEMA sourced_tenant_event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -473,7 +473,7 @@ Feature: JAQ codec unfolding
         SET source_partition = metadata.partition,
             source_offset = metadata.offset,
             route = coalesce(read_header('route'), 'absent')
-        BRANCHED BY by_tenant SET tenant = message.tenant
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -511,7 +511,7 @@ Feature: JAQ codec unfolding
       CREATE JAQ <format> CODEC notification_codec
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '<transformation>';
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge unfold-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notifications_ingestor
@@ -519,7 +519,7 @@ Feature: JAQ codec unfolding
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

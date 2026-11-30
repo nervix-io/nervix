@@ -158,7 +158,7 @@ func schemaLines(frame []byte) (*session.SubscriptionOpened, []field, []field, [
 }
 
 // rowSchemaLines renders a row schema: a FIELD line per field, then the branch and a KEY line per
-// branch key field when the relay is branched.
+// branch key field when the relay is parametrized.
 func rowSchemaLines(schema *session.RowSchema) ([]field, []field, []string, error) {
 	var fields, keys []field
 	var lines []string
@@ -1656,8 +1656,8 @@ func wasmUnitLines(state *session.WasmUnitStateFacts) ([]string, error) {
 	if reset := state.Reset(nil); reset != nil {
 		scope := ""
 		switch reset.ScopeType() {
-		case session.WasmStateScopeWasmUnbranchedScope:
-			scope = "unbranched"
+		case session.WasmStateScopeWasmUnparametrizedScope:
+			scope = "unparametrized"
 		case session.WasmStateScopeWasmBranchScope:
 			value := new(session.WasmBranchScope)
 			if err := union(reset.Scope, value); err != nil {
@@ -1684,7 +1684,7 @@ func wasmUnitLines(state *session.WasmUnitStateFacts) ([]string, error) {
 
 func wasmBranchLines(entry *session.WasmBranchStateFacts) ([]string, error) {
 	var lines []string
-	branch := "unbranched"
+	branch := "unparametrized"
 	if fingerprint := entry.Branch(nil); fingerprint != nil {
 		rendered, err := wasmFingerprint(fingerprint)
 		if err != nil {

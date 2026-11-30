@@ -13,13 +13,13 @@ Feature: ClickHouse emission
       CREATE SCHEMA event (user_id I64, action STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (user_id integer, action string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MQTT CLIENT ingress CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'clickhouse-idle-{{test_id}}'
       };
       CREATE MQTT TOPIC INGESTOR incoming FROM ingress TOPIC 'clickhouse_idle_{{test_id}}'
         SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE CLICKHOUSE CLIENT outgoing CONFIG {
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix',
@@ -82,7 +82,7 @@ Feature: ClickHouse emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -94,7 +94,7 @@ Feature: ClickHouse emission
         TIMESTAMP NOW
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -159,7 +159,7 @@ Feature: ClickHouse emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -170,7 +170,7 @@ Feature: ClickHouse emission
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;

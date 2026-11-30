@@ -405,7 +405,7 @@ client interfaces, with browser-specific behavior covered through the normal bro
 | Transport stays active during a long command | Keep a session command pending while exercising keepalives and blocking subscription delivery. Control responses and drain work make progress without a transport-induced deadlock. |
 | Node administration completes | Immediately observe eligibility after cordon changes, destination operation after relocation or drain, and effective remaining membership and ownership after node removal. |
 | No-op and session commands complete their own effect | Immediately use an existing valid object after a no-op, publish after subscription creation, and recreate a subscription after deletion under the current session delivery contract. |
-| Streaming remains asynchronous | Start an empty branched graph with generators, windows, and `REQUIRED WAIT`; command completion does not require inventing branches or data. Existing cadence, delivery, and error-policy scenarios continue to pass. |
+| Streaming remains asynchronous | Start an empty parametrized graph with generators, windows, and `REQUIRED WAIT`; command completion does not require inventing branches or data. Existing cadence, delivery, and error-policy scenarios continue to pass. |
 
 Hold-and-release scenarios use explicit progress gates and bounded waits for named events. They
 must prove response ordering without relying on a short silence window or scheduler timing. The

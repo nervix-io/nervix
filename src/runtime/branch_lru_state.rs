@@ -434,7 +434,7 @@ mod tests {
     fn lifecycle_snapshot_refuses_an_absent_incarnation() {
         let snapshot = BranchLruSnapshot {
             entries: vec![BranchLruSnapshotEntry {
-                key: nervix_models::RemoteBranchKey::Unbranched,
+                key: nervix_models::RemoteBranchKey::Unparametrized,
                 last_ingestion_unix_nanos: 42,
                 incarnation: 0,
             }],
@@ -514,7 +514,7 @@ mod tests {
     async fn validating_a_lifecycle_keeps_the_decoder_s_typed_failures() {
         let zero = BranchLruSnapshot {
             entries: vec![BranchLruSnapshotEntry {
-                key: nervix_models::RemoteBranchKey::Unbranched,
+                key: nervix_models::RemoteBranchKey::Unparametrized,
                 last_ingestion_unix_nanos: 42,
                 incarnation: 0,
             }],

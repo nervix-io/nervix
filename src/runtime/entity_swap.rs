@@ -68,13 +68,13 @@ pub(super) struct ProcessorUnitAttach {
     step: EntitySwapStepIndex<ProcessorUnitSwap>,
     had_old_task: bool,
     replacement: Option<ProcessorReplacementPlan>,
-    old_spec: Arc<BranchedProcessorNodeSpec>,
+    old_spec: Arc<ParametrizedProcessorNodeSpec>,
 }
 
 /// The replacement a processor unit starts where it runs on this node.
 struct ProcessorReplacementPlan {
     template: BranchTemplate,
-    spec: Arc<BranchedProcessorNodeSpec>,
+    spec: Arc<ParametrizedProcessorNodeSpec>,
     /// Whether the unit holds only keys the previous partition count placed in it.
     holding: bool,
 }
@@ -238,9 +238,9 @@ impl Runtime {
                     schema.arrow_schema(),
                     schema.vm_sensitivity(),
                     desired_node
-                        .resolved_branching
+                        .resolved_parametrization
                         .clone()
-                        .assured("the schedule resolves every relay branch declaration"),
+                        .assured("the schedule resolves every relay parametrization"),
                 );
                 let owners = RelayOwnerRoutes::new(desired_node.unit_execution_nodes());
                 let publication =
@@ -510,7 +510,7 @@ impl Runtime {
                 .remove(entity)
                 .unwrap_or_default();
             let old_entrypoints = execution
-                .branched_entrypoints
+                .parametrized_entrypoints
                 .remove(&entity.identifier)
                 .unwrap_or_default();
             if !old_tasks.is_empty() || !old_entrypoints.is_empty() {
@@ -543,7 +543,7 @@ impl Runtime {
         Ok(())
     }
 
-    /// Starts the tasks and branched entrypoints `revision` plans for the reingestor `entity`,
+    /// Starts the tasks and parametrized entrypoints `revision` plans for the reingestor `entity`,
     /// where this node runs it. The swap stopped the previous reingestor before its main hold.
     pub(super) async fn swap_reingestor_entity(
         &self,
@@ -618,8 +618,8 @@ impl Runtime {
                 return Err(reingestor_swap_unavailable());
             };
             execution
-                .branched_entrypoints
-                .extend(runtimes.branched_entrypoints);
+                .parametrized_entrypoints
+                .extend(runtimes.parametrized_entrypoints);
             execution.reingestor_tasks.extend(runtimes.tasks);
         }
         Ok(())

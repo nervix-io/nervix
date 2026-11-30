@@ -12,9 +12,9 @@ Feature: Graceful shutdown
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA drain_event ( id I64 );
-      CREATE RELAY drain_input SCHEMA drain_event UNBRANCHED;
-      CREATE RELAY drain_output SCHEMA drain_event UNBRANCHED;
-      CREATE JUNCTION drain_route FROM drain_input UNBRANCHED
+      CREATE RELAY drain_input SCHEMA drain_event UNPARAMETRIZED;
+      CREATE RELAY drain_output SCHEMA drain_event UNPARAMETRIZED;
+      CREATE JUNCTION drain_route FROM drain_input UNPARAMETRIZED
         TO drain_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       RELOCATE JUNCTION drain_route ONTO NODE node-2 IGNORE PREFERENCES;
@@ -51,9 +51,9 @@ Feature: Graceful shutdown
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA bystander_event ( id I64 );
-      CREATE RELAY bystander_input SCHEMA bystander_event UNBRANCHED;
-      CREATE RELAY bystander_output SCHEMA bystander_event UNBRANCHED;
-      CREATE JUNCTION bystander_route FROM bystander_input UNBRANCHED
+      CREATE RELAY bystander_input SCHEMA bystander_event UNPARAMETRIZED;
+      CREATE RELAY bystander_output SCHEMA bystander_event UNPARAMETRIZED;
+      CREATE JUNCTION bystander_route FROM bystander_input UNPARAMETRIZED
         TO bystander_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       RELOCATE RELAY bystander_input ONTO NODE node-1 IGNORE PREFERENCES;
@@ -86,11 +86,11 @@ Feature: Graceful shutdown
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA bystander_event ( id I64 );
-      CREATE RELAY bystander_input SCHEMA bystander_event UNBRANCHED;
-      CREATE RELAY bystander_output SCHEMA bystander_event UNBRANCHED;
-      CREATE JUNCTION bystander_route FROM bystander_input UNBRANCHED
+      CREATE RELAY bystander_input SCHEMA bystander_event UNPARAMETRIZED;
+      CREATE RELAY bystander_output SCHEMA bystander_event UNPARAMETRIZED;
+      CREATE JUNCTION bystander_route FROM bystander_input UNPARAMETRIZED
         TO bystander_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION bystander_echo FROM bystander_input UNBRANCHED
+      CREATE JUNCTION bystander_echo FROM bystander_input UNPARAMETRIZED
         TO bystander_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       RELOCATE RELAY bystander_input ONTO NODE node-1 IGNORE PREFERENCES;
@@ -157,7 +157,7 @@ Feature: Graceful shutdown
       CREATE WIRE JSON SCHEMA handoff_wire MODE STRICT ( event_id integer );
       CREATE WIRE JSON CODEC handoff_codec
         FROM WIRE SCHEMA handoff_wire TO SCHEMA handoff_event;
-      CREATE RELAY handoff_records SCHEMA handoff_event UNBRANCHED CAPACITY 1;
+      CREATE RELAY handoff_records SCHEMA handoff_event UNPARAMETRIZED CAPACITY 1;
       CREATE KAFKA CLIENT handoff_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -167,7 +167,7 @@ Feature: Graceful shutdown
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING handoff_codec
-        TO handoff_records INHERIT ALL UNBRANCHED
+        TO handoff_records INHERIT ALL UNPARAMETRIZED
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER handoff_output FROM handoff_records
@@ -241,7 +241,7 @@ Feature: Graceful shutdown
       CREATE WIRE JSON SCHEMA flush_wire MODE STRICT ( event_id integer );
       CREATE WIRE JSON CODEC flush_codec
         FROM WIRE SCHEMA flush_wire TO SCHEMA flush_event;
-      CREATE RELAY flush_records SCHEMA flush_event UNBRANCHED CAPACITY 1;
+      CREATE RELAY flush_records SCHEMA flush_event UNPARAMETRIZED CAPACITY 1;
       CREATE KAFKA CLIENT flush_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -251,7 +251,7 @@ Feature: Graceful shutdown
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING flush_codec
-        TO flush_records INHERIT ALL UNBRANCHED
+        TO flush_records INHERIT ALL UNPARAMETRIZED
           FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER flush_output FROM flush_records
@@ -294,9 +294,9 @@ Feature: Graceful shutdown
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA cordon_event ( id I64 );
-      CREATE RELAY cordon_input SCHEMA cordon_event UNBRANCHED;
-      CREATE RELAY cordon_output SCHEMA cordon_event UNBRANCHED;
-      CREATE JUNCTION cordon_route FROM cordon_input UNBRANCHED
+      CREATE RELAY cordon_input SCHEMA cordon_event UNPARAMETRIZED;
+      CREATE RELAY cordon_output SCHEMA cordon_event UNPARAMETRIZED;
+      CREATE JUNCTION cordon_route FROM cordon_input UNPARAMETRIZED
         TO cordon_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """
@@ -343,19 +343,19 @@ Feature: Graceful shutdown
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge follower-drain-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/follower-drain';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """
@@ -429,9 +429,9 @@ Feature: Graceful shutdown
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA shutdown_event ( id I64 );
-      CREATE RELAY shutdown_input SCHEMA shutdown_event UNBRANCHED;
-      CREATE RELAY shutdown_output SCHEMA shutdown_event UNBRANCHED;
-      CREATE JUNCTION shutdown_route FROM shutdown_input UNBRANCHED
+      CREATE RELAY shutdown_input SCHEMA shutdown_event UNPARAMETRIZED;
+      CREATE RELAY shutdown_output SCHEMA shutdown_event UNPARAMETRIZED;
+      CREATE JUNCTION shutdown_route FROM shutdown_input UNPARAMETRIZED
         TO shutdown_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """
@@ -483,16 +483,16 @@ Feature: Graceful shutdown
       CREATE WIRE JSON CODEC shutdown_ack_codec
         FROM WIRE SCHEMA shutdown_ack_wire
         TO SCHEMA shutdown_ack_event;
-      CREATE RELAY shutdown_ack_input SCHEMA shutdown_ack_event UNBRANCHED;
-      CREATE RELAY shutdown_ack_output SCHEMA shutdown_ack_event UNBRANCHED;
+      CREATE RELAY shutdown_ack_input SCHEMA shutdown_ack_event UNPARAMETRIZED;
+      CREATE RELAY shutdown_ack_output SCHEMA shutdown_ack_event UNPARAMETRIZED;
       CREATE VHOST edge shutdown-ack-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT shutdown_ack_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR shutdown_ack_ingestor
         FROM shutdown_ack_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING shutdown_ack_codec
-        TO shutdown_ack_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO shutdown_ack_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION shutdown_ack_route FROM shutdown_ack_input UNBRANCHED
+      CREATE JUNCTION shutdown_ack_route FROM shutdown_ack_input UNPARAMETRIZED
         TO shutdown_ack_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE ZEROMQ CLIENT shutdown_ack_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
@@ -554,8 +554,8 @@ Feature: Graceful shutdown
       CREATE WIRE JSON CODEC held_event_codec
         FROM WIRE SCHEMA held_event_wire
         TO SCHEMA held_event;
-      CREATE RELAY held_ingested SCHEMA held_event UNBRANCHED;
-      CREATE RELAY held_routed SCHEMA held_event UNBRANCHED;
+      CREATE RELAY held_ingested SCHEMA held_event UNPARAMETRIZED;
+      CREATE RELAY held_routed SCHEMA held_event UNPARAMETRIZED;
       CREATE VHOST edge held-shutdown-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT held_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR held_ingestor
@@ -564,11 +564,11 @@ Feature: Graceful shutdown
         TIMESTAMP NOW
         TO held_ingested
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 1h MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION held_route FROM held_ingested UNBRANCHED
+      CREATE JUNCTION held_route FROM held_ingested UNPARAMETRIZED
         TO held_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
       CREATE ZEROMQ CLIENT held_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
@@ -609,13 +609,13 @@ Feature: Graceful shutdown
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
@@ -656,7 +656,7 @@ Feature: Graceful shutdown
       CREATE SCHEMA held_event ( sequence I64 );
       CREATE WIRE JSON SCHEMA held_event_wire MODE STRICT ( sequence integer );
       CREATE WIRE JSON CODEC held_event_codec FROM WIRE SCHEMA held_event_wire TO SCHEMA held_event;
-      CREATE RELAY held_events SCHEMA held_event UNBRANCHED;
+      CREATE RELAY held_events SCHEMA held_event UNPARAMETRIZED;
       CREATE VHOST edge held-finish-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT held_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR held_ingestor
@@ -665,7 +665,7 @@ Feature: Graceful shutdown
         TIMESTAMP NOW
         TO held_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -733,8 +733,8 @@ Feature: Graceful shutdown
         TO SCHEMA shutdown_order;
       CREATE SCHEMA shutdown_tenant ( tenant STRING );
       CREATE PARAMETRIZER by_shutdown_tenant SCHEMA shutdown_tenant TTL 5m;
-      CREATE RELAY shutdown_orders SCHEMA shutdown_order BRANCHED BY by_shutdown_tenant;
-      CREATE RELAY shutdown_unique_orders SCHEMA shutdown_order BRANCHED BY by_shutdown_tenant;
+      CREATE RELAY shutdown_orders SCHEMA shutdown_order PARAMETRIZED BY by_shutdown_tenant;
+      CREATE RELAY shutdown_unique_orders SCHEMA shutdown_order PARAMETRIZED BY by_shutdown_tenant;
       CREATE KAFKA CLIENT shutdown_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -746,7 +746,7 @@ Feature: Graceful shutdown
         ON QUIESCE SUSPEND DECODE USING shutdown_order_codec
         TO shutdown_orders
           INHERIT ALL
-          BRANCHED BY by_shutdown_tenant
+          PARAMETRIZED BY by_shutdown_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -754,7 +754,7 @@ Feature: Graceful shutdown
       CREATE DEDUPLICATOR shutdown_order_dedup FROM shutdown_orders
         DEDUPLICATE ON input.order_id
         MAX TIME 10m
-        BRANCHED BY by_shutdown_tenant
+        PARAMETRIZED BY by_shutdown_tenant
         TO shutdown_unique_orders
           INHERIT ALL
           FLUSH EACH 1h MAX BATCH SIZE 1MiB
@@ -824,7 +824,7 @@ Feature: Graceful shutdown
       CREATE WIRE JSON SCHEMA confirm_wire MODE STRICT ( event_id integer );
       CREATE WIRE JSON CODEC confirm_codec
         FROM WIRE SCHEMA confirm_wire TO SCHEMA confirm_event;
-      CREATE RELAY confirm_records SCHEMA confirm_event UNBRANCHED;
+      CREATE RELAY confirm_records SCHEMA confirm_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT confirm_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -834,7 +834,7 @@ Feature: Graceful shutdown
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING confirm_codec
-        TO confirm_records INHERIT ALL UNBRANCHED
+        TO confirm_records INHERIT ALL UNPARAMETRIZED
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER confirm_output FROM confirm_records
@@ -877,7 +877,7 @@ Feature: Graceful shutdown
       CREATE WIRE JSON SCHEMA handoff_confirm_wire MODE STRICT ( event_id integer );
       CREATE WIRE JSON CODEC handoff_confirm_codec
         FROM WIRE SCHEMA handoff_confirm_wire TO SCHEMA handoff_confirm_event;
-      CREATE RELAY handoff_confirm_records SCHEMA handoff_confirm_event UNBRANCHED;
+      CREATE RELAY handoff_confirm_records SCHEMA handoff_confirm_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT handoff_confirm_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -887,7 +887,7 @@ Feature: Graceful shutdown
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING handoff_confirm_codec
-        TO handoff_confirm_records INHERIT ALL UNBRANCHED
+        TO handoff_confirm_records INHERIT ALL UNPARAMETRIZED
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER handoff_confirm_output FROM handoff_confirm_records
@@ -934,7 +934,7 @@ Feature: Graceful shutdown
       CREATE WIRE JSON SCHEMA refused_stop_wire MODE STRICT ( event_id integer );
       CREATE WIRE JSON CODEC refused_stop_codec
         FROM WIRE SCHEMA refused_stop_wire TO SCHEMA refused_stop_event;
-      CREATE RELAY refused_stop_records SCHEMA refused_stop_event UNBRANCHED;
+      CREATE RELAY refused_stop_records SCHEMA refused_stop_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT refused_stop_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}',
         'session.timeout.ms' = '10000'
@@ -945,7 +945,7 @@ Feature: Graceful shutdown
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING refused_stop_codec
-        TO refused_stop_records INHERIT ALL UNBRANCHED
+        TO refused_stop_records INHERIT ALL UNPARAMETRIZED
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER refused_stop_output FROM refused_stop_records
@@ -1002,10 +1002,10 @@ Feature: Graceful shutdown
       CREATE WIRE JSON CODEC eligible_event_codec
         FROM WIRE SCHEMA eligible_event_wire
         TO SCHEMA eligible_event;
-      CREATE RELAY eligible_ingested SCHEMA eligible_event UNBRANCHED;
-      CREATE RELAY eligible_routed SCHEMA eligible_event UNBRANCHED;
-      CREATE RELAY handoff_input SCHEMA eligible_event UNBRANCHED;
-      CREATE RELAY handoff_output SCHEMA eligible_event UNBRANCHED;
+      CREATE RELAY eligible_ingested SCHEMA eligible_event UNPARAMETRIZED;
+      CREATE RELAY eligible_routed SCHEMA eligible_event UNPARAMETRIZED;
+      CREATE RELAY handoff_input SCHEMA eligible_event UNPARAMETRIZED;
+      CREATE RELAY handoff_output SCHEMA eligible_event UNPARAMETRIZED;
       CREATE VHOST edge eligible-shutdown-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT eligible_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR eligible_ingestor
@@ -1013,13 +1013,13 @@ Feature: Graceful shutdown
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING eligible_event_codec
         TO eligible_ingested
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 1h MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION eligible_route FROM eligible_ingested UNBRANCHED
+      CREATE JUNCTION eligible_route FROM eligible_ingested UNPARAMETRIZED
         TO eligible_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
-      CREATE JUNCTION handoff_route FROM handoff_input UNBRANCHED
+      CREATE JUNCTION handoff_route FROM handoff_input UNPARAMETRIZED
         TO handoff_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE ZEROMQ CLIENT eligible_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
@@ -1079,10 +1079,10 @@ Feature: Graceful shutdown
       CREATE WIRE JSON CODEC eligible_event_codec
         FROM WIRE SCHEMA eligible_event_wire
         TO SCHEMA eligible_event;
-      CREATE RELAY eligible_ingested SCHEMA eligible_event UNBRANCHED;
-      CREATE RELAY eligible_routed SCHEMA eligible_event UNBRANCHED;
-      CREATE RELAY handoff_input SCHEMA eligible_event UNBRANCHED;
-      CREATE RELAY handoff_output SCHEMA eligible_event UNBRANCHED;
+      CREATE RELAY eligible_ingested SCHEMA eligible_event UNPARAMETRIZED;
+      CREATE RELAY eligible_routed SCHEMA eligible_event UNPARAMETRIZED;
+      CREATE RELAY handoff_input SCHEMA eligible_event UNPARAMETRIZED;
+      CREATE RELAY handoff_output SCHEMA eligible_event UNPARAMETRIZED;
       CREATE VHOST edge eligible-shutdown-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT eligible_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR eligible_ingestor
@@ -1090,13 +1090,13 @@ Feature: Graceful shutdown
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING eligible_event_codec
         TO eligible_ingested
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 1h MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION eligible_route FROM eligible_ingested UNBRANCHED
+      CREATE JUNCTION eligible_route FROM eligible_ingested UNPARAMETRIZED
         TO eligible_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
-      CREATE JUNCTION handoff_route FROM handoff_input UNBRANCHED
+      CREATE JUNCTION handoff_route FROM handoff_input UNPARAMETRIZED
         TO handoff_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE ZEROMQ CLIENT eligible_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
@@ -1162,8 +1162,8 @@ Feature: Graceful shutdown
       CREATE WIRE JSON CODEC everyone_event_codec
         FROM WIRE SCHEMA everyone_event_wire
         TO SCHEMA everyone_event;
-      CREATE RELAY everyone_ingested SCHEMA everyone_event UNBRANCHED;
-      CREATE RELAY everyone_routed SCHEMA everyone_event UNBRANCHED;
+      CREATE RELAY everyone_ingested SCHEMA everyone_event UNPARAMETRIZED;
+      CREATE RELAY everyone_routed SCHEMA everyone_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT everyone_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -1175,11 +1175,11 @@ Feature: Graceful shutdown
         ON QUIESCE SUSPEND DECODE USING everyone_event_codec
         TO everyone_ingested
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION everyone_route FROM everyone_ingested UNBRANCHED
+      CREATE JUNCTION everyone_route FROM everyone_ingested UNPARAMETRIZED
         TO everyone_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
       CREATE ZEROMQ CLIENT everyone_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
@@ -1238,7 +1238,7 @@ Feature: Graceful shutdown
       CREATE SCHEMA peer_event ( event_id I64 );
       CREATE WIRE JSON SCHEMA peer_wire MODE STRICT ( event_id integer );
       CREATE WIRE JSON CODEC peer_codec FROM WIRE SCHEMA peer_wire TO SCHEMA peer_event;
-      CREATE RELAY peer_records SCHEMA peer_event UNBRANCHED;
+      CREATE RELAY peer_records SCHEMA peer_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT peer_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -1248,7 +1248,7 @@ Feature: Graceful shutdown
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING peer_codec
-        TO peer_records INHERIT ALL UNBRANCHED
+        TO peer_records INHERIT ALL UNPARAMETRIZED
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
@@ -1319,7 +1319,7 @@ Feature: Graceful shutdown
       CREATE WIRE JSON SCHEMA unactivated_wire MODE STRICT ( event_id integer );
       CREATE WIRE JSON CODEC unactivated_codec
         FROM WIRE SCHEMA unactivated_wire TO SCHEMA unactivated_event;
-      CREATE RELAY unactivated_records SCHEMA unactivated_event UNBRANCHED;
+      CREATE RELAY unactivated_records SCHEMA unactivated_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT unactivated_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -1329,7 +1329,7 @@ Feature: Graceful shutdown
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING unactivated_codec
-        TO unactivated_records INHERIT ALL UNBRANCHED
+        TO unactivated_records INHERIT ALL UNPARAMETRIZED
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
@@ -1427,9 +1427,9 @@ Feature: Graceful shutdown
         TO SCHEMA tenant_total;
       CREATE SCHEMA generated_tenant ( tenant STRING );
       CREATE PARAMETRIZER by_generated_tenant SCHEMA generated_tenant TTL 5m;
-      CREATE RELAY tenant_amounts SCHEMA tenant_amount BRANCHED BY by_generated_tenant
+      CREATE RELAY tenant_amounts SCHEMA tenant_amount PARAMETRIZED BY by_generated_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY generated_totals SCHEMA tenant_total BRANCHED BY by_generated_tenant;
+      CREATE RELAY generated_totals SCHEMA tenant_total PARAMETRIZED BY by_generated_tenant;
       CREATE VHOST edge generated-shutdown-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT tenant_amount_ingress ON edge PATH '/amounts';
       CREATE HTTP ENDPOINT INGESTOR tenant_amount_ingestor
@@ -1437,7 +1437,7 @@ Feature: Graceful shutdown
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING tenant_amount_codec
         TO tenant_amounts
           INHERIT ALL
-          BRANCHED BY by_generated_tenant
+          PARAMETRIZED BY by_generated_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -1445,7 +1445,7 @@ Feature: Graceful shutdown
       CREATE GENERATOR tenant_totals
         USING MATERIALIZED STATE tenant_amounts
         EACH 100ms
-        BRANCHED BY by_generated_tenant
+        PARAMETRIZED BY by_generated_tenant
         TO generated_totals
           SET tenant = relay_state.tenant_amounts.tenant,
               total = relay_state.tenant_amounts.amount
@@ -1499,10 +1499,10 @@ Feature: Graceful shutdown
       CREATE WIRE JSON CODEC wait_event_codec
         FROM WIRE SCHEMA wait_event_wire
         TO SCHEMA wait_event;
-      CREATE RELAY wait_state SCHEMA wait_event UNBRANCHED
+      CREATE RELAY wait_state SCHEMA wait_event UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY waiting_input SCHEMA wait_event UNBRANCHED;
-      CREATE RELAY waiting_output SCHEMA wait_event UNBRANCHED;
+      CREATE RELAY waiting_input SCHEMA wait_event UNPARAMETRIZED;
+      CREATE RELAY waiting_output SCHEMA wait_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT wait_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -1514,7 +1514,7 @@ Feature: Graceful shutdown
         ON QUIESCE SUSPEND DECODE USING wait_event_codec
         TO waiting_input
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1525,11 +1525,11 @@ Feature: Graceful shutdown
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wait_event_codec
         TO wait_state
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION wait_for_state FROM waiting_input UNBRANCHED
+      CREATE JUNCTION wait_for_state FROM waiting_input UNPARAMETRIZED
         USING MATERIALIZED STATE wait_state REQUIRED WAIT
         TO waiting_output
           INHERIT ALL
@@ -1591,7 +1591,7 @@ Feature: Graceful shutdown
       CREATE WIRE JSON CODEC stalled_event_codec
         FROM WIRE SCHEMA stalled_event_wire
         TO SCHEMA stalled_event;
-      CREATE RELAY stalled_events SCHEMA stalled_event UNBRANCHED;
+      CREATE RELAY stalled_events SCHEMA stalled_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT stalled_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -1603,7 +1603,7 @@ Feature: Graceful shutdown
         ON QUIESCE SUSPEND DECODE USING stalled_event_codec
         TO stalled_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1641,7 +1641,7 @@ Feature: Graceful shutdown
       """
     And within "30s" Kafka consumer group "nervix_cucumber_shutdown_stalled_{{test_id}}" next offset for topic "shutdown_stalled_{{test_id}}" partition 0 is "at least 1"
 
-  Scenario: Every node stopping at once saves its branched work and ends promptly
+  Scenario: Every node stopping at once saves its parametrized work and ends promptly
     Given graceful shutdown drain is enabled
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -1669,9 +1669,9 @@ Feature: Graceful shutdown
 
       CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
 
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_source_txns;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_source_txns;
 
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_source_txns;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_source_txns;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -1684,7 +1684,7 @@ Feature: Graceful shutdown
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound
         INHERIT ALL
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -1693,7 +1693,7 @@ Feature: Graceful shutdown
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         TO deduped
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -1763,7 +1763,7 @@ Feature: Graceful shutdown
   # The other scenarios of this feature drain before they stop. This node stops as the harness
   # stops nodes by default, straight to terminal teardown, which is where a scenario's cleanup
   # stops every node of its cluster at once.
-  Scenario: A stopping node ends a branched ingestor task that holds a delivery a live peer keeps waiting
+  Scenario: A stopping node ends a parametrized ingestor task that holds a delivery a live peer keeps waiting
     Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -1779,17 +1779,17 @@ Feature: Graceful shutdown
         TO SCHEMA teardown_event;
       CREATE SCHEMA teardown_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m;
-      CREATE RELAY teardown_input SCHEMA teardown_event BRANCHED BY by_tenant;
-      CREATE RELAY teardown_output SCHEMA teardown_event BRANCHED BY by_tenant;
+      CREATE RELAY teardown_input SCHEMA teardown_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY teardown_output SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge teardown-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT teardown_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR teardown_ingestor
         FROM teardown_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING teardown_codec
-        TO teardown_input INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO teardown_input INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION teardown_route FROM teardown_input BRANCHED BY by_tenant
+      CREATE JUNCTION teardown_route FROM teardown_input PARAMETRIZED BY by_tenant
         TO teardown_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """
@@ -1802,7 +1802,7 @@ Feature: Graceful shutdown
       """
       - domain={{domain}} kind=relay name=teardown_input owner=node-2
       """
-    # The relay's owner holds the delivery while it lives, so node-1's branched ingestor task still
+    # The relay's owner holds the delivery while it lives, so node-1's parametrized ingestor task still
     # holds that delivery when node-1 stops.
     Given remote relay admission for domain "{{domain}}" is paused
     When http payload begins posting in the background to node "node-1" with host "teardown-{{test_id}}.example.com" path "/events"
@@ -1810,7 +1810,7 @@ Feature: Graceful shutdown
       {"id":1,"tenant":"acme"}
       """
     Then the remote relay admission pause for domain "{{domain}}" is reached
-    # Terminal teardown ends the branched route at once, as an enforced stop does, however long the
+    # Terminal teardown ends the parametrized route at once, as an enforced stop does, however long the
     # peer would keep that delivery waiting.
     When node "node-1" is stopped while timing shutdown
     Then the last cluster operation completes within "30s"
@@ -1836,17 +1836,17 @@ Feature: Graceful shutdown
         TO SCHEMA teardown_event;
       CREATE SCHEMA teardown_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m;
-      CREATE RELAY teardown_input SCHEMA teardown_event BRANCHED BY by_tenant;
-      CREATE RELAY teardown_output SCHEMA teardown_event BRANCHED BY by_tenant;
+      CREATE RELAY teardown_input SCHEMA teardown_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY teardown_output SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge teardown-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT teardown_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR teardown_ingestor
         FROM teardown_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING teardown_codec
-        TO teardown_input INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO teardown_input INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION teardown_route FROM teardown_input BRANCHED BY by_tenant
+      CREATE JUNCTION teardown_route FROM teardown_input PARAMETRIZED BY by_tenant
         TO teardown_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """

@@ -13,7 +13,7 @@ Feature: NATS declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1' };
       """
     When these Plexus commands are executed on the leader node
@@ -51,7 +51,7 @@ Feature: NATS declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = 'nats://127.0.0.1:1',
         'timeout_ms' = '1000'
@@ -62,7 +62,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT INGESTOR intake
         FROM nats_main SUBJECT '<subscription>' QUEUE GROUP 'Readers-EU' INSTANCES 2
         MODE NO ACK ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR intake;
       """
@@ -104,7 +104,7 @@ Feature: NATS declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -112,7 +112,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT INGESTOR refused
         FROM nats_main SUBJECT 'orders.*' QUEUE GROUP 'Readers' INSTANCES 1
         MODE <mode> ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -137,7 +137,7 @@ Feature: NATS declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -145,7 +145,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT INGESTOR refused
         FROM nats_main SUBJECT 'orders.*' <options>
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -168,7 +168,7 @@ Feature: NATS declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -176,7 +176,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT INGESTOR refused
         FROM nats_main SUBJECT '<subject>' QUEUE GROUP 'Readers' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -201,7 +201,7 @@ Feature: NATS declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -234,7 +234,7 @@ Feature: NATS declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1' };
       """
     When these Plexus commands fail

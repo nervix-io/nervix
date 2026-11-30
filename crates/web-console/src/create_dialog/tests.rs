@@ -983,7 +983,7 @@ fn relay_and_subscription_scope_changes_invalidate_their_references() {
         );
         signals.relay.update(|draft| {
             draft.select_schema(&node(ModelKind::Schema, "order_record"));
-            draft.select_branch(&node(ModelKind::Parametrizer, "by_tenant"));
+            draft.select_parametrizer(&node(ModelKind::Parametrizer, "by_tenant"));
         });
         signals.change_scope(Some(domain("second")));
         let relay = signals.relay.get_untracked();
@@ -1266,7 +1266,7 @@ fn domain_scoped_forms_need_their_captured_domain_and_run_where_they_belong() {
         signals.relay.update(|draft| {
             draft.name = "orders".to_string();
             draft.select_schema(&node(ModelKind::Schema, "order_record"));
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             draft.materialized_state = Some(MaterializedRelayState::LastByTimestamp);
             draft.if_not_exists = true;
         });
@@ -1301,7 +1301,7 @@ fn domain_scoped_forms_need_their_captured_domain_and_run_where_they_belong() {
         let submission = signals.submission().assured("the relay draft is complete");
         assert_eq!(
             command_query(&submission),
-            "CREATE IF NOT EXISTS RELAY orders SCHEMA order_record UNBRANCHED CAPACITY 1 WITH \
+            "CREATE IF NOT EXISTS RELAY orders SCHEMA order_record UNPARAMETRIZED CAPACITY 1 WITH \
              MATERIALIZED STATE LAST BY TIMESTAMP;"
         );
         assert_eq!(command_domain(&submission), Some(&scope));
@@ -1346,7 +1346,7 @@ fn each_form_asks_only_the_questions_its_draft_needs() {
             open_form_controls(signals, CreateKind::Model(ModelKind::Relay)),
             [ChoiceControl::RelaySchema]
         );
-        signals.relay.update(|draft| draft.choose_branched());
+        signals.relay.update(|draft| draft.choose_parametrized());
         assert_eq!(
             open_form_controls(signals, CreateKind::Model(ModelKind::Relay)),
             [ChoiceControl::RelaySchema, ChoiceControl::RelayParametrizer]
@@ -1565,7 +1565,7 @@ fn creation_components_render_each_typed_draft_and_accessible_status() {
         signals.relay.update(|draft| {
             draft.name = "visual_orders".to_string();
             draft.select_schema(&node(ModelKind::Schema, "visual_record"));
-            draft.select_branch(&node(ModelKind::Parametrizer, "by_tenant"));
+            draft.select_parametrizer(&node(ModelKind::Parametrizer, "by_tenant"));
             draft.capacity = "4".to_string();
         });
         signals.open(
@@ -1576,15 +1576,15 @@ fn creation_components_render_each_typed_draft_and_accessible_status() {
         let relay_markup = render();
         assert!(relay_markup.contains("Create relay"));
         assert!(relay_markup.contains("Selected schema: visual_record"));
-        assert!(relay_markup.contains("Selected branch: by_tenant"));
+        assert!(relay_markup.contains("Selected parametrizer: by_tenant"));
         assert!(relay_markup.contains("LAST BY TIMESTAMP"));
         assert!(relay_markup.contains(
-            "CREATE RELAY visual_orders SCHEMA visual_record BRANCHED BY by_tenant CAPACITY 4;"
+            "CREATE RELAY visual_orders SCHEMA visual_record PARAMETRIZED BY by_tenant CAPACITY 4;"
         ));
         signals.change_scope(Some(domain("elsewhere")));
         let changed_markup = render();
         assert!(changed_markup.contains("domain changed. Select a schema again."));
-        assert!(changed_markup.contains("domain changed. Select a branch again."));
+        assert!(changed_markup.contains("domain changed. Select a parametrizer again."));
 
         signals.open_subscription(
             scope,

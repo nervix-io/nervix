@@ -22,12 +22,12 @@ def scoring(session: nx.Session, unique: str) -> Iterator[str]:
     the graph's names, and drops the graph when the test ends."""
 
     prefix = f"notices_{unique}"
-    completed(session, f"CREATE RELAY {prefix}_readings SCHEMA suite_row UNBRANCHED;")
-    completed(session, f"CREATE RELAY {prefix}_ratios SCHEMA suite_row UNBRANCHED;")
+    completed(session, f"CREATE RELAY {prefix}_readings SCHEMA suite_row UNPARAMETRIZED;")
+    completed(session, f"CREATE RELAY {prefix}_ratios SCHEMA suite_row UNPARAMETRIZED;")
     # The divisor is always zero, so the assignment fails every row with an evaluation error.
     completed(
         session,
-        f"CREATE JUNCTION {prefix}_scorer FROM {prefix}_readings UNBRANCHED "
+        f"CREATE JUNCTION {prefix}_scorer FROM {prefix}_readings UNPARAMETRIZED "
         f"TO {prefix}_ratios INHERIT ALL SET amount = input.amount / (input.amount - input.amount) "
         "FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
     )
@@ -35,7 +35,7 @@ def scoring(session: nx.Session, unique: str) -> Iterator[str]:
         session,
         f"CREATE CLIENT PRODUCER INGESTOR {prefix}_in FROM SCHEMA suite_row "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-        f"TIMESTAMP NOW TO {prefix}_readings INHERIT ALL UNBRANCHED FLUSH IMMEDIATE "
+        f"TIMESTAMP NOW TO {prefix}_readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE "
         "ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
     )
     yield prefix

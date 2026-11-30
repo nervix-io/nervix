@@ -75,7 +75,7 @@ use nervix_models::{
     OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, ParametrizerName, ParseAsType, PartitionSeed, RaisedMessageError,
     RejectedErrorClass, RelayName, RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution,
-    RemoteRuntimeField, ReportedError, ResolvedBranching, ResolvedParametrizerPartitions,
+    RemoteRuntimeField, ReportedError, ResolvedParametrization, ResolvedParametrizerPartitions,
     ResourceId, ResourceName, RetryPolicy, RouteConstruction, SchemaFingerprint,
     SignalingProtocolName, SignalingWireFormat, StructuredMessageError, SubscriptionName,
     Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy, WasmSavedStateRejection,
@@ -93,7 +93,7 @@ mod fixture_vocabulary {
     pub(super) use nervix_models::{
         ClusterSchedule, CreateClientHttp, CreateClientPrometheus, CreateClientRabbitMq,
         CreateEmitter, CreateIngestor, CreateReingestor, CreateRelay, DomainSchedule,
-        IngestorEntity, Model, OutputBranch, ScheduledNode, ScheduledNodes,
+        IngestorEntity, Model, RouteParametrization, ScheduledNode, ScheduledNodes,
     };
 }
 #[cfg(test)]
@@ -170,9 +170,7 @@ use crate::{
         RuntimeMetrics, RuntimeMetricsSnapshot,
     },
     registry::{
-        BranchAckBoundary, BranchedNodeSpecs, BranchedProcessorNodeSpec,
-        BranchedProcessorOperationSpec, BranchedProcessorOutputSpec, BranchedProcessorOutputsSpec,
-        BranchedProcessorSpec, ClientIngestorPlan, ClientIngestorStartPlan, DomainActivationPlan,
+        BranchAckBoundary, ClientIngestorPlan, ClientIngestorStartPlan, DomainActivationPlan,
         DynamicExecutionUpdate, EndpointIntakeStartPlan, EndpointRequestPlan, EntitySwapExecution,
         EntrypointPlans, ExecutionDelta, ExecutionNode, ExecutionRevision, ExecutionUnit,
         GeneratorExecutionPlan, GeneratorRoutePlan, HttpEndpointIngestorStartPlan,
@@ -182,12 +180,14 @@ use crate::{
         LoweredConstruction, MessageErrorCompileSchemas, MessageErrorRouteKey,
         MessageErrorRouteSpecs, MqttIngestorStartPlan, MqttTopicIngestorStartPlan,
         NatsIngestorStartPlan, NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan,
-        PlannedClusterRevision, PlannedCodec, PlannedCodecWireFormat, PlannedEntryRoute,
-        PlannedRouteBranch, PlannedSignalingProtocol, PrometheusIngestorStartPlan,
-        PrometheusQueryIngestorStartPlan, PulsarIngestorStartPlan, PulsarTopicIngestorStartPlan,
-        RabbitMqIngestorStartPlan, RabbitMqQueueIngestorStartPlan, RedisIngestorStartPlan,
-        RedisPubSubIngestorStartPlan, ReingestorInputPlan, ReingestorPlan, SqsIngestorStartPlan,
-        SqsQueueIngestorStartPlan, SwapStopOrder, SyslogIngestorStartPlan,
+        ParametrizedNodeSpecs, ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
+        ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec,
+        ParametrizedProcessorSpec, PlannedClusterRevision, PlannedCodec, PlannedCodecWireFormat,
+        PlannedEntryRoute, PlannedRouteParametrization, PlannedSignalingProtocol,
+        PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan, PulsarIngestorStartPlan,
+        PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan, RabbitMqQueueIngestorStartPlan,
+        RedisIngestorStartPlan, RedisPubSubIngestorStartPlan, ReingestorInputPlan, ReingestorPlan,
+        SqsIngestorStartPlan, SqsQueueIngestorStartPlan, SwapStopOrder, SyslogIngestorStartPlan,
         SyslogListenerIngestorStartPlan, TransportInputPlan, WasmModulePlan,
         WebsocketsConnectionIngestorStartPlan, WebsocketsEndpointIngestorStartPlan,
         WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan, ZeroMqPullIngestorStartPlan,
@@ -520,7 +520,7 @@ use entity_gate::{
 pub(crate) use entrypoint_routes::EntrypointBindingError;
 use entrypoint_routes::{
     BoundEntryRoute, BoundIngestorRoutes, BoundReingestorInput, BoundReingestorRoute,
-    BoundRouteBranch, RelayRuntimeHandles,
+    BoundRouteParametrization, RelayRuntimeHandles,
 };
 pub(in crate::runtime) use events::RuntimeEvents;
 use filter_map::{
@@ -540,10 +540,10 @@ use http_request_fields::{
 };
 use inferencer_state::ReplicatedInferencerState;
 use ingest_group::{
-    BatchPayload, BoundIngestor, BoundIngestorInput, BranchedEntrypointInput, ClientBatchDispatch,
-    ClientBatchMetadata, IngestGroupDispatch, IngestRouteCollector, IngestorDependencies,
+    BatchPayload, BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata,
+    EntrypointInput, IngestGroupDispatch, IngestRouteCollector, IngestorDependencies,
     IngestorRouteRuntimes, PayloadDecodeFailure, RawIngestAcceptance, RefusedEntry, SplitPayloads,
-    decode_ingested_payload, prepare_branched_entrypoint_input,
+    decode_ingested_payload, prepare_parametrized_entrypoint_input,
 };
 use ingest_metadata::{
     BRANCH_NAMESPACE, INGEST_METADATA_NAMESPACE, INGEST_PAYLOAD_NAMESPACE,
@@ -710,21 +710,21 @@ use test_fixtures::{
     TWO_ITEM_TEST_CHANNEL_CAPACITY, TestIngestHeaders, TestWindow, accepted_large_value_batch,
     accepted_work_after_cpu_room, accepted_zero_charge_work_after_cpu_room,
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
-    branch_key, branch_lifecycle_snapshot, branch_model, branched_by, construction, domain,
-    execute_filter_map_for_test, expression, ingest_metadata_for_test,
-    install_test_domain_execution, install_unpaced_test_domain, junction_branch_template,
-    key_label, named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings,
-    paced_domain_state, planned_entrypoints_for_test, processor_branched_by,
+    branch_key, branch_lifecycle_snapshot, construction, domain, execute_filter_map_for_test,
+    expression, ingest_metadata_for_test, install_test_domain_execution,
+    install_unpaced_test_domain, junction_branch_template, key_label, named, nonzero_capacity,
+    offloaded_route_program, offloaded_vm_settings, paced_domain_state, parametrized_by,
+    parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, row_value,
-    runtime_with_dns, scheduled_model, string_branch_key, test_branching, test_domain_clock,
+    runtime_with_dns, scheduled_model, string_branch_key, test_domain_clock,
     test_domain_clock_authority, test_execution_revision, test_ingestor_quiesce_control,
-    test_named_branching, test_optional_schema, test_relay_boundary_services, test_schema,
-    u32_branch_key, unbranched_subscription_definition, unpaced_domain_state,
-    validate_wasm_test_output_groups, validate_wasm_test_outputs, vm_input_from_test_rows,
-    wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,
-    wasm_guest_stream, wasm_input_acks, wasm_input_for_records, wasm_input_for_values,
-    wasm_test_generated_output, wasm_test_output, window_aggregate, window_outputs, window_plan,
-    with_inherit_all,
+    test_named_parametrization, test_optional_schema, test_parametrization,
+    test_relay_boundary_services, test_schema, u32_branch_key, unpaced_domain_state,
+    unparametrized_subscription_definition, validate_wasm_test_output_groups,
+    validate_wasm_test_outputs, vm_input_from_test_rows, wait_for_persisted_runtime_state_lsm,
+    wasm_generated_pool, wasm_guest_column, wasm_guest_stream, wasm_input_acks,
+    wasm_input_for_records, wasm_input_for_values, wasm_test_generated_output, wasm_test_output,
+    window_aggregate, window_outputs, window_plan, with_inherit_all,
 };
 #[cfg(test)]
 pub(crate) use test_fixtures::{FilledCpuClass, single_worker_executor};
@@ -800,7 +800,7 @@ use window_state::{
 };
 
 #[cfg(test)]
-use crate::registry::{PlannedModel, branched_node_specs_from_models};
+use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
 
 #[cfg(test)]
 #[cfg_attr(

@@ -523,7 +523,7 @@ fn registration(arbitrary: &mut Arbitrary<'_>) -> RemoteAckRegistration {
 /// validates the key against what a branch is.
 fn branch_key(arbitrary: &mut Arbitrary<'_>) -> nervix_models::RemoteBranchKey {
     if !arbitrary.entropy().flag() {
-        return nervix_models::RemoteBranchKey::Unbranched;
+        return nervix_models::RemoteBranchKey::Unparametrized;
     }
     let count = arbitrary.entropy().count(KEY_FIELDS);
     let mut fields = Vec::with_capacity(count);
@@ -921,7 +921,7 @@ fn a_grant_request_refused_for_a_registrar_frees_the_registrations_read_before_i
             domain: DomainName::parse("orders").assured("a literal domain name"),
             relay: RelayName::parse("accepted").assured("a literal relay name"),
             unit: nervix_models::Unit::SINGLE,
-            key: nervix_models::RemoteBranchKey::Unbranched,
+            key: nervix_models::RemoteBranchKey::Unparametrized,
             metadata: Vec::new(),
             acks: vec![
                 Some(registered_by(1, "registrar-read-before-the-refused-one")),

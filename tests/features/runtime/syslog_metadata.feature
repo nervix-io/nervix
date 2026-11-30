@@ -16,7 +16,7 @@ Feature: Syslog listener transport metadata
       CREATE SCHEMA received_syslog (message STRING, peer_addr STRING OPTIONAL, transport STRING OPTIONAL, tls_peer STRING);
       CREATE WIRE JSON SCHEMA syslog_payload_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC payload_json FROM WIRE SCHEMA syslog_payload_wire TO SCHEMA syslog_payload;
-      CREATE RELAY events SCHEMA received_syslog UNBRANCHED;
+      CREATE RELAY events SCHEMA received_syslog UNPARAMETRIZED;
       CREATE SYSLOG CLIENT metadata_listener CONFIG {'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'};
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM metadata_listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING payload_json
@@ -25,7 +25,7 @@ Feature: Syslog listener transport metadata
               transport = metadata.transport,
               tls_peer = coalesce(metadata.tls_peer, 'unverified')
           WHERE metadata.transport = 'udp'
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observed TO events;
       START;
@@ -67,7 +67,7 @@ Feature: Syslog listener transport metadata
       CREATE SCHEMA received_syslog (message STRING, peer_addr STRING OPTIONAL, transport STRING OPTIONAL, tls_peer STRING);
       CREATE WIRE JSON SCHEMA syslog_payload_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC payload_json FROM WIRE SCHEMA syslog_payload_wire TO SCHEMA syslog_payload;
-      CREATE RELAY events SCHEMA received_syslog UNBRANCHED;
+      CREATE RELAY events SCHEMA received_syslog UNPARAMETRIZED;
       CREATE SYSLOG CLIENT metadata_listener CONFIG {'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}'};
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM metadata_listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING payload_json
@@ -76,7 +76,7 @@ Feature: Syslog listener transport metadata
               transport = metadata.transport,
               tls_peer = coalesce(metadata.tls_peer, 'unverified')
           WHERE metadata.transport = 'tcp'
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observed TO events;
       START;
@@ -138,7 +138,7 @@ Feature: Syslog listener transport metadata
       CREATE SCHEMA received_syslog (message STRING, peer_addr STRING OPTIONAL, transport STRING OPTIONAL, tls_peer STRING);
       CREATE WIRE JSON SCHEMA syslog_payload_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC payload_json FROM WIRE SCHEMA syslog_payload_wire TO SCHEMA syslog_payload;
-      CREATE RELAY events SCHEMA received_syslog UNBRANCHED;
+      CREATE RELAY events SCHEMA received_syslog UNPARAMETRIZED;
       CREATE SYSLOG CLIENT metadata_listener MOUNT syslog_tls VERSION 1 CONFIG {
         'protocol' = 'tls',
         'addr' = '{{syslog_ingest_addr}}',
@@ -152,7 +152,7 @@ Feature: Syslog listener transport metadata
               transport = metadata.transport,
               tls_peer = coalesce(metadata.tls_peer, 'unverified')
           WHERE metadata.transport = 'tls'
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observed TO events;
       START;

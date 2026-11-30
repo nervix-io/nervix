@@ -36,7 +36,7 @@ Feature: RabbitMQ TLS resource mounts
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_rabbit_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_rabbit_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_rabbit_notifications;
         CREATE RABBITMQ CLIENT rabbit_tls
         MOUNT dev_tls VERSION 1
         CONFIG {
@@ -50,7 +50,7 @@ Feature: RabbitMQ TLS resource mounts
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_rabbit_notifications
+        PARAMETRIZED BY by_rabbit_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -96,7 +96,7 @@ Feature: RabbitMQ TLS resource mounts
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_tls MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '{{rabbitmq_tls_addr}}',
         'tls_ca_file' = '{{dev_tls}}/ca.pem'
@@ -106,7 +106,7 @@ Feature: RabbitMQ TLS resource mounts
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;

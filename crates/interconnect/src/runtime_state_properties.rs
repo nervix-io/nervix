@@ -888,9 +888,9 @@ fn runtime_state_wire_variant_boundaries() {
             for kind in ModelKind::iter() {
                 nervix_primitives::task::consume_budget().await;
                 for branch_key in [
-                    nervix_models::RemoteBranchKey::Unbranched,
+                    nervix_models::RemoteBranchKey::Unparametrized,
                     nervix_models::RemoteBranchKey::Direct(fields.clone().into()),
-                    nervix_models::RemoteBranchKey::branched(
+                    nervix_models::RemoteBranchKey::parametrized(
                         fields.clone().into(),
                         Some(nervix_models::InheritedPartitionOrigin {
                             partition: nervix_models::ExternalPartition::new(7),
@@ -985,7 +985,7 @@ fn runtime_state_wire_variant_boundaries() {
                 sequence: u64::MAX,
             },
             removed: vec![
-                nervix_models::RemoteBranchKey::Unbranched,
+                nervix_models::RemoteBranchKey::Unparametrized,
                 nervix_models::RemoteBranchKey::Direct(fields.clone().into()),
             ],
             revised: states

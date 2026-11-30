@@ -493,7 +493,9 @@ impl Runtime {
             }
             (
                 tasks,
-                execution.branched_entrypoints.remove(&entity.identifier),
+                execution
+                    .parametrized_entrypoints
+                    .remove(&entity.identifier),
             )
         };
         let tasks = tasks.unwrap_or_default();

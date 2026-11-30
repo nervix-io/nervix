@@ -24,12 +24,12 @@ use nervix_models::{
     KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, MaterializedRelayState,
     MessageErrorPolicy, MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor,
     NatsEmitter, NatsSubjectEmitter, OtelAggregationTemporality, OtelLogsEmitter, OtelMetric,
-    OtelValueMapping, OutputBranch, PostgresEmitter, PostgresTableEmitter, ProcessorInputs,
-    ProcessorOutputs, PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity,
-    PulsarTopicEmitter, RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
-    SentryEmitter, SentryEventEmitter, SignalingProtobufConfig, SqsEmitterEntity,
-    SyslogCollectorEmitter, SyslogEmitter, SyslogListenerIngestor, WireSchemaField, WireSchemaName,
-    ZeroMqEmitter, ZeroMqPushEmitter,
+    OtelValueMapping, PostgresEmitter, PostgresTableEmitter, ProcessorInputs, ProcessorOutputs,
+    PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity, PulsarTopicEmitter,
+    RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
+    RouteParametrization, SentryEmitter, SentryEventEmitter, SignalingProtobufConfig,
+    SqsEmitterEntity, SyslogCollectorEmitter, SyslogEmitter, SyslogListenerIngestor,
+    WireSchemaField, WireSchemaName, ZeroMqEmitter, ZeroMqPushEmitter,
 };
 use nonzero_ext::nonzero;
 
@@ -38,10 +38,10 @@ use crate::registry::{
     storage::Registry,
     test_fixtures::{
         TOO_LONG_DURATION_TEXT, branch, branch_for_relay, branch_schema, branch_schema_with_types,
-        branched_by, client_model, codec, emitter, endpoint, explicitly_unbranched_relay,
-        ingestor_statement, jaq_native_codec, named, protobuf_codec, relay, relay_branched_by,
-        relay_branched_by_relay_branch, schema, signaling_protocol, temp_db_path,
-        unbranched_transforming_outputs, vhost, wire_schema,
+        client_model, codec, emitter, endpoint, explicitly_unparametrized_relay,
+        ingestor_statement, jaq_native_codec, named, parametrized_by, protobuf_codec, relay,
+        relay_parametrized_by, relay_parametrized_by_relay_branch, schema, signaling_protocol,
+        temp_db_path, unparametrized_transforming_outputs, vhost, wire_schema,
     },
 };
 
@@ -863,13 +863,13 @@ fn sqs_fifo_group_is_validated_at_emitter_creation() {
                 schema("event_schema"),
                 wire_schema("event_wire"),
                 codec("event_codec", "event_schema"),
-                explicitly_unbranched_relay("events", "event_schema"),
+                explicitly_unparametrized_relay("events", "event_schema"),
                 branch_schema_with_types(
                     "tenant_branch_schema",
                     &[("tenant", ParseAsType::String)],
                 ),
                 branch("tenant_branch", "tenant_branch_schema"),
-                relay_branched_by("tenant_events", "event_schema", "tenant_branch"),
+                relay_parametrized_by("tenant_events", "event_schema", "tenant_branch"),
                 Model::ClientSqs(CreateClientSqs {
                     labels: Default::default(),
                     name: named("sqs_main"),
@@ -1268,7 +1268,7 @@ fn mqtt_instances_greater_than_one_are_valid() {
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
                 name: IngestorName::parse("mqtt_ing").expect("valid identifier"),
-                output_routes: unbranched_transforming_outputs("notifications"),
+                output_routes: unparametrized_transforming_outputs("notifications"),
                 input: nervix_models::IngestorInput::Transport(
                     nervix_models::TransportIngestorInput {
                         source: IngestorEntity::Mqtt(MqttIngestor::Topic(MqttTopicIngestor {
@@ -1347,7 +1347,7 @@ fn ingestor_timestamp_field_must_use_rfc3339_schema_type() {
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
                 name: IngestorName::parse("ing").expect("valid identifier"),
-                output_routes: unbranched_transforming_outputs("notifications"),
+                output_routes: unparametrized_transforming_outputs("notifications"),
                 input: nervix_models::IngestorInput::Transport(
                     nervix_models::TransportIngestorInput {
                         source: IngestorEntity::Kafka(KafkaIngestor::Topic(KafkaTopicIngestor {
@@ -1391,7 +1391,7 @@ fn client_ingestor(mode: nervix_models::ClientIngestMode) -> Model {
     Model::Ingestor(CreateIngestor {
         labels: Default::default(),
         name: IngestorName::parse("app_in").expect("valid identifier"),
-        output_routes: unbranched_transforming_outputs("notifications"),
+        output_routes: unparametrized_transforming_outputs("notifications"),
         input: nervix_models::IngestorInput::Client(nervix_models::ClientProducerIngestor {
             schema: SchemaName::parse("event_schema").expect("valid identifier"),
             mode,
@@ -1842,7 +1842,7 @@ fn ingestor_route_validation_accepts_explicit_projection() {
                 }),
                 codec("event_codec", "event_schema"),
                 client_model("broker"),
-                relay_branched_by_relay_branch("notifications", "transformed_schema"),
+                relay_parametrized_by_relay_branch("notifications", "transformed_schema"),
                 branch_schema("tenant_branch", &["tenant"]),
                 branch_for_relay("notifications", "tenant_branch"),
                 Model::Ingestor(CreateIngestor {
@@ -1856,7 +1856,7 @@ fn ingestor_route_validation_accepts_explicit_projection() {
                         .expect("route construction must parse"),
                         flush_policy: None,
                         message_error_policy: MessageErrorPolicy::Log,
-                        branch: Some(branched_by("notifications", &["tenant"])),
+                        parametrization: Some(parametrized_by("notifications", &["tenant"])),
                     }]))
                     .with_flush_policy(FlushPolicy::Each {
                         interval: "100ms".to_string(),
@@ -1949,7 +1949,7 @@ fn ingestor_filter_map_compile_errors_are_reported_on_leader() {
                     .expect("route construction must parse"),
                     flush_policy: None,
                     message_error_policy: MessageErrorPolicy::Log,
-                    branch: Some(OutputBranch::Unbranched),
+                    parametrization: Some(RouteParametrization::Unparametrized),
                 }]))
                 .with_flush_policy(FlushPolicy::Each {
                     interval: "100ms".to_string(),
@@ -2049,7 +2049,7 @@ fn ingestor_inherit_all_except_rejects_required_uninitialized_field() {
                     .expect("route construction must parse"),
                     flush_policy: None,
                     message_error_policy: MessageErrorPolicy::Log,
-                    branch: Some(OutputBranch::Unbranched),
+                    parametrization: Some(RouteParametrization::Unparametrized),
                 }]))
                 .with_flush_policy(FlushPolicy::Each {
                     interval: "100ms".to_string(),
@@ -2124,8 +2124,8 @@ fn emitter_accepts_same_schema_inputs_from_different_named_branches() {
                 wire_schema("event_wire"),
                 codec("event_codec", "event_schema"),
                 client_model("broker_out"),
-                relay_branched_by("source_a", "event_schema", "branch_a"),
-                relay_branched_by("source_b", "event_schema", "branch_b"),
+                relay_parametrized_by("source_a", "event_schema", "branch_a"),
+                relay_parametrized_by("source_b", "event_schema", "branch_b"),
                 branch_schema("value_branch", &["value"]),
                 branch("branch_a", "value_branch"),
                 branch("branch_b", "value_branch"),
@@ -2215,7 +2215,7 @@ fn emitter_materialized_state_must_match_every_input_branch() {
         relay: named("profiles"),
         policy: nervix_models::MaterializedStatePolicy::RequiredSkip,
     }];
-    let Model::Relay(mut profiles) = relay_branched_by("profiles", "event_schema", "branch_a")
+    let Model::Relay(mut profiles) = relay_parametrized_by("profiles", "event_schema", "branch_a")
     else {
         unreachable!("relay helper must build a relay model")
     };
@@ -2229,8 +2229,8 @@ fn emitter_materialized_state_must_match_every_input_branch() {
                 wire_schema("event_wire"),
                 codec("event_codec", "event_schema"),
                 client_model("broker_out"),
-                relay_branched_by("source_a", "event_schema", "branch_a"),
-                relay_branched_by("source_b", "event_schema", "branch_b"),
+                relay_parametrized_by("source_a", "event_schema", "branch_a"),
+                relay_parametrized_by("source_b", "event_schema", "branch_b"),
                 Model::Relay(profiles),
                 branch_schema("value_branch", &["value"]),
                 branch("branch_a", "value_branch"),
@@ -2330,7 +2330,7 @@ fn a_syslog_ingestor_rejects_a_client_of_another_connector() {
                 Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
                     name: named("syslog_ing"),
-                    output_routes: unbranched_transforming_outputs("notifications"),
+                    output_routes: unparametrized_transforming_outputs("notifications"),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::from(SyslogListenerIngestor {
@@ -2396,7 +2396,7 @@ fn an_endpoint_ingestor_rejects_an_endpoint_of_the_other_type() {
                 Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
                     name: named("web_in"),
-                    output_routes: unbranched_transforming_outputs("notifications"),
+                    output_routes: unparametrized_transforming_outputs("notifications"),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::Http(HttpIngestor::Endpoint(

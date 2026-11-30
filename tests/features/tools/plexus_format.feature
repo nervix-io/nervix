@@ -103,7 +103,7 @@ Feature: Plexus file formatting
       use    demo;
 
       CREATE RELAY orders // keep me
-        SCHEMA order UNBRANCHED CAPACITY 1;
+        SCHEMA order UNPARAMETRIZED CAPACITY 1;
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"
     Then the formatter exits with code 0
@@ -112,7 +112,7 @@ Feature: Plexus file formatting
       USE demo;
 
       CREATE RELAY orders // keep me
-        SCHEMA order UNBRANCHED CAPACITY 1;
+        SCHEMA order UNPARAMETRIZED CAPACITY 1;
       """
 
   Scenario: A pooled client is rewritten with its pool clause between the type and the mount
@@ -323,7 +323,7 @@ Feature: Plexus file formatting
       create mqtt topic ingestor sensor_readings
         from mqtt_main topic 'Sensors' session clean qos 0 mode no ack on quiesce drop
         decode using reading_codec
-        to readings unbranched flush immediate on message error log
+        to readings unparametrized flush immediate on message error log
         on general error log;
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"
@@ -454,14 +454,14 @@ Feature: Plexus file formatting
     Given a Plexus file "pipeline.plexus" containing
       """
       create junction peaks from sensors where (max(input.readings) > 10) filter where (output.total > 0)
-        unbranched to alerts inherit all flush immediate on message error log;
+        unparametrized to alerts inherit all flush immediate on message error log;
       create deduplicator distinct_peaks from sensors deduplicate on max(input.readings), input.id
-        max time 10m unbranched to distinct_readings inherit all flush immediate on message error log;
-      create reorderer peaks_in_order from sensors by max(input.readings) max time 10s unbranched
+        max time 10m unparametrized to distinct_readings inherit all flush immediate on message error log;
+      create reorderer peaks_in_order from sensors by max(input.readings) max time 10s unparametrized
         to ordered_readings inherit all flush immediate on message error log;
       create correlator suffix_matches left from sensors where right(left.name, 2) = right.suffix
         right from labels where output.id > 0 correlate where left.id = right.id match earliest
-        max time 5s on correlation timeout drop, drop unbranched to matched set id = left.id
+        max time 5s on correlation timeout drop, drop unparametrized to matched set id = left.id
         flush immediate on message error log;
       alter junction peaks set filter where concat(input.name, replace(input.name, 'a', 'b')) != '',
         set detached;
@@ -474,7 +474,7 @@ Feature: Plexus file formatting
         FROM sensors WHERE max(input.readings) > 10
         ATTACHED
         FILTER WHERE output.total > 0
-        UNBRANCHED
+        UNPARAMETRIZED
         TO alerts
           INHERIT ALL
           FLUSH IMMEDIATE
@@ -484,7 +484,7 @@ Feature: Plexus file formatting
         ATTACHED
         DEDUPLICATE ON max(input.readings), input.id
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO distinct_readings
           INHERIT ALL
           FLUSH IMMEDIATE
@@ -494,7 +494,7 @@ Feature: Plexus file formatting
         ATTACHED
         BY max(input.readings)
         MAX TIME 10s
-        UNBRANCHED
+        UNPARAMETRIZED
         TO ordered_readings
           INHERIT ALL
           FLUSH IMMEDIATE
@@ -507,7 +507,7 @@ Feature: Plexus file formatting
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
-        UNBRANCHED
+        UNPARAMETRIZED
         TO matched
           SET id = left.id
           FLUSH IMMEDIATE
@@ -521,16 +521,16 @@ Feature: Plexus file formatting
     Given a Plexus file "trips.plexus" containing
       """
       create junction route_trips from trips where input.to > 0 and on > by
-        filter where output.to != max unbranched
+        filter where output.to != max unparametrized
         to routed set to = input.to, on = to + 1, by = input.by where on > 0
         flush immediate on message error log;
       create deduplicator distinct_trips from trips deduplicate on input.to, by max time 10m
-        unbranched to distinct_trips_out inherit to, on flush immediate on message error log;
-      create reorderer ordered_trips from trips by input.by, max max time 10s unbranched
+        unparametrized to distinct_trips_out inherit to, on flush immediate on message error log;
+      create reorderer ordered_trips from trips by input.by, max max time 10s unparametrized
         to ordered_trips_out inherit all except on flush immediate on message error log;
       create correlator matched_trips left from trips where left.to > 0 right from stops
         correlate where left.to = right.match match earliest max time 5s
-        on correlation timeout drop, drop unbranched to matched set to = left.to
+        on correlation timeout drop, drop unparametrized to matched set to = left.to
         flush immediate on message error log;
       create HTTP REQUEST EMITTER trip_requests from routed ATTACHED to api method mode path path
         mode ack retry policy backoff 250ms max 30s without body
@@ -548,7 +548,7 @@ Feature: Plexus file formatting
         FROM trips WHERE input.to > 0 AND on > by
         ATTACHED
         FILTER WHERE output.to != max
-        UNBRANCHED
+        UNPARAMETRIZED
         TO routed
           SET to = input.to,
               on = to + 1,
@@ -561,7 +561,7 @@ Feature: Plexus file formatting
         ATTACHED
         DEDUPLICATE ON input.to, by
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO distinct_trips_out
           INHERIT to, on
           FLUSH IMMEDIATE
@@ -571,7 +571,7 @@ Feature: Plexus file formatting
         ATTACHED
         BY input.by, max
         MAX TIME 10s
-        UNBRANCHED
+        UNPARAMETRIZED
         TO ordered_trips_out
           INHERIT ALL EXCEPT on
           FLUSH IMMEDIATE
@@ -584,7 +584,7 @@ Feature: Plexus file formatting
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
-        UNBRANCHED
+        UNPARAMETRIZED
         TO matched
           SET to = left.to
           FLUSH IMMEDIATE
@@ -608,7 +608,7 @@ Feature: Plexus file formatting
     Given a Plexus file "spans.plexus" containing
       """
       create junction closed_spans from spans where input.end > input.from and `end` > 0
-        unbranched using materialized state limits default { `end` = 1 }
+        unparametrized using materialized state limits default { `end` = 1 }
         to closed set `end` = input.end, `from` = input.from, `status` = udf::case(input.in)
         where `in` > 0 flush immediate on message error log;
       create subscription watch to closed where `end` > 0 and input.from = 1;
@@ -620,7 +620,7 @@ Feature: Plexus file formatting
       CREATE JUNCTION closed_spans
         FROM spans WHERE input.end > input.from AND `end` > 0
         ATTACHED
-        UNBRANCHED
+        UNPARAMETRIZED
         USING MATERIALIZED STATE limits DEFAULT { `end` = 1 }
         TO closed
           SET `end` = input.end,

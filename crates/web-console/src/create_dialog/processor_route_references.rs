@@ -22,7 +22,7 @@ use super::{
     ChoiceControl, CreateSignals, RequestSender,
     choice_group::ChoiceGroup,
     event_target_value,
-    processor_draft::{NodeBranchDraft, ProcessorFamily},
+    processor_draft::{NodeParametrizationDraft, ProcessorFamily},
 };
 
 /// The branch's key fields, for a route of a processor declaring a named branch.
@@ -35,7 +35,7 @@ fn BranchKeyReferences(
 ) -> impl IntoView {
     let draft = signals.processor(family);
     view! {
-        <Show when=move || matches!(draft.get().branching, NodeBranchDraft::Branched(_)) fallback=|| ()>
+        <Show when=move || matches!(draft.get().parametrization, NodeParametrizationDraft::Parametrized(_)) fallback=|| ()>
             <ChoiceGroup class_name="create-processor-branch-key-fields" label="Branch key fields to assign"
                 control=ChoiceControl::ProcessorBranchKeyField signals=signals request_tx=request_tx
                 session_generation=session_generation show_detail=true />

@@ -45,13 +45,13 @@ fn an_unaddressable_instance_count_is_refused_before_unit_materialization() {
     );
 }
 
-fn graph(instances: IngestorInstances, branched: bool) -> super::super::graph::ActiveGraph {
+fn graph(instances: IngestorInstances, parametrized: bool) -> super::super::graph::ActiveGraph {
     let mut source = ingestor_statement(
         "source",
         "events",
         "json",
         "broker",
-        if branched { &["value"] } else { &[] },
+        if parametrized { &["value"] } else { &[] },
     );
     let IngestorInput::Transport(input) = &mut source.input else {
         unreachable!("the fixture reads Kafka")
@@ -68,13 +68,13 @@ fn graph(instances: IngestorInstances, branched: bool) -> super::super::graph::A
         client_model("broker"),
         Model::Ingestor(source),
     ];
-    if branched {
+    if parametrized {
         let mut branch = branch_for_relay("events", "row");
         let Model::Parametrizer(declaration) = &mut branch else {
             unreachable!("the fixture declares a branch")
         };
         declaration.partitions = ParametrizerPartitions::Direct(nonzero!(4u16));
-        models.extend([branch, relay_branched_by_relay_branch("events", "row")]);
+        models.extend([branch, relay_parametrized_by_relay_branch("events", "row")]);
     } else {
         models.push(relay("events", "row"));
     }

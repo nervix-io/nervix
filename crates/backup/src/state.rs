@@ -109,7 +109,7 @@ impl ArchiveRecord for WasmStateDescriptor {
     fn decode(path: &str, bytes: &[u8]) -> Result<Self, Report<ArchiveReadError>> {
         let wire: WasmStateDescriptorWire = decode_record(path, Self::KIND, Self::VERSION, bytes)?;
         validate_branch(path, &wire.branch)?;
-        if wire.branch.is_branched() != wire.branch_fingerprint.is_some() {
+        if wire.branch.is_parametrized() != wire.branch_fingerprint.is_some() {
             return Err(invalid(path, "WASM branch fingerprint"));
         }
         let generation = WasmStateGeneration::try_from(wire.generation)
@@ -528,7 +528,7 @@ mod tests {
             schema: SchemaFingerprint::from_digest([3; 32]),
             revision: 1,
             branches: vec![BranchLifecycleEntry {
-                key: nervix_models::BranchKeyFields::Unbranched,
+                key: nervix_models::BranchKeyFields::Unparametrized,
                 last_ingestion: Timestamp::from_unix_nanos(0),
                 incarnation: 0,
             }],

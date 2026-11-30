@@ -253,7 +253,7 @@ TO received_syslog
   SET peer_addr = metadata.peer_addr,
       transport = metadata.transport,
       tls_peer = metadata.tls_peer
-  UNBRANCHED
+  UNPARAMETRIZED
   FLUSH IMMEDIATE
   ON MESSAGE ERROR LOG
 ```

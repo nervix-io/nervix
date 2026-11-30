@@ -72,16 +72,16 @@ fn resolved_branch_schemas_preserve_configuration_across_label_edits() {
         }],
     };
     let branch = "tenants".try_into().assured("the branch name is valid");
-    let before = crate::ResolvedBranching::branched(
+    let before = crate::ResolvedParametrization::parametrized(
         branch,
         schema.clone(),
         crate::ResolvedParametrizerPartitions::ONE,
     );
     schema.labels = labels(&[("owner", "Second")]);
-    let after = crate::ResolvedBranching::branched(
+    let after = crate::ResolvedParametrization::parametrized(
         before
             .parametrizer()
-            .assured("the fixture is branched")
+            .assured("the fixture is parametrized")
             .clone(),
         schema.clone(),
         crate::ResolvedParametrizerPartitions::ONE,
@@ -91,7 +91,7 @@ fn resolved_branch_schemas_preserve_configuration_across_label_edits() {
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&after)
         .assured("the complete resolved branch archives");
     assert_eq!(
-        rkyv::from_bytes::<crate::ResolvedBranching, rkyv::rancor::Error>(&bytes)
+        rkyv::from_bytes::<crate::ResolvedParametrization, rkyv::rancor::Error>(&bytes)
             .assured("the current resolved branch restores"),
         after,
     );
@@ -104,10 +104,10 @@ fn resolved_branch_schemas_preserve_configuration_across_label_edits() {
         "CREATE SCHEMA tenant_key (\n  tenant STRING SENSITIVE\n);"
     );
     schema.fields[0].sensitive = false;
-    let changed = crate::ResolvedBranching::branched(
+    let changed = crate::ResolvedParametrization::parametrized(
         before
             .parametrizer()
-            .assured("the fixture is branched")
+            .assured("the fixture is parametrized")
             .clone(),
         schema,
         crate::ResolvedParametrizerPartitions::ONE,

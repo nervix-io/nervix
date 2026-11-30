@@ -10,7 +10,7 @@ Feature: NATS message metadata and publication envelopes
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_tls_scheme_addr}}' };
       CREATE NATS SUBJECT EMITTER events_out FROM events
         TO nats_main SUBJECT 'tls_refusal_{{test_id}}'
@@ -45,7 +45,7 @@ Feature: NATS message metadata and publication envelopes
         timestamp DATETIME OPTIONAL, delivered U64 OPTIONAL );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA tagged UNBRANCHED;
+      CREATE RELAY events SCHEMA tagged UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS STREAM INGESTOR stream_events
         FROM nats_main STREAM 'metadata_{{test_id}}' CONSUMER 'reader_{{test_id}}'
@@ -54,7 +54,7 @@ Feature: NATS message metadata and publication envelopes
         TO events INHERIT ALL SET subject = metadata.subject, reply = metadata.reply,
             stream = metadata.stream, consumer = metadata.consumer, sequence = metadata.sequence,
             timestamp = metadata.timestamp, delivered = metadata.delivered
-        UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -83,14 +83,14 @@ Feature: NATS message metadata and publication envelopes
       CREATE SCHEMA tagged ( seq I64, subject STRING OPTIONAL, reply STRING OPTIONAL );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA tagged UNBRANCHED;
+      CREATE RELAY events SCHEMA tagged UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS SUBJECT INGESTOR nats_events
         FROM nats_main SUBJECT 'metadata_{{test_id}}.*' QUEUE GROUP 'metadata_{{test_id}}'
         INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
         TO events INHERIT ALL SET subject = metadata.subject, reply = coalesce(metadata.reply, 'no_reply')
         WHERE metadata.subject = 'metadata_{{test_id}}.created' OR metadata.subject = 'metadata_{{test_id}}.updated'
-        UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -133,13 +133,13 @@ Feature: NATS message metadata and publication envelopes
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY requests SCHEMA event UNBRANCHED;
-      CREATE RELAY responses SCHEMA event UNBRANCHED;
+      CREATE RELAY requests SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY responses SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS SUBJECT INGESTOR request_in
         FROM nats_main SUBJECT 'request_in_{{test_id}}' QUEUE GROUP 'request_in_{{test_id}}'
         INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO requests INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE NATS SUBJECT EMITTER request_out FROM requests
         TO nats_main SUBJECT 'request_{{test_id}}'
@@ -149,7 +149,7 @@ Feature: NATS message metadata and publication envelopes
       CREATE NATS SUBJECT INGESTOR response_in
         FROM nats_main SUBJECT 'response_{{test_id}}' QUEUE GROUP 'response_{{test_id}}'
         INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO responses INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO responses INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION response_subscription TO responses;
       START;
@@ -201,12 +201,12 @@ Feature: NATS message metadata and publication envelopes
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS SUBJECT INGESTOR events_in
         FROM nats_main SUBJECT 'ordered_headers_in_{{test_id}}' QUEUE GROUP 'headers_{{test_id}}'
         INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE NATS SUBJECT EMITTER events_out FROM events
         TO nats_main SUBJECT 'ordered_headers_out_{{test_id}}'

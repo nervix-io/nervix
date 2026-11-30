@@ -217,7 +217,7 @@ Feature: MQTT sessions belong to their declared ingestor
       CREATE HTTP ENDPOINT ingress ON edge PATH '/items';
       CREATE HTTP ENDPOINT INGESTOR posted FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING item_codec
-        TO output INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION session_output TO output;
       """
@@ -242,9 +242,9 @@ Feature: MQTT sessions belong to their declared ingestor
       ALTER MQTT TOPIC INGESTOR events
         SET FROM proxied TOPIC 'replacement_{{test_id}}'
         SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
-      CREATE RELAY spare SCHEMA item UNBRANCHED;
-      CREATE RELAY spare_copy SCHEMA item UNBRANCHED;
-      CREATE JUNCTION copier FROM spare UNBRANCHED
+      CREATE RELAY spare SCHEMA item UNPARAMETRIZED;
+      CREATE RELAY spare_copy SCHEMA item UNPARAMETRIZED;
+      CREATE JUNCTION copier FROM spare UNPARAMETRIZED
         TO spare_copy SET user_id = input.user_id
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       COMMIT;
@@ -299,7 +299,7 @@ Feature: MQTT sessions belong to their declared ingestor
       CREATE HTTP ENDPOINT ingress ON edge PATH '/items';
       CREATE HTTP ENDPOINT INGESTOR posted FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING item_codec
-        TO output INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION session_output TO output;
       """

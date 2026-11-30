@@ -54,7 +54,7 @@ it does not randomize placement or disable the scheduler's normal heuristics.
 
 ## Execution Units And Hop Classes
 
-A runtime node has one or more execution units. Unbranched work and a branch with one partition
+A runtime node has one or more execution units. Unparametrized work and a branch with one partition
 have one unit. A branch with several partitions has one unit per partition index. An instanced
 ingestor has one unit per instance index. Each unit has its own primary owner, replicas and
 ownership transition. Branch keys within one partition share that partition's owner.

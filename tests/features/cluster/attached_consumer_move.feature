@@ -21,7 +21,7 @@ Feature: Attached acknowledgements across consumer moves
       CREATE SCHEMA moved_sink_key ( branch_name STRING );
       CREATE PARAMETRIZER moved_sink_branch SCHEMA moved_sink_key TTL 5m;
       CREATE RELAY moved_sink_records SCHEMA moved_sink_event
-        BRANCHED BY moved_sink_branch CAPACITY 1;
+        PARAMETRIZED BY moved_sink_branch CAPACITY 1;
       CREATE KAFKA CLIENT moved_sink_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -31,7 +31,7 @@ Feature: Attached acknowledgements across consumer moves
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING moved_sink_codec
         TO moved_sink_records INHERIT ALL
-          BRANCHED BY moved_sink_branch SET branch_name = message.branch_name
+          PARAMETRIZED BY moved_sink_branch SET branch_name = message.branch_name
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER moved_emitter
@@ -131,7 +131,7 @@ Feature: Attached acknowledgements across consumer moves
       CREATE WIRE JSON SCHEMA owner_move_wire MODE STRICT ( event_id string );
       CREATE WIRE JSON CODEC owner_move_codec
         FROM WIRE SCHEMA owner_move_wire TO SCHEMA owner_move_event;
-      CREATE RELAY owner_move_records SCHEMA owner_move_event UNBRANCHED CAPACITY 1;
+      CREATE RELAY owner_move_records SCHEMA owner_move_event UNPARAMETRIZED CAPACITY 1;
       CREATE KAFKA CLIENT owner_move_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -140,7 +140,7 @@ Feature: Attached acknowledgements across consumer moves
           OFFSET BY CONSUMER GROUP 'owner_move_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING owner_move_codec
-        TO owner_move_records INHERIT ALL UNBRANCHED
+        TO owner_move_records INHERIT ALL UNPARAMETRIZED
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER owner_move_sibling

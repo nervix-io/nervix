@@ -48,6 +48,10 @@ ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-ABCDEFG2-your-secret';
 ACTIVATE LICENSE EPHEMERAL WITH KEY 'NVXK-ABCDEFG2-your-secret';
 ```
 
+If you lose an activation's reply, retrying that command with the same execution reference reports
+whether the original activation succeeded. If you released the license in the meantime, the retry
+leaves it released. A new activation uses a new execution reference.
+
 ## Staying Licensed
 
 A licensed cluster's leader talks to the licensing service at `https://licensing.nervix.io`, the

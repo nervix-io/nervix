@@ -5,13 +5,13 @@
 //! - **Owns.** The subscription fan-out of one relay, the row definition its subscribers were
 //!   attached under, and ending every subscriber before a batch of any other definition can reach
 //!   it.
-//! - **Depends on.** The relay fan-out channel, compiled schemas, and the resolved branching the
+//! - **Depends on.** The relay fan-out channel, compiled schemas, and the resolved parametrization the
 //!   vocabulary describes.
 //! - **Must not know.** Sessions, clients, the wire encoding of rows, or why a relay was redefined.
 //!
 //! A subscriber announces the rows it delivers once, when it opens, and reads every later batch
 //! positionally against that announcement. The relay fan-out outlives rebuilds, so without a fence
-//! a relay redeclared with other fields, another branching, or a field that became sensitive would
+//! a relay redeclared with other fields, another parametrization, or a field that became sensitive would
 //! hand its new batches to subscribers that describe and redact them by the old definition.
 //! Declaring a different definition, or withdrawing the relay, therefore closes every subscriber
 //! first; each drains what it already received and then sees its receiver end.
@@ -26,20 +26,26 @@ use nervix_primitives::sync::atomic::fence;
 use super::*;
 
 /// What the rows a subscriber announces depend on: the relay's payload fields with their types,
-/// nullability and sensitivity, and its branching with the fields of its branch key.
+/// nullability and sensitivity, and its parametrization with the fields of its branch key.
 #[derive(Debug, Clone)]
 pub(crate) struct RelaySubscriptionDefinition {
     payload: Arc<CompiledSchema>,
-    branching: ResolvedBranching,
+    parametrization: ResolvedParametrization,
 }
 
 impl RelaySubscriptionDefinition {
-    pub(crate) fn new(payload: Arc<CompiledSchema>, branching: ResolvedBranching) -> Self {
-        Self { payload, branching }
+    pub(crate) fn new(
+        payload: Arc<CompiledSchema>,
+        parametrization: ResolvedParametrization,
+    ) -> Self {
+        Self {
+            payload,
+            parametrization,
+        }
     }
 
-    pub(in crate::runtime) fn is_branched(&self) -> bool {
-        !self.branching.is_unbranched()
+    pub(in crate::runtime) fn is_parametrized(&self) -> bool {
+        !self.parametrization.is_unparametrized()
     }
 }
 
@@ -47,7 +53,7 @@ impl RelaySubscriptionDefinition {
 /// a change of the count leaves the definition they attached to unchanged.
 impl PartialEq for RelaySubscriptionDefinition {
     fn eq(&self, other: &Self) -> bool {
-        *self.payload == *other.payload && self.branching.same_key_as(&other.branching)
+        *self.payload == *other.payload && self.parametrization.same_key_as(&other.parametrization)
     }
 }
 
@@ -182,7 +188,7 @@ mod tests {
         };
         RelaySubscriptionDefinition::new(
             Arc::new(compile_schema(&schema)),
-            ResolvedBranching::unbranched(),
+            ResolvedParametrization::unparametrized(),
         )
     }
 

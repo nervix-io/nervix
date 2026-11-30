@@ -66,7 +66,7 @@ in:
 | Context | Window aggregates | `read_header`, `read_headers` | `LOOKUP_HASH_MAP` | `now()`, `uuid_v4()`, `uuid_v7()` |
 | --- | --- | --- | --- | --- |
 | Ingestor `FILTER WHERE` and route `INHERIT`, `SET`, and `WHERE` | No | On a header-capable ingestor | Yes | Yes |
-| `BRANCHED BY ... SET` on ingestors and reingestors | No | No | Yes | Yes |
+| `PARAMETRIZED BY ... SET` on ingestors and reingestors | No | No | Yes | Yes |
 | Processor `FROM ... WHERE` and `FILTER WHERE`, and the routes of junctions, deduplicators, reorderers, reingestors, inferencers, and WASM processors | No | No | Yes | Yes |
 | Window route `SET` | Yes, and only here | No | No | Yes |
 | Window route `WHERE` | No | No | Yes | Yes |
@@ -206,7 +206,7 @@ The sections below name the kind and message of every failure. A failed message 
 the failed operation, and the message then takes its context's error handling:
 
 - A failure in route construction (`INHERIT`, `SET`, route `WHERE`, and `INVOKE`), in an ingestor's
-  `FILTER WHERE` or `BRANCHED BY ... SET`, in a generator route, and in an emitter's
+  `FILTER WHERE` or `PARAMETRIZED BY ... SET`, in a generator route, and in an emitter's
   `FROM ... WHERE`, route, or `VALUES` hands the message to the route's `ON MESSAGE ERROR` policy;
   an ingestor `FILTER WHERE` failure goes to the policy of every route. `SET` runs before route
   `WHERE`, so a `SET` failure is reported even for a message that `WHERE` would drop. A failed
@@ -218,7 +218,7 @@ the failed operation, and the message then takes its context's error handling:
 - A failure in a session subscription's `WHERE` skips the record, and the session is told how many
   records the filter skipped.
 - Deduplication keys, reorderer `BY` expressions, `CORRELATE WHERE` conditions, inferencer `INPUTS`
-  mappings, and a reingestor's `BRANCHED BY ... SET` have no message-error route. A reingestor whose
+  mappings, and a reingestor's `PARAMETRIZED BY ... SET` have no message-error route. A reingestor whose
   branch construction fails for one message fails every message of that batch: the failure is
   logged, and none of them is acknowledged. Keep expressions that can fail out of them, or guard
   them with a conditional, `TRY_CAST`, or `TRY_JSON_VALUE`.
@@ -2299,7 +2299,7 @@ bytes per bucket for each histogram, which `MAX STATE SIZE` does not count.
 
 `APPROX_COUNT_DISTINCT`, `APPROX_QUANTILE`, and `APPROX_TOP_K` answer from bounded sketches instead
 of the retained values. A route that uses one needs its window processor to declare `MAX STATE SIZE`
-and duration `WIDTH` and `STEP`. A branched window also needs its parametrizer to declare
+and duration `WIDTH` and `STEP`. A parametrized window also needs its parametrizer to declare
 `MAX BRANCHES ... EVICT LRU`, as [Window processor](processors.md#window-processor) describes.
 The sketches ignore nulls and
 refuse non-finite floating-point values as described under **Errors** above.
@@ -2324,7 +2324,7 @@ in the window when it emits. A window with duration `WIDTH` `w` and pane length 
 <limit> bytes`. At run time each branch charges the reservation of every sketch in every active pane,
 and of the merged sketch it builds at emission, beside the retained rows and their argument columns,
 and a row that would exceed `MAX STATE SIZE` is refused. The configured worst case per partition
-is `MAX STATE SIZE * MAX BRANCHES`. An unbranched window has one state.
+is `MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one state.
 
 **Expiry.** Panes are merged only from rows still in the active window and rebuilt after stepping,
 so a row that left the window never contributes to a later result. Mergeability does not make a
@@ -2573,11 +2573,11 @@ CREATE SCHEMA latency_window (
   distinct_clients I64
 );
 
-CREATE RELAY access_events SCHEMA access_event UNBRANCHED;
+CREATE RELAY access_events SCHEMA access_event UNPARAMETRIZED;
 
-CREATE RELAY access_summaries SCHEMA access_summary UNBRANCHED;
+CREATE RELAY access_summaries SCHEMA access_summary UNPARAMETRIZED;
 
-CREATE RELAY latency_windows SCHEMA latency_window UNBRANCHED;
+CREATE RELAY latency_windows SCHEMA latency_window UNPARAMETRIZED;
 
 CREATE VHOST functions_edge access.example.com;
 
@@ -2590,14 +2590,14 @@ CREATE HTTP ENDPOINT INGESTOR access_intake
   ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING access_codec
   TO access_events
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE JUNCTION describe_access
   FROM access_events
-  UNBRANCHED
+  UNPARAMETRIZED
   TO access_summaries
     SET client_address = ip_from_string(input.client),
         client_subnet = ip_to_string(ip_trunc(output.client_address, IF ip_family(output.client_address) = 4 THEN 24 ELSE 48 END)),
@@ -2624,7 +2624,7 @@ CREATE WINDOW PROCESSOR access_latency
   WIDTH 10s DURATION
   STEP 10s DURATION
   MAX STATE SIZE 1MiB
-  UNBRANCHED
+  UNPARAMETRIZED
   TO latency_windows
     SET requests = COUNT(input.client),
         mean_latency = AVG(input.latency_ms),

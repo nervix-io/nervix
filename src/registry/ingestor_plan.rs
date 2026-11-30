@@ -34,10 +34,11 @@ use nervix_models::{
     Model, ModelName, MqttIngestMode, MqttIngestor, MqttTopicIngestor, NatsIngestor,
     NatsStreamIngestor, NatsSubjectIngestor, PrometheusIngestor, PulsarIngestMode, PulsarIngestor,
     PulsarTopicIngestor, RabbitMqIngestMode, RabbitMqIngestor, RabbitMqQueueIngestor,
-    RedisIngestor, RedisPubSubIngestor, ResolvedBranching, ScheduledNode, SchemaField, SchemaName,
-    SignalingProtocolName, SqsIngestMode, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
-    SyslogListenerIngestor, Unit, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor,
-    WebsocketsIngestor, ZeroMqIngestor, ZeroMqPullIngestor, parse_duration_text,
+    RedisIngestor, RedisPubSubIngestor, ResolvedParametrization, ScheduledNode, SchemaField,
+    SchemaName, SignalingProtocolName, SqsIngestMode, SqsIngestor, SqsQueueIngestor,
+    SyslogIngestor, SyslogListenerIngestor, Unit, WebsocketsConnectionIngestor,
+    WebsocketsEndpointIngestor, WebsocketsIngestor, ZeroMqIngestor, ZeroMqPullIngestor,
+    parse_duration_text,
 };
 use nervix_primitives::sync::Arc;
 
@@ -893,7 +894,7 @@ impl ClientIngestorStartPlan {
 }
 
 /// The identity of a client ingestor's endpoint contract: the ingestor as producers see it, its
-/// input schema, and the branch declarations its routes construct. Flush cadence is left out, so
+/// input schema, and the parametrizations its routes construct. Flush cadence is left out, so
 /// a change that only retunes flushing keeps every producer attached. Descriptive labels on the
 /// ingestor and its schemas do not participate in the endpoint contract.
 /// Non-security BLAKE3: detects endpoint contract changes; authentication/admission are separate.
@@ -924,18 +925,18 @@ fn client_endpoint_contract(
         .change_context_lazy(unrenderable)?);
     for route in ingestor.output_routes.outputs() {
         add(route.relay.as_str());
-        let branching = activation
+        let parametrization = activation
             .relays
             .get(&route.relay)
-            .map(|relay| &relay.branching);
-        match branching {
+            .map(|relay| &relay.parametrization);
+        match parametrization {
             Some(
-                ResolvedBranching::Branched {
+                ResolvedParametrization::Parametrized {
                     parametrizer,
                     schema,
                     ..
                 }
-                | ResolvedBranching::AwaitingTopology {
+                | ResolvedParametrization::AwaitingTopology {
                     parametrizer,
                     schema,
                 },
@@ -945,7 +946,7 @@ fn client_endpoint_contract(
                     .to_canonical_plexus()
                     .change_context_lazy(unrenderable)?);
             }
-            Some(ResolvedBranching::Unbranched) | None => add("UNBRANCHED"),
+            Some(ResolvedParametrization::Unparametrized) | None => add("UNPARAMETRIZED"),
         }
     }
     Ok(ClientEndpointContract::from_digest(
@@ -1322,8 +1323,8 @@ mod tests {
         CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
         CreateClientSqs, CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq,
         CreateEndpoint, FlushPolicy, GeneralErrorPolicy, IngestorName, MqttQos, MqttSession,
-        NodeRef, OutputBranch, ProcessorOutputs, PrometheusQueryIngestor,
-        PulsarSubscriptionOwnership,
+        NodeRef, ProcessorOutputs, PrometheusQueryIngestor, PulsarSubscriptionOwnership,
+        RouteParametrization,
     };
     use nonzero_ext::nonzero;
     use rstest::rstest;
@@ -1349,7 +1350,7 @@ mod tests {
             name: named("source"),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                 .with_flush_policy(FlushPolicy::Immediate)
-                .with_branch(OutputBranch::Unbranched),
+                .with_parametrization(RouteParametrization::Unparametrized),
             input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
                 source,
                 codec: named("json"),
@@ -2201,7 +2202,7 @@ mod tests {
             name: named("source"),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                 .with_flush_policy(FlushPolicy::Immediate)
-                .with_branch(OutputBranch::Unbranched),
+                .with_parametrization(RouteParametrization::Unparametrized),
             input: nervix_models::IngestorInput::Client(nervix_models::ClientProducerIngestor {
                 schema: named("payload"),
                 mode: nervix_models::ClientIngestMode {

@@ -41,13 +41,13 @@ Feature: Codecs carry DURATION values
       CREATE WIRE JSON CODEC timing_codec FROM WIRE SCHEMA timing_wire TO SCHEMA timing
         ENCODE fraction AS SECONDS, micros AS MICROS, millis AS MILLIS, nanos AS NANOS,
           seconds AS SECONDS, text AS ISO8601, waits AS SECONDS;
-      CREATE RELAY timings SCHEMA timing UNBRANCHED;
+      CREATE RELAY timings SCHEMA timing UNPARAMETRIZED;
       CREATE VHOST edge json-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/timings';
       CREATE HTTP ENDPOINT INGESTOR timing_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timing_codec
-        TO timings INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT json_durations CONFIG {
         'endpoint' = '{{http_receiver.json_durations}}', 'timeout_ms' = 5000
@@ -133,16 +133,16 @@ Feature: Codecs carry DURATION values
         ENCODE float_ceil AS SECONDS CEIL, float_floor AS SECONDS FLOOR, float_plain AS SECONDS,
           float_round AS SECONDS ROUND, whole_ceil AS SECONDS CEIL, whole_floor AS SECONDS FLOOR,
           whole_round AS SECONDS ROUND;
-      CREATE RELAY requests SCHEMA request UNBRANCHED;
-      CREATE RELAY roundings SCHEMA rounding UNBRANCHED;
+      CREATE RELAY requests SCHEMA request UNPARAMETRIZED;
+      CREATE RELAY roundings SCHEMA rounding UNPARAMETRIZED;
       CREATE VHOST edge rounded-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/requests';
       CREATE HTTP ENDPOINT INGESTOR request_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_codec
-        TO requests INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION round_requests FROM requests UNBRANCHED
+      CREATE JUNCTION round_requests FROM requests UNPARAMETRIZED
         TO roundings
           SET id = input.id,
               float_ceil = <value>,
@@ -203,17 +203,17 @@ Feature: Codecs carry DURATION values
       CREATE WIRE JSON SCHEMA waiting_wire MODE STRICT (id string, wait integer);
       CREATE WIRE JSON CODEC waiting_codec FROM WIRE SCHEMA waiting_wire TO SCHEMA waiting
         ENCODE wait AS SECONDS;
-      CREATE RELAY requests SCHEMA request UNBRANCHED;
-      CREATE RELAY waitings SCHEMA waiting UNBRANCHED;
-      CREATE RELAY refusals SCHEMA refusal UNBRANCHED;
+      CREATE RELAY requests SCHEMA request UNPARAMETRIZED;
+      CREATE RELAY waitings SCHEMA waiting UNPARAMETRIZED;
+      CREATE RELAY refusals SCHEMA refusal UNPARAMETRIZED;
       CREATE VHOST edge whole-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/requests';
       CREATE HTTP ENDPOINT INGESTOR request_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_codec
-        TO requests INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION time_requests FROM requests UNBRANCHED
+      CREATE JUNCTION time_requests FROM requests UNPARAMETRIZED
         TO waitings
           SET id = input.id,
               wait = IF input.id = 'whole' THEN 2s ELSE 1.5s END
@@ -282,14 +282,14 @@ Feature: Codecs carry DURATION values
         ENCODE waits AS NANOS;
       CREATE WIRE JSON CODEC writing_codec FROM WIRE SCHEMA waiting_wire TO SCHEMA waiting
         ENCODE waits AS SECONDS;
-      CREATE RELAY waitings SCHEMA waiting UNBRANCHED;
-      CREATE RELAY refusals SCHEMA refusal UNBRANCHED;
+      CREATE RELAY waitings SCHEMA waiting UNPARAMETRIZED;
+      CREATE RELAY refusals SCHEMA refusal UNPARAMETRIZED;
       CREATE VHOST edge listed-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/waitings';
       CREATE HTTP ENDPOINT INGESTOR waiting_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO waitings INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO waitings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT listed_durations CONFIG {
         'endpoint' = '{{http_receiver.listed_durations}}', 'timeout_ms' = 5000
@@ -362,13 +362,13 @@ Feature: Codecs carry DURATION values
       );
       CREATE WIRE JSON CODEC checked_codec FROM WIRE SCHEMA checked_wire TO SCHEMA checked
         ENCODE millis AS MILLIS, nanos AS NANOS, seconds AS SECONDS ROUND, text AS ISO8601;
-      CREATE RELAY checks SCHEMA checked UNBRANCHED;
+      CREATE RELAY checks SCHEMA checked UNPARAMETRIZED;
       CREATE VHOST edge checked-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/checks';
       CREATE HTTP ENDPOINT INGESTOR check_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING checked_codec
-        TO checks INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO checks INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION checks_subscription TO checks;
       START;
@@ -471,13 +471,13 @@ Feature: Codecs carry DURATION values
       CREATE WIRE CBOR CODEC timing_codec FROM WIRE SCHEMA timing_wire TO SCHEMA timing
         ENCODE fraction AS SECONDS, micros AS MICROS, millis AS MILLIS, nanos AS NANOS,
           seconds AS SECONDS FLOOR, text AS ISO8601, waits AS SECONDS;
-      CREATE RELAY timings SCHEMA timing UNBRANCHED;
+      CREATE RELAY timings SCHEMA timing UNPARAMETRIZED;
       CREATE VHOST edge cbor-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/timings';
       CREATE HTTP ENDPOINT INGESTOR timing_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timing_codec
-        TO timings INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT cbor_durations CONFIG {
         'endpoint' = '{{http_receiver.cbor_durations}}', 'timeout_ms' = 5000
@@ -546,13 +546,13 @@ Feature: Codecs carry DURATION values
       CREATE WIRE AVRO CODEC timing_codec FROM WIRE SCHEMA timing_wire TO SCHEMA timing
         ENCODE nanos AS NANOS, micros AS MICROS CEIL, millis AS MILLIS, fraction AS SECONDS,
           text AS ISO8601, whole_waits AS MILLIS, float_waits AS SECONDS;
-      CREATE RELAY timings SCHEMA timing UNBRANCHED;
+      CREATE RELAY timings SCHEMA timing UNPARAMETRIZED;
       CREATE VHOST edge avro-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/timings';
       CREATE HTTP ENDPOINT INGESTOR timing_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timing_codec
-        TO timings INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT avro_durations CONFIG {
         'endpoint' = '{{http_receiver.avro_durations}}', 'timeout_ms' = 5000
@@ -601,13 +601,13 @@ Feature: Codecs carry DURATION values
       CREATE SCHEMA timed (id STRING, wait DURATION);
       CREATE JAQ JSON CODEC timed_codec TO SCHEMA timed
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '{id: .id, wait: .wait}';
-      CREATE RELAY timed_events SCHEMA timed UNBRANCHED;
+      CREATE RELAY timed_events SCHEMA timed UNPARAMETRIZED;
       CREATE VHOST edge jaq-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/timed';
       CREATE HTTP ENDPOINT INGESTOR timed_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timed_codec
-        TO timed_events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO timed_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT jaq_durations CONFIG {
         'endpoint' = '{{http_receiver.jaq_durations}}', 'timeout_ms' = 5000

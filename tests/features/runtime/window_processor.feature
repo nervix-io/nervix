@@ -17,18 +17,18 @@ Feature: Window processor runtime behavior
       CREATE WIRE JSON CODEC window_codec FROM WIRE SCHEMA window_wire TO SCHEMA window_input;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 2 EVICT LRU;
-      CREATE RELAY window_inputs SCHEMA window_input BRANCHED BY by_tenant;
-      CREATE RELAY window_outputs SCHEMA window_output BRANCHED BY by_tenant;
+      CREATE RELAY window_inputs SCHEMA window_input PARAMETRIZED BY by_tenant;
+      CREATE RELAY window_outputs SCHEMA window_output PARAMETRIZED BY by_tenant;
       CREATE VHOST edge window-drain-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR window_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
-        TO window_inputs INHERIT ALL BRANCHED BY by_tenant
+        TO window_inputs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR moving_window FROM window_inputs
-        WIDTH 3 MESSAGES STEP 3 MESSAGES BRANCHED BY by_tenant
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO window_outputs
           SET tenant = FIRST(input.tenant),
               first_value = FIRST(input.value),
@@ -94,18 +94,18 @@ Feature: Window processor runtime behavior
       CREATE WIRE JSON CODEC window_codec FROM WIRE SCHEMA window_wire TO SCHEMA window_input;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 2 EVICT LRU;
-      CREATE RELAY window_inputs SCHEMA window_input BRANCHED BY by_tenant;
-      CREATE RELAY window_outputs SCHEMA window_output BRANCHED BY by_tenant;
+      CREATE RELAY window_inputs SCHEMA window_input PARAMETRIZED BY by_tenant;
+      CREATE RELAY window_outputs SCHEMA window_output PARAMETRIZED BY by_tenant;
       CREATE VHOST edge window-move-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR window_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
-        TO window_inputs INHERIT ALL BRANCHED BY by_tenant
+        TO window_inputs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR moving_window FROM window_inputs
-        WIDTH 3 MESSAGES STEP 3 MESSAGES BRANCHED BY by_tenant
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO window_outputs
           SET tenant = FIRST(input.tenant),
               first_value = FIRST(input.value),
@@ -182,9 +182,9 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries_copy SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries_copy SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -192,7 +192,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -200,7 +200,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR tumbling_latency FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), adjusted_sample_count = COUNT(input.latency) + 2, first_latency = FIRST(input.latency), last_latency = LAST(input.latency), total_latency = SUM(input.latency)
         ON MESSAGE ERROR LOG
@@ -289,8 +289,8 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -298,7 +298,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -306,7 +306,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR sliding_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 1 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), first_latency = FIRST(input.latency), last_latency = LAST(input.latency), min_latency = MIN(input.latency), max_latency = MAX(input.latency), total_latency = SUM(input.latency), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '0ms')
         ON MESSAGE ERROR LOG;
@@ -391,8 +391,8 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -400,7 +400,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -408,7 +408,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR restart_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency), collected = COLLECT_VEC(input.latency)
         ON MESSAGE ERROR LOG;
@@ -485,8 +485,8 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -494,7 +494,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -502,7 +502,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR histogram_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
         SET tenant = FIRST(input.tenant), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '2s'), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '2s')
         ON MESSAGE ERROR LOG;
@@ -558,15 +558,15 @@ Feature: Window processor runtime behavior
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_invalid_histogram_latency
         SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_invalid_histogram_latency;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_invalid_histogram_latency;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_invalid_histogram_latency;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_invalid_histogram_latency;
       """
     When these Plexus commands fail with "invalid PERCENTILE_LINEAR_HISTOGRAM delay duration 'not-a-duration': expected number at 0"
       """
       CREATE WINDOW PROCESSOR invalid_histogram_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_invalid_histogram_latency
+        PARAMETRIZED BY by_invalid_histogram_latency
         TO metric_summaries
         SET tenant = FIRST(input.tenant), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, 'not-a-duration')
         ON MESSAGE ERROR LOG;
@@ -576,7 +576,7 @@ Feature: Window processor runtime behavior
       CREATE WINDOW PROCESSOR invalid_histogram_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_invalid_histogram_latency
+        PARAMETRIZED BY by_invalid_histogram_latency
         TO metric_summaries
         SET tenant = FIRST(input.tenant), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '18446744073709551615s 1000000000ns')
         ON MESSAGE ERROR LOG;
@@ -620,8 +620,8 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -629,7 +629,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -637,7 +637,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR described_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
         SET tenant = FIRST(input.tenant), first_latency = FIRST(input.latency), last_latency = LAST(input.latency), min_latency = MIN(input.latency), max_latency = MAX(input.latency), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '2s'), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '2s'), sample_count = COUNT(input.latency), total_latency = SUM(input.latency)
         ON MESSAGE ERROR LOG;
@@ -733,8 +733,8 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -742,7 +742,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -750,7 +750,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR delayed_histogram_latency FROM metrics
         WIDTH 2 MESSAGES
         STEP 1 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
         SET tenant = FIRST(input.tenant), latency_p0 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 0, 10, 0, 100, '2s')
         ON MESSAGE ERROR LOG;
@@ -810,8 +810,8 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -819,7 +819,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -827,7 +827,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR delayed_histogram_timeout FROM metrics
         WIDTH 2 MESSAGES 5s DURATION
         STEP 1 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
         SET tenant = FIRST(input.tenant), latency_p0 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 0, 10, 0, 100, '1s')
         ON MESSAGE ERROR LOG;
@@ -859,7 +859,7 @@ Feature: Window processor runtime behavior
       | 3            | 0             |
       | 3            | 1             |
 
-  @branched_deadline_cache
+  @parametrized_deadline_cache
   Scenario Outline: Duration-only windows flush on a scheduled timeout
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -887,8 +887,8 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -896,7 +896,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -904,7 +904,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR duration_latency FROM metrics
         WIDTH 2s DURATION
         STEP 2s DURATION
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency)
         ON MESSAGE ERROR LOG;
@@ -955,8 +955,8 @@ Feature: Window processor runtime behavior
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -964,7 +964,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -972,7 +972,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR combined_latency FROM metrics
         WIDTH 3 MESSAGES 3s DURATION
         STEP 3 MESSAGES 3s DURATION
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency)
         ON MESSAGE ERROR LOG;
@@ -1012,7 +1012,7 @@ Feature: Window processor runtime behavior
       | 3            | 1             |
 
   @slots_3
-  Scenario Outline: Branched window chains preserve branch keys through output routes
+  Scenario Outline: Parametrized window chains preserve branch keys through output routes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -1043,11 +1043,11 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
-        CREATE RELAY high_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
-        CREATE RELAY low_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
-        CREATE RELAY chain_summaries SCHEMA chain_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY high_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY low_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY chain_summaries SCHEMA chain_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -1055,7 +1055,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -1063,7 +1063,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR first_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO high_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency)
         WHERE total_latency >= 100
@@ -1074,7 +1074,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR second_window FROM high_summaries
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO chain_summaries
         SET tenant = FIRST(input.tenant), high_window_count = COUNT(input.total_latency)
         ON MESSAGE ERROR LOG;
@@ -1153,9 +1153,9 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_totals SCHEMA metric_total BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_extremes SCHEMA metric_extreme BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_totals SCHEMA metric_total PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_extremes SCHEMA metric_extreme PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -1163,7 +1163,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -1171,7 +1171,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR route_scoped_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_totals
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), first_latency = FIRST(input.latency), total_latency = SUM(input.latency)
         ON MESSAGE ERROR LOG
@@ -1308,8 +1308,8 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric_summary;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_metrics SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_kafka_metrics;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_kafka_metrics;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_kafka_metrics;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_kafka_metrics;
         CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -1318,7 +1318,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_kafka_metrics
+        PARAMETRIZED BY by_kafka_metrics
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -1326,7 +1326,7 @@ Feature: Window processor runtime behavior
         CREATE WINDOW PROCESSOR attached_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
-        BRANCHED BY by_kafka_metrics
+        PARAMETRIZED BY by_kafka_metrics
         TO metric_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency)
         ON MESSAGE ERROR LOG;
@@ -1399,8 +1399,8 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric_summary;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_metrics SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_kafka_metrics;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_kafka_metrics;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_kafka_metrics;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_kafka_metrics;
         CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -1409,7 +1409,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_kafka_metrics
+        PARAMETRIZED BY by_kafka_metrics
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -1418,7 +1418,7 @@ Feature: Window processor runtime behavior
         DETACHED
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
-        BRANCHED BY by_kafka_metrics
+        PARAMETRIZED BY by_kafka_metrics
         TO metric_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency)
         ON MESSAGE ERROR LOG;

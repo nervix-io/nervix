@@ -7,7 +7,7 @@ Feature: A restore's unreadable gRPC reply leaves its original execution recover
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA archived_event (key I64);
-      CREATE RELAY archived_input SCHEMA archived_event UNBRANCHED;
+      CREATE RELAY archived_input SCHEMA archived_event UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "codec.nvxb" reporting JSON

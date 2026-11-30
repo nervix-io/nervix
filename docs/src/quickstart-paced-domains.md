@@ -49,7 +49,7 @@ CREATE WIRE JSON CODEC order_event_codec
   ENCODE occurred_at AS RFC3339;
 
 CREATE RELAY replay_orders
-  SCHEMA order_event UNBRANCHED
+  SCHEMA order_event UNPARAMETRIZED
   WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
 CREATE VHOST replay_edge replay.example.com;
@@ -62,7 +62,7 @@ CREATE HTTP ENDPOINT INGESTOR replay_source
   TIMESTAMP AT occurred_at
   TO replay_orders
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -81,12 +81,12 @@ CREATE SCHEMA replay_heartbeat (
   amount I64
 );
 
-CREATE RELAY replay_heartbeats SCHEMA replay_heartbeat UNBRANCHED;
+CREATE RELAY replay_heartbeats SCHEMA replay_heartbeat UNPARAMETRIZED;
 
 CREATE GENERATOR replay_ticker
   USING MATERIALIZED STATE replay_orders
   EACH 10s
-  UNBRANCHED
+  UNPARAMETRIZED
   TO replay_heartbeats
     SET order_id = relay_state.replay_orders.order_id,
         amount = relay_state.replay_orders.amount
@@ -144,7 +144,7 @@ orders; evolves live; and replays history on a logical clock. The manual covers 
 - [Lookups](lookups.md) and [materialized dependencies](processors.md#materialized-relay-state)
   enrich in-flight records from reference data
 - [Sessions](sessions.md) provide the read-only subscriptions used throughout this tutorial
-- [Capacity Planning For Branched Graphs](capacity-planning.md) sizes branched graphs
+- [Capacity Planning For Parametrized Graphs](capacity-planning.md) sizes parametrized graphs
 - [Metrics And Observability](metrics-and-observability.md) instruments everything you just built
 - [Examples](examples.md) collects complete runnable graphs, including the `examples/` directory
   in the repository

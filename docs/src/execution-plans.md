@@ -18,7 +18,7 @@ detailed contracts of their respective engines and integrations.
 
 | Layer | Owns | Passes to the next layer |
 | --- | --- | --- |
-| Language and vocabulary | Structured semantic Models, typed names, branch declarations, resource versions, schedules, and state identities | A Model whose expressions are structured rather than executable text |
+| Language and vocabulary | Structured semantic Models, typed names, parametrizations, resource versions, schedules, and state identities | A Model whose expressions are structured rather than executable text |
 | Registry and decisions | Reference, type, sensitivity, capability, branch, and placement validation; pure schedule classification; construction of typed node and domain plans | A complete execution revision and a typed change decision |
 | Control plane | Committing models, domain state and schedules through consensus; ordering activation, quiescence, ownership handoff, and local installation | The committed schedule and domain state to the planner; the resulting revision to the runtime |
 | Engines and infrastructure | VM lowering and compilation, schema and codec engines, connector contracts, resource storage, WASM preparation, and state storage | Prepared programs or local resources when the runtime binds a plan |
@@ -49,7 +49,7 @@ apply anything. The revision holds:
 Each scheduled node owns a map of `Unit` identities with `Single`, `Partition(p)`, or `Instance(i)`
 placements. The unit carries its primary, assigned nodes, ownership transition, and WASM guest
 generations. The revision and planned resource assignments preserve those unit keys, and schedule
-reassignments name the node and unit together. Relays, processors and generators branched by a
+reassignments name the node and unit together. Relays, processors and generators parametrized by a
 branch of several partitions emit one `Partition` unit per partition. An instance-capable ingestor
 emits one `Instance` unit per resolved intake index; other nodes emit one `Single` unit.
 
@@ -98,7 +98,7 @@ ownership and schema/state fingerprints. The window model digest uses the same d
 Changing only metadata therefore preserves every execution and state identity. No record path
 reads labels or reconstructs them from a Model. [Entity Labels](entity-labels.md) owns their
 validation, transaction and inspection contract.
-Resolved branching owns a metadata-free key schema definition. Client endpoint contracts render
+Resolved parametrization owns a metadata-free key schema definition. Client endpoint contracts render
 only the ingestor's execution configuration, input schema definition and resolved branch-key
 schema, so metadata never changes producer attachment identity on a later configuration update.
 
@@ -316,7 +316,7 @@ schedule fingerprint; the sequence is released before transferring checkpoints o
 A full running build binds the domain clock, pinned resources, codecs, relay boundaries, state
 placements, processor and error plans, connectors, and node tasks from the revision. Its
 `DomainExecution` retains the revision and node-local task ownership. The domain routing snapshot
-holds the coherent relay services, schemas, branch declarations, materialized-state ownership,
+holds the coherent relay services, schemas, parametrizations, materialized-state ownership,
 lookups, UDFs, codecs, signaling protocols, and processor plans that record and batch paths need.
 Lifecycle code stages changes privately and replaces the published snapshot with one pointer
 operation. A reader sees one complete routing snapshot; long-lived tasks cache its handle and
@@ -564,7 +564,7 @@ composition passes those typed choices to the connector without inventing a posi
 provisioned cursor. A reingestor binds its source predicates and
 incoming-branch materialized dependencies before attaching relay inputs. Initial build, entity
 swap, reassignment, memory-pressure resume, and Kafka domain-offset placement all use those
-typed contracts. Entrypoint route plans carry either an unbranched destination or a program that
+typed contracts. Entrypoint route plans carry either an unparametrized destination or a program that
 constructs its key. Each reingestor destination parametrization is validated against every input
 relay's parametrization before planning. Branch state remains local to each branch.
 Transport headers remain connector-owned and enter a relay only when copied into schema-backed

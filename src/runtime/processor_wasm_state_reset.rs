@@ -59,7 +59,7 @@ pub(super) fn processor_reset_target_keys(
         }));
     }
     match (template.parametrizer.as_ref(), scope, branch_key) {
-        (None, WasmStateResetScope::Unbranched, None) => Ok(vec![None]),
+        (None, WasmStateResetScope::Unparametrized, None) => Ok(vec![None]),
         (Some(_), WasmStateResetScope::Branch(selected), Some(branch))
             if branch.fingerprint() == selected
                 && instances.contains_key(&Some(branch.clone())) =>

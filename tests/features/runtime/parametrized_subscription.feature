@@ -1,4 +1,4 @@
-Feature: Branched session subscriptions
+Feature: Parametrized session subscriptions
   Scenario Outline: Session subscriptions mask sensitive branch-key fields
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -36,7 +36,7 @@ Feature: Branched session subscriptions
 
       CREATE RELAY public_notifications
         SCHEMA public_notification
-        BRANCHED BY by_sensitive_tenant;
+        PARAMETRIZED BY by_sensitive_tenant;
 
       CREATE VHOST edge sensitive-branch-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT sensitive_branch_ingress
@@ -49,7 +49,7 @@ Feature: Branched session subscriptions
         TO public_notifications
           SET tenant = message.tenant,
               user_id = message.user_id
-          BRANCHED BY by_sensitive_tenant
+          PARAMETRIZED BY by_sensitive_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -74,7 +74,7 @@ Feature: Branched session subscriptions
       | 1            | 0             |
       | 3            | 0             |
 
-  Scenario Outline: Session subscriptions collect records from all branched branches
+  Scenario Outline: Session subscriptions collect records from all parametrized branches
     Given MQTT is running
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -97,11 +97,11 @@ Feature: Branched session subscriptions
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_tenant_branch ( user_id I64, tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_tenant_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
           'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-branched-subscription-{{test_id}}'
+          'client_id' = 'nervix-cucumber-parametrized-subscription-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main
@@ -110,7 +110,7 @@ Feature: Branched session subscriptions
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_mqtt_notifications
+          PARAMETRIZED BY by_mqtt_notifications
           SET user_id = message.user_id,
               tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -139,7 +139,7 @@ Feature: Branched session subscriptions
       | 3            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: Session subscriptions filter collected branched records without transforming them
+  Scenario Outline: Session subscriptions filter collected parametrized records without transforming them
     Given MQTT is running
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -170,12 +170,12 @@ Feature: Branched session subscriptions
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_tenant_branch TTL 5m;
         CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
           'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-branched-subscription-filter-map-{{test_id}}'
+          'client_id' = 'nervix-cucumber-parametrized-subscription-filter-map-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main
@@ -184,7 +184,7 @@ Feature: Branched session subscriptions
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_mqtt_notifications
+          PARAMETRIZED BY by_mqtt_notifications
           SET user_id = message.user_id,
               tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB

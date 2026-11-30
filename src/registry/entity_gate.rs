@@ -20,7 +20,7 @@ use nervix_models::{
     ImpactNodeCoverage, Model, ModelKind, NodeRef, NodeUnitRef, RelayName, ScheduledNode,
 };
 
-use super::{graph::is_schedulable_model, validation::branching::model_branch_selection};
+use super::{graph::is_schedulable_model, validation::parametrization::model_parametrization};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EntityGatePlan {
@@ -140,19 +140,19 @@ pub(crate) fn scheduled_impact_coverage(node: &ScheduledNode) -> ImpactNodeCover
         return ImpactNodeCoverage::configuration(identity);
     }
     let declared_parametrizer = match node.config.as_ref() {
-        Model::Relay(relay) => relay.branching.parametrizer(),
-        model => model_branch_selection(model).and_then(|selection| selection.parametrizer_ref()),
+        Model::Relay(relay) => relay.parametrization.parametrizer(),
+        model => model_parametrization(model).and_then(|selection| selection.parametrizer_ref()),
     };
     let branches = match declared_parametrizer {
         Some(parametrizer) => ConcreteBranchCoverage::AllOfParametrizer {
             parametrizer: parametrizer.clone(),
         },
-        None if node.resolved_branching.is_some()
+        None if node.resolved_parametrization.is_some()
             && matches!(node.kind(), ModelKind::Emitter | ModelKind::Reingestor) =>
         {
             ConcreteBranchCoverage::All
         }
-        None => ConcreteBranchCoverage::Unbranched,
+        None => ConcreteBranchCoverage::Unparametrized,
     };
     ImpactNodeCoverage::execution(identity, branches)
 }

@@ -17,7 +17,7 @@ Feature: Refused MQTT subscriptions never become ready through an empty retained
       CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
       CREATE WIRE JSON CODEC held_item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
-      CREATE RELAY received SCHEMA item UNBRANCHED;
+      CREATE RELAY received SCHEMA item UNPARAMETRIZED;
       CREATE MQTT CLIENT broker CONFIG {
         'addr' = '{{mqtt_auth_addr}}',
         'client_id' = 'refused_{{test_id}}',
@@ -28,7 +28,7 @@ Feature: Refused MQTT subscriptions never become ready through an empty retained
         FROM broker TOPIC 'refused_{{test_id}}' SESSION PERSISTENT QOS 1
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s
         ON QUIESCE SUSPEND DECODE USING item_codec
-        TO received INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       CREATE SUBSCRIPTION observed TO received;

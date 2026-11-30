@@ -45,11 +45,11 @@ fn item(kind: ModelKind, name: &str) -> ImpactItemId {
     ImpactItemId::Node(node(kind, name))
 }
 
-fn unbranched(kind: ModelKind, name: &str) -> ImpactNodeCoverage {
-    ImpactNodeCoverage::execution(node(kind, name), ConcreteBranchCoverage::Unbranched)
+fn unparametrized(kind: ModelKind, name: &str) -> ImpactNodeCoverage {
+    ImpactNodeCoverage::execution(node(kind, name), ConcreteBranchCoverage::Unparametrized)
 }
 
-fn branched(kind: ModelKind, name: &str, branch: &str) -> ImpactNodeCoverage {
+fn parametrized(kind: ModelKind, name: &str, branch: &str) -> ImpactNodeCoverage {
     ImpactNodeCoverage::execution(
         node(kind, name),
         ConcreteBranchCoverage::AllOfParametrizer {
@@ -181,7 +181,7 @@ fn gate(relay: &str, numbers: &[usize]) -> AttributedGateBoundary {
     AttributedGateBoundary {
         boundary: ImpactGateBoundary {
             relay: named::<RelayName>(relay),
-            branches: ConcreteBranchCoverage::Unbranched,
+            branches: ConcreteBranchCoverage::Unparametrized,
         },
         attribution: ops(numbers),
     }
@@ -254,9 +254,9 @@ fn assert_drawable(graph: &ImpactGraph) {
 /// configuration dependencies in both directions and a resource binding.
 fn colliding_names() -> ImpactGraph {
     let schema = configuration(ModelKind::Schema, "orders");
-    let relay = unbranched(ModelKind::Relay, "orders");
-    let junction = unbranched(ModelKind::Junction, "orders");
-    let routed = unbranched(ModelKind::Relay, "routed");
+    let relay = unparametrized(ModelKind::Relay, "orders");
+    let junction = unparametrized(ModelKind::Junction, "orders");
+    let routed = unparametrized(ModelKind::Relay, "routed");
     let side = topology(
         [
             held(&schema, &[1]),
@@ -426,8 +426,8 @@ fn configuration_nodes_stand_beside_the_runtime_nodes_that_require_them() {
     let client = configuration(ModelKind::Client, "broker");
     let schema = configuration(ModelKind::Schema, "order");
     let parametrizer = configuration(ModelKind::Parametrizer, "by_tenant");
-    let ingestor = unbranched(ModelKind::Ingestor, "orders_in");
-    let relay = branched(ModelKind::Relay, "orders", "by_tenant");
+    let ingestor = unparametrized(ModelKind::Ingestor, "orders_in");
+    let relay = parametrized(ModelKind::Relay, "orders", "by_tenant");
     let placement = configuration(ModelKind::Placement, "pinned");
     let side = topology(
         [
@@ -501,9 +501,9 @@ fn configuration_nodes_stand_beside_the_runtime_nodes_that_require_them() {
 
 #[test]
 fn shared_gates_and_pauses_appear_once_with_every_contributing_operation() {
-    let input = unbranched(ModelKind::Relay, "input");
-    let junction = unbranched(ModelKind::Junction, "route");
-    let output = unbranched(ModelKind::Relay, "output");
+    let input = unparametrized(ModelKind::Relay, "input");
+    let junction = unparametrized(ModelKind::Junction, "route");
+    let output = unparametrized(ModelKind::Relay, "output");
     let side = topology(
         [
             held(&input, &[1, 2]),
@@ -553,7 +553,7 @@ fn shared_gates_and_pauses_appear_once_with_every_contributing_operation() {
 
     let route = item(ModelKind::Junction, "route");
     let pause = ImpactRole::Pause {
-        branches: Some(ConcreteBranchCoverage::Unbranched),
+        branches: Some(ConcreteBranchCoverage::Unparametrized),
         engagement: Engagement::Planned,
     };
     assert_eq!(roles(&graph, &route), std::slice::from_ref(&pause));
@@ -568,11 +568,11 @@ fn shared_gates_and_pauses_appear_once_with_every_contributing_operation() {
 
 #[test]
 fn removed_topology_stays_in_the_drawing_and_out_of_the_after_view() {
-    let feed = unbranched(ModelKind::Relay, "feed");
-    let backup = unbranched(ModelKind::Relay, "backup");
-    let dropped = unbranched(ModelKind::Junction, "legacy_route");
-    let kept = unbranched(ModelKind::Junction, "route");
-    let connector = unbranched(ModelKind::Relay, "emitter");
+    let feed = unparametrized(ModelKind::Relay, "feed");
+    let backup = unparametrized(ModelKind::Relay, "backup");
+    let dropped = unparametrized(ModelKind::Junction, "legacy_route");
+    let kept = unparametrized(ModelKind::Junction, "route");
+    let connector = unparametrized(ModelKind::Relay, "emitter");
     let before = topology(
         [&feed, &backup, &dropped, &kept, &connector].map(|coverage| held(coverage, &[1])),
         [
@@ -665,9 +665,9 @@ fn removed_topology_stays_in_the_drawing_and_out_of_the_after_view() {
 
 #[test]
 fn a_domain_pause_frames_the_whole_drawing_apart_from_branch_groups() {
-    let ingestor = unbranched(ModelKind::Ingestor, "orders_in");
-    let relay = branched(ModelKind::Relay, "orders", "by_tenant");
-    let junction = branched(ModelKind::Junction, "route", "by_tenant");
+    let ingestor = unparametrized(ModelKind::Ingestor, "orders_in");
+    let relay = parametrized(ModelKind::Relay, "orders", "by_tenant");
+    let junction = parametrized(ModelKind::Junction, "route", "by_tenant");
     let side = topology(
         [&ingestor, &relay, &junction].map(|coverage| held(coverage, &[1])),
         [
@@ -737,7 +737,7 @@ fn a_domain_pause_frames_the_whole_drawing_apart_from_branch_groups() {
 
 #[test]
 fn interleaved_branch_groups_hold_exactly_their_members() {
-    let ingestor = unbranched(ModelKind::Ingestor, "source");
+    let ingestor = unparametrized(ModelKind::Ingestor, "source");
     let mut nodes = vec![held(&ingestor, &[1])];
     let mut edges = Vec::new();
     let mut members = BTreeMap::<ParametrizerName, Vec<ImpactItemId>>::new();
@@ -748,9 +748,9 @@ fn interleaved_branch_groups_hold_exactly_their_members() {
         (3, "by_tenant"),
         (4, "by_user"),
     ] {
-        let input = branched(ModelKind::Relay, &format!("r{index}_input"), branch);
-        let junction = branched(ModelKind::Junction, &format!("j{index}_route"), branch);
-        let output = branched(ModelKind::Relay, &format!("r{index}_output"), branch);
+        let input = parametrized(ModelKind::Relay, &format!("r{index}_input"), branch);
+        let junction = parametrized(ModelKind::Junction, &format!("j{index}_route"), branch);
+        let output = parametrized(ModelKind::Relay, &format!("r{index}_output"), branch);
         for coverage in [&input, &junction, &output] {
             nodes.push(held(coverage, &[1]));
             members
@@ -803,9 +803,9 @@ fn transition(transition: ConfigurationTransition, numbers: &[usize]) -> Configu
 
 #[test]
 fn a_transaction_composes_its_steps_in_order() {
-    let stable = unbranched(ModelKind::Relay, "stable");
-    let created = unbranched(ModelKind::Relay, "created");
-    let transient = unbranched(ModelKind::Relay, "transient");
+    let stable = unparametrized(ModelKind::Relay, "stable");
+    let created = unparametrized(ModelKind::Relay, "created");
+    let transient = unparametrized(ModelKind::Relay, "transient");
 
     let first = planned_step(
         range(1, 1),
@@ -912,7 +912,7 @@ fn a_transaction_composes_its_steps_in_order() {
 
 #[test]
 fn recorded_outcomes_are_drawn_apart_from_the_plan() {
-    let junction = unbranched(ModelKind::Junction, "route");
+    let junction = unparametrized(ModelKind::Junction, "route");
     let side = topology([held(&junction, &[1])], []);
     let requirement = subgraph([held(&junction, &[1])], [gate("input", &[1])]);
     let outcomes = vec![
@@ -950,21 +950,21 @@ fn recorded_outcomes_are_drawn_apart_from_the_plan() {
     assert_eq!(
         roles(&planned, &route),
         [ImpactRole::Pause {
-            branches: Some(ConcreteBranchCoverage::Unbranched),
+            branches: Some(ConcreteBranchCoverage::Unparametrized),
             engagement: Engagement::Planned,
         }]
     );
     assert_eq!(
         roles(&recorded, &route),
         [ImpactRole::Pause {
-            branches: Some(ConcreteBranchCoverage::Unbranched),
+            branches: Some(ConcreteBranchCoverage::Unparametrized),
             engagement: Engagement::Recorded(outcomes.clone()),
         }]
     );
     assert_eq!(
         roles(&recorded, &item(ModelKind::Relay, "input")),
         [ImpactRole::Gate {
-            branches: ConcreteBranchCoverage::Unbranched,
+            branches: ConcreteBranchCoverage::Unparametrized,
             engagement: Engagement::Recorded(outcomes),
         }]
     );
@@ -983,8 +983,8 @@ fn recorded_outcomes_are_drawn_apart_from_the_plan() {
 
 #[test]
 fn every_role_is_attached_to_the_item_it_names() {
-    let junction = unbranched(ModelKind::Junction, "route");
-    let relay = unbranched(ModelKind::Relay, "orders");
+    let junction = unparametrized(ModelKind::Junction, "route");
+    let relay = unparametrized(ModelKind::Relay, "orders");
     let side = topology(
         [held(&junction, &[1]), held(&relay, &[1])],
         [flows(&relay, &junction, &[1])],
@@ -1019,7 +1019,7 @@ fn every_role_is_attached_to_the_item_it_names() {
                 attribution: ops(&[1]),
             },
             ForceFlushImpact {
-                node: unbranched(ModelKind::Emitter, "elsewhere"),
+                node: unparametrized(ModelKind::Emitter, "elsewhere"),
                 attribution: ops(&[1]),
             },
         ]),
@@ -1033,25 +1033,25 @@ fn every_role_is_attached_to_the_item_it_names() {
     let step = planned_step(range(1, 1), effects, PauseRequirement::NoPause);
     let graph = ImpactGraph::execution_step(&step, ImpactOutcome::Planned);
 
-    let unbranched_coverage = Some(ConcreteBranchCoverage::Unbranched);
+    let unparametrized_coverage = Some(ConcreteBranchCoverage::Unparametrized);
     assert_eq!(
         roles(&graph, &item(ModelKind::Junction, "route")),
         [
             ImpactRole::Move {
-                branches: unbranched_coverage.clone(),
+                branches: unparametrized_coverage.clone(),
                 source: named("node-1"),
                 destination: named("node-2"),
             },
             ImpactRole::Rebuild {
-                branches: unbranched_coverage.clone(),
+                branches: unparametrized_coverage.clone(),
                 reason: RebuildReason::Ownership,
             },
             ImpactRole::StateReset {
-                branches: unbranched_coverage.clone(),
+                branches: unparametrized_coverage.clone(),
                 state: StatePurge::DeduplicatorKeyspace,
             },
             ImpactRole::Activation {
-                branches: unbranched_coverage.clone(),
+                branches: unparametrized_coverage.clone(),
                 action: ActivationAction::Activate,
             },
         ]
@@ -1059,7 +1059,7 @@ fn every_role_is_attached_to_the_item_it_names() {
     assert_eq!(
         roles(&graph, &item(ModelKind::Relay, "orders")),
         [ImpactRole::ForceFlush {
-            branches: unbranched_coverage,
+            branches: unparametrized_coverage,
         }]
     );
     assert!(
@@ -1124,7 +1124,7 @@ fn explicit_branch_coverage_is_kept_on_every_role() {
 
 #[test]
 fn an_operation_draws_its_contribution_without_the_steps_pause() {
-    let junction = unbranched(ModelKind::Junction, "route");
+    let junction = unparametrized(ModelKind::Junction, "route");
     let contribution = ImpactEffects {
         changed_configuration: CanonicalImpactSet::new([ConfigurationImpact {
             transition: ConfigurationTransition::Changed {

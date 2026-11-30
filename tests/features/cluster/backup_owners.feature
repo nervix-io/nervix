@@ -9,19 +9,19 @@ Feature: A backup cut reaches every scheduled state owner
       CREATE WIRE JSON CODEC payment_codec FROM WIRE SCHEMA payment_wire TO SCHEMA payment;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
-      CREATE RELAY payments SCHEMA payment BRANCHED BY by_tenant;
-      CREATE RELAY unique_payments SCHEMA payment BRANCHED BY by_tenant;
+      CREATE RELAY payments SCHEMA payment PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_payments SCHEMA payment PARAMETRIZED BY by_tenant;
       CREATE VHOST edge backup-owners-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT payment_ingress ON edge PATH '/payments';
       CREATE HTTP ENDPOINT INGESTOR payment_ingestor FROM payment_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
-        TO payments INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO payments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR unique_payment_filter FROM payments
         DEDUPLICATE ON input.transaction_id, input.amount
         MAX TIME 30m
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO unique_payments INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
 

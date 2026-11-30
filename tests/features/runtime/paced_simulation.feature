@@ -231,7 +231,7 @@ Feature: Paced simulation drivers
       """
       ALTER CLIENT PRODUCER INGESTOR simulated_readings REPLACE ROUTE TO readings
         INHERIT ALL SET admitted_at = now(), timestamp_source = 'at'
-        BRANCHED BY by_sensor SET sensor = message.sensor
+        PARAMETRIZED BY by_sensor SET sensor = message.sensor
         FLUSH IMMEDIATE
         ON MESSAGE ERROR SEND TO rejected_readings SET reading_id = input.reading_id,
           occurred_at = input.occurred_at, error_code = error.class, error_message = error.message;
@@ -312,7 +312,7 @@ Feature: Paced simulation drivers
       """
       ALTER CLIENT PRODUCER INGESTOR simulated_readings REPLACE ROUTE TO readings
         INHERIT ALL SET admitted_at = now(), timestamp_source = 'at'
-        BRANCHED BY by_sensor SET sensor = message.sensor
+        PARAMETRIZED BY by_sensor SET sensor = message.sensor
         FLUSH IMMEDIATE
         ON MESSAGE ERROR SEND TO rejected_readings SET reading_id = input.reading_id,
           occurred_at = input.occurred_at, error_code = error.class, error_message = error.message;

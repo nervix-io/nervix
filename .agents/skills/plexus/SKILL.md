@@ -227,7 +227,7 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   LATEST creation position, the subscription's TYPE, endpoints, delivery/ACK expectations,
   emitter publishing mode, confirmation window and timeout where applicable, retry pacing,
   ordering, and offsets.
-- Isolation: unbranched or a branch key, the parametrizer's branch TTL, optional branch
+- Isolation: unparametrized or a branch key, the parametrizer's branch TTL, optional branch
   limit, and partition count when one relay owner per branch would funnel too much traffic (see
   [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
@@ -473,7 +473,7 @@ and quiesce semantics in `Control Plane`. Put every interdependent `CREATE`, sup
 `DROP` for one domain in the same transaction, including schema, wire-schema, relay, junction,
 deduplicator, reorderer, emitter, ingestor, reingestor, generator, and placement changes;
 Nervix classifies the complete model diff and no user-facing pause command exists. Capacity and
-expression-only junction changes and emitter flush changes are dynamic; relay schema or branching
+expression-only junction changes and emitter flush changes are dynamic; relay schema or parametrization
 changes pause the domain; structural junction, emitter/client/codec/collect/publishing-mode,
 instance or attachment changes, ingestor,
 emitter source-predicate, and relay materialized-state changes gate and drain only affected
@@ -497,7 +497,7 @@ reopen a producer after a committed contract change, and retain its attachment w
 fails. Unresolved submissions keep their unknown-outcome boundary and must never be replayed
 automatically.
 Every reingestor and generator ALTER uses entity pause; reingestor route bodies retain their
-per-route branch selection, while generator route bodies remain set-only.
+per-route parametrization, while generator route bodies remain set-only.
 Read `Placement Policies` before choosing domain-wide or corridor placement, ranks or exact-unit
 relocation. Validate each hop's unit correspondence after rank resolution; a new effective hard
 requirement can relocate the corresponding unit groups.
@@ -594,7 +594,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   logical, while Wasmtime fuel and epoch yielding are physical safety controls.
 - Do not simulate a targeted WASM guest-state reset with `ALTER`, resource rebinding, or a
   stop/start cycle. A coordinated reset is a control-plane state-lifetime operation with an explicit
-  unbranched, branch, or all-branches target and a stable execution reference. Its one
+  unparametrized, branch, or all-branches target and a stable execution reference. Its one
   public statement is `RESET WASM PROCESSOR ... STATE`, described below, and the
   `ON REJECTED STATE RESET` policy triggers it for one refused branch lifetime; do not invent any
   other reset syntax. Guest code reaches the same operation for its own branch through the SDK's
@@ -636,9 +636,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     `list_` statistics, sample window statistics, `CASE` without `ELSE`) reaches a required field
     only through `coalesce`;
   - every route whose functions can fail has an `ON MESSAGE ERROR` policy, which also receives a
-    failed ingestor `BRANCHED BY ... SET`, and expressions that can fail stay out of deduplication
+    failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail stay out of deduplication
     keys, reorderer `BY`, `CORRELATE WHERE`, inferencer `INPUTS`, and a reingestor's
-    `BRANCHED BY ... SET`, which have no error route;
+    `PARAMETRIZED BY ... SET`, which have no error route;
   - `IN` sets hold non-null constants of the operand's exact type, and string positions count from
     1 while `nth`, `slice`, and JSON path indexes count from 0;
   - write the full target list type in `AS` or `TRY_CAST` and check its nesting depth against the
@@ -665,7 +665,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   [collection contract](../../../docs/src/filter-map-functions.md#window-aggregates).
   For `APPROX_COUNT_DISTINCT`,
   `APPROX_QUANTILE`, and `APPROX_TOP_K`, read `Approximate Sketches`: the window needs
-  `MAX STATE SIZE` after duration `WIDTH` and `STEP`, a branched window a branch with
+  `MAX STATE SIZE` after duration `WIDTH` and `STEP`, a parametrized window a branch with
   `MAX BRANCHES <n> EVICT LRU`, and the precision or capacity sets both accuracy and memory.
 - Use a separate wire schema and codec when transport shape differs from the internal runtime
   schema. Read `Schemas And Codecs` → `Wire Schemas` for each format's vocabulary and exact
@@ -729,9 +729,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `seconds(30)`; see `User-Defined Functions` → `Roto column operations`.
 - Include Roto `test` blocks with every agent-generated UDF. Creation runs those tests and rejects
   the UDF without persisting it when any test rejects.
-- Select `BRANCHED BY <parametrizer>` or `UNBRANCHED` explicitly. Normal processors preserve their named
-  branch. Use a reingestor to enter a parametrization distinct from every input relay's or to
-  send records unbranched. See [Runtime Nodes](../../../docs/src/processors.md#reingestor).
+- Select `PARAMETRIZED BY <parametrizer>` or `UNPARAMETRIZED` explicitly. Normal processors preserve
+  the input's parametrization and branch key. Use a reingestor to enter a parametrization distinct
+  from every input relay's or to send records without a branch key. See
+  [Runtime Nodes](../../../docs/src/processors.md#reingestor).
 - Never design a loop: no route, `SEND TO` error route, correlation timeout or `USING MATERIALIZED
   STATE` read may lead data back to a relay it already passed, so a node never writes into a relay
   it reads, and a retry or feedback path goes through an outside system. Nervix refuses such a
@@ -1028,7 +1029,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   the policy discards state for none of those under either value. Only an owner loss whose forced
   recovery cannot prepare the new owner recreates guest state without the guest's verdict.
 - To intentionally replace an existing WASM processor's guest state, use
-  `RESET WASM PROCESSOR <processor> STATE FOR UNBRANCHED|ALL BRANCHES|BRANCH KEY { <field> = <literal>, ... };`.
+  `RESET WASM PROCESSOR <processor> STATE FOR UNPARAMETRIZED|ALL BRANCHES|BRANCH KEY { <field> = <literal>, ... };`.
   It acts on the session's active domain, so `USE` that domain first.
   Choose the explicit scope that matches its parametrizer, and supply every branch-key field
   with an exact typed literal for one selected branch. The processor must be running and the
@@ -1047,8 +1048,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - On a flush-based route, treat `ON MESSAGE ERROR SEND TO` as a separately buffered error output
   governed by that route's same interval and maximum batch-size boundaries. General/global errors
   are node-wide and do not inherit route-local `FLUSH`.
-- Declare the error relay with the input route's exact parametrizer, or unbranched for an
-  unbranched input. See `Runtime Nodes` for the branch and error-record contract.
+- Declare the error relay with the input route's exact parametrizer, or unparametrized for an
+  unparametrized input. See `Runtime Nodes` for the branch and error-record contract.
 - Write an emitter's `ON MESSAGE ERROR SEND TO ... SET` against the emitter's input: every row
   error, a destination's or application's refusal, a failed publish and a give-up included, reads
   the source row as `input`. An emitter whose route builds its record, with `ENCODE USING` or a

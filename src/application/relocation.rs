@@ -870,7 +870,7 @@ mod tests {
                 name: JunctionName::from(&identifier),
                 from: nervix_models::ProcessorInputs::new(Vec::new(), Vec::new()),
                 output_routes: nervix_models::ProcessorOutputs::new(Vec::new()),
-                branched_by: nervix_models::BranchSelection::unbranched(),
+                parametrized_by: nervix_models::NodeParametrization::unparametrized(),
                 mode: Default::default(),
                 filter_where: None,
                 materialized_state: Vec::new(),
@@ -1050,17 +1050,17 @@ mod tests {
     #[test]
     fn relocating_one_partition_preserves_its_sibling_and_the_siblings_group() {
         use nervix_models::{
-            BranchSelection, CreateSchema, ParseAsType, PlacementGroupSchedule, ResolvedBranching,
-            SchemaField,
+            CreateSchema, NodeParametrization, ParseAsType, PlacementGroupSchedule,
+            ResolvedParametrization, SchemaField,
         };
         let mut node = junction_node("route", "node-1", &["node-3"]);
         let Model::Junction(model) = node.config.as_mut() else {
             panic!("the fixture is a junction");
         };
-        model.branched_by = BranchSelection::BranchedBy {
+        model.parametrized_by = NodeParametrization::ParametrizedBy {
             parametrizer: "tenants".try_into().assured("valid name"),
         };
-        node = node.with_resolved_branching(Some(ResolvedBranching::branched(
+        node = node.with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
             "tenants".try_into().assured("valid name"),
             CreateSchema {
                 labels: Default::default(),

@@ -161,7 +161,7 @@ fn running_state() -> InferencerStatePlan {
     }
 }
 
-/// An unpublished, unreplicated publication for one unbranched test inferencer.
+/// An unpublished, unreplicated publication for one unparametrized test inferencer.
 fn publication() -> Arc<ReplicatedInferencerState> {
     let placement = RuntimeStatePlacement {
         domain: nervix_models::DomainName::parse("inference").assured("a valid domain"),

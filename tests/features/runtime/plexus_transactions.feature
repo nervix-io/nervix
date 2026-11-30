@@ -962,7 +962,7 @@ Feature: Plexus transactions
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA resumed_start_record (value I64);
-      CREATE RELAY resumed_start_records SCHEMA resumed_start_record UNBRANCHED;
+      CREATE RELAY resumed_start_records SCHEMA resumed_start_record UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "start_leader"
     And a node other than placeholder "start_leader" is saved as placeholder "start_successor"
@@ -1534,7 +1534,7 @@ Feature: Plexus transactions
       BEGIN;
       CREATE RELAY ordered_boundary_events
         SCHEMA ordered_boundary_schema
-        UNBRANCHED
+        UNPARAMETRIZED
         CAPACITY 1;
       """
     And client "owner" fails to execute these Plexus commands
@@ -1827,7 +1827,7 @@ Feature: Plexus transactions
       );
       CREATE RELAY transaction_quiesce_events
         SCHEMA transaction_quiesce
-        UNBRANCHED
+        UNPARAMETRIZED
         CAPACITY 1;
       START;
       """

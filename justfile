@@ -4037,7 +4037,7 @@ bench-smoke-bodies:
     just bench-state-inspection-bodies
 
 # Measure the data-plane work a node admits through its bounded executor, as the runtime submits it:
-# one branched input prepared into its branch batches, and an emitter batch encoded through a JAQ
+# one parametrized input prepared into its branch batches, and an emitter batch encoded through a JAQ
 # transformation. Extra arguments are forwarded to Criterion.
 bench-admitted-work *args: build-web-console
     cargo bench --package nervix-server --bench admitted_work --features benchmarks -- {{ args }}

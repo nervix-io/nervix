@@ -100,7 +100,7 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
     ModelChangeAspect::EntityLabels,
     ModelChangeAspect::RelayCapacity,
     ModelChangeAspect::RelaySchema,
-    ModelChangeAspect::RelayBranching,
+    ModelChangeAspect::RelayParametrization,
     ModelChangeAspect::RelayMaterializedState,
     ModelChangeAspect::ProcessorFilter,
     ModelChangeAspect::ProcessorInputWhere,
@@ -112,7 +112,7 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
     ModelChangeAspect::ProcessorInputs,
     ModelChangeAspect::ProcessorRoutes,
     ModelChangeAspect::ProcessorMode,
-    ModelChangeAspect::ProcessorBranching,
+    ModelChangeAspect::ProcessorParametrization,
     ModelChangeAspect::ProcessorMaterializedState,
     ModelChangeAspect::DeduplicatorKeyspace,
     ModelChangeAspect::DeduplicatorMaxTime,
@@ -145,7 +145,7 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
     ModelChangeAspect::ReingestorMaterializedState,
     ModelChangeAspect::GeneratorMaterializedState,
     ModelChangeAspect::GeneratorCadence,
-    ModelChangeAspect::GeneratorBranching,
+    ModelChangeAspect::GeneratorParametrization,
     ModelChangeAspect::GeneratorRoutes,
     ModelChangeAspect::CorrelatorCorrelation,
     ModelChangeAspect::CorrelatorMatchPolicy,
@@ -348,11 +348,11 @@ impl Arbitrary<'_> {
         NodeRef::new(kind, self.name::<ModelName>())
     }
 
-    /// Which concrete executions of a node an impact covers: the unbranched one, every one, every
+    /// Which concrete executions of a node an impact covers: the unparametrized one, every one, every
     /// key of a declared branch, or one through three fingerprinted keys of it.
     pub fn branch_coverage(&mut self) -> ConcreteBranchCoverage {
         match self.entropy.byte() % 4 {
-            0 => ConcreteBranchCoverage::Unbranched,
+            0 => ConcreteBranchCoverage::Unparametrized,
             1 => ConcreteBranchCoverage::All,
             2 => ConcreteBranchCoverage::AllOfParametrizer {
                 parametrizer: self.name(),
@@ -1097,7 +1097,7 @@ impl Arbitrary<'_> {
     }
 
     /// The reset a `RESET WASM PROCESSOR ... STATE` statement requests for `processor` in its
-    /// transaction's domain: its unbranched state, every branch, or the branch its fields select.
+    /// transaction's domain: its unparametrized state, every branch, or the branch its fields select.
     fn requested_reset(&mut self, processor: &WasmProcessorName) -> ResetWasmState {
         let statement = self.statement_of(StatementVariant::ResetWasmState);
         let scope = match statement {
@@ -1396,7 +1396,7 @@ mod tests {
         "PauseRequirement::Domain",
         "QuiesceSubgraph::gate_boundaries",
         "ConcreteBranchCoverage::All",
-        "ConcreteBranchCoverage::Unbranched",
+        "ConcreteBranchCoverage::Unparametrized",
         "ConcreteBranchCoverage::AllOfParametrizer",
         "ConcreteBranchCoverage::Selected",
         "ImpactNodeCoverage::configuration",
@@ -1560,8 +1560,8 @@ mod tests {
         fn branches(&mut self, branches: &ConcreteBranchCoverage) {
             match branches {
                 ConcreteBranchCoverage::All => self.see("ConcreteBranchCoverage::All"),
-                ConcreteBranchCoverage::Unbranched => {
-                    self.see("ConcreteBranchCoverage::Unbranched");
+                ConcreteBranchCoverage::Unparametrized => {
+                    self.see("ConcreteBranchCoverage::Unparametrized");
                 }
                 ConcreteBranchCoverage::AllOfParametrizer { .. } => {
                     self.see("ConcreteBranchCoverage::AllOfParametrizer");

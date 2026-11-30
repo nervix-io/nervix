@@ -26,8 +26,8 @@ use strum::{AsRefStr, EnumString, IntoStaticStr};
 use thiserror::Error;
 
 use crate::{
-    AckMode, BranchSelection, CorrelatorName, DeduplicatorName, GeneralErrorPolicy, InferencerName,
-    JunctionName, MessageErrorPolicy, ParseAsType, ReingestorName, RelayName, ReordererName,
+    AckMode, CorrelatorName, DeduplicatorName, GeneralErrorPolicy, InferencerName, JunctionName,
+    MessageErrorPolicy, NodeParametrization, ParseAsType, ReingestorName, RelayName, ReordererName,
     ResourceName, WasmProcessorName, WindowProcessorName,
 };
 
@@ -41,7 +41,7 @@ pub struct ProcessorOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flush_policy: Option<FlushPolicy>,
     pub message_error_policy: MessageErrorPolicy,
-    pub branch: Option<crate::OutputBranch>,
+    pub parametrization: Option<crate::RouteParametrization>,
 }
 
 /// How a route or an emitter releases what it has buffered.
@@ -142,7 +142,7 @@ impl ProcessorOutput {
             construction: crate::RouteConstruction::default(),
             flush_policy: None,
             message_error_policy: MessageErrorPolicy::Log,
-            branch: None,
+            parametrization: None,
         }
     }
 
@@ -152,12 +152,12 @@ impl ProcessorOutput {
             construction: crate::RouteConstruction::default(),
             flush_policy: Some(flush_policy),
             message_error_policy: MessageErrorPolicy::Log,
-            branch: None,
+            parametrization: None,
         }
     }
 
-    pub fn with_branch(mut self, branch: crate::OutputBranch) -> Self {
-        self.branch = Some(branch);
+    pub fn with_parametrization(mut self, parametrization: crate::RouteParametrization) -> Self {
+        self.parametrization = Some(parametrization);
         self
     }
 }
@@ -188,9 +188,9 @@ impl ProcessorOutputs {
         self
     }
 
-    pub fn with_branch(mut self, branch: crate::OutputBranch) -> Self {
+    pub fn with_parametrization(mut self, parametrization: crate::RouteParametrization) -> Self {
         for output in &mut self.routes {
-            output.branch = Some(branch.clone());
+            output.parametrization = Some(parametrization.clone());
         }
         self
     }
@@ -265,7 +265,7 @@ impl CreateReingestor {
         ProcessorAlterTarget {
             from: &mut self.from,
             output_routes: &mut self.output_routes,
-            branched_by: None,
+            parametrized_by: None,
             mode: &mut self.mode,
             filter_where: &mut self.filter_where,
             materialized_state: &mut self.materialized_state,
@@ -316,7 +316,7 @@ pub struct CreateInferencer<Version = u64> {
     pub name: InferencerName,
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
-    pub branched_by: BranchSelection,
+    pub parametrized_by: NodeParametrization,
     pub resource: ResourceName,
     pub resource_version: Version,
     pub file: String,
@@ -455,7 +455,7 @@ pub struct CreateWasmProcessor<Version = u64> {
     pub name: WasmProcessorName,
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
-    pub branched_by: BranchSelection,
+    pub parametrized_by: NodeParametrization,
     pub resource: ResourceName,
     pub resource_version: Version,
     pub file: String,
@@ -684,7 +684,7 @@ pub struct CreateJunction {
     pub name: JunctionName,
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
-    pub branched_by: BranchSelection,
+    pub parametrized_by: NodeParametrization,
     #[serde(default)]
     pub mode: AckMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -735,7 +735,7 @@ impl CreateJunction {
         ProcessorAlterTarget {
             from: &mut self.from,
             output_routes: &mut self.output_routes,
-            branched_by: Some(&mut self.branched_by),
+            parametrized_by: Some(&mut self.parametrized_by),
             mode: &mut self.mode,
             filter_where: &mut self.filter_where,
             materialized_state: &mut self.materialized_state,
@@ -752,7 +752,7 @@ pub struct CreateDeduplicator {
     pub name: DeduplicatorName,
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
-    pub branched_by: BranchSelection,
+    pub parametrized_by: NodeParametrization,
     pub deduplicate_on: Vec<crate::Expression>,
     pub max_time: String,
     #[serde(default)]
@@ -826,7 +826,7 @@ impl CreateDeduplicator {
         ProcessorAlterTarget {
             from: &mut self.from,
             output_routes: &mut self.output_routes,
-            branched_by: Some(&mut self.branched_by),
+            parametrized_by: Some(&mut self.parametrized_by),
             mode: &mut self.mode,
             filter_where: &mut self.filter_where,
             materialized_state: &mut self.materialized_state,
@@ -844,7 +844,7 @@ pub struct CreateCorrelator {
     pub left: ProcessorInputs,
     pub right: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
-    pub branched_by: BranchSelection,
+    pub parametrized_by: NodeParametrization,
     pub correlate_where: crate::Expression,
     pub match_policy: CorrelatorMatchPolicy,
     pub max_time: String,
@@ -901,7 +901,7 @@ pub struct CreateReorderer {
     pub name: ReordererName,
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
-    pub branched_by: BranchSelection,
+    pub parametrized_by: NodeParametrization,
     pub order_by: Vec<crate::Expression>,
     pub max_time: String,
     #[serde(default)]
@@ -973,7 +973,7 @@ impl CreateReorderer {
         ProcessorAlterTarget {
             from: &mut self.from,
             output_routes: &mut self.output_routes,
-            branched_by: Some(&mut self.branched_by),
+            parametrized_by: Some(&mut self.parametrized_by),
             mode: &mut self.mode,
             filter_where: &mut self.filter_where,
             materialized_state: &mut self.materialized_state,
@@ -1011,8 +1011,8 @@ pub enum AlterProcessorOperation {
     SetMode {
         mode: AckMode,
     },
-    SetBranching {
-        branching: BranchSelection,
+    SetParametrization {
+        parametrization: NodeParametrization,
     },
     AddMaterializedState {
         dependency: crate::MaterializedStateDependency,
@@ -1055,8 +1055,8 @@ pub enum AlterProcessorError {
     RouteTargetAmbiguous { relay: RelayName },
     #[error("a processor must retain at least one route")]
     CannotDropLastRoute,
-    #[error("this processor configures branching per route")]
-    BranchingUnsupported,
+    #[error("this processor configures parametrization per route")]
+    ParametrizationUnsupported,
 }
 
 /// The input, route and dependency fields every processor alters the same way, borrowed from the
@@ -1067,7 +1067,7 @@ pub enum AlterProcessorError {
 struct ProcessorAlterTarget<'a, E> {
     from: &'a mut ProcessorInputs,
     output_routes: &'a mut ProcessorOutputs,
-    branched_by: Option<&'a mut BranchSelection>,
+    parametrized_by: Option<&'a mut NodeParametrization>,
     mode: &'a mut AckMode,
     filter_where: &'a mut Option<crate::Expression>,
     materialized_state: &'a mut Vec<crate::MaterializedStateDependency>,
@@ -1157,11 +1157,13 @@ where
             AlterProcessorOperation::SetMode { mode } => {
                 *self.mode = *mode;
             }
-            AlterProcessorOperation::SetBranching { branching } => {
-                let Some(branched_by) = self.branched_by.as_deref_mut() else {
-                    return Err(Self::reject(AlterProcessorError::BranchingUnsupported));
+            AlterProcessorOperation::SetParametrization { parametrization } => {
+                let Some(parametrized_by) = self.parametrized_by.as_deref_mut() else {
+                    return Err(Self::reject(
+                        AlterProcessorError::ParametrizationUnsupported,
+                    ));
                 };
-                *branched_by = branching.clone();
+                *parametrized_by = parametrization.clone();
             }
             AlterProcessorOperation::AddMaterializedState { dependency } => {
                 if self
@@ -1265,7 +1267,7 @@ pub struct CreateWindowProcessor {
     pub name: WindowProcessorName,
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
-    pub branched_by: BranchSelection,
+    pub parametrized_by: NodeParametrization,
     pub width: WindowBound,
     pub step: WindowBound,
     pub state_limit: WindowStateLimit,

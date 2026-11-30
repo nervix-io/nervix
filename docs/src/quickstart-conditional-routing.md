@@ -38,9 +38,9 @@ CREATE WIRE JSON CODEC order_tiered_codec
   FROM WIRE SCHEMA order_tiered_wire
   TO SCHEMA order_tiered;
 
-CREATE RELAY high_value_orders SCHEMA order_tiered UNBRANCHED;
+CREATE RELAY high_value_orders SCHEMA order_tiered UNPARAMETRIZED;
 
-CREATE RELAY routine_orders SCHEMA order_record UNBRANCHED;
+CREATE RELAY routine_orders SCHEMA order_record UNPARAMETRIZED;
 ```
 
 ## Route With A Junction
@@ -53,7 +53,7 @@ own flush policy. See [Junction](processors.md#junction) and
 ```plexus
 CREATE JUNCTION route_orders
   FROM orders
-  UNBRANCHED
+  UNPARAMETRIZED
   TO high_value_orders
     INHERIT ALL
     SET tier = CASE
@@ -113,5 +113,5 @@ Produce three orders with different amounts:
 `o-1002` appears only on `orders_out`. `o-1003` also appears on `high_value_out` with
 `"tier":"high"`, and `o-1004` with `"tier":"vip"`.
 
-Next: [Branched Processing](./quickstart-branched-processing.md) partitions this stream per
+Next: [Parametrized Processing](./quickstart-branched-processing.md) partitions this stream per
 customer.

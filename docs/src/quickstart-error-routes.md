@@ -34,9 +34,9 @@ CREATE SCHEMA order_error (
   attempted_price I64 OPTIONAL
 );
 
-CREATE RELAY priced_orders SCHEMA priced_order UNBRANCHED;
+CREATE RELAY priced_orders SCHEMA priced_order UNPARAMETRIZED;
 
-CREATE RELAY order_errors SCHEMA order_error UNBRANCHED;
+CREATE RELAY order_errors SCHEMA order_error UNPARAMETRIZED;
 ```
 
 ## Send Failures To The Dead Letter
@@ -48,7 +48,7 @@ CREATE RELAY order_errors SCHEMA order_error UNBRANCHED;
 ```plexus
 CREATE JUNCTION price_orders
   FROM orders
-  UNBRANCHED
+  UNPARAMETRIZED
   TO priced_orders
     INHERIT ALL EXCEPT status
     SET unit_price = input.amount / input.quantity
@@ -65,7 +65,7 @@ COMMIT;
 
 `INHERIT ALL EXCEPT status` inherits everything but the one field `priced_order` does not
 declare. Error routes preserve the branch in which the failure executed — this junction is
-unbranched, so `order_errors` is unbranched too. The node-level `ON GENERAL ERROR` policy exists
+unparametrized, so `order_errors` is unparametrized too. The node-level `ON GENERAL ERROR` policy exists
 only on ingestors and emitters
 ([Runtime Node Error Policies](plexus-overview.md#runtime-node-error-policies)).
 

@@ -35,7 +35,7 @@ Feature: Protobuf codec
         WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id: .user_id, payload: .payload}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT http_notifications_endpoint
         ON edge
@@ -45,7 +45,7 @@ Feature: Protobuf codec
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -98,8 +98,8 @@ Feature: Protobuf codec
         WITH JAQ TRANSFORMATIONS
           ON INGESTION '{sensor: .sensor, level: .level, levels: .levels}'
           ON EMITTING '.';
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY echoed_readings SCHEMA reading UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY echoed_readings SCHEMA reading UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT readings_endpoint ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR http_readings
@@ -107,7 +107,7 @@ Feature: Protobuf codec
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING exact_reading_codec
         TO readings
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -127,7 +127,7 @@ Feature: Protobuf codec
         ON QUIESCE SUSPEND DECODE USING transforming_reading_codec
         TO echoed_readings
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

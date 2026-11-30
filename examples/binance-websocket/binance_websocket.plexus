@@ -51,7 +51,7 @@ CREATE JAQ JSON CODEC binance_ws_event_codec
 
 CREATE PARAMETRIZER by_symbol SCHEMA symbol_branch TTL 5m;
 
-CREATE RELAY binance_ws_events SCHEMA binance_ws_event BRANCHED BY by_symbol CAPACITY 1;
+CREATE RELAY binance_ws_events SCHEMA binance_ws_event PARAMETRIZED BY by_symbol CAPACITY 1;
 
 // Steps run one after another: both subscriptions are written, then each is
 // acknowledged in turn. Neither depends on the other's reply, so they are sent
@@ -78,7 +78,7 @@ CREATE WEBSOCKETS CONNECTION INGESTOR ingest_binance_ws
   DECODE USING binance_ws_event_codec
   TO binance_ws_events
     INHERIT ALL
-    BRANCHED BY by_symbol SET symbol = message.symbol
+    PARAMETRIZED BY by_symbol SET symbol = message.symbol
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;

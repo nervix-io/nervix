@@ -36,7 +36,7 @@ Feature: OTEL emission
       FROM WIRE SCHEMA audit_event_wire
       TO SCHEMA audit_event
       ENCODE event_ts AS RFC3339;
-      CREATE RELAY audit_events SCHEMA audit_event UNBRANCHED;
+      CREATE RELAY audit_events SCHEMA audit_event UNPARAMETRIZED;
       CREATE VHOST edge otel-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT audit_ingress
       ON edge
@@ -47,7 +47,7 @@ Feature: OTEL emission
       TIMESTAMP NOW
       TO audit_events
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -180,7 +180,7 @@ Feature: OTEL emission
       TO SCHEMA request_count
       ENCODE window_start AS RFC3339,
              window_end AS RFC3339;
-      CREATE RELAY request_counts SCHEMA request_count UNBRANCHED;
+      CREATE RELAY request_counts SCHEMA request_count UNPARAMETRIZED;
       CREATE VHOST edge otel-metric-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT metric_ingress
       ON edge
@@ -190,7 +190,7 @@ Feature: OTEL emission
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_count_codec
       TO request_counts
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -306,7 +306,7 @@ Feature: OTEL emission
       FROM WIRE SCHEMA latency_point_wire
       TO SCHEMA latency_point
       ENCODE observed_at AS RFC3339;
-      CREATE RELAY latency_points SCHEMA latency_point UNBRANCHED;
+      CREATE RELAY latency_points SCHEMA latency_point UNPARAMETRIZED;
       CREATE VHOST edge otel-points-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT point_ingress
       ON edge
@@ -316,7 +316,7 @@ Feature: OTEL emission
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING latency_point_codec
       TO latency_points
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;

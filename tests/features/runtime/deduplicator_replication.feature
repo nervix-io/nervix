@@ -28,8 +28,8 @@ Feature: Deduplicator state replication
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY ss1 SCHEMA transaction BRANCHED BY by_source_txns;
-        CREATE RELAY ss2 SCHEMA transaction BRANCHED BY by_source_txns;
+        CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
+        CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -39,7 +39,7 @@ Feature: Deduplicator state replication
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -47,7 +47,7 @@ Feature: Deduplicator state replication
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         TO ss2
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB

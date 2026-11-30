@@ -18,9 +18,9 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, RelayRole, alter_generator_route_body,
-        alter_op_separator, branch_selection, completion_context, completion_tokens,
-        domain_clock_period_lit, flushed_explicit_processor_outputs, generator_name, generator_ref,
-        if_not_exists_clause, into_parse_error, kw, kw_phrase3, lex_input, relay_in_role,
+        alter_op_separator, completion_context, completion_tokens, domain_clock_period_lit,
+        flushed_explicit_processor_outputs, generator_name, generator_ref, if_not_exists_clause,
+        into_parse_error, kw, kw_phrase3, lex_input, node_parametrization, relay_in_role,
         relay_ref, suggest_from, suggestions_from_errors, tok,
     },
 };
@@ -41,11 +41,11 @@ pub fn create_generator_parser<'src>()
             .then(relay_in_role(RelayRole::State))
             .then_ignore(kw(Identifier::Each))
             .then(domain_clock_period_lit())
-            .then(branch_selection())
+            .then(node_parametrization())
             .then(flushed_explicit_processor_outputs())
             .map(
                 |(
-                    ((((if_not_exists, name), materialized_relay), each), branched_by),
+                    ((((if_not_exists, name), materialized_relay), each), parametrized_by),
                     output_routes,
                 )| {
                     CreateStatement::new(
@@ -53,7 +53,7 @@ pub fn create_generator_parser<'src>()
                             labels: Default::default(),
                             name,
                             materialized_relay,
-                            branched_by,
+                            parametrized_by,
                             each,
                             output_routes,
                         },
@@ -75,9 +75,9 @@ pub fn alter_generator_parser<'src>()
         .ignore_then(kw(Identifier::Each))
         .ignore_then(domain_clock_period_lit())
         .map(|each| AlterGeneratorOperation::SetEach { each });
-    let set_branching = kw(Identifier::Set)
-        .ignore_then(branch_selection())
-        .map(|branching| AlterGeneratorOperation::SetBranching { branching });
+    let set_parametrization = kw(Identifier::Set)
+        .ignore_then(node_parametrization())
+        .map(|parametrization| AlterGeneratorOperation::SetParametrization { parametrization });
     let add_route = kw(Identifier::Add)
         .ignore_then(kw(Identifier::Route))
         .ignore_then(alter_generator_route_body())
@@ -94,7 +94,7 @@ pub fn alter_generator_parser<'src>()
     let operation = choice((
         set_materialized_state,
         set_each,
-        set_branching,
+        set_parametrization,
         add_route,
         drop_route,
         replace_route,
@@ -207,7 +207,7 @@ mod tests {
             CREATE GENERATOR synth
                 USING MATERIALIZED STATE notifications
                 EACH 100ms
-                BRANCHED BY tenant
+                PARAMETRIZED BY tenant
                 TO alerts
                 SET user_id = relay_state.notifications.user_id,
                     topic = relay_state.notifications.topic
@@ -239,7 +239,7 @@ mod tests {
             CREATE GENERATOR synth
                 USING MATERIALIZED STATE notifications
                 EACH 100ms
-                BRANCHED BY tenant
+                PARAMETRIZED BY tenant
                 TO alerts
                 SET user_id = relay_state.notifications.user_id
                 FLUSH EACH 1s MAX BATCH SIZE 1MiB
@@ -264,7 +264,7 @@ mod tests {
             CREATE GENERATOR synth
                 USING MATERIALIZED STATE notifications
                 EACH 100ms
-                BRANCHED BY tenant
+                PARAMETRIZED BY tenant
                 TO alerts
                 SET user_id = relay_state.notifications.user_id
                 FLUSH IMMEDIATE
@@ -281,12 +281,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_create_generator_unbranched() {
+    fn parses_create_generator_unparametrized() {
         let input = r#"
             CREATE GENERATOR synth
                 USING MATERIALIZED STATE notifications
                 EACH 100ms
-                UNBRANCHED
+                UNPARAMETRIZED
                 TO alerts
                 SET user_id = relay_state.notifications.user_id
                 FLUSH IMMEDIATE
@@ -297,16 +297,16 @@ mod tests {
         let parsed = parse_create_generator_tokens(&tokens).expect("parse should succeed");
 
         assert_eq!(
-            parsed.branched_by,
-            nervix_models::BranchSelection::unbranched()
+            parsed.parametrized_by,
+            nervix_models::NodeParametrization::unparametrized()
         );
     }
 
     #[test]
     fn rejects_generator_route_without_set() {
         let tokens = to_tokens(
-            "CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms BRANCHED BY \
-             tenant TO alerts FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+            "CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms \
+             PARAMETRIZED BY tenant TO alerts FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
         );
         assert!(parse_create_generator_tokens(&tokens).is_err());
     }
@@ -314,9 +314,9 @@ mod tests {
     #[test]
     fn parses_generator_where_clause_after_set() {
         let tokens = to_tokens(
-            "CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms BRANCHED BY \
-             tenant TO alerts SET keep = relay_state.notifications.keep WHERE output.keep FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG;",
+            "CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms \
+             PARAMETRIZED BY tenant TO alerts SET keep = relay_state.notifications.keep WHERE \
+             output.keep FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
         );
         let parsed = parse_create_generator_tokens(&tokens).expect("parse should succeed");
         assert!(
@@ -346,11 +346,11 @@ mod tests {
     }
 
     #[test]
-    fn suggests_branching_after_each_duration() {
+    fn suggests_parametrization_after_each_duration() {
         let input = "CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms ";
         let suggestions = suggest_create_generator(input, input.len());
-        assert!(suggestions.contains(&"BRANCHED BY".to_string()));
-        assert!(suggestions.contains(&"UNBRANCHED".to_string()));
+        assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
+        assert!(suggestions.contains(&"UNPARAMETRIZED".to_string()));
     }
 
     #[test]
@@ -365,8 +365,8 @@ mod tests {
     fn parses_alter_generator_operations_in_written_order() {
         let parsed = parse_alter_generator_tokens(&to_tokens(
             "ALTER GENERATOR synth SET MATERIALIZED STATE state_v2, SET EACH 250ms, SET \
-             UNBRANCHED, REPLACE ROUTE TO alerts SET user_id = relay_state.state_v2.user_id FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED, REPLACE ROUTE TO alerts SET user_id = relay_state.state_v2.user_id \
+             FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
         ))
         .expect("ALTER GENERATOR should parse");
 

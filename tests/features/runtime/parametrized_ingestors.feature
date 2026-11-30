@@ -35,12 +35,12 @@ Feature: Ingestor branch consistency
 
       CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_user_branch TTL 5m;
 
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
 
       CREATE MQTT CLIENT mqtt_main
         CONFIG {
           'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-branched-mqtt-{{test_id}}'
+          'client_id' = 'nervix-cucumber-parametrized-mqtt-{{test_id}}'
         };
 
       CREATE REDIS CLIENT redis_main
@@ -54,7 +54,7 @@ Feature: Ingestor branch consistency
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -65,7 +65,7 @@ Feature: Ingestor branch consistency
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_redis_notifications
+        PARAMETRIZED BY by_redis_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -109,18 +109,18 @@ Feature: Ingestor branch consistency
 
       CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications_secondary SCHEMA tenant_user_branch TTL 5m;
 
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications_secondary;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications_secondary;
 
       CREATE MQTT CLIENT mqtt_main
         CONFIG {
           'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-branched-mqtt-a-{{test_id}}'
+          'client_id' = 'nervix-cucumber-parametrized-mqtt-a-{{test_id}}'
         };
 
       CREATE MQTT CLIENT mqtt_secondary
         CONFIG {
           'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-branched-mqtt-b-{{test_id}}'
+          'client_id' = 'nervix-cucumber-parametrized-mqtt-b-{{test_id}}'
         };
 
       CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_user_branch TTL 5m; CREATE MQTT TOPIC INGESTOR mqtt_notifications
@@ -128,7 +128,7 @@ Feature: Ingestor branch consistency
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -137,7 +137,7 @@ Feature: Ingestor branch consistency
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications_secondary
+        PARAMETRIZED BY by_mqtt_notifications_secondary
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG

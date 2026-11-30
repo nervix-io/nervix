@@ -64,7 +64,7 @@ impl Descriptors<'_> {
         }
     }
 
-    pub(super) fn descriptor(&mut self, branched: bool) -> WasmStateDescriptor {
+    pub(super) fn descriptor(&mut self, parametrized: bool) -> WasmStateDescriptor {
         let mut fields = Vec::new();
         for kind in 0..14 {
             let scalar = self.scalar(kind);
@@ -93,7 +93,7 @@ impl Descriptors<'_> {
         for field in &fields {
             assert_eq!(StateField::from_remote(field.clone().into_remote()), *field);
         }
-        let branch = if branched {
+        let branch = if parametrized {
             let origin = self
                 .0
                 .entropy()
@@ -105,11 +105,11 @@ impl Descriptors<'_> {
                     epoch: nervix_models::PartitionEpochNumber::new(self.0.positive_u64()),
                     unit: crate::archive_values::Values(self.0.clone()).unit(),
                 });
-            nervix_models::BranchKeyFields::branched(fields.into(), origin)
+            nervix_models::BranchKeyFields::parametrized(fields.into(), origin)
         } else {
-            nervix_models::BranchKeyFields::Unbranched
+            nervix_models::BranchKeyFields::Unparametrized
         };
-        let branch_fingerprint = if branched {
+        let branch_fingerprint = if parametrized {
             Some(BranchKeyFingerprint::new(std::array::from_fn(|_| {
                 self.0.entropy().byte()
             })))
@@ -139,8 +139,8 @@ fn bolero_wasm_descriptors_preserve_every_identity_generation_and_branch_value()
         .with_max_len(2048)
         .for_each(|bytes| {
             let mut values = Descriptors(Arbitrary::new(bytes, Domain::Vocabulary));
-            for branched in [false, true] {
-                let original = values.descriptor(branched);
+            for parametrized in [false, true] {
+                let original = values.descriptor(parametrized);
                 let encoded = original.encode().assured("a valid descriptor encodes");
                 let decoded = WasmStateDescriptor::decode("state/wasm.rkyv", &encoded)
                     .assured("a valid descriptor decodes");
@@ -182,7 +182,7 @@ fn bolero_malformed_wasm_descriptors_fail_at_the_owning_boundary() {
                         "branch key"
                     }
                     2 => {
-                        wire.branch = nervix_models::BranchKeyFields::Unbranched;
+                        wire.branch = nervix_models::BranchKeyFields::Unparametrized;
                         "WASM branch fingerprint"
                     }
                     3 => {
@@ -192,7 +192,7 @@ fn bolero_malformed_wasm_descriptors_fail_at_the_owning_boundary() {
                     4 => {
                         wire.branch
                             .fields_mut()
-                            .assured("the descriptor is branched")[0]
+                            .assured("the descriptor is parametrized")[0]
                             .name
                             .clear();
                         "branch field name"
@@ -200,7 +200,7 @@ fn bolero_malformed_wasm_descriptors_fail_at_the_owning_boundary() {
                     5 => {
                         wire.branch
                             .fields_mut()
-                            .assured("the descriptor is branched")
+                            .assured("the descriptor is parametrized")
                             .reverse();
                         "branch field order"
                     }

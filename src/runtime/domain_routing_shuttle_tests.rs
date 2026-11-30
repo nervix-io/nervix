@@ -20,8 +20,8 @@ use nervix_primitives::{sync::StdArc, thread};
 
 use super::*;
 use crate::registry::{
-    BranchedProcessorNodeSpec, BranchedProcessorOperationSpec, BranchedProcessorOutputsSpec,
-    BranchedProcessorSpec,
+    ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
+    ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
 };
 
 const MODEL_THREAD_JOINS: &str =
@@ -39,8 +39,8 @@ where
 
 fn plan(processor: &str, input: &str) -> StdArc<PublishedProcessorPlan> {
     StdArc::new(PublishedProcessorPlan {
-        source: Arc::new(BranchedProcessorNodeSpec {
-            spec: BranchedProcessorSpec {
+        source: Arc::new(ParametrizedProcessorNodeSpec {
+            spec: ParametrizedProcessorSpec {
                 kind: ModelKind::Junction,
                 processor: named(processor),
                 input_relays: vec![named(input)],
@@ -50,8 +50,8 @@ fn plan(processor: &str, input: &str) -> StdArc<PublishedProcessorPlan> {
                 from_where: HashMap::default(),
                 filter_where: None,
                 materialized_state: Vec::new(),
-                operation: BranchedProcessorOperationSpec::Junction {
-                    output_routes: BranchedProcessorOutputsSpec { routes: Vec::new() },
+                operation: ParametrizedProcessorOperationSpec::Junction {
+                    output_routes: ParametrizedProcessorOutputsSpec { routes: Vec::new() },
                 },
             },
             parametrizer: None,

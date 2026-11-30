@@ -18,7 +18,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
     CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecName, CodecProtobufConfig,
-    DomainName, EndpointName, Model, RelayName, ResolvedBranching, ResolvedCodecWireFormat,
+    DomainName, EndpointName, Model, RelayName, ResolvedCodecWireFormat, ResolvedParametrization,
     ResourceId, ScheduledNodes, SchemaName, SignalingProtocolName, SignalingProtocolOnConnect,
     SignalingWireFormat, VhostName, WireSchemaLookup, WireSchemaName, parse_duration_text,
 };
@@ -34,8 +34,8 @@ pub(crate) enum DomainActivationPlanError {
         relay: RelayName,
         schema: SchemaName,
     },
-    #[error("relay '{relay}' has no resolved branch declaration")]
-    MissingRelayBranching { relay: RelayName },
+    #[error("relay '{relay}' has no resolved parametrization")]
+    MissingRelayParametrization { relay: RelayName },
     #[error("relay '{relay}' references missing parametrizer '{parametrizer}'")]
     MissingRelayBranch {
         relay: RelayName,
@@ -79,7 +79,7 @@ pub(crate) struct PlannedRelay {
     pub(crate) name: RelayName,
     pub(crate) schema: Arc<CompiledSchema>,
     pub(crate) capacity: NonZeroUsize,
-    pub(crate) branching: ResolvedBranching,
+    pub(crate) parametrization: ResolvedParametrization,
     pub(crate) retention: PlannedRelayRetention,
     pub(crate) materialized: bool,
 }
@@ -240,12 +240,13 @@ impl DomainActivationPlan {
                             schema: relay.schema.clone(),
                         })
                     })?;
-                    let branching = node.resolved_branching.clone().ok_or_else(|| {
-                        Report::new(DomainActivationPlanError::MissingRelayBranching {
-                            relay: relay.name.clone(),
-                        })
-                    })?;
-                    let retention = match branching.parametrizer() {
+                    let parametrization =
+                        node.resolved_parametrization.clone().ok_or_else(|| {
+                            Report::new(DomainActivationPlanError::MissingRelayParametrization {
+                                relay: relay.name.clone(),
+                            })
+                        })?;
+                    let retention = match parametrization.parametrizer() {
                         None => PlannedRelayRetention::default(),
                         Some(parametrizer_name) => {
                             let parametrizer =
@@ -281,7 +282,7 @@ impl DomainActivationPlan {
                             name: relay.name.clone(),
                             schema,
                             capacity: relay.buffer,
-                            branching,
+                            parametrization,
                             retention,
                             materialized: relay.materialized_state.is_some(),
                         },
@@ -418,8 +419,8 @@ mod tests {
         AvroType, CborType, CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig,
         CodecWireFormat, CreateCodec, CreateEndpoint, CreateParametrizer, CreateVhost,
         CreateWireSchema, FieldName, Model, ModelKind, ModelName, NodeRef, ParametrizerEviction,
-        ParametrizerName, RelayBranching, ResolvedBranching, ScheduledNode, ScheduledNodes,
-        SchemaFingerprint, SignalingWireFormat, VhostTlsResource, WireSchemaField,
+        ParametrizerName, RelayParametrization, ResolvedParametrization, ScheduledNode,
+        ScheduledNodes, SchemaFingerprint, SignalingWireFormat, VhostTlsResource, WireSchemaField,
     };
     use nonzero_ext::nonzero;
 
@@ -432,13 +433,13 @@ mod tests {
         models
             .into_iter()
             .map(|model| {
-                let branching = if let Model::Relay(_) = &model {
-                    Some(ResolvedBranching::unbranched())
+                let parametrization = if let Model::Relay(_) = &model {
+                    Some(ResolvedParametrization::unparametrized())
                 } else {
                     None
                 };
                 let node = ScheduledNode::new(model, SchemaFingerprint::from_digest([1; 32]))
-                    .with_resolved_branching(branching);
+                    .with_resolved_parametrization(parametrization);
                 (node.identity(), node)
             })
             .collect()
@@ -462,13 +463,15 @@ mod tests {
             Model::Schema(schema) => schema,
             _ => unreachable!("the schema fixture constructs a schema"),
         };
-        let mut branched = match relay("branched", "payload") {
+        let mut parametrized = match relay("parametrized", "payload") {
             Model::Relay(relay) => relay,
             _ => unreachable!("the relay fixture constructs a relay"),
         };
-        branched.buffer = nonzero!(17usize);
-        branched.branching = RelayBranching::branched_by(parametrizer_name.clone());
-        branched.materialized_state = Some(nervix_models::MaterializedRelayState::LastByTimestamp);
+        parametrized.buffer = nonzero!(17usize);
+        parametrized.parametrization =
+            RelayParametrization::parametrized_by(parametrizer_name.clone());
+        parametrized.materialized_state =
+            Some(nervix_models::MaterializedRelayState::LastByTimestamp);
         let mut scheduled = nodes(vec![
             schema("payload"),
             Model::Schema(branch_schema.clone()),
@@ -483,7 +486,7 @@ mod tests {
                 }),
             }),
             relay("plain", "payload"),
-            Model::Relay(branched),
+            Model::Relay(parametrized),
             wire_schema("json_wire"),
             Model::WireCborSchema(CreateWireSchema {
                 labels: Default::default(),
@@ -573,13 +576,13 @@ mod tests {
                 },
             }),
         ]);
-        let branched_node = scheduled
+        let parametrized_node = scheduled
             .get_mut(&NodeRef::new(
                 ModelKind::Relay,
-                named::<ModelName>("branched"),
+                named::<ModelName>("parametrized"),
             ))
-            .expect("the fixture has a branched relay");
-        branched_node.resolved_branching = Some(ResolvedBranching::branched(
+            .expect("the fixture has a parametrized relay");
+        parametrized_node.resolved_parametrization = Some(ResolvedParametrization::parametrized(
             parametrizer_name,
             branch_schema,
             nervix_models::ResolvedParametrizerPartitions::ONE,
@@ -616,14 +619,17 @@ mod tests {
             plan.relays["plain"].retention,
             PlannedRelayRetention::default()
         );
-        let branched = &plan.relays["branched"];
-        assert_eq!(branched.capacity, nonzero!(17usize));
+        let parametrized = &plan.relays["parametrized"];
+        assert_eq!(parametrized.capacity, nonzero!(17usize));
         assert_eq!(
-            branched.retention.branch_ttl,
+            parametrized.retention.branch_ttl,
             Some(Duration::from_secs(420))
         );
-        assert_eq!(branched.retention.branch_capacity, Some(nonzero!(19usize)));
-        assert!(branched.materialized);
+        assert_eq!(
+            parametrized.retention.branch_capacity,
+            Some(nonzero!(19usize))
+        );
+        assert!(parametrized.materialized);
         assert_eq!(
             plan.endpoints["receive"].hostnames,
             vec!["api.example.com".to_string()]
@@ -658,12 +664,12 @@ mod tests {
                 named::<ModelName>("events"),
             ))
             .expect("the fixture has a relay")
-            .resolved_branching = None;
+            .resolved_parametrization = None;
         let error = DomainActivationPlan::from_scheduled_nodes(&domain, &unresolved_relay)
-            .expect_err("the relay branch declaration must be resolved");
+            .expect_err("the relay parametrization must be resolved");
         assert!(matches!(
             error.current_context(),
-            DomainActivationPlanError::MissingRelayBranching { .. }
+            DomainActivationPlanError::MissingRelayParametrization { .. }
         ));
 
         let parametrizer_name: ParametrizerName = named("by_tenant");
@@ -671,19 +677,19 @@ mod tests {
             Model::Schema(schema) => schema,
             _ => unreachable!("the schema fixture constructs a schema"),
         };
-        let mut branched_relay = nodes(vec![schema("payload"), relay("events", "payload")]);
-        branched_relay
+        let mut parametrized_relay = nodes(vec![schema("payload"), relay("events", "payload")]);
+        parametrized_relay
             .get_mut(&NodeRef::new(
                 ModelKind::Relay,
                 named::<ModelName>("events"),
             ))
             .expect("the fixture has a relay")
-            .resolved_branching = Some(ResolvedBranching::branched(
+            .resolved_parametrization = Some(ResolvedParametrization::parametrized(
             parametrizer_name.clone(),
             branch_schema.clone(),
             nervix_models::ResolvedParametrizerPartitions::ONE,
         ));
-        let error = DomainActivationPlan::from_scheduled_nodes(&domain, &branched_relay)
+        let error = DomainActivationPlan::from_scheduled_nodes(&domain, &parametrized_relay)
             .expect_err("the named branch must exist");
         assert!(matches!(
             error.current_context(),
@@ -697,7 +703,7 @@ mod tests {
                 "it is longer than a duration can be",
             ),
         ] {
-            branched_relay.extend(nodes(vec![Model::Parametrizer(CreateParametrizer {
+            parametrized_relay.extend(nodes(vec![Model::Parametrizer(CreateParametrizer {
                 labels: Default::default(),
                 name: parametrizer_name.clone(),
                 schema: branch_schema.name.clone(),
@@ -705,7 +711,7 @@ mod tests {
                 partitions: nervix_models::ParametrizerPartitions::ONE,
                 eviction: None,
             })]));
-            let error = DomainActivationPlan::from_scheduled_nodes(&domain, &branched_relay)
+            let error = DomainActivationPlan::from_scheduled_nodes(&domain, &parametrized_relay)
                 .expect_err("the branch TTL must be a duration");
             assert!(matches!(
                 error.current_context(),

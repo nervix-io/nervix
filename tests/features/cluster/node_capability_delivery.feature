@@ -14,11 +14,11 @@ Feature: Relay delivery across a node capability roll
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY records SCHEMA incoming BRANCHED BY tenants;
+      CREATE RELAY records SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR input
         FROM SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO records INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO records INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH EACH 250ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER output FROM records
@@ -69,11 +69,11 @@ Feature: Relay delivery across a node capability roll
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY records SCHEMA incoming BRANCHED BY tenants;
+      CREATE RELAY records SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR input
         FROM SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO records INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO records INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH EACH 250ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER output FROM records

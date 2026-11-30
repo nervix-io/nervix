@@ -98,7 +98,7 @@ enum NamedRelays {
     Generator { state: Option<RelayName> },
     /// An emitter: the inputs written so far.
     Emitter { inputs: Vec<RelayName> },
-    /// An ingestor, whose message errors are never branched.
+    /// An ingestor, whose message errors are never parametrized.
     Ingestor,
 }
 
@@ -174,7 +174,7 @@ impl NamedRelays {
                         first: first.clone(),
                     }),
                     // A correlator's branch covers both sides, so the first right relay keeps the
-                    // branching of the first left one.
+                    // parametrization of the first left one.
                     None => Some(RelayQuestion::ProcessorBranch {
                         source: left.first()?.clone(),
                     }),
@@ -200,7 +200,7 @@ impl NamedRelays {
             ) => Some(RelayQuestion::ProcessorBranch {
                 source: inputs.first()?.clone(),
             }),
-            // The generator's branch clause follows its relay, so any branching can still match.
+            // The generator's parametrization clause follows its relay, so any parametrization can still match.
             (RelayRole::State, Self::Generator { .. }) => Some(RelayQuestion::GeneratorState),
             (RelayRole::Output | RelayRole::Error, Self::Generator { state }) => {
                 Some(RelayQuestion::ProcessorBranch {
@@ -345,7 +345,7 @@ mod tests {
         assert_relay_question("CREATE WINDOW PROCESSOR window FROM readings, ", first());
         assert_relay_question("CREATE REINGESTOR again FROM readings, ", first());
         assert_relay_question(
-            "CREATE JUNCTION copy FROM readings UNBRANCHED USING MATERIALIZED STATE ",
+            "CREATE JUNCTION copy FROM readings UNPARAMETRIZED USING MATERIALIZED STATE ",
             RelayQuestion::ProcessorState {
                 first: relay("readings"),
             },
@@ -354,22 +354,23 @@ mod tests {
             source: relay("readings"),
         };
         assert_relay_question(
-            "CREATE JUNCTION copy FROM readings UNBRANCHED TO ",
+            "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO ",
             branch(),
         );
         assert_relay_question(
-            "CREATE JUNCTION copy FROM readings UNBRANCHED TO more INHERIT ALL FLUSH IMMEDIATE ON \
-             MESSAGE ERROR SEND TO ",
+            "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO more INHERIT ALL FLUSH \
+             IMMEDIATE ON MESSAGE ERROR SEND TO ",
             branch(),
         );
         assert_relay_question(
             "CREATE WASM PROCESSOR guest FROM readings USING RESOURCE guest VERSION 1 FILE \
-             'guest.wasm' MAX FUEL 1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNBRANCHED TO ",
+             'guest.wasm' MAX FUEL 1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED \
+             TO ",
             branch(),
         );
         assert_relay_question(
-            "CREATE REINGESTOR again FROM readings TO more INHERIT ALL UNBRANCHED FLUSH IMMEDIATE \
-             ON MESSAGE ERROR SEND TO ",
+            "CREATE REINGESTOR again FROM readings TO more INHERIT ALL UNPARAMETRIZED FLUSH \
+             IMMEDIATE ON MESSAGE ERROR SEND TO ",
             branch(),
         );
     }
@@ -412,7 +413,7 @@ mod tests {
         assert_relay_question(&format!("{CORRELATOR} SEND TO "), branch("readings"));
         assert_relay_question(&format!("{CORRELATOR} DROP, SEND TO "), branch("labels"));
         assert_relay_question(
-            &format!("{CORRELATOR} DROP, DROP UNBRANCHED TO "),
+            &format!("{CORRELATOR} DROP, DROP UNPARAMETRIZED TO "),
             RelayQuestion::ProcessorBranch {
                 source: relay("readings"),
             },
@@ -420,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn a_generator_reads_materialized_state_on_the_branching_its_branch_clause_will_match() {
+    fn a_generator_reads_materialized_state_on_the_parametrization_its_branch_clause_will_match() {
         assert_relay_question(
             "CREATE GENERATOR synth USING MATERIALIZED STATE ",
             RelayQuestion::GeneratorState,
@@ -434,7 +435,7 @@ mod tests {
     #[test]
     fn a_generator_route_keeps_the_branch_of_its_materialized_relay() {
         assert_relay_question(
-            "CREATE GENERATOR synth USING MATERIALIZED STATE state EACH 100ms UNBRANCHED TO ",
+            "CREATE GENERATOR synth USING MATERIALIZED STATE state EACH 100ms UNPARAMETRIZED TO ",
             RelayQuestion::ProcessorBranch {
                 source: relay("state"),
             },
@@ -490,18 +491,18 @@ mod tests {
 
     #[test]
     fn an_ingestor_error_relay_has_no_branch() {
-        let unbranched = RelayQuestion::OnBranch(None::<ParametrizerName>);
+        let unparametrized = RelayQuestion::OnBranch(None::<ParametrizerName>);
         assert_relay_question(
             &format!(
-                "{INGESTOR} DECODE USING codec TO readings INHERIT ALL UNBRANCHED FLUSH IMMEDIATE \
-                 ON MESSAGE ERROR SEND TO "
+                "{INGESTOR} DECODE USING codec TO readings INHERIT ALL UNPARAMETRIZED FLUSH \
+                 IMMEDIATE ON MESSAGE ERROR SEND TO "
             ),
-            unbranched.clone(),
+            unparametrized.clone(),
         );
         assert_relay_question(
-            "ALTER HTTP ENDPOINT INGESTOR source ADD ROUTE TO readings INHERIT ALL UNBRANCHED \
+            "ALTER HTTP ENDPOINT INGESTOR source ADD ROUTE TO readings INHERIT ALL UNPARAMETRIZED \
              FLUSH IMMEDIATE ON MESSAGE ERROR SEND TO ",
-            unbranched,
+            unparametrized,
         );
     }
 }

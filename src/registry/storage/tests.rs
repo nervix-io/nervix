@@ -11,8 +11,8 @@ use meticulous::ResultExt as _;
 use nervix_models::{
     AckMode, AlterEmitter, AlterJunction, AlterProcessorOperation, AlterRelay, AlterRelayOperation,
     AlterSchema, AlterSchemaError, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaOperation,
-    BranchSelection, ClientName, ClusterNodeName, CodecWireFormat, CreateWireSchema, DropModel,
-    EmitterName, FlushPolicy, IngestorName, JsonType, MaterializedRelayState, ParseAsType,
+    ClientName, ClusterNodeName, CodecWireFormat, CreateWireSchema, DropModel, EmitterName,
+    FlushPolicy, IngestorName, JsonType, MaterializedRelayState, NodeParametrization, ParseAsType,
     ProcessorInputs, ProcessorOutputs, QuiesceLevel, RelayName, SchemaField, SchemaName,
     WireSchemaField,
 };
@@ -22,7 +22,7 @@ use super::*;
 use crate::registry::test_fixtures::{
     assert_example_graph_validates, branch_for_relay, branch_schema, client_model, codec, emitter,
     full_graph_batch, ingestor, ingestor_with_params, named, processor, relay,
-    relay_branched_by_relay_branch, relay_branched_like, sample_transport_model, schema,
+    relay_parametrized_by_relay_branch, relay_parametrized_like, sample_transport_model, schema,
     temp_db_path, wire_schema, with_inherit_all,
 };
 
@@ -666,7 +666,7 @@ fn junction_alter_is_applied_before_diff_based_quiesce_classification() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: BranchSelection::unbranched(),
+                    parametrized_by: NodeParametrization::unparametrized(),
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
@@ -955,8 +955,8 @@ fn apply_batch_is_order_independent() {
         wire_schema("event_wire"),
         codec("event_codec", "event_schema"),
         client_model("broker_out"),
-        relay_branched_like("p99", "event_schema", "notifications"),
-        relay_branched_by_relay_branch("notifications", "event_schema"),
+        relay_parametrized_like("p99", "event_schema", "notifications"),
+        relay_parametrized_by_relay_branch("notifications", "event_schema"),
         emitter("emit", "p99", "event_codec", "broker_out"),
         branch_schema("value_branch", &["value"]),
         branch_for_relay("notifications", "value_branch"),
@@ -1187,7 +1187,7 @@ fn deduplicator_dependencies_participate_in_candidate_graph_validation() {
                 wire_schema("event_wire"),
                 codec("event_codec", "my_schema"),
                 client_model("broker_in"),
-                relay_branched_by_relay_branch("input", "my_schema"),
+                relay_parametrized_by_relay_branch("input", "my_schema"),
                 branch_schema("value_branch", &["value"]),
                 branch_for_relay("input", "value_branch"),
                 ingestor_with_params("ing", "input", "event_codec", "broker_in", &["value"]),
@@ -1329,8 +1329,8 @@ fn drop_batch_rejects_delete_of_deduplicator_output_stream() {
                 wire_schema("event_wire"),
                 codec("event_codec", "event_schema"),
                 client_model("broker_in"),
-                relay_branched_by_relay_branch("input", "event_schema"),
-                relay_branched_like("output", "event_schema", "input"),
+                relay_parametrized_by_relay_branch("input", "event_schema"),
+                relay_parametrized_like("output", "event_schema", "input"),
                 branch_schema("value_branch", &["value"]),
                 branch_for_relay("input", "value_branch"),
                 ingestor_with_params("ing", "input", "event_codec", "broker_in", &["value"]),
@@ -1369,14 +1369,14 @@ fn a_drop_of_a_parametrizer_a_relay_still_names_is_refused_and_succeeds_once_not
                 schema("event_schema"),
                 branch_schema("tenant_key", &["tenant"]),
                 crate::registry::test_fixtures::branch("by_tenant", "tenant_key"),
-                crate::registry::test_fixtures::relay_branched_by(
+                crate::registry::test_fixtures::relay_parametrized_by(
                     "events",
                     "event_schema",
                     "by_tenant",
                 ),
             ],
         )
-        .expect("the branched graph should build");
+        .expect("the parametrized graph should build");
     let drop_parametrizer = DropModel {
         kind: ModelKind::Parametrizer,
         name: named("by_tenant"),

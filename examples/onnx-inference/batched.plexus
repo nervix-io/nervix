@@ -12,8 +12,8 @@ CREATE SCHEMA tenant_schema (
   tenant STRING
 );
 CREATE PARAMETRIZER tenant SCHEMA tenant_schema TTL 5m;
-CREATE RELAY input SCHEMA input_schema BRANCHED BY tenant CAPACITY 1;
-CREATE RELAY output SCHEMA output_schema BRANCHED BY tenant CAPACITY 1;
+CREATE RELAY input SCHEMA input_schema PARAMETRIZED BY tenant CAPACITY 1;
+CREATE RELAY output SCHEMA output_schema PARAMETRIZED BY tenant CAPACITY 1;
 
 CREATE INFERENCER batch_score_messages
   FROM input
@@ -28,7 +28,7 @@ CREATE INFERENCER batch_score_messages
   OUTPUT SCHEMA {
     'scores' DENSE TENSOR<F32>[BATCH, 10]
   }
-  BRANCHED BY tenant
+  PARAMETRIZED BY tenant
   TO output
     SET scores = scores
     FLUSH EACH 10ms MAX BATCH SIZE 16mb

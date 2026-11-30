@@ -26,8 +26,8 @@ Feature: Emitter relay inputs
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_source_a SCHEMA tenant_branch TTL 5m;
       CREATE PARAMETRIZER by_source_b SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY source_a_events SCHEMA event BRANCHED BY by_source_a;
-      CREATE RELAY source_b_events SCHEMA event BRANCHED BY by_source_b;
+      CREATE RELAY source_a_events SCHEMA event PARAMETRIZED BY by_source_a;
+      CREATE RELAY source_b_events SCHEMA event PARAMETRIZED BY by_source_b;
       CREATE VHOST edge emitter-inputs-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT source_a_ingress ON edge PATH '/a';
       CREATE HTTP ENDPOINT source_b_ingress ON edge PATH '/b';
@@ -36,7 +36,7 @@ Feature: Emitter relay inputs
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO source_a_events
           INHERIT ALL
-          BRANCHED BY by_source_a
+          PARAMETRIZED BY by_source_a
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -46,7 +46,7 @@ Feature: Emitter relay inputs
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO source_b_events
           INHERIT ALL
-          BRANCHED BY by_source_b
+          PARAMETRIZED BY by_source_b
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG

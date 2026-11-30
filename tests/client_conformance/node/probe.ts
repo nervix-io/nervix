@@ -590,7 +590,7 @@ async function main(): Promise<void> {
     }
     const branchKey = batch.branchKey();
     if ((branchKey === null) !== (keyFields.length === 0)) {
-      throw new Error('a batch carries a branch key exactly when its relay is branched');
+      throw new Error('a batch carries a branch key exactly when its relay is parametrized');
     }
     const key =
       branchKey === null
@@ -1751,7 +1751,7 @@ function wasmUnitLines(state: wire.WasmUnitStateFacts): string[] {
   if (reset !== null) {
     let scope: string;
     switch (reset.scopeType()) {
-      case wire.WasmStateScope.WasmUnbranchedScope: scope = 'unbranched'; break;
+      case wire.WasmStateScope.WasmUnparametrizedScope: scope = 'unparametrized'; break;
       case wire.WasmStateScope.WasmBranchScope: {
         const value = member(reset.scope(new wire.WasmBranchScope()) as wire.WasmBranchScope | null);
         scope = `branch:${wasmFingerprint(value.branch())}`; break;
@@ -1767,7 +1767,7 @@ function wasmUnitLines(state: wire.WasmUnitStateFacts): string[] {
 function wasmBranchLines(entry: wire.WasmBranchStateFacts): string[] {
   const lines: string[] = [];
   const fingerprint = entry.branch();
-  const branch = fingerprint === null ? 'unbranched' : wasmFingerprint(fingerprint);
+  const branch = fingerprint === null ? 'unparametrized' : wasmFingerprint(fingerprint);
   const checkpoint = entry.checkpoint();
   if (checkpoint !== null) {
     lines.push(`STATE_WASM_CHECKPOINT branch=${branch} generation=${checkpoint.generation()} committed=${optionalNumber(checkpoint.committedRevision())} latest=${optionalNumber(checkpoint.latestRevision())} stage=${wire.WasmCheckpointStage[member(checkpoint.stage())]} required=${optionalNumber(checkpoint.requiredReplicas())} confirmed=${optionalNumber(checkpoint.confirmedReplicas())}`);

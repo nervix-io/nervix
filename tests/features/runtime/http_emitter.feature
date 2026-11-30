@@ -18,7 +18,7 @@ Feature: HTTP REQUEST emitter
         event_id string, request_method string, request_path string
       );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://127.0.0.1:19080',
         'timeout_ms' = 5000
@@ -171,7 +171,7 @@ Feature: HTTP REQUEST emitter
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id STRING);
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       """
     When these Plexus commands fail with "missing required client config key 'timeout_ms'"
       """
@@ -193,7 +193,7 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA event (
         id STRING, secret STRING SENSITIVE, optional_path STRING OPTIONAL, attempts I64
       );
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE SCHEMA body (id STRING);
       CREATE WIRE JSON SCHEMA body_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC body_codec FROM WIRE SCHEMA body_wire TO SCHEMA body;
@@ -202,7 +202,7 @@ Feature: HTTP REQUEST emitter
       CREATE WIRE JSON CODEC sensitive_body_codec
         FROM WIRE SCHEMA sensitive_body_wire TO SCHEMA sensitive_body;
       CREATE SCHEMA state_snapshot (path STRING);
-      CREATE RELAY latest_path SCHEMA state_snapshot UNBRANCHED
+      CREATE RELAY latest_path SCHEMA state_snapshot UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'https://api.example.com', 'timeout_ms' = 5000
@@ -432,7 +432,7 @@ Feature: HTTP REQUEST emitter
       CREATE WIRE JSON CODEC event_body_codec
         FROM WIRE SCHEMA event_body_wire
         TO SCHEMA event_body;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -440,7 +440,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_event_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -537,7 +537,7 @@ Feature: HTTP REQUEST emitter
       CREATE WIRE JSON CODEC outbound_event_codec
         FROM WIRE SCHEMA outbound_event_wire
         TO SCHEMA outbound_event;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -545,7 +545,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_event_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -614,13 +614,13 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA outbound_event (event_id STRING, request_method STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -692,8 +692,8 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA rejected_request (
         event_id STRING, error_code STRING, operation STRING, affected_fields <fields_type>
       );
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -701,7 +701,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -828,8 +828,8 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA rejected_request (
         event_id STRING, error_code STRING, operation STRING, affected_fields <fields_type>
       );
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -837,7 +837,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -931,8 +931,8 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA rejected_request (
         event_id STRING, error_code STRING, operation STRING, operation_index U32 OPTIONAL
       );
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -940,7 +940,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1041,9 +1041,9 @@ Feature: HTTP REQUEST emitter
         state_prefix STRING,
         attempted_payload STRING OPTIONAL
       );
-      CREATE RELAY routes SCHEMA route UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY routes SCHEMA route UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT routes_ingress ON edge PATH '/routes';
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -1052,7 +1052,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routes_codec
         TO routes
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1061,7 +1061,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1162,8 +1162,8 @@ Feature: HTTP REQUEST emitter
         operation_index U32 OPTIONAL,
         affected_fields <fields_type>
       );
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -1171,7 +1171,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1434,8 +1434,8 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA rejected_request (
         event_id STRING, error_code STRING, operation STRING, affected_fields <fields_type>
       );
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -1443,7 +1443,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1544,8 +1544,8 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
       CREATE SCHEMA rejected_request (event_id STRING, operation STRING);
-      CREATE RELAY outgoing SCHEMA outbound_event BRANCHED BY by_tenant;
-      CREATE RELAY rejected_requests SCHEMA rejected_request BRANCHED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA outbound_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY rejected_requests SCHEMA rejected_request PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -1553,7 +1553,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -1643,9 +1643,9 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
       CREATE SCHEMA rejected_request (event_id STRING, source STRING, error_message STRING);
-      CREATE RELAY source_a SCHEMA outbound_event BRANCHED BY by_tenant;
-      CREATE RELAY source_b SCHEMA outbound_event BRANCHED BY by_tenant;
-      CREATE RELAY rejected_requests SCHEMA rejected_request BRANCHED BY by_tenant;
+      CREATE RELAY source_a SCHEMA outbound_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY source_b SCHEMA outbound_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY rejected_requests SCHEMA rejected_request PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress_a ON edge PATH '/a';
       CREATE HTTP ENDPOINT ingress_b ON edge PATH '/b';
@@ -1654,7 +1654,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO source_a
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -1664,7 +1664,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO source_b
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -1786,7 +1786,7 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA stamped_body (event_id STRING, payload STRING, nonce STRING);
       CREATE JAQ JSON CODEC stamped_body_codec TO SCHEMA stamped_body
         WITH JAQ TRANSFORMATIONS ON EMITTING '. + {encoded_at: now}';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -1794,7 +1794,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1862,9 +1862,9 @@ Feature: HTTP REQUEST emitter
         state_method STRING,
         attempted_payload STRING OPTIONAL
       );
-      CREATE RELAY routes SCHEMA route UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY routes SCHEMA route UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT routes_ingress ON edge PATH '/routes';
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -1873,7 +1873,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routes_codec
         TO routes
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1882,7 +1882,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1973,7 +1973,7 @@ Feature: HTTP REQUEST emitter
       CREATE SCHEMA account_body (account_id STRING SENSITIVE, note STRING);
       CREATE WIRE JSON SCHEMA account_body_wire MODE STRICT (account_id string, note string);
       CREATE WIRE JSON CODEC account_body_codec FROM WIRE SCHEMA account_body_wire TO SCHEMA account_body;
-      CREATE RELAY accounts SCHEMA account_event UNBRANCHED;
+      CREATE RELAY accounts SCHEMA account_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT accounts_ingress ON edge PATH '/accounts';
       CREATE HTTP ENDPOINT INGESTOR accounts_ingestor
@@ -1981,7 +1981,7 @@ Feature: HTTP REQUEST emitter
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING account_events_codec
         TO accounts
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

@@ -19,10 +19,10 @@ module RubySuite
     def test_inspection_metadata_and_verified_frames_survive_their_parents
       relay = unique('inspected')
       ingestor = unique('inspect_in')
-      completed("CREATE RELAY #{relay} SCHEMA suite_row UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;")
+      completed("CREATE RELAY #{relay} SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;")
       completed("CREATE CLIENT PRODUCER INGESTOR #{ingestor} FROM SCHEMA suite_row " \
                 "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s " \
-                "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{relay} INHERIT ALL UNBRANCHED " \
+                "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{relay} INHERIT ALL UNPARAMETRIZED " \
                 'FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;')
       writing = producer(session, ingestor)
       begin
@@ -47,7 +47,7 @@ module RubySuite
         assert_equal NX::FieldType::DATETIME, facts.fetch('licensing_time')
         assert_equal NX::FieldType::U64, facts.fetch('cluster_key_generation')
         assert_equal NX::FieldType::BOOL, facts.fetch('acknowledged')
-        outcome = execute("SHOW RELAY #{relay} MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;", reader)
+        outcome = execute("SHOW RELAY #{relay} MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;", reader)
         assert_instance_of NX::Outcome, outcome
         inspection = outcome.state_inspection
         assert_instance_of NX::Inspection, inspection

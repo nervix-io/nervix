@@ -544,7 +544,7 @@ impl SelectedStateBranches {
             }
             let selected = match selection {
                 StateInspectionBranchSelection::All => true,
-                StateInspectionBranchSelection::Unbranched => key.is_none(),
+                StateInspectionBranchSelection::Unparametrized => key.is_none(),
                 StateInspectionBranchSelection::Branch(wanted) => match key {
                     Some(key) => key.fingerprint() == wanted,
                     None => false,

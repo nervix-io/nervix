@@ -58,10 +58,10 @@ fn generator_rejects_binary_materialized_source_fields() {
         "binary generator source",
         r#"
         CREATE SCHEMA binary_event (payload BYTES);
-        CREATE RELAY source_events SCHEMA binary_event UNBRANCHED
+        CREATE RELAY source_events SCHEMA binary_event UNPARAMETRIZED
           WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-        CREATE RELAY generated_events SCHEMA binary_event UNBRANCHED;
-        CREATE GENERATOR synth USING MATERIALIZED STATE source_events EACH 100ms UNBRANCHED
+        CREATE RELAY generated_events SCHEMA binary_event UNPARAMETRIZED;
+        CREATE GENERATOR synth USING MATERIALIZED STATE source_events EACH 100ms UNPARAMETRIZED
           TO generated_events SET payload = hex_decode('00')
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
         "#,
@@ -85,10 +85,10 @@ fn materialized_dependency_rejects_binary_snapshot_fields() {
         "binary materialized dependency",
         r#"
         CREATE SCHEMA binary_event (payload BYTES);
-        CREATE RELAY source_events SCHEMA binary_event UNBRANCHED
+        CREATE RELAY source_events SCHEMA binary_event UNPARAMETRIZED
           WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-        CREATE RELAY projected_events SCHEMA binary_event UNBRANCHED;
-        CREATE JUNCTION project_binary FROM source_events UNBRANCHED
+        CREATE RELAY projected_events SCHEMA binary_event UNPARAMETRIZED;
+        CREATE JUNCTION project_binary FROM source_events UNPARAMETRIZED
           USING MATERIALIZED STATE source_events REQUIRED SKIP
           TO projected_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
         "#,
@@ -112,10 +112,10 @@ fn window_rejects_binary_aggregate_arguments() {
         "binary window argument",
         r#"
         CREATE SCHEMA binary_event (payload BYTES);
-        CREATE RELAY source_events SCHEMA binary_event UNBRANCHED;
-        CREATE RELAY window_events SCHEMA binary_event UNBRANCHED;
+        CREATE RELAY source_events SCHEMA binary_event UNPARAMETRIZED;
+        CREATE RELAY window_events SCHEMA binary_event UNPARAMETRIZED;
         CREATE WINDOW PROCESSOR first_payload FROM source_events
-          WIDTH 10s DURATION STEP 5s DURATION UNBRANCHED
+          WIDTH 10s DURATION STEP 5s DURATION UNPARAMETRIZED
           TO window_events SET payload = FIRST(input.payload)
           ON MESSAGE ERROR LOG;
         "#,

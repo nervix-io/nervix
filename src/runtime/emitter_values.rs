@@ -207,7 +207,7 @@ impl MappedRowEmitter {
 }
 
 /// The source relay and branch a buffered batch came from, which every batch of one write
-/// shares. A relay has one fixed named branch declaration, so the relay and the concrete key
+/// shares. A relay has one fixed named parametrization, so the relay and the concrete key
 /// together identify the exact branch.
 #[derive(PartialEq)]
 struct CarrierSource {

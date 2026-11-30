@@ -18,15 +18,15 @@ use std::{
 
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
-    BranchSelection, CreateIngestor, DomainName, IngestorEntity, IngestorEntityKind,
-    IngestorInstances, IngestorInstancingCapability, KafkaIngestor, KafkaOffsetMode, ModelIndex,
-    ModelName, ParametrizerName, RelayName, Unit,
+    CreateIngestor, DomainName, IngestorEntity, IngestorEntityKind, IngestorInstances,
+    IngestorInstancingCapability, KafkaIngestor, KafkaOffsetMode, ModelIndex, ModelName,
+    NodeParametrization, ParametrizerName, RelayName, Unit,
 };
 use thiserror::Error;
 
 use super::{
     error::RegistryError,
-    validation::branching::{branch_model, resolved_branch_selection},
+    validation::parametrization::{parametrizer_model, resolve_parametrization},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -110,22 +110,23 @@ impl IngestorUnits {
         let mut parametrizers = BTreeSet::new();
         for route in ingestor.output_routes.outputs() {
             let Some(parametrizer) = route
-                .branch
+                .parametrization
                 .as_ref()
-                .and_then(|branching| branching.parametrizer())
+                .and_then(|parametrization| parametrization.parametrizer())
             else {
                 continue;
             };
-            let resolved = resolved_branch_selection(
+            let resolved = resolve_parametrization(
                 domain,
                 &identifier,
                 models,
-                &BranchSelection::BranchedBy {
+                &NodeParametrization::ParametrizedBy {
                     parametrizer: parametrizer.clone(),
                 },
             )?;
             let fields = resolved.fields().to_vec();
-            let declaration = branch_model(domain, &identifier, models, parametrizer)?.partitions;
+            let declaration =
+                parametrizer_model(domain, &identifier, models, parametrizer)?.partitions;
             if let Some((expected_fields, expected_declaration, _)) = &structure {
                 if *expected_fields != fields || *expected_declaration != declaration {
                     return Err(refusal(IngestorInstancingError::DifferentStructure {

@@ -118,7 +118,7 @@ CREATE DEDUPLICATOR enrich_zip
   FROM inbound
   DEDUPLICATE ON input.zip
   MAX TIME 10m
-  BRANCHED BY by_zip
+  PARAMETRIZED BY by_zip
   TO enriched
     INHERIT ALL
     SET city = LOOKUP_HASH_MAP("zip_codes_by_zip", input.zip, "city"),

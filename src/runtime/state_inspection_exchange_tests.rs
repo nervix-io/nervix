@@ -75,7 +75,7 @@ fn section(section: ProcessorStateSection, rows: u64) -> ProcessorStateSectionTr
 fn run(section: ProcessorStateSection, rows: u64) -> ProcessorStateRunTransfer {
     ProcessorStateRunTransfer {
         section,
-        branch: nervix_models::RemoteBranchKey::Unbranched,
+        branch: nervix_models::RemoteBranchKey::Unparametrized,
         rows,
     }
 }

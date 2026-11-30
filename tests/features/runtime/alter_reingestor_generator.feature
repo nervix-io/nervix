@@ -13,18 +13,18 @@ Feature: Altering reingestors and generators
       CREATE SCHEMA event ( key I64, alternate I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( key integer, alternate integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-reingestor.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL UNBRANCHED
+        TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE REINGESTOR repartition
         FROM incoming
-        TO outgoing INHERIT ALL UNBRANCHED
+        TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
@@ -45,7 +45,7 @@ Feature: Altering reingestors and generators
         SET FILTER WHERE input.key > 0,
         REPLACE ROUTE TO outgoing
           SET key = message.alternate, alternate = 99
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     Then the last command output contains
       """
@@ -94,21 +94,21 @@ Feature: Altering reingestors and generators
       CREATE SCHEMA event ( key I64, alternate I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( key integer, alternate integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY state_events SCHEMA event UNBRANCHED
+      CREATE RELAY state_events SCHEMA event UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY generated SCHEMA event UNBRANCHED;
+      CREATE RELAY generated SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-generator.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP NOW
-        TO state_events INHERIT ALL UNBRANCHED
+        TO state_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE GENERATOR synth
         USING MATERIALIZED STATE state_events
         EACH 100ms
-        UNBRANCHED
+        UNPARAMETRIZED
         TO generated
           SET key = relay_state.state_events.key,
               alternate = relay_state.state_events.alternate
@@ -154,7 +154,7 @@ Feature: Altering reingestors and generators
       CREATE GENERATOR synth
         USING MATERIALIZED STATE state_events
         EACH 200ms
-        UNBRANCHED
+        UNPARAMETRIZED
       """
     Then within "5s" the relay subscription receives a payload
       """

@@ -376,8 +376,7 @@ pub(in crate::runtime) struct ClientIntake {
     pub(in crate::runtime) timestamp_source: Option<IngestTimestampSource>,
     pub(in crate::runtime) output_routes: Arc<BoundIngestorRoutes>,
     pub(in crate::runtime) filter_where: Option<CompiledProgramWithMaterializedInterest>,
-    pub(in crate::runtime) branched_senders:
-        HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+    pub(in crate::runtime) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     pub(in crate::runtime) metrics: MessageMetricsHandle,
     pub(in crate::runtime) quiesce: Arc<IngestorQuiesceControl>,
     pub(in crate::runtime) trackers: IngestorAckRootTrackers,
@@ -789,7 +788,7 @@ impl Runtime {
             output_routes,
             filter_where,
             rate_limit,
-            branched_templates,
+            parametrized_templates,
             metrics,
         } = dependencies;
         let domain = &ingestor.domain;
@@ -822,10 +821,10 @@ impl Runtime {
             }
             None => None,
         };
-        let branched_runtime = self.start_branched_entrypoint_runtimes(
+        let parametrized_runtime = self.start_parametrized_entrypoint_runtimes(
             domain,
             &ModelName::from(&ingestor.name),
-            branched_templates,
+            parametrized_templates,
         );
         let readiness = self.prepare_ingestor_readiness(domain, &ingestor.name, Unit::SINGLE);
         let (shutdown_tx, _) = watch::channel(false);
@@ -848,7 +847,7 @@ impl Runtime {
             timestamp_source: ingestor.timestamp_source.clone(),
             output_routes,
             filter_where,
-            branched_senders: branched_runtime.senders.clone(),
+            parametrized_senders: parametrized_runtime.senders.clone(),
             metrics,
             quiesce: quiesce.clone(),
             trackers: self.ingestor_ack_root_trackers(domain, &ingestor.name, Unit::SINGLE),
@@ -888,7 +887,7 @@ impl Runtime {
             ingestor.runtime_key(),
             IngestorRuntime {
                 shutdown: shutdown_tx,
-                branched: branched_runtime.runtimes,
+                parametrized: parametrized_runtime.runtimes,
                 tasks: vec![worker, watcher],
                 domain_offsets: None,
             },
@@ -2171,7 +2170,7 @@ impl ClientIntake {
                 timestamp_source: self.timestamp_source.as_ref(),
                 output_routes: &self.output_routes,
                 filter_where: self.filter_where.as_ref(),
-                branched_senders: &self.branched_senders,
+                parametrized_senders: &self.parametrized_senders,
                 metrics: &self.metrics,
                 batch,
                 payload_bytes,

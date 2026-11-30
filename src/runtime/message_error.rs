@@ -49,18 +49,18 @@ pub(super) enum MessageErrorRecordConstructionError {
 #[derive(Debug, thiserror::Error)]
 pub(super) enum MessageErrorHandlingError {
     #[error(
-        "unbranched DLQ relay '{}' cannot receive branched message error {reference}",
+        "unparametrized DLQ relay '{}' cannot receive parametrized message error {reference}",
         .relay.as_str()
     )]
-    BranchedErrorForUnbranchedRelay {
+    ParametrizedErrorForUnparametrizedRelay {
         relay: RelayName,
         reference: uuid::Uuid,
     },
     #[error(
-        "branched DLQ relay '{}' cannot receive unbranched message error {reference}",
+        "parametrized DLQ relay '{}' cannot receive unparametrized message error {reference}",
         .relay.as_str()
     )]
-    UnbranchedErrorForBranchedRelay {
+    UnparametrizedErrorForParametrizedRelay {
         relay: RelayName,
         reference: uuid::Uuid,
     },
@@ -282,21 +282,24 @@ pub(super) fn planned_message_error(
 }
 
 pub(super) fn preserved_message_error_branch(
-    target_branching: &ResolvedBranching,
+    target_parametrization: &ResolvedParametrization,
     incoming: &Option<BranchKey>,
     relay: &RelayName,
     reference: uuid::Uuid,
 ) -> error_stack::Result<Option<BranchKey>, MessageErrorHandlingError> {
-    match (target_branching.is_unbranched(), incoming.as_ref()) {
+    match (
+        target_parametrization.is_unparametrized(),
+        incoming.as_ref(),
+    ) {
         (true, None) | (false, Some(_)) => Ok(incoming.clone()),
         (true, Some(_)) => Err(error_stack::Report::new(
-            MessageErrorHandlingError::BranchedErrorForUnbranchedRelay {
+            MessageErrorHandlingError::ParametrizedErrorForUnparametrizedRelay {
                 relay: relay.clone(),
                 reference,
             },
         )),
         (false, None) => Err(error_stack::Report::new(
-            MessageErrorHandlingError::UnbranchedErrorForBranchedRelay {
+            MessageErrorHandlingError::UnparametrizedErrorForParametrizedRelay {
                 relay: relay.clone(),
                 reference,
             },
@@ -947,7 +950,7 @@ impl Runtime {
         )
         .await?;
         let key = preserved_message_error_branch(
-            &route_plan.branching,
+            &route_plan.parametrization,
             &message.key,
             relay,
             error.reference,
@@ -1496,7 +1499,7 @@ mod tests {
                     key,
                     program: lowered_set("SET result = input.amount"),
                     output_schema: schema,
-                    target_branching: ResolvedBranching::unbranched(),
+                    target_parametrization: ResolvedParametrization::unparametrized(),
                     compile_schemas: MessageErrorCompileSchemas {
                         input: Some(input_schema),
                         ..Default::default()
@@ -1859,7 +1862,7 @@ mod tests {
             RuntimeMaterializedRelaySpec::new(
                 state_schema.arrow_schema(),
                 VmSchemaSensitivity::default(),
-                ResolvedBranching::unbranched(),
+                ResolvedParametrization::unparametrized(),
             ),
         )]);
         let lowered = lowered_set(
@@ -1877,14 +1880,14 @@ mod tests {
                 left: None,
                 right: None,
                 partial_output: Some(partial_schema),
-                current_branching: ResolvedBranching::unbranched(),
+                current_parametrization: ResolvedParametrization::unparametrized(),
                 allow_header_reads: false,
             },
             RuntimeVmCompileContext {
                 settings: offloaded_vm_settings(),
                 available_materialized_streams: &materialized_specs,
                 available_lookups: &HashMap::default(),
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         )
@@ -1963,14 +1966,14 @@ mod tests {
                 left: None,
                 right: None,
                 partial_output: None,
-                current_branching: ResolvedBranching::unbranched(),
+                current_parametrization: ResolvedParametrization::unparametrized(),
                 allow_header_reads: false,
             },
             RuntimeVmCompileContext {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &HashMap::default(),
                 available_lookups: &HashMap::default(),
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         )
@@ -2036,25 +2039,25 @@ mod tests {
         let incoming = string_branch_key("tenant", "acme");
         let relay = named("processing_errors");
         let reference = uuid::Uuid::now_v7();
-        let branching = test_branching(&[("tenant", ParseAsType::String)]);
-        let unbranched = ResolvedBranching::unbranched();
+        let parametrization = test_parametrization(&[("tenant", ParseAsType::String)]);
+        let unparametrized = ResolvedParametrization::unparametrized();
 
         assert_eq!(
-            preserved_message_error_branch(&branching, &incoming, &relay, reference,)
-                .expect("matching branched error route should preserve its key"),
+            preserved_message_error_branch(&parametrization, &incoming, &relay, reference,)
+                .expect("matching parametrized error route should preserve its key"),
             incoming
         );
         assert!(
-            preserved_message_error_branch(&unbranched, &incoming, &relay, reference)
-                .expect_err("unbranched error relay must reject a branch")
+            preserved_message_error_branch(&unparametrized, &incoming, &relay, reference)
+                .expect_err("unparametrized error relay must reject a branch")
                 .to_string()
-                .contains("cannot receive branched message error")
+                .contains("cannot receive parametrized message error")
         );
         assert!(
-            preserved_message_error_branch(&branching, &None, &relay, reference,)
-                .expect_err("branched error relay must reject unbranched execution")
+            preserved_message_error_branch(&parametrization, &None, &relay, reference,)
+                .expect_err("parametrized error relay must reject unparametrized execution")
                 .to_string()
-                .contains("cannot receive unbranched message error")
+                .contains("cannot receive unparametrized message error")
         );
     }
 }

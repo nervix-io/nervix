@@ -74,7 +74,7 @@ CREATE WIRE JSON SCHEMA event_body_wire MODE STRICT (
 CREATE WIRE JSON CODEC event_body_codec
   FROM WIRE SCHEMA event_body_wire
   TO SCHEMA event_body;
-CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
 
 CREATE HTTP CLIENT api CONFIG {
   'endpoint' = 'https://api.example.com',

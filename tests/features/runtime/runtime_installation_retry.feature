@@ -25,7 +25,7 @@ Feature: Committed runtime installation recovers without another configuration c
         message STRING
       );
       CREATE SYSLOG CODEC retry_codec TO SCHEMA retry_event;
-      CREATE RELAY retry_events SCHEMA retry_event UNBRANCHED;
+      CREATE RELAY retry_events SCHEMA retry_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT retry_listener
         CONFIG {
           'protocol' = 'udp',
@@ -42,7 +42,7 @@ Feature: Committed runtime installation recovers without another configuration c
         DECODE USING retry_codec
         TO retry_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

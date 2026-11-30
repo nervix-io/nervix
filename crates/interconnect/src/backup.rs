@@ -329,9 +329,9 @@ mod wire_properties {
                             }]
                             .into_boxed_slice();
                             let branch_key = match scope {
-                                0 => nervix_models::RemoteBranchKey::Unbranched,
+                                0 => nervix_models::RemoteBranchKey::Unparametrized,
                                 1 => nervix_models::RemoteBranchKey::Direct(fields),
-                                _ => nervix_models::RemoteBranchKey::branched(
+                                _ => nervix_models::RemoteBranchKey::parametrized(
                                     fields,
                                     Some(nervix_models::InheritedPartitionOrigin {
                                         partition: nervix_models::ExternalPartition::new(0),
@@ -352,7 +352,7 @@ mod wire_properties {
                                         branch_key: branch_key.clone(),
                                     },
                                     branch_fingerprint: branch_key
-                                        .is_branched()
+                                        .is_parametrized()
                                         .then_some(case.digest),
                                     revision: case.revision,
                                     length,

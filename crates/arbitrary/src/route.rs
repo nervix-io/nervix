@@ -5,11 +5,11 @@ use std::num::NonZeroUsize;
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, BranchSelection, ErrorPolicies,
-    Expression, FieldName, FlushPolicy, GeneralErrorPolicy, Inheritance, InheritedField,
-    InputCollectPolicy, Invocation, MaterializedStateDependency, MaterializedStatePolicy,
-    MessageErrorPolicy, OutputBranch, ProcessorInputWhere, ProcessorInputs, ProcessorOutput,
-    ProcessorOutputs, RelayName, RouteConstruction,
+    AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, ErrorPolicies, Expression,
+    FieldName, FlushPolicy, GeneralErrorPolicy, Inheritance, InheritedField, InputCollectPolicy,
+    Invocation, MaterializedStateDependency, MaterializedStatePolicy, MessageErrorPolicy,
+    NodeParametrization, ProcessorInputWhere, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
+    RelayName, RouteConstruction, RouteParametrization,
 };
 
 use crate::Arbitrary;
@@ -44,7 +44,7 @@ pub enum RouteFlush {
 /// Where a route's branch identity comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteBranch {
-    /// Each route constructs its own outgoing branch, or declares itself unbranched.
+    /// Each route constructs its own outgoing branch, or declares itself unparametrized.
     PerRoute,
     /// The node declares one branch for every route, so no route names one.
     NodeWide,
@@ -89,7 +89,7 @@ impl Arbitrary<'_> {
             construction,
             flush_policy,
             message_error_policy: self.message_error_policy(),
-            branch,
+            parametrization: branch,
         }
     }
 
@@ -221,14 +221,14 @@ impl Arbitrary<'_> {
         }
     }
 
-    fn output_branch(&mut self) -> OutputBranch {
+    fn output_branch(&mut self) -> RouteParametrization {
         if self.entropy.flag() {
-            OutputBranch::BranchedBy {
+            RouteParametrization::ParametrizedBy {
                 parametrizer: self.name(),
                 assignments: self.assignments(1, false),
             }
         } else {
-            OutputBranch::Unbranched
+            RouteParametrization::Unparametrized
         }
     }
 
@@ -270,12 +270,12 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// A node-wide branch declaration: a named branch, or none.
-    pub fn branch_selection(&mut self) -> BranchSelection {
+    /// A node-wide parametrization: a named parametrizer, or none.
+    pub fn branch_selection(&mut self) -> NodeParametrization {
         if self.entropy.flag() {
-            BranchSelection::branched_by(self.name())
+            NodeParametrization::parametrized_by(self.name())
         } else {
-            BranchSelection::unbranched()
+            NodeParametrization::unparametrized()
         }
     }
 

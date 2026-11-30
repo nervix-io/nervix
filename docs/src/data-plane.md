@@ -75,14 +75,14 @@ Branch grouping is native runtime isolation based on explicit `CREATE PARAMETRIZ
 parametrizer declares the branch-key schema shape with `SCHEMA <schema>`, TTL, its partition count,
 and optional eviction policy. The parametrizer's name is part of the branch identity: branches of
 differently named parametrizers remain incompatible even when they reference the same schema. Ingestor and reingestor routes construct keys with
-`BRANCHED BY <parametrizer> SET ...` or send records unbranched. A reingestor's named destination must
+`PARAMETRIZED BY <parametrizer> SET ...` or send records unparametrized. A reingestor's named destination must
 differ from the parametrizations of all its inputs. Relays and branch-preserving processors use
-their exact parametrizer or declare `UNBRANCHED`. Relay presence, processor buffers, deduplicator
+their exact parametrizer or declare `UNPARAMETRIZED`. Relay presence, processor buffers, deduplicator
 state, window state, and materialized
 entries remain scoped to one branch; batches for those branches share the declared
 relay's owner buffer, or the buffer of the owner of their partition.
 
-A branched processor or generator has one supervisor per partition index, placed independently.
+A parametrized processor or generator has one supervisor per partition index, placed independently.
 Each supervisor owns its branch registry, buffers, state and lifecycle metrics; prepared programs
 remain shared by the logical node. A processor receives only its input partition, while common
 consumers retain one queue across partitions. Materialized dependency reads resolve the requested
@@ -163,7 +163,7 @@ still uses separate control-envelope formats.
 Runtime graph metrics are maintained alongside the data plane. Prometheus export uses branch-aggregated series to keep label cardinality bounded, while `DESCRIBE` can report branch-local metrics where a concrete relay branch is being inspected. See [Metrics And Observability](metrics-and-observability.md).
 
 The runtime ownership above produces a per-branch resource cost. See
-[Capacity Planning For Branched Graphs](capacity-planning.md) for the operator-facing cost
+[Capacity Planning For Parametrized Graphs](capacity-planning.md) for the operator-facing cost
 structure and the current signal gaps.
 
 This design keeps latency low and avoids turning the runtime into a transactional storage engine.

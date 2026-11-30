@@ -271,8 +271,8 @@ fn notice_frame(message: &str) -> VerifiedFrame<ServerFrame> {
 }
 
 fn rows_frame(handle: SubscriptionHandle, rows: &[(u64, &str)]) -> VerifiedFrame<ServerFrame> {
-    let mut batch = SubscriptionRowsEncoder::unbranched(handle, &SESSION_LIMITS)
-        .assured("an unbranched batch starts within the limits");
+    let mut batch = SubscriptionRowsEncoder::unparametrized(handle, &SESSION_LIMITS)
+        .assured("an unparametrized batch starts within the limits");
     for (id, name) in rows {
         batch
             .push_row(|cells| {

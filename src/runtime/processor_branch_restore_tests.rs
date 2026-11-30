@@ -44,7 +44,7 @@ struct OpenBranch {
     latency: i64,
 }
 
-/// A window processor over `events`, branched by tenant, whose three-message windows count each
+/// A window processor over `events`, parametrized by tenant, whose three-message windows count each
 /// branch's latencies into `summaries`.
 struct OpenWindowFixture {
     processor: ModelName,
@@ -1675,7 +1675,7 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
 
     for selection in [
         Selection::All,
-        Selection::Unbranched,
+        Selection::Unparametrized,
         Selection::Branch(beta_fingerprint),
     ] {
         let refusal = processor
@@ -1713,11 +1713,11 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
     );
     assert_eq!(
         processor
-            .inspected_branches(Selection::Unbranched)
+            .inspected_branches(Selection::Unparametrized)
             .await
-            .expect("a restored processor answers a read of its unbranched state"),
+            .expect("a restored processor answers a read of its unparametrized state"),
         Vec::<Option<BranchKey>>::new(),
-        "a branched processor holds no unbranched state"
+        "a parametrized processor holds no unparametrized state"
     );
     processor.stop().await;
 }

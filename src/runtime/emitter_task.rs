@@ -1195,7 +1195,7 @@ impl EmitterTask {
         } = build;
         let EmitterTaskDeps {
             input_schema,
-            input_branching,
+            input_parametrization,
             materialized_relay_specs: materialized_stream_specs,
             lookups,
         } = deps;
@@ -1225,7 +1225,7 @@ impl EmitterTask {
             settings: runtime.inner.vm_settings,
             available_materialized_streams: &materialized_stream_specs,
             available_lookups: &lookups,
-            current_branching: &input_branching,
+            current_parametrization: &input_parametrization,
             udfs: udfs.as_ref(),
         };
         let programs = EmitterTaskPrograms::compile(

@@ -25,9 +25,9 @@ Feature: Filter selections
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_tenant;
-      CREATE RELAY selected_readings SCHEMA reading BRANCHED BY by_tenant;
-      CREATE RELAY filter_failures SCHEMA filter_failure UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY selected_readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY filter_failures SCHEMA filter_failure UNPARAMETRIZED;
       CREATE VHOST edge filter-selection-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -36,7 +36,7 @@ Feature: Filter selections
         FILTER WHERE input.amount / input.divisor > 0
         TO readings
           INHERIT ALL
-          BRANCHED BY by_tenant SET tenant = message.tenant
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR SEND TO filter_failures
           SET failed_id = input.id,
@@ -46,7 +46,7 @@ Feature: Filter selections
       CREATE JUNCTION select_wanted
         FROM readings
         FILTER WHERE input.wanted
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO selected_readings
           INHERIT ALL
           FLUSH IMMEDIATE

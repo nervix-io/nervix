@@ -73,8 +73,8 @@ pub struct SubscriptionRowsEncoder {
 }
 
 impl SubscriptionRowsEncoder {
-    /// A batch of an unbranched relay.
-    pub fn unbranched(
+    /// A batch of an unparametrized relay.
+    pub fn unparametrized(
         subscription: SubscriptionHandle,
         limits: &SessionLimits,
     ) -> Result<Self, Report<WireEncodeError>> {
@@ -88,12 +88,12 @@ impl SubscriptionRowsEncoder {
     }
 
     /// A batch of one branch, whose key cells `write_key` writes in key order.
-    pub fn branched(
+    pub fn parametrized(
         subscription: SubscriptionHandle,
         limits: &SessionLimits,
         write_key: impl FnOnce(&mut CellWriter<'_, 'static>) -> Result<(), Report<WireEncodeError>>,
     ) -> Result<Self, Report<WireEncodeError>> {
-        let mut batch = Self::unbranched(subscription, limits)?;
+        let mut batch = Self::unparametrized(subscription, limits)?;
         batch.batch.branch_key(write_key)?;
         Ok(batch)
     }
@@ -137,7 +137,7 @@ impl fmt::Debug for SubscriptionRowsEncoder {
         formatter
             .debug_struct("SubscriptionRowsEncoder")
             .field("subscription", &self.subscription)
-            .field("branched", &self.batch.is_branched())
+            .field("parametrized", &self.batch.is_parametrized())
             .field("rows", &self.batch.rows())
             .field("encoded_bytes", &self.batch.encoded_bytes())
             .finish()

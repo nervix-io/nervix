@@ -32,7 +32,7 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ClusterNodeName, CommandExecutionReference, DomainName, DomainSchedule, DomainStatus,
-    ModelKind, ModelName, NodeRef, RelayName, ResetWasmState, ResolvedBranching,
+    ModelKind, ModelName, NodeRef, RelayName, ResetWasmState, ResolvedParametrization,
     ResolvedStateBranchSelection, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
 };
 #[cfg(feature = "testing")]
@@ -64,7 +64,7 @@ pub(in crate::application) enum WasmStateResetError {
         domain: DomainName,
         processor: ModelName,
     },
-    #[error("reset target does not match WASM processor '{}' branching in domain '{}'", .processor.as_str(), .domain.as_str())]
+    #[error("reset target does not match WASM processor '{}' parametrization in domain '{}'", .processor.as_str(), .domain.as_str())]
     InvalidTarget {
         domain: DomainName,
         processor: ModelName,
@@ -124,20 +124,23 @@ impl SessionServiceImpl {
                 processor: processor.clone(),
             })
         })?;
-        let branching = scheduled_node.resolved_branching.as_ref().ok_or_else(|| {
-            Report::new(WasmStateResetError::ProcessorUnavailable {
-                domain: domain.clone(),
-                processor: processor.clone(),
-            })
-        })?;
-        let selection = reset.scope.resolve(branching).map_err(|error| {
+        let parametrization = scheduled_node
+            .resolved_parametrization
+            .as_ref()
+            .ok_or_else(|| {
+                Report::new(WasmStateResetError::ProcessorUnavailable {
+                    domain: domain.clone(),
+                    processor: processor.clone(),
+                })
+            })?;
+        let selection = reset.scope.resolve(parametrization).map_err(|error| {
             error.change_context(WasmStateResetError::InvalidTarget {
                 domain: domain.clone(),
                 processor: processor.clone(),
             })
         })?;
         let target = match selection {
-            ResolvedStateBranchSelection::Unbranched => WasmStateResetTarget::Unbranched,
+            ResolvedStateBranchSelection::Unparametrized => WasmStateResetTarget::Unparametrized,
             ResolvedStateBranchSelection::AllBranches => WasmStateResetTarget::AllBranches,
             ResolvedStateBranchSelection::Branch { fields, .. } => {
                 WasmStateResetTarget::Branch(nervix_models::RemoteBranchKey::Direct(fields.into()))
@@ -256,8 +259,8 @@ impl SessionServiceImpl {
         target: crate::fault_injection::WasmStateResetRequestTarget,
     ) -> error_stack::Result<(), crate::fault_injection::WasmStateResetRequestError> {
         let target = match target {
-            crate::fault_injection::WasmStateResetRequestTarget::Unbranched => {
-                WasmStateResetTarget::Unbranched
+            crate::fault_injection::WasmStateResetRequestTarget::Unparametrized => {
+                WasmStateResetTarget::Unparametrized
             }
             crate::fault_injection::WasmStateResetRequestTarget::Branch(branch) => {
                 WasmStateResetTarget::Branch(nervix_models::RemoteBranchKey::Direct(branch.into()))
@@ -516,7 +519,7 @@ impl SessionServiceImpl {
         let (scope, branch_key) = Self::resolve_wasm_state_reset_target(
             domain,
             processor,
-            node.resolved_branching.as_ref(),
+            node.resolved_parametrization.as_ref(),
             target,
         )?;
         let selected_units = node.units_for_wasm_state_scope(&scope);
@@ -596,7 +599,7 @@ impl SessionServiceImpl {
     fn resolve_wasm_state_reset_target(
         domain: &DomainName,
         processor: &ModelName,
-        branching: Option<&ResolvedBranching>,
+        parametrization: Option<&ResolvedParametrization>,
         target: WasmStateResetTarget,
     ) -> error_stack::Result<
         (WasmStateResetScope, nervix_models::RemoteBranchKey),
@@ -610,20 +613,23 @@ impl SessionServiceImpl {
             WasmStateResetTarget::BranchInUnit { key, .. } => WasmStateResetTarget::Branch(*key),
             target => target,
         };
-        match (branching, target) {
-            (Some(ResolvedBranching::Unbranched), WasmStateResetTarget::Unbranched) => Ok((
-                WasmStateResetScope::Unbranched,
-                nervix_models::RemoteBranchKey::Unbranched,
+        match (parametrization, target) {
+            (
+                Some(ResolvedParametrization::Unparametrized),
+                WasmStateResetTarget::Unparametrized,
+            ) => Ok((
+                WasmStateResetScope::Unparametrized,
+                nervix_models::RemoteBranchKey::Unparametrized,
             )),
             (
-                Some(ResolvedBranching::Branched { schema, .. }),
+                Some(ResolvedParametrization::Parametrized { schema, .. }),
                 WasmStateResetTarget::AllBranches,
             ) if !schema.fields.is_empty() => Ok((
                 WasmStateResetScope::AllBranches,
-                nervix_models::RemoteBranchKey::Unbranched,
+                nervix_models::RemoteBranchKey::Unparametrized,
             )),
             (
-                Some(ResolvedBranching::Branched { schema, .. }),
+                Some(ResolvedParametrization::Parametrized { schema, .. }),
                 WasmStateResetTarget::Branch(fields),
             ) if !schema.fields.is_empty() => {
                 let Some(key_fields) = fields.fields() else {

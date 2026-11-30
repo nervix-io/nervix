@@ -217,6 +217,119 @@ Feature: Signed license activation
       """
     And the licensing service holds one activation and one creation request identity
 
+  Scenario Outline: Repeating an activation whose reply was lost leaves a <release_state> release in effect
+    Given an HTTPS licensing test service is available
+    And the licensing notification stream is "blocked"
+    And a 3 node nervix cluster is started
+    Then the current leader node is saved as placeholder "activation_leader"
+    And a node other than placeholder "activation_leader" is saved as placeholder "activation_successor"
+    Given command reconciliation of execution reference "released-activation-{{test_id}}" pauses on node "node-1"
+    And command reconciliation of execution reference "released-activation-{{test_id}}" pauses on node "node-2"
+    And command reconciliation of execution reference "released-activation-{{test_id}}" pauses on node "node-3"
+    And leadership moves from node "{{activation_leader}}" to node "{{activation_successor}}" before its next command outcome is recorded
+    When this Plexus command request with execution reference "released-activation-{{test_id}}" begins executing in the background on the leader node
+      """
+      ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      """
+    Then the leadership move before the command outcome record completed
+    And the background command request reports an unknown outcome because leadership moved
+    And node "{{activation_successor}}" eventually describes this license without a selected domain
+      """
+      mode: activated
+      """
+    When the licensing service becomes <service>
+    And these Plexus commands are executed on the leader node
+      """
+      RELEASE LICENSE;
+      """
+    Then node "{{activation_successor}}" eventually describes this license without a selected domain
+      """
+      mode: <mode>
+      policy: <policy>
+      """
+    When this Plexus command request with execution reference "released-activation-{{test_id}}" is executed on the leader node
+      """
+      ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      """
+    Then the last command request succeeded
+    And the last command output contains
+      """
+      License activated
+      """
+    And node "{{activation_successor}}" eventually describes this license without a selected domain
+      """
+      mode: <mode>
+      policy: <policy>
+      """
+    When the licensing service becomes reachable
+    Then node "{{activation_successor}}" eventually describes this license without a selected domain
+      """
+      mode: free
+      policy: free
+      """
+    And the licensing service received one release request identity
+    When these Plexus commands are executed on the leader node
+      """
+      ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      """
+    Then node "{{activation_successor}}" eventually describes this license without a selected domain
+      """
+      mode: activated
+      verification: verified
+      """
+
+    Examples:
+      | release_state | service     | mode     | policy    |
+      | confirmed     | reachable   | free     | free      |
+      | pending       | unreachable | released | releasing |
+
+  Scenario: A released activation stays released when the new leader can resume the original command
+    Given an HTTPS licensing test service is available
+    And the licensing notification stream is "blocked"
+    And a 3 node nervix cluster is started
+    Then the current leader node is saved as placeholder "activation_leader"
+    And a node other than placeholder "activation_leader" is saved as placeholder "activation_successor"
+    Given leadership moves from node "{{activation_leader}}" to node "{{activation_successor}}" before its next command outcome is recorded
+    When this Plexus command request with execution reference "resumed-activation-{{test_id}}" begins executing in the background on the leader node
+      """
+      ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      """
+    Then the leadership move before the command outcome record completed
+    And the background command request reports an unknown outcome because leadership moved
+    When the licensing service becomes unreachable
+    And these Plexus commands are executed on the leader node
+      """
+      RELEASE LICENSE;
+      """
+    Then node "{{activation_successor}}" eventually describes this license without a selected domain
+      """
+      mode: released
+      policy: releasing
+      release: awaiting_confirmation
+      """
+    When this Plexus command request with execution reference "resumed-activation-{{test_id}}" is executed on the leader node
+      """
+      ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      """
+    Then the last command request succeeded
+    And the last command output contains
+      """
+      License activated
+      """
+    And node "{{activation_successor}}" eventually describes this license without a selected domain
+      """
+      mode: released
+      policy: releasing
+      release: awaiting_confirmation
+      """
+    When the licensing service becomes reachable
+    Then node "{{activation_successor}}" eventually describes this license without a selected domain
+      """
+      mode: free
+      policy: free
+      """
+    And the licensing service received one release request identity
+
   Scenario: An activation resumed on a new leader that has not applied it completes once
     Given an HTTPS licensing test service is available
     And the licensing notification stream is "blocked"
@@ -253,7 +366,6 @@ Feature: Signed license activation
       """
     And the licensing service holds one activation and one creation request identity
 
-  @slots_2
   Scenario: An activation repeated on a new leader that has not applied its admission reports what it did
     Given an HTTPS licensing test service is available
     And the licensing notification stream is "blocked"
@@ -397,6 +509,7 @@ Feature: Signed license activation
       """
     And the licensing service holds one activation and one creation request identity
 
+  @slots_2
   Scenario: Two independent three-node quorums compete for one activation capacity slot
     Given an HTTPS licensing test service is available
     And a 3 node nervix cluster is started

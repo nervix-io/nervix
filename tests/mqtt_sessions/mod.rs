@@ -43,13 +43,13 @@ async fn start_session_ingestor(
             CREATE SCHEMA item (user_id I64);
             CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
             CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
-            CREATE RELAY output SCHEMA item UNBRANCHED;
+            CREATE RELAY output SCHEMA item UNPARAMETRIZED;
             CREATE MQTT CLIENT broker CONFIG {{ 'addr' = '{{{{mqtt_addr}}}}'{identity} }};
             CREATE MQTT TOPIC INGESTOR {name}
               FROM broker TOPIC 'session_{{{{test_id}}}}' INSTANCES {instances}
               SESSION PERSISTENT QOS 1 MODE NO ACK
               ON QUIESCE SUSPEND DECODE USING item_codec
-              TO output INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+              TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
               ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
             START;
             "#

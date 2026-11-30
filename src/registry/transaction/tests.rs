@@ -6,19 +6,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nervix_models::{
     AckMode, AlterJunction, AlterProcessorOperation, AlterRelay, AlterRelayOperation, AlterSchema,
-    AlterSchemaOperation, BranchSelection, ClusterNodeName, CommandExecutionReference,
-    ConcreteBranchCoverage, CreateResource, CreateStatement, CreateVhost, DomainConfig, DomainPace,
-    DomainStartPoint, DropModel, FieldName, ImpactEdgeKind, ImpactPlanningBasis, Model, ModelKind,
-    OutputBranch, ParseAsType, ResetWasmState, ResourceId, ResourceName, ResourceUpload,
-    ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState, SchemaField, StateBranchField,
-    StateBranchSelection, Statement, UserName, VhostTlsResource,
+    AlterSchemaOperation, ClusterNodeName, CommandExecutionReference, ConcreteBranchCoverage,
+    CreateResource, CreateStatement, CreateVhost, DomainConfig, DomainPace, DomainStartPoint,
+    DropModel, FieldName, ImpactEdgeKind, ImpactPlanningBasis, Model, ModelKind,
+    NodeParametrization, ParseAsType, ResetWasmState, ResourceId, ResourceName, ResourceUpload,
+    ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState, RouteParametrization,
+    SchemaField, StateBranchField, StateBranchSelection, Statement, UserName, VhostTlsResource,
 };
 use nonzero_ext::nonzero;
 
 use super::*;
 use crate::registry::test_fixtures::{
     branch, branch_schema_with_types, client_model, codec, ingestor, junction, named, relay,
-    relay_branched_by, schema, wasm_processor_branched_by, wire_schema,
+    relay_parametrized_by, schema, wasm_processor_parametrized_by, wire_schema,
 };
 
 fn domain_state(status: DomainStatus) -> ControlDomainState {
@@ -84,14 +84,14 @@ pub(super) fn scheduled_snapshot(
     }
 }
 
-fn unbranched_junction(name: &str, input: &str, output: &str) -> Model {
+fn unparametrized_junction(name: &str, input: &str, output: &str) -> Model {
     let mut model = junction(name, &[input], output);
     let Model::Junction(junction) = &mut model else {
         unreachable!("the junction fixture constructs a junction model");
     };
-    junction.branched_by = BranchSelection::unbranched();
+    junction.parametrized_by = NodeParametrization::unparametrized();
     for route in &mut junction.output_routes.routes {
-        route.branch = Some(OutputBranch::Unbranched);
+        route.parametrization = Some(RouteParametrization::Unparametrized);
     }
     model
 }
@@ -218,9 +218,9 @@ fn wasm_reset_fixture() -> (
             schema("event_schema"),
             branch_schema_with_types("tenant_schema", &[("tenant", ParseAsType::String)]),
             branch("by_tenant", "tenant_schema"),
-            relay_branched_by("raw_events", "event_schema", "by_tenant"),
-            relay_branched_by("filtered_events", "event_schema", "by_tenant"),
-            wasm_processor_branched_by(
+            relay_parametrized_by("raw_events", "event_schema", "by_tenant"),
+            relay_parametrized_by("filtered_events", "event_schema", "by_tenant"),
+            wasm_processor_parametrized_by(
                 "filter_events",
                 "raw_events",
                 "filtered_events",
@@ -378,13 +378,13 @@ fn reset_planning_rejects_a_second_identity_while_the_first_is_publishing() {
         .nodes
         .get_mut(&entity)
         .assured("the fixture schedules the named WASM processor");
-    let branching = node
-        .resolved_branching
+    let parametrization = node
+        .resolved_parametrization
         .as_ref()
         .assured("the fixture resolves the WASM processor branch");
     let selected = reset
         .scope
-        .resolve(branching)
+        .resolve(parametrization)
         .assured("the fixture selects the declared branch field");
     assert!(node.begin_wasm_state_reset(
         first_request,
@@ -876,9 +876,9 @@ fn entity_pause_report_and_execution_share_the_exact_affected_graph() {
             "event_codec",
             "disjoint_client",
         ),
-        unbranched_junction("changed", "input", "middle"),
-        unbranched_junction("downstream", "middle", "output"),
-        unbranched_junction("disjoint", "disjoint_input", "disjoint_output"),
+        unparametrized_junction("changed", "input", "middle"),
+        unparametrized_junction("downstream", "middle", "output"),
+        unparametrized_junction("disjoint", "disjoint_input", "disjoint_output"),
     ];
     let statements = [
         Statement::AlterJunction(AlterJunction {
@@ -936,7 +936,7 @@ fn entity_pause_report_and_execution_share_the_exact_affected_graph() {
         .map(|node| {
             assert_eq!(
                 node.coverage.branches,
-                Some(ConcreteBranchCoverage::Unbranched)
+                Some(ConcreteBranchCoverage::Unparametrized)
             );
             node.coverage.node.clone()
         })
@@ -1141,7 +1141,7 @@ fn drop_recreate_retains_both_sides_of_a_rewired_graph() {
     let domain = named("default");
     let cluster_node = ClusterNodeName::parse("node-a")
         .assured("the scheduler fixture node is an identifier-shaped literal");
-    let replacement = unbranched_junction("changed", "input", "new_output");
+    let replacement = unparametrized_junction("changed", "input", "new_output");
     let statements = [
         Statement::Drop(DropModel {
             kind: ModelKind::Junction,
@@ -1157,7 +1157,7 @@ fn drop_recreate_retains_both_sides_of_a_rewired_graph() {
                 relay("input", "event_schema"),
                 relay("old_output", "event_schema"),
                 relay("new_output", "event_schema"),
-                unbranched_junction("changed", "input", "old_output"),
+                unparametrized_junction("changed", "input", "old_output"),
             ],
         ),
         &statements,

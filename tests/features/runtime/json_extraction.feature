@@ -34,9 +34,9 @@ Feature: Typed JSON extraction
       CREATE JAQ JSON CODEC raw_event_batch_codec
         TO SCHEMA raw_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY raw_events SCHEMA raw_event UNBRANCHED;
-      CREATE RELAY extracted_events SCHEMA extracted_event UNBRANCHED;
-      CREATE RELAY extraction_errors SCHEMA extraction_error UNBRANCHED;
+      CREATE RELAY raw_events SCHEMA raw_event UNPARAMETRIZED;
+      CREATE RELAY extracted_events SCHEMA extracted_event UNPARAMETRIZED;
+      CREATE RELAY extraction_errors SCHEMA extraction_error UNPARAMETRIZED;
       CREATE VHOST edge json-extraction-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -44,13 +44,13 @@ Feature: Typed JSON extraction
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING raw_event_batch_codec
         TO raw_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION extract_events
         FROM raw_events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO extracted_events
           SET id = input.id,
               count = JSON_VALUE(input.doc, '$.count' AS I64),
@@ -129,10 +129,10 @@ Feature: Typed JSON extraction
       CREATE JAQ JSON CODEC raw_document_batch_codec
         TO SCHEMA raw_document
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY raw_documents SCHEMA raw_document UNBRANCHED;
-      CREATE RELAY strict_readings SCHEMA strict_reading UNBRANCHED;
-      CREATE RELAY tolerant_readings SCHEMA tolerant_reading UNBRANCHED;
-      CREATE RELAY reading_errors SCHEMA reading_error UNBRANCHED;
+      CREATE RELAY raw_documents SCHEMA raw_document UNPARAMETRIZED;
+      CREATE RELAY strict_readings SCHEMA strict_reading UNPARAMETRIZED;
+      CREATE RELAY tolerant_readings SCHEMA tolerant_reading UNPARAMETRIZED;
+      CREATE RELAY reading_errors SCHEMA reading_error UNPARAMETRIZED;
       CREATE VHOST edge json-defects-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT document_ingress ON edge PATH '/documents';
       CREATE HTTP ENDPOINT INGESTOR document_ingestor
@@ -140,13 +140,13 @@ Feature: Typed JSON extraction
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING raw_document_batch_codec
         TO raw_documents
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION read_documents
         FROM raw_documents
-        UNBRANCHED
+        UNPARAMETRIZED
         TO strict_readings
           SET id = input.id,
               count = JSON_VALUE(input.doc, '$.count' AS I64),
@@ -231,9 +231,9 @@ Feature: Typed JSON extraction
       CREATE JAQ JSON CODEC routed_document_batch_codec
         TO SCHEMA routed_document
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY routed_documents SCHEMA routed_document UNBRANCHED;
-      CREATE RELAY routed_numbers SCHEMA routed_number UNBRANCHED;
-      CREATE RELAY routed_errors SCHEMA routed_error UNBRANCHED;
+      CREATE RELAY routed_documents SCHEMA routed_document UNPARAMETRIZED;
+      CREATE RELAY routed_numbers SCHEMA routed_number UNPARAMETRIZED;
+      CREATE RELAY routed_errors SCHEMA routed_error UNPARAMETRIZED;
       CREATE VHOST edge json-arms-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT routed_ingress ON edge PATH '/routed-documents';
       CREATE HTTP ENDPOINT INGESTOR routed_document_ingestor
@@ -241,13 +241,13 @@ Feature: Typed JSON extraction
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routed_document_batch_codec
         TO routed_documents
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_documents
         FROM routed_documents
-        UNBRANCHED
+        UNPARAMETRIZED
         TO routed_numbers
           SET id = input.id,
               number = CASE
@@ -297,11 +297,11 @@ Feature: Typed JSON extraction
         id STRING,
         amount <amount_type>
       );
-      CREATE RELAY raw_documents SCHEMA raw_document UNBRANCHED;
-      CREATE RELAY parsed_documents SCHEMA parsed_document UNBRANCHED;
+      CREATE RELAY raw_documents SCHEMA raw_document UNPARAMETRIZED;
+      CREATE RELAY parsed_documents SCHEMA parsed_document UNPARAMETRIZED;
       CREATE JUNCTION parse_documents
         FROM raw_documents
-        UNBRANCHED
+        UNPARAMETRIZED
         TO parsed_documents
           SET id = input.id,
               amount = <extraction>

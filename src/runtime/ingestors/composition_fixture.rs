@@ -165,8 +165,8 @@ pub(super) struct ComposingNode {
     plan: Arc<IngestorStartPlan>,
     routes: Arc<BoundIngestorRoutes>,
     codec: Arc<CompiledCodec>,
-    entry: mpsc::Sender<BranchedEntrypointInput>,
-    delivered: mpsc::Receiver<BranchedEntrypointInput>,
+    entry: mpsc::Sender<EntrypointInput>,
+    delivered: mpsc::Receiver<EntrypointInput>,
 }
 
 impl ComposingNode {
@@ -216,7 +216,7 @@ impl ComposingNode {
                         name: named("source"),
                         output_routes: with_inherit_all(ProcessorOutputs::single(relay.clone()))
                             .with_flush_policy(FlushPolicy::Immediate)
-                            .with_branch(OutputBranch::Unbranched),
+                            .with_parametrization(RouteParametrization::Unparametrized),
                         input: nervix_models::IngestorInput::Transport(
                             nervix_models::TransportIngestorInput {
                                 source: IngestorEntity::ZeroMq(ZeroMqIngestor::Pull(
@@ -241,10 +241,11 @@ impl ComposingNode {
             .assured("the fixture schedules the ingestor");
         let codec = fixture.codec();
         let relay_schemas = HashMap::from_iter([(relay.clone(), fixture.relay_schema())]);
-        let relay_branchings = HashMap::from_iter([(relay, ResolvedBranching::unbranched())]);
+        let relay_parametrizations =
+            HashMap::from_iter([(relay, ResolvedParametrization::unparametrized())]);
         let routing = DomainRoutingSnapshot {
             relay_schemas,
-            relay_branchings,
+            relay_parametrizations,
             ..DomainRoutingSnapshot::default()
         };
         let routes =
@@ -338,7 +339,7 @@ impl ComposingNode {
                     None,
                     "received",
                 ),
-            branched_senders: HashMap::from_iter([(named("events"), self.entry.clone())]),
+            parametrized_senders: HashMap::from_iter([(named("events"), self.entry.clone())]),
             quiesce,
             shutdown,
             unit: ingestor.unit,
@@ -382,7 +383,7 @@ impl ComposingNode {
 }
 
 /// Adds the `value` of every row of `batch` to `values`, and acknowledges its rows.
-fn take_values(batch: BranchedEntrypointInput, values: &mut Vec<i64>) {
+fn take_values(batch: EntrypointInput, values: &mut Vec<i64>) {
     for row in 0..batch.batch.batch().num_rows() {
         let value = batch
             .batch

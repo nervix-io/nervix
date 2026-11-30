@@ -1995,7 +1995,7 @@ mod tests {
     fn one_shot_inspection_uses_the_statement_machine_output() {
         for query in [
             "DESCRIBE TRANSACTION 'tx-1' OPERATION 1 FORMAT JSON;",
-            "SHOW RELAY events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;",
+            "SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;",
             "SHOW REORDERER held STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;",
             "SHOW CORRELATOR settle STATE FORMAT JSON;",
             "SHOW INFERENCER running STATE LIMIT 1 FORMAT JSON;",
@@ -2664,8 +2664,8 @@ mod tests {
         };
 
         let mut batch =
-            SubscriptionRowsEncoder::unbranched(live_subscription(), &SessionLimits::DEFAULT)
-                .assured("an unbranched batch starts within the limits");
+            SubscriptionRowsEncoder::unparametrized(live_subscription(), &SessionLimits::DEFAULT)
+                .assured("an unparametrized batch starts within the limits");
         for id in [1, 2] {
             batch
                 .push_row(|cells| cells.push_u64(id))
@@ -2711,7 +2711,7 @@ mod tests {
     #[test]
     fn subscription_rows_display_branch_null_and_redaction_from_typed_cells() {
         use nervix_client_core::wire::{
-            RowBranch, ServerEvent as WireEvent, ServerMessage, SessionLimits,
+            RowParametrization, ServerEvent as WireEvent, ServerMessage, SessionLimits,
             SubscriptionRowsEncoder,
         };
         use nervix_models::{FieldName, ParseAsType, SchemaField};
@@ -2722,7 +2722,7 @@ mod tests {
             optional,
             sensitive,
         };
-        let mut batch = SubscriptionRowsEncoder::branched(
+        let mut batch = SubscriptionRowsEncoder::parametrized(
             live_subscription(),
             &SessionLimits::DEFAULT,
             |key| key.push_string("north"),
@@ -2745,7 +2745,7 @@ mod tests {
         else {
             panic!("the frame contains typed subscription rows");
         };
-        let branch = RowBranch::new(
+        let branch = RowParametrization::new(
             nervix_models::ParametrizerName::parse("by_tenant")
                 .assured("the test branch name is valid"),
             vec![field("tenant", ParseAsType::String, false, false)],
