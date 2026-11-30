@@ -92,9 +92,9 @@ pub(super) struct EmitterPublishBatch {
     /// The request every row was admitted with, present only for an emitter that publishes through
     /// an HTTP emitter.
     http_requests: Option<AdmittedHttpRequests>,
-    /// What the error route of every row reads once the row fails after the emitter's route ran,
-    /// present only for an emitter whose message-error policy sends to an error relay and whose
-    /// rows need more than they hold themselves.
+    /// What the error arms read of every row once the row fails after the emitter's route ran,
+    /// present only for an emitter whose arms read rows and whose rows need more than they hold
+    /// themselves.
     error_route_inputs: Option<ErrorRouteInputs>,
     /// Where every row stands in its publication.
     rows: Vec<BufferedRow>,

@@ -40,7 +40,6 @@ Feature: Altering schemas on a running domain
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ PUSH EMITTER running_event_out
@@ -48,7 +47,6 @@ Feature: Altering schemas on a running domain
         TO running_event_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING running_event_codec
         INHERIT ALL
         FLUSH EACH 30s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -70,7 +68,6 @@ Feature: Altering schemas on a running domain
         TO running_event_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING running_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       COMMIT;
       """
@@ -126,14 +123,12 @@ Feature: Altering schemas on a running domain
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER timeout_out
         FROM timeout_events
         TO timeout_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING timeout_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -233,7 +228,6 @@ Feature: Altering schemas on a running domain
         PARAMETRIZED BY tenant_branch
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR stable_ingestor
         FROM stable_ingress MODE NO ACK
@@ -243,7 +237,6 @@ Feature: Altering schemas on a running domain
         PARAMETRIZED BY tenant_branch
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -344,7 +337,6 @@ Feature: Altering schemas on a running domain
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ PUSH EMITTER rollback_out
@@ -352,7 +344,6 @@ Feature: Altering schemas on a running domain
         TO rollback_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING rollback_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

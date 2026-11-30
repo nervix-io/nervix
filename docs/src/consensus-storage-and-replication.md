@@ -605,8 +605,8 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_302aed23ffcc425a_logs`, `raft_302aed23ffcc425a_meta`, `raft_302aed23ffcc425a_state` and
-`raft_302aed23ffcc425a_snapshots`, named by the stored-shape marker `302aed23ffcc425a` ([Keyspace
+`raft_99ff267ebd234a37_logs`, `raft_99ff267ebd234a37_meta`, `raft_99ff267ebd234a37_state` and
+`raft_99ff267ebd234a37_snapshots`, named by the stored-shape marker `99ff267ebd234a37` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -628,8 +628,9 @@ count an SQS QUEUE ingestor's `ACK PARALLEL MAX` declares, the session and quali
 MQTT TOPIC ingestor writes beside its delivery mode, the quality of service an MQTT TOPIC emitter
 writes beside its publishing mode, its retained-publication flag and MQTT 5 property mappings, a
 `REDIS PUBSUB` ingestor's `CHANNEL` or `PATTERN` subscription, the ordered `RATE LIMIT` clauses
-an ingestor body writes, an emitter's `INSTANCES` declaration, the `DURATION` type with the
-duration literals expressions, subscription bindings and branch selections hold,
+an ingestor body writes, an emitter's `INSTANCES` declaration, the error arms each route and emitter
+writes, the `DURATION` type with the duration literals expressions, subscription bindings and branch
+selections hold,
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
 whose signaling data exists only on its WebSockets variant, the branch partition count every
 resolved parametrization of the committed schedule carries, and the partition epoch the
@@ -637,8 +638,8 @@ committed schedule records for every branch whose count changed. It identifies
 the current statement shape as well, which the statements a transaction keeps are stored in:
 `ALTER PARAMETRIZER` and `DESCRIBE INFERENCER` among those statements, a `SET LABELS` whose one edit
 sets and removes keys, an `ALTER INGESTOR` or `ALTER EMITTER` operation that
-changes one part of its entity's body (`SET RATE LIMIT` and `DROP RATE LIMIT` among them), an envelope clause or the properties, or one part of a
-construction where it stands, including the typed `payload` expression scope and a
+changes one part of its entity's body (`SET RATE LIMIT` and `DROP RATE LIMIT` among them), an envelope clause or the properties, one part of a
+construction where it stands, or a list of error arms, including the typed `payload` expression scope and a
 `RESET WASM PROCESSOR ... STATE` that names its processor and scope and takes its domain from
 the transaction, as the step effect and commit plan step keep it too. The database also stores
 committed node records under record-family tag `C`, each with the revision that committed it, its
@@ -647,7 +648,7 @@ host, membership, runtime, shutdown, operational (trace export and web console p
 announcement keeps unrelated command variants within the inline payload-size bound. Record-family tag
 `g` holds the verdict about each lost run under its node's name: the run, the time it was recorded
 and the leader term that recorded it. Its state metadata
-requires the current `ClusterState` encoding, 68. The state carries the runtime publication
+requires the current `ClusterState` encoding, 69. The state carries the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster

@@ -22,7 +22,7 @@ Feature: NATS declarations
         TO nats_main STREAM 'orders' SUBJECT 'orders.created'
         MODE ACK PARALLEL MAX 8 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec MESSAGE ID input.value
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -62,7 +62,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT INGESTOR intake
         FROM nats_main SUBJECT '<subscription>' QUEUE GROUP 'Readers-EU' INSTANCES 2
         MODE NO ACK ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR intake;
       """
@@ -77,7 +77,7 @@ Feature: NATS declarations
         MODE <mode>
         ENCODE USING event_codec INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -112,7 +112,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT INGESTOR refused
         FROM nats_main SUBJECT 'orders.*' QUEUE GROUP 'Readers' INSTANCES 1
         MODE <mode> ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -145,7 +145,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT INGESTOR refused
         FROM nats_main SUBJECT 'orders.*' <options>
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -176,7 +176,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT INGESTOR refused
         FROM nats_main SUBJECT '<subject>' QUEUE GROUP 'Readers' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -210,7 +210,7 @@ Feature: NATS declarations
         TO nats_main SUBJECT '<subject>'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """
@@ -241,7 +241,7 @@ Feature: NATS declarations
       """
       CREATE NATS SUBJECT EMITTER refused FROM events TO nats_main SUBJECT 'Orders.Created'
         MODE <mode> ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """

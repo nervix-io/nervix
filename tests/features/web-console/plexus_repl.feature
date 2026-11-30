@@ -964,7 +964,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
-      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE UNPACED DOMAIN {{domain}}_empty;
       """
     And the web console is opened on the leader node
@@ -998,7 +998,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
-      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -1017,7 +1017,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
-      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -1043,8 +1043,7 @@ Feature: Web console Plexus REPL
         UNPARAMETRIZED
         TO cluster_counter_sink
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -1107,7 +1106,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY correlator_errors SCHEMA correlator_error PARAMETRIZED BY by_left_profile_ingestor;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT left_ingress ON edge PATH '/left';
-      CREATE HTTP ENDPOINT right_ingress ON edge PATH '/right'; CREATE HTTP ENDPOINT INGESTOR left_profile_ingestor FROM left_ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING left_profile_codec TO left_profiles INHERIT ALL PARAMETRIZED BY by_left_profile_ingestor SET tenant = message.tenant FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG; CREATE HTTP ENDPOINT INGESTOR right_profile_ingestor FROM right_ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING right_profile_codec TO right_profiles INHERIT ALL PARAMETRIZED BY by_left_profile_ingestor SET tenant = message.tenant FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT right_ingress ON edge PATH '/right'; CREATE HTTP ENDPOINT INGESTOR left_profile_ingestor FROM left_ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING left_profile_codec TO left_profiles INHERIT ALL PARAMETRIZED BY by_left_profile_ingestor SET tenant = message.tenant FLUSH IMMEDIATE ON GENERAL ERROR LOG; CREATE HTTP ENDPOINT INGESTOR right_profile_ingestor FROM right_ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING right_profile_codec TO right_profiles INHERIT ALL PARAMETRIZED BY by_left_profile_ingestor SET tenant = message.tenant FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE CORRELATOR correlate_profiles
         LEFT FROM left_profiles
         RIGHT FROM right_profiles
@@ -1122,7 +1121,7 @@ Feature: Web console Plexus REPL
           left_marker = left.marker,
           surname = upper(right.surname)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO correlator_errors
+        ON ANY ERROR SEND TO correlator_errors
         SET error_reference = error.reference,
           error_code = error.class,
           error_message = error.message,
@@ -1164,7 +1163,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
-      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -1203,7 +1202,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
-      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
     And the web console is opened on the leader node
@@ -1279,7 +1278,7 @@ Feature: Web console Plexus REPL
       CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_branch TTL 5m;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
       CREATE VHOST edge http-{{test_id}}.example.com;
-      CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest'; CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL PARAMETRIZED BY by_http_notifications SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest'; CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL PARAMETRIZED BY by_http_notifications SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
     And the web console is opened on the leader node
@@ -1345,7 +1344,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT raw_metrics_endpoint ON edge PATH '/metrics';
-      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And the web console is opened on the leader node
@@ -1395,7 +1394,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT raw_metrics_endpoint ON edge PATH '/metrics';
-      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "old_leader"
@@ -1436,7 +1435,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT raw_metrics_endpoint ON edge PATH '/metrics';
-      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE ACK MAX 8 ACK TIMEOUT 60s ON QUIESCE REJECT RETRY AFTER 1s DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE ACK MAX 8 ACK TIMEOUT 60s ON QUIESCE REJECT RETRY AFTER 1s DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And the web console is opened on the leader node
@@ -1472,7 +1471,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT raw_metrics_endpoint ON edge PATH '/metrics';
-      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE ACK MAX 8 ACK TIMEOUT 60s ON QUIESCE REJECT RETRY AFTER 1s DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE ACK MAX 8 ACK TIMEOUT 60s ON QUIESCE REJECT RETRY AFTER 1s DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And the web console is opened on the leader node
@@ -1627,7 +1626,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge ended-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT event_endpoint ON edge PATH '/events';
-      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO events SET id = message.id, secret = message.secret UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO events SET id = message.id, secret = message.secret UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And the web console is opened on the leader node
@@ -1685,7 +1684,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT raw_metrics_endpoint ON edge PATH '/metrics';
-      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE ACK MAX 8 ACK TIMEOUT 30s ON QUIESCE REJECT RETRY AFTER 1s DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE ACK MAX 8 ACK TIMEOUT 30s ON QUIESCE REJECT RETRY AFTER 1s DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "old_leader"
@@ -1740,7 +1739,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT raw_metrics_endpoint ON edge PATH '/metrics';
-      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE ACK MAX 8 ACK TIMEOUT 30s ON QUIESCE REJECT RETRY AFTER 1s DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE ACK MAX 8 ACK TIMEOUT 30s ON QUIESCE REJECT RETRY AFTER 1s DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "old_leader"
@@ -1780,7 +1779,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT raw_metrics_endpoint ON edge PATH '/metrics';
-      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE ACK MAX 8 ACK TIMEOUT 30s ON QUIESCE REJECT RETRY AFTER 1s DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE ACK MAX 8 ACK TIMEOUT 30s ON QUIESCE REJECT RETRY AFTER 1s DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1856,9 +1855,9 @@ Feature: Web console Plexus REPL
       CREATE RELAY go_filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT raw_metrics_endpoint ON edge PATH '/metrics';
-      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE DEDUPLICATOR rust_filter FROM raw_metrics FILTER WHERE input.rust_keep DEDUPLICATE ON input.value MAX TIME 10m UNPARAMETRIZED TO rust_filtered_metrics INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE DEDUPLICATOR go_filter FROM rust_filtered_metrics FILTER WHERE input.go_keep DEDUPLICATE ON input.value MAX TIME 10m UNPARAMETRIZED TO go_filtered_metrics INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR raw_metrics_ingestor FROM raw_metrics_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE DEDUPLICATOR rust_filter FROM raw_metrics FILTER WHERE input.rust_keep DEDUPLICATE ON input.value MAX TIME 10m UNPARAMETRIZED TO rust_filtered_metrics INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR go_filter FROM rust_filtered_metrics FILTER WHERE input.go_keep DEDUPLICATE ON input.value MAX TIME 10m UNPARAMETRIZED TO go_filtered_metrics INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And the web console is opened on the leader node
@@ -1941,8 +1940,8 @@ Feature: Web console Plexus REPL
       CREATE RELAY priority_notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RELAY default_notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RELAY ordered_notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE DEDUPLICATOR route_notifications FROM notifications DEDUPLICATE ON input.user_id MAX TIME 10m UNPARAMETRIZED TO priority_notifications INHERIT ALL WHERE user_id = 1 FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG TO default_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
-      CREATE REORDERER order_notifications FROM default_notifications BY input.user_id MAX TIME 10s UNPARAMETRIZED TO ordered_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+      CREATE DEDUPLICATOR route_notifications FROM notifications DEDUPLICATE ON input.user_id MAX TIME 10m UNPARAMETRIZED TO priority_notifications INHERIT ALL WHERE user_id = 1 FLUSH EACH 100ms MAX BATCH SIZE 1MiB TO default_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE REORDERER order_notifications FROM default_notifications BY input.user_id MAX TIME 10s UNPARAMETRIZED TO ordered_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -1973,9 +1972,9 @@ Feature: Web console Plexus REPL
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
-      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG { 'addr' = '{{zeromq_emit_addr}}', 'bind' = 'false' };
-      CREATE ZEROMQ PUSH EMITTER zeromq_notifications FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE ZEROMQ PUSH EMITTER zeromq_notifications FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
     And the web console is opened on the leader node
@@ -2007,7 +2006,7 @@ Feature: Web console Plexus REPL
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -2038,7 +2037,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
-      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       """
     Then selector ".graph-hit-layer" contains "http_notifications"
     And selector ".graph-hit-layer" contains "notifications"
@@ -2095,7 +2094,6 @@ Feature: Web console Plexus REPL
         PARAMETRIZED BY by_iot_device_activity
         SET tenant_id = message.tenant_id, device_id = message.device_id
         FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG; CREATE NATS SUBJECT INGESTOR edge_server_activity
         FROM nats_edge SUBJECT 'datalake_edge_activity' QUEUE GROUP 'datalake_edge_servers' INSTANCES 2 MODE NO ACK
         ON QUIESCE DROP DECODE USING activity_codec
@@ -2104,7 +2102,6 @@ Feature: Web console Plexus REPL
         PARAMETRIZED BY by_iot_device_activity
         SET tenant_id = message.tenant_id, device_id = message.device_id
         FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG; CREATE KAFKA TOPIC INGESTOR auth_server_activity
         FROM kafka_auth TOPIC 'datalake_auth_activity' OFFSET BY CONSUMER GROUP 'datalake_demo_auth' START AT LATEST INSTANCES 4 MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING activity_codec
@@ -2113,7 +2110,6 @@ Feature: Web console Plexus REPL
         PARAMETRIZED BY by_iot_device_activity
         SET tenant_id = message.tenant_id, device_id = message.device_id
         FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR connect_without_authorization FROM auth_activity_landing
         DEDUPLICATE ON input.tenant_id, input.device_id, input.event_type, input.value
@@ -2121,32 +2117,28 @@ Feature: Web console Plexus REPL
         PARAMETRIZED BY by_iot_device_activity
         TO security_events
         INHERIT ALL
-        FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE DEDUPLICATOR connection_distance_alert_mapper FROM device_activity_landing
         DEDUPLICATE ON input.tenant_id, input.device_id, input.event_type, input.value
         MAX TIME 30m
         PARAMETRIZED BY by_iot_device_activity
         TO connected_sessions
         INHERIT ALL
-        FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE DEDUPLICATOR location_distance_alert_mapper FROM device_activity_landing
         DEDUPLICATE ON input.tenant_id, input.device_id, input.event_type, input.value
         MAX TIME 30m
         PARAMETRIZED BY by_iot_device_activity
         TO location_distance_alerts
         INHERIT ALL
-        FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE DEDUPLICATOR edge_location_lookup FROM edge_activity_landing
         DEDUPLICATE ON input.tenant_id, input.device_id, input.event_type, input.value
         MAX TIME 30m
         PARAMETRIZED BY by_iot_device_activity
         TO edge_activity_enriched_landing
         INHERIT ALL
-        FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE DEDUPLICATOR edge_activity_splitter FROM edge_activity_enriched_landing
         DEDUPLICATE ON input.tenant_id, input.device_id, input.event_type, input.value
         MAX TIME 30m
@@ -2155,23 +2147,18 @@ Feature: Web console Plexus REPL
         INHERIT ALL
         WHERE event_type = "connect"
         FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG
         TO edge_disconnect_events
         INHERIT ALL
         WHERE event_type = "disconnect"
         FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG
         TO edge_connect_events
         INHERIT ALL
-        FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE KAFKA TOPIC EMITTER kafka_security_events FROM security_events TO kafka_auth TOPIC 'datalake_security_events' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING activity_codec
         INHERIT ALL
         FLUSH EACH 1s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ICEBERG TABLE EMITTER iceberg_connected_sessions FROM connected_sessions DETACHED TO s3_lakehouse TABLE 'datalake_connected_sessions' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/datalake_connected_sessions' CATALOG lakehouse_catalog COMMIT EACH 1m MAX SIZE 512MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'tenant_id' = input.tenant_id, 'device_id' = input.device_id, 'event_type' = input.event_type, 'value' = input.value } FLUSH EACH 10s MAX BATCH SIZE 8MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -2233,7 +2220,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY telemetry_by_site SCHEMA telemetry PARAMETRIZED BY by_primary_telemetry;
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT primary_telemetry_endpoint ON edge PATH '/primary';
-      CREATE HTTP ENDPOINT INGESTOR primary_telemetry FROM primary_telemetry_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING telemetry_codec TO telemetry_by_site INHERIT ALL PARAMETRIZED BY by_primary_telemetry SET site = message.site FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR primary_telemetry FROM primary_telemetry_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING telemetry_codec TO telemetry_by_site INHERIT ALL PARAMETRIZED BY by_primary_telemetry SET site = message.site FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -2244,7 +2231,7 @@ Feature: Web console Plexus REPL
     When these Plexus commands are executed on the leader node
       """
       CREATE HTTP ENDPOINT backup_telemetry_endpoint ON edge PATH '/backup';
-      CREATE HTTP ENDPOINT INGESTOR backup_telemetry FROM backup_telemetry_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING telemetry_codec TO telemetry_by_site INHERIT ALL PARAMETRIZED BY by_primary_telemetry SET site = message.site FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR backup_telemetry FROM backup_telemetry_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING telemetry_codec TO telemetry_by_site INHERIT ALL PARAMETRIZED BY by_primary_telemetry SET site = message.site FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
     Then selector ".graph-hit-layer" contains "backup_telemetry"
@@ -2277,8 +2264,8 @@ Feature: Web console Plexus REPL
       CREATE RELAY deduped_events SCHEMA event PARAMETRIZED BY by_ingest_events;
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT raw_events_endpoint ON edge PATH '/raw';
-      CREATE HTTP ENDPOINT INGESTOR ingest_events FROM raw_events_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO raw_events INHERIT ALL PARAMETRIZED BY by_ingest_events SET value = message.value FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE DEDUPLICATOR dedup_events FROM raw_events DEDUPLICATE ON input.value MAX TIME 10m PARAMETRIZED BY by_ingest_events TO deduped_events INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR ingest_events FROM raw_events_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO raw_events INHERIT ALL PARAMETRIZED BY by_ingest_events SET value = message.value FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+      CREATE DEDUPLICATOR dedup_events FROM raw_events DEDUPLICATE ON input.value MAX TIME 10m PARAMETRIZED BY by_ingest_events TO deduped_events INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -2306,8 +2293,8 @@ Feature: Web console Plexus REPL
       CREATE RELAY filtered_events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT raw_events_endpoint ON edge PATH '/raw';
-      CREATE HTTP ENDPOINT INGESTOR ingest_events FROM raw_events_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO raw_events INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE WASM PROCESSOR filter_events FROM raw_events USING RESOURCE wasm_filter VERSION 1 FILE 'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO filtered_events SET value = value ON MESSAGE ERROR LOG ON GLOBAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR ingest_events FROM raw_events_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO raw_events INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+      CREATE WASM PROCESSOR filter_events FROM raw_events USING RESOURCE wasm_filter VERSION 1 FILE 'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO filtered_events SET value = value ON GLOBAL ERROR LOG;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -2355,7 +2342,6 @@ Feature: Web console Plexus REPL
         PARAMETRIZED BY by_reingestor_metrics_source
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR notification_forwarder FROM notifications
         DEDUPLICATE ON input.tenant, input.user_id
@@ -2363,15 +2349,13 @@ Feature: Web console Plexus REPL
         PARAMETRIZED BY by_reingestor_metrics_source
         TO validated_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE REINGESTOR reingestor_metrics_node FROM validated_notifications
         TO tenant_notifications
         INHERIT ALL
         PARAMETRIZED BY by_reingestor_metrics_node
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -2426,7 +2410,6 @@ Feature: Web console Plexus REPL
         PARAMETRIZED BY by_http_telemetry
         SET site = message.site
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR quality_gate FROM telemetry_by_site
         DEDUPLICATE ON input.site, input.device_id
@@ -2436,17 +2419,14 @@ Feature: Web console Plexus REPL
         INHERIT ALL
         WHERE battery_pct < 15.0
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         TO telemetry_clean
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG; CREATE REINGESTOR device_repartition FROM telemetry_clean
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB; CREATE REINGESTOR device_repartition FROM telemetry_clean
         TO telemetry_by_device
         INHERIT ALL
         PARAMETRIZED BY by_device_repartition
         SET device_id = message.device_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE DEDUPLICATOR anomaly_splitter FROM telemetry_by_device
         DEDUPLICATE ON input.device_id
         MAX TIME 10m
@@ -2455,20 +2435,16 @@ Feature: Web console Plexus REPL
         INHERIT ALL
         WHERE value >= warn_high
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         TO normal_telemetry
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE REDIS PUBSUB EMITTER redis_battery_alerts FROM battery_alerts TO redis_alerts CHANNEL 'battery_alerts' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING telemetry_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REDIS PUBSUB EMITTER redis_maintenance_alerts FROM maintenance_alerts TO redis_alerts CHANNEL 'maintenance_alerts' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING telemetry_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -2513,7 +2489,6 @@ Feature: Web console Plexus REPL
         PARAMETRIZED BY by_relay_buffer_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR relay_buffer_forwarder FROM notifications
         DEDUPLICATE ON input.user_id
@@ -2521,8 +2496,7 @@ Feature: Web console Plexus REPL
         PARAMETRIZED BY by_relay_buffer_source
         TO forwarded_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications WHERE user_id = 42;
       START;
       """
@@ -2582,8 +2556,8 @@ Feature: Web console Plexus REPL
       CREATE RELAY ss2 SCHEMA txn PARAMETRIZED BY by_source_txns;
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT source_txns_endpoint ON edge PATH '/source';
-      CREATE HTTP ENDPOINT INGESTOR ingestor_txns FROM source_txns_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING txn_codec TO ss1 INHERIT ALL PARAMETRIZED BY by_source_txns SET value = message.value FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.value MAX TIME 10m PARAMETRIZED BY by_source_txns TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR ingestor_txns FROM source_txns_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING txn_codec TO ss1 INHERIT ALL PARAMETRIZED BY by_source_txns SET value = message.value FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+      CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.value MAX TIME 10m PARAMETRIZED BY by_source_txns TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     Then selector ".graph-hit-layer" contains "ingestor_txns"
     And selector ".graph-hit-layer" contains "dedup_txns"
@@ -2594,8 +2568,8 @@ Feature: Web console Plexus REPL
       CREATE RELAY state_txns SCHEMA txn PARAMETRIZED BY by_state_txns_ingestor WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY rr1 SCHEMA txn PARAMETRIZED BY by_state_txns_ingestor;
       CREATE HTTP ENDPOINT state_txns_endpoint ON edge PATH '/state';
-      CREATE HTTP ENDPOINT INGESTOR state_txns_ingestor FROM state_txns_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING txn_codec TO state_txns INHERIT ALL PARAMETRIZED BY by_state_txns_ingestor SET value = message.value FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE REINGESTOR fwd FROM ss2 TO rr1 INHERIT ALL PARAMETRIZED BY by_state_txns_ingestor SET value = message.value FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR state_txns_ingestor FROM state_txns_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING txn_codec TO state_txns INHERIT ALL PARAMETRIZED BY by_state_txns_ingestor SET value = message.value FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+      CREATE REINGESTOR fwd FROM ss2 TO rr1 INHERIT ALL PARAMETRIZED BY by_state_txns_ingestor SET value = message.value FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     Then selector ".graph-hit-layer" contains "state_txns_ingestor"
     And selector ".graph-hit-layer" contains "state_txns"

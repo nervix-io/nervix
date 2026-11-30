@@ -10,8 +10,7 @@ Feature: MQTT refusals identify the token and its legal session or QoS
       """
       CREATE MQTT TOPIC INGESTOR incoming FROM broker TOPIC 'events'
         SESSION PERSISTENT QOS <qos> MODE NO ACK ON QUIESCE DROP
-        DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -31,7 +30,7 @@ Feature: MQTT refusals identify the token and its legal session or QoS
       """
       CREATE MQTT TOPIC EMITTER outgoing FROM events TO broker TOPIC 'events'
         QOS <qos> MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 1s ENCODE USING event_codec
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -49,8 +48,7 @@ Feature: MQTT refusals identify the token and its legal session or QoS
       """
       CREATE MQTT TOPIC INGESTOR incoming FROM broker TOPIC 'events'
         SESSION <session> QOS <qos> MODE NO ACK ON QUIESCE SUSPEND
-        DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:

@@ -38,11 +38,10 @@ Feature: A change stops the parts it replaces without cutting what they hold
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH EACH 1h MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION swap_reader FROM swap_incoming
         PARAMETRIZED BY by_swap_tenant
-        TO swap_delivered INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO swap_delivered INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -127,20 +126,19 @@ Feature: A change stops the parts it replaces without cutting what they hold
       CREATE HTTP ENDPOINT INGESTOR swap_in
         FROM swap_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING swap_event_codec
-        TO swap_incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO swap_incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR swap_regroup FROM swap_incoming
         TO swap_regrouped
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = input.tenant
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE DEDUPLICATOR swap_dedup FROM swap_regrouped
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
         PARAMETRIZED BY by_swap_tenant
-        TO swap_delivered INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO swap_delivered INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -223,7 +221,6 @@ Feature: A change stops the parts it replaces without cutting what they hold
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE GENERATOR swap_synth
         USING MATERIALIZED STATE swap_state
@@ -233,13 +230,12 @@ Feature: A change stops the parts it replaces without cutting what they hold
           SET event_id = relay_state.swap_state.event_id,
               tenant = relay_state.swap_state.tenant,
               content = relay_state.swap_state.content
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE DEDUPLICATOR swap_dedup FROM swap_generated
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
         PARAMETRIZED BY by_swap_tenant
-        TO swap_delivered INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO swap_delivered INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -275,8 +271,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
           SET event_id = relay_state.swap_state.event_id,
               tenant = relay_state.swap_state.tenant,
               content = 'replaced'
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON input.content;
       COMMIT;
       """

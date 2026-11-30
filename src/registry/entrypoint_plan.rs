@@ -22,11 +22,11 @@ use arrow_schema::Schema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AckMode, Assignment, CodecName, CreateIngestor, CreateReingestor, ErrorPolicies, Expression,
-    FlushPolicy, GeneralErrorPolicy, IngestorName, MessageErrorOperation, MessageErrorPolicy,
-    Model, ModelKind, ModelName, NodeRef, NodeUnitRef, ParametrizerName, ProcessorOutput,
-    ReingestorName, RelayName, ResolvedParametrization, RouteConstruction, RouteParametrization,
-    ScheduledNodes, SchemaName, Unit,
+    AckMode, Assignment, CodecName, CreateIngestor, CreateReingestor, Expression, FlushPolicy,
+    GeneralErrorPolicy, IngestorName, MessageErrorOperation, Model, ModelKind, ModelName, NodeRef,
+    NodeUnitRef, ParametrizerName, ProcessorOutput, ReingestorName, RelayName,
+    ResolvedParametrization, RouteConstruction, RouteParametrization, ScheduledNodes, SchemaName,
+    Unit,
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
@@ -405,13 +405,7 @@ pub(crate) struct PlannedEntryRoute {
     pub(crate) parametrization: PlannedRouteParametrization,
     pub(crate) ack_boundary: BranchAckBoundary,
     pub(crate) flush_policy: FlushPolicy,
-    pub(crate) error_policies: ErrorPolicies,
-}
-
-impl PlannedEntryRoute {
-    pub(crate) fn message_error_policy(&self) -> &MessageErrorPolicy {
-        &self.error_policies.message
-    }
+    pub(crate) general_error_policy: GeneralErrorPolicy,
 }
 
 /// The relays the routes of one domain revision lower against.
@@ -524,10 +518,7 @@ impl EntrypointRouteContext<'_> {
             parametrization,
             ack_boundary: owner.ack_boundary,
             flush_policy,
-            error_policies: ErrorPolicies {
-                message: output.message_error_policy.clone(),
-                general: owner.general_error_policy.clone(),
-            },
+            general_error_policy: owner.general_error_policy.clone(),
         })
     }
 }

@@ -133,8 +133,8 @@ both use the same schedule-to-revision planning boundary.
 | Entrypoints | Ingestor connector, client, codec, ACK and quiesce contracts; ordered routes, filters, branch construction, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
 | Processor specifications | Node topology, exact branch policy, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per branch |
 | Resources | Pinned lookup file and codec, UDF program, generator source and ordered routes, WASM module file and scheduled assignment | Load the named local version, build lookup indexes, prepare modules, and start branch-local generator or processor work |
-| Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, and error policies | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
-| Message errors | Source and optional partial-output schemas, target relay and branch, route flush contract, and ordered `SET` program | Bind once for the installed revision; execute it for failed records using their captured state |
+| Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, whether its error arms read rows, and general error policy | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
+| Message errors | Every list of error arms in order, with the source and optional partial-output schemas its programs read, each arm's class and lowered `WHERE`, and each `SEND TO`'s target relay and branch, route flush contract and ordered `SET` program | Bind once for the installed revision; offer each failed record to its list, using the record's captured state |
 
 Inherited entrypoint routes carry a typed projection of the source's committed external set,
 branch layout and epoch, together with the declared immutable partition metadata field. Binding
@@ -339,7 +339,7 @@ materialized record before releasing its writer. Read and replica-installation c
 independently retainable.
 
 A stopped domain uses a passive build from the same activation and resource decisions. It keeps
-schemas, codecs, relay descriptions, materialized-state identities, lookups, bound error routes,
+schemas, codecs, relay descriptions, materialized-state identities, lookups, bound error arms,
 and endpoint definitions available for inspection and recovery, while routing is marked passive
 and its graph intake and node execution tasks do not run. Configured server listeners remain
 bound on every live node regardless of domain status, leadership, or placement; a stopped domain
@@ -611,19 +611,24 @@ Models, ACK maps, or runtime state. [Connector Crates And The Connector Contract
 external transport's header, retry, ACK, and commit behavior. [Client Session Protocol](./client-session-protocol.md)
 owns native consumer delivery and settlement.
 
-An error route is keyed by its domain, owning node, optional source route, and destination relay.
-The planner resolves the eligible original input, the optional all-nullable partial output,
-captured materialized-state shape, destination schema and exact branch, flush policy, and ordered
-assignments. Installation binds its program against local capabilities once. A failed record
-uses that bound plan with a structured, non-sensitive error reference, code, operation, fields,
-and timestamp. A handler failure cannot invoke the same handler recursively; an unavailable
-route is reported and does not acknowledge the source record. A route change replaces its bound
-plan with the installed revision. Buffered plans retain their prepared delivery queue and exact
-worker handle. Binding starts no worker and retires no active route. Successful running publication
-activates each prepared worker once, retires unselected/replaced workers and publishes the complete
-routing snapshot. Failed and passive builds cannot replace running delivery. Subsequent failed
-records send through the bound handle, selecting retirement against bounded queue admission;
-accepted deliveries drain through the worker that already owns them. [Errors And Diagnostics](./errors-and-diagnostics.md) owns the
+A list of error arms is found by its node and the place of its route there, or by the node alone for
+an emitter, and a list that writes no arm has no plan. Each `SEND TO` is keyed by its domain, owning
+node, that place, the position of its arm, the position of the action in the arm, and its
+destination relay, so two routes to one relay never share one. The planner resolves the eligible
+original input, the optional all-nullable partial output, captured materialized-state shape, each
+condition, and each record's destination schema and exact branch, flush policy, and ordered
+assignments. Installation binds the programs against local capabilities once and keeps each node's
+bound lists beside its error counters, so one lookup of a failed record's node finds both. The
+record is offered to its bound list with a structured, non-sensitive error reference, class,
+operation, fields, and timestamp. An arm that fails is reported and does not acknowledge the source
+record, and no arm is offered that failure. A change of arms replaces the bound lists with the
+installed revision. Buffered plans retain their prepared delivery queue and exact worker handle.
+Binding starts no worker and retires no active route. Successful running publication activates each
+prepared worker once, retires unselected/replaced workers and publishes the complete routing
+snapshot. Failed and passive builds cannot replace running delivery. Subsequent failed records send
+through the bound handle and wait for room in its bounded queue. Accepted deliveries drain through
+the worker that already owns them, and a record whose worker retired before it had room is published
+at once by the row that raised it. [Errors And Diagnostics](./errors-and-diagnostics.md) owns the
 error taxonomy and public reporting contract.
 
 ## Placement, Resources, And Recovery
@@ -721,8 +726,8 @@ artifact, so it is not an independently persisted or user-editable graph.
 
 ## Task Dependency Binding
 
-Installation publishes bound message-error plans inside the domain routing snapshot. A failed
-record retains that snapshot while executing its prepared route. Entity state identity and
+Installation publishes the bound error arms inside the domain routing snapshot. A failed record
+retains that snapshot while the arms of its route handle it. Entity state identity and
 checkpoint primary/executors/replicas publish through one stable assignment slot before reset callbacks;
 WASM states retain that slot across schedule replacements. Task startup also binds connector
 status, accounting, metric, freeze and domain-clock dependencies. Their runtime registries serve

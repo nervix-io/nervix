@@ -33,7 +33,6 @@ Feature: Pulsar ingestion
         PARAMETRIZED BY by_pulsar_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -88,7 +87,6 @@ Feature: Pulsar ingestion
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -154,7 +152,6 @@ Feature: Pulsar ingestion
         PARAMETRIZED BY by_pulsar_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -220,7 +217,6 @@ Feature: Pulsar ingestion
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR TOPIC EMITTER forwarded_notifications FROM notifications
         TO pulsar_egress TOPIC 'confirmed_acks_out_{{test_id}}'
@@ -228,7 +224,6 @@ Feature: Pulsar ingestion
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -309,7 +304,6 @@ Feature: Pulsar ingestion
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR TOPIC EMITTER forwarded_notifications FROM notifications
         TO pulsar_egress TOPIC 'unsent_redeliveries_out_{{test_id}}'
@@ -317,7 +311,6 @@ Feature: Pulsar ingestion
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

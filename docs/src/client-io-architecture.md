@@ -163,7 +163,6 @@ CREATE CLIENT PRODUCER INGESTOR submit_events
     INHERIT ALL
     PARAMETRIZED BY by_tenant SET tenant = input.tenant
     FLUSH EACH 10ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE CLIENT CONSUMER EMITTER receive_events
@@ -176,7 +175,6 @@ CREATE CLIENT CONSUMER EMITTER receive_events
   SET private_note = leak_sensitive(input.private_note)
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
   FLUSH EACH 10ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 COMMIT;
 ```
@@ -259,7 +257,6 @@ CREATE CLIENT CONSUMER EMITTER receive_bounded_events
   WHERE input.value <= relay_state.tenant_limits.maximum
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 COMMIT;
 ```
@@ -278,7 +275,7 @@ value, offset and validity bytes, excluding spare buffer capacity. `FLUSH EACH` 
 domain time. `FLUSH IMMEDIATE` is the physical 100 microsecond minimum batching window, with the
 normal forced-flush exceptions; it is not a guarantee of one-row output. Optional input collection
 has its own per-source/per-branch logical cadence. Each ingestor route also requires `FLUSH` and
-`ON MESSAGE ERROR`; general errors remain node-wide.
+handles the errors of its rows with its own arms; general errors remain node-wide.
 
 A malformed native input is refused as a whole before any row enters the graph. After admission,
 row errors follow their route policy and do not make the batch an atomic transaction. On an
@@ -426,8 +423,8 @@ Several outstanding submissions can therefore produce output in a different orde
 first sends. Keep one producer batch outstanding when that order is required.
 
 Reading, decoding, queuing or transporting output is not ACK. `ack` awaits `Confirmed`; `retry`
-retains work on declared physical backoff; `reject` follows the emitter's message-error policy for
-every member. Rejection reasons are nonempty, at most 1024 UTF-8 bytes and non-sensitive. The
+retains work on declared physical backoff; `reject` offers every member to the emitter's error arms.
+Rejection reasons are nonempty, at most 1024 UTF-8 bytes and non-sensitive. The
 application settles the entire batch. If it applied only some rows before failure, redelivery can
 repeat every row.
 
@@ -473,7 +470,7 @@ data may be retained on both nodes and is charged there independently. Producer 
 reserves envelope room (currently 256 bytes); applications use the announced grant, not the nominal
 4 MiB frame value. Transferable consumer replies do not enlarge the one-frame producer submission.
 No data is truncated to meet a bound. Invalid/oversized input is refused before admission; an
-output row that cannot fit alone follows `ON MESSAGE ERROR`.
+output row that cannot fit alone is offered to the emitter's error arms.
 
 Submitted work keeps credit through transport, graph processing and outcome observation. Reading
 an output does not return its application credit; settlement or attempt revocation does. Pending
@@ -727,7 +724,7 @@ and interpretation. Transaction inspection separately exposes intake/full engage
 | Output waits with no consumer | Open a consumer with room for the declared maximum; use additional competing workers for processing capacity or separate emitters for copies |
 | Output has no expected branch field | Export the required value through schema-backed construction; the opaque fingerprint is metadata |
 | Invalid native stream | Check canonical schema, exact types/nullability, one batch, row/byte bounds, no compression/dictionaries/extensions/field metadata and valid column buffers |
-| Ingestor processing failed | Read its rejected/timeout cause and route error policy; partial effects may already exist |
+| Ingestor processing failed | Read its rejected/timeout cause and the route's error arms; partial effects may already exist |
 | Stale ACK or uncertain settlement | Match the current attachment/attempt; reconcile idempotent effects instead of treating a replacement reference as the old one |
 | Paced admission rejects rows | Inspect reached centers, generation, exact event time and skew; a clock observation cannot extend the server's window |
 | ALTER cannot drain | Continue admitted outcome reads and application ACKs; inspect its actual scope/failure and shared physical deadline before accepting a replacement |

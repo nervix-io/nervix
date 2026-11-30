@@ -19,12 +19,7 @@ use thiserror::Error;
 const SYNTHETIC_PREFIX: &str = "nx_";
 
 /// Placeholders that stand for a literal rather than a name.
-///
-/// `alter_operation_separator` is a comma that only matches with an operation keyword behind it, so
-/// applying it alone cannot parse. That is left to be reported like anything else rather than
-/// special-cased away: completion offering a token you cannot type on its own is the wart.
 const LITERAL_FILLERS: &[(&str, &str)] = &[
-    ("alter_operation_separator", ","),
     ("array_length", "4"),
     ("batch_size", "1000"),
     ("byte_size_literal", "1MiB"),
@@ -55,6 +50,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     // The unit after a number in an expression makes the number a DURATION literal part.
     ("duration_unit", "s"),
     ("endpoint_path", "'/nx/path'"),
+    ("error_arm_number", "1"),
     ("hostname", "nx-host"),
     ("hostname_label", "nx"),
     ("iceberg_location", "'s3://nx/table'"),

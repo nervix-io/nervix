@@ -20,9 +20,9 @@ Feature: Dynamically applying junction ALTER operations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events FROM incoming UNPARAMETRIZED
-        TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """
@@ -83,10 +83,10 @@ Feature: Dynamically applying junction ALTER operations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING input_event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events FROM incoming UNPARAMETRIZED
         TO outgoing SET seq = input.seq, label = 'old'
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """
@@ -102,7 +102,7 @@ Feature: Dynamically applying junction ALTER operations
       """
       ALTER JUNCTION route_events
         REPLACE ROUTE TO outgoing SET seq = input.seq, label = 'new'
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command output contains
       """
@@ -143,9 +143,9 @@ Feature: Dynamically applying junction ALTER operations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events FROM incoming UNPARAMETRIZED
-        TO outgoing INHERIT ALL FLUSH EACH 30s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        TO outgoing INHERIT ALL FLUSH EACH 30s MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """
@@ -157,7 +157,7 @@ Feature: Dynamically applying junction ALTER operations
     When these Plexus commands are executed on the leader node
       """
       ALTER JUNCTION route_events
-        REPLACE ROUTE TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        REPLACE ROUTE TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       """
     Then the last command output contains
       """
@@ -197,10 +197,10 @@ Feature: Dynamically applying junction ALTER operations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING input_event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_event_source SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events FROM incoming PARAMETRIZED BY by_event_source
         TO outgoing SET tenant = input.tenant, seq = input.seq, label = 'before'
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """
@@ -217,7 +217,7 @@ Feature: Dynamically applying junction ALTER operations
       ALTER JUNCTION route_events
         REPLACE ROUTE TO outgoing
         SET tenant = input.tenant, seq = input.seq, label = 'after'
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command output contains
       """

@@ -248,7 +248,7 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
 - For any inferencer, read `Runtime Nodes` → `Inferencer` → `Execution` before choosing tensor
   shapes or routes: the model runs once per admitted batch before any route, a `BATCH` model's batch
   is the input batch, so size it with `COLLECT FOR ... MAX BATCH SIZE` rather than a route's
-  `FLUSH`, and one message at a time a refused row fails alone through `ON MESSAGE ERROR`.
+  `FLUSH`, and one message at a time a refused row fails alone through the routes' error arms.
 - Every `CREATE INFERENCER` needs `WORKING MEMORY RELEASED` or `WORKING MEMORY RETAINED` right after
   `FILE`; there is no default. Read `Runtime Nodes` → `Inferencer` → `Working memory` before
   choosing: prefer `RELEASED`, and choose `RETAINED` only for a measured model of many small
@@ -571,9 +571,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - For KAFKA TOPIC, `metadata.timestamp` reads the record timestamp as milliseconds. A producer that
   writes microseconds there sends an instant no `DATETIME` holds, so each such record is refused
   wherever a route or `TIMESTAMP AT` reads the field and is ingested everywhere else; under an
-  acknowledged mode, send that route's `ON MESSAGE ERROR` to a relay, because `LOG` negatively
-  acknowledges the record and the ingestor reads it again before any later record. Read the
-  [Kafka ingestor contract](../../../docs/src/ingestors.md#kafka).
+  acknowledged mode, give that route an `ON VALIDATION ERROR` arm that sends it to a relay or drops
+  it, because a record no arm handles is negatively acknowledged and the ingestor reads it again
+  before any later record. Read the [Kafka ingestor contract](../../../docs/src/ingestors.md#kafka).
 - Treat domain execution time as one snapshot per accepted unit of work. Every expression in that
   unit uses the same instant, including filters, construction, keys, correlation and window
   programs, inferencer mappings, emitter `VALUES` and SQS FIFO groups, and subscription filters.
@@ -635,10 +635,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     `regexp_extract`, URL components, list `first`/`last`/`nth`/`sum`/`min`/`max`/`mean`, the
     `list_` statistics, sample window statistics, `CASE` without `ELSE`) reaches a required field
     only through `coalesce`;
-  - every route whose functions can fail has an `ON MESSAGE ERROR` policy, which also receives a
-    failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail stay out of deduplication
-    keys, reorderer `BY`, `CORRELATE WHERE`, inferencer `INPUTS`, and a reingestor's
-    `PARAMETRIZED BY ... SET`, which have no error route;
+  - every route whose functions can fail has an `ON EVALUATION ERROR` arm, or one that covers it,
+    which also receives a failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail
+    stay out of deduplication keys, reorderer `BY`, `CORRELATE WHERE`, inferencer `INPUTS`, and a
+    reingestor's `PARAMETRIZED BY ... SET`, which have no error route;
   - `IN` sets hold non-null constants of the operand's exact type, and string positions count from
     1 while `nth`, `slice`, and JSON path indexes count from 0;
   - write the full target list type in `AS` or `TRY_CAST` and check its nesting depth against the
@@ -775,11 +775,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `ACK TIMEOUT <d>`. Do not invent a default mode, window, timeout, or retry cadence.
 - An emitter retries an outage without limit unless its `RETRY POLICY` ends with `GIVE UP AFTER
   <d>`; then rows still unsent that long after their first failed attempt fail as `unavailable` /
-  `publish` through `ON MESSAGE ERROR`, and `GIVE UP AFTER 0s` never retries. Suggest it only when
-  the user would rather handle the rows than wait. Never write it on an ingestor's retry policy,
-  where it is a parse error. When an external setup prevents an operation, `DESCRIBE EMITTER`
-  and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the configured
-  maximum from the first failure. Read [Giving up](../../../docs/src/emitters.md#giving-up).
+  `publish` through the emitter's error arms, and `GIVE UP AFTER 0s` never retries. Suggest it only
+  when the user would rather handle the rows than wait. Never write it on an ingestor's retry
+  policy, where it is a parse error. When an external setup prevents an operation, `DESCRIBE
+  EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the
+  configured maximum from the first failure. Read [Giving
+  up](../../../docs/src/emitters.md#giving-up).
 - When an application receives constructed graph output, use `CREATE CLIENT CONSUMER EMITTER <name> FROM <relays> TO SCHEMA <output_schema>
   MODE ACK SEQUENTIAL|ACK PARALLEL MAX <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d>`.
   Follow route construction with required `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` and an
@@ -848,21 +849,20 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   for client origin and timeout requirements, request-field types and sensitivity, bodyless
   construction, and ALTER rules. Each record is one request: route `WHERE` filters before any
   request field is evaluated, a failed method, path, header write or body encoding rejects the
-  record through `ON MESSAGE ERROR` before any part of its request is sent, and a retry resends the
-  prepared request unchanged. Declare
-  `Content-Type` and any idempotency key with `write_header`, whose valid UTF-8 value reaches
-  the request as the same bytes, including non-ASCII characters; see
-  [HTTP requests](../../../docs/src/emitters.md#http-requests). Complete valid `2xx` response
-  headers deliver the record without waiting for the response body. `401`, `403`, `407`, `408`,
-  `425`, `429`, and `5xx` retain it for retry; other `3xx`/`4xx` statuses and `101` reject that
-  record through `ON MESSAGE ERROR`. An HTTP client follows a redirect, on both sides, only with
-  `'follow_redirects' = true` and only to its own origin, and uses only its declared `'proxy'`,
-  never one from the environment; see
-  [HTTP client transport](../../../docs/src/emitters.md#http-client-transport). A retained request holds later records behind it, and an
-  `ATTACHED` emitter keeps every unresolved record's upstream acknowledgement open. One valid
-  `Retry-After`, in whole seconds or as an HTTP date, can lengthen the physical wait up to `MAX`.
-  A lost response can repeat a request the endpoint applied, so give the endpoint a stable key
-  such as `write_header('Idempotency-Key', input.event_id)`; see
+  record through the emitter's error arms before any part of its request is sent, and a retry
+  resends the prepared request unchanged. Declare `Content-Type` and any idempotency key with
+  `write_header`, whose valid UTF-8 value reaches the request as the same bytes, including non-ASCII
+  characters; see [HTTP requests](../../../docs/src/emitters.md#http-requests). Complete valid `2xx`
+  response headers deliver the record without waiting for the response body. `401`, `403`, `407`,
+  `408`, `425`, `429`, and `5xx` retain it for retry; other `3xx`/`4xx` statuses and `101` reject
+  that record through the emitter's error arms. An HTTP client follows a redirect, on both sides,
+  only with `'follow_redirects' = true` and only to its own origin, and uses only its declared
+  `'proxy'`, never one from the environment; see [HTTP client
+  transport](../../../docs/src/emitters.md#http-client-transport). A retained request holds later
+  records behind it, and an `ATTACHED` emitter keeps every unresolved record's upstream
+  acknowledgement open. One valid `Retry-After`, in whole seconds or as an HTTP date, can lengthen
+  the physical wait up to `MAX`. A lost response can repeat a request the endpoint applied, so give
+  the endpoint a stable key such as `write_header('Idempotency-Key', input.event_id)`; see
   [HTTP retries](../../../docs/src/emitters.md#http-retries-and-acknowledgements). While a request
   is pending after a failed attempt, `DESCRIBE EMITTER` shows that failure's status or transport
   cause as its transient error until the request is delivered. Sent counters count each delivered
@@ -929,8 +929,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   [Ingestors → RabbitMQ](../../../docs/src/ingestors.md#rabbitmq).
 - Treat every route as a newly constructed output. Add `INHERIT` only where that node permits it,
   and initialize every required output field on set-only routes.
-- Add a route-local message error policy. Add the required general/global policy for the chosen
-  node.
+- Write the route's error arms for the failures the user wants handled, most specific first. Add the
+  required general/global policy for the chosen node.
 - Add `COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]` after a relay input list only when the node
   should assemble input batches before execution. Omission means no additional input collection.
   The policy is per source relay and branch; correlators configure each side
@@ -1045,17 +1045,25 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   are always withheld; follow a returned continuation with `AFTER` to page the rest.
   `DESCRIBE WASM PROCESSOR <processor>;` prints only the binding and per-unit summary counts. See
   `Runtime Nodes` and `WASM Processor Guests` for the meaning of each stage.
-- On a flush-based route, treat `ON MESSAGE ERROR SEND TO` as a separately buffered error output
+- Write error arms as `ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]` after a route's
+  `FLUSH`, or an emitter's, with the class always written: `ANY`, `REJECTED`, `FAILED` or one error
+  class. The first arm whose class covers the error and whose `WHERE` holds runs, so put a narrower
+  arm above a wider one; an arm that can never run is refused. A route needs no arm: what none
+  handles is reported and not acknowledged. `DROP` and a completed `SEND TO` acknowledge the row,
+  `RETHROW` returns it to its source without an event or a warning, and only `LOG` reports. Change
+  single arms by the number `DESCRIBE` shows, with `ALTER ROUTE TO <relay> ADD <arm> AT <n>`, `DROP
+  ON ERROR <n>` or `REPLACE ON ERROR <n> <arm>`. See [Message
+  errors](../../../docs/src/processors.md#message-errors).
+- On a flush-based route, treat an error arm's `SEND TO` as a separately buffered error output
   governed by that route's same interval and maximum batch-size boundaries. General/global errors
   are node-wide and do not inherit route-local `FLUSH`.
 - Declare the error relay with the input route's exact parametrizer, or unparametrized for an
   unparametrized input. See `Runtime Nodes` for the branch and error-record contract.
-- Write an emitter's `ON MESSAGE ERROR SEND TO ... SET` against the emitter's input: every row
-  error, a destination's or application's refusal, a failed publish and a give-up included, reads
-  the source row as `input`. An emitter whose route builds its record, with `ENCODE USING` or a
-  client consumer's `TO SCHEMA`, also offers that record as the all-optional `partial_output`, so
-  assign its fields only to `OPTIONAL` error-relay fields. See
-  [Error routes](../../../docs/src/emitters.md#error-routes).
+- Write an emitter's error arms against the emitter's input: every row error, a destination's or
+  application's refusal, a failed publish and a give-up included, reads the source row as `input`.
+  An emitter whose route builds its record, with `ENCODE USING` or a client consumer's `TO SCHEMA`,
+  also offers that record as the all-optional `partial_output`, so assign its fields only to
+  `OPTIONAL` error-relay fields. See [Error arms](../../../docs/src/emitters.md#error-arms).
 - Require explicit sensitive-value leakage for external emission. Never place real credentials in
   an example unless the user explicitly supplied and requested them; prefer obvious placeholders.
 - Preserve connector configuration as the documented string key/value surface. Do not translate

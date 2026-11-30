@@ -162,7 +162,7 @@ mod tests {
     fn input_acknowledgement_clause() {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE REINGESTOR tested FROM incoming",
-            "TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG",
+            "TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE",
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE REINGESTOR tested FROM incoming DETACHED ",
@@ -183,7 +183,7 @@ mod tests {
         let tokens = to_tokens(
             "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
              PARAMETRIZED BY tenant_user SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB ON MESSAGE ERROR LOG;",
+             SIZE 1MiB;",
         );
         let parsed = parse_create_reingestor_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.name.as_str(), "repartition");
@@ -214,7 +214,7 @@ mod tests {
         let tokens = to_tokens(
             "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
              PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB ON MESSAGE ERROR LOG;",
+             SIZE 1MiB;",
         );
         let parsed = parse_create_reingestor_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
@@ -231,7 +231,7 @@ mod tests {
     fn parses_create_reingestor_unparametrized() {
         let tokens = to_tokens(
             "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
-             UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         );
         let parsed = parse_create_reingestor_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
@@ -244,7 +244,7 @@ mod tests {
     fn parses_parametrized_by_with_set() {
         let input = "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
                      PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms \
-                     MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;";
+                     MAX BATCH SIZE 1MiB;";
 
         let parsed =
             parse_create_reingestor_tokens(&to_tokens(input)).expect("parse should succeed");
@@ -280,11 +280,10 @@ mod tests {
     #[test]
     fn rejects_unparametrized_with_ttl() {
         let input = "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
-                     FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG UNPARAMETRIZED TTL \
-                     5m;";
+                     FLUSH EACH 100ms MAX BATCH SIZE 1MiB UNPARAMETRIZED TTL 5m;";
 
         parse_create_reingestor_tokens(&to_tokens(input))
-            .expect_err("TTL must not follow ON MESSAGE ERROR LOG UNPARAMETRIZED");
+            .expect_err("TTL must not follow UNPARAMETRIZED");
     }
 
     #[test]
@@ -292,7 +291,7 @@ mod tests {
         let tokens = to_tokens(
             "CREATE REINGESTOR repartition FROM notifications DETACHED TO tenant_notifications \
              PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB ON MESSAGE ERROR LOG;",
+             SIZE 1MiB;",
         );
         let parsed = parse_create_reingestor_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.mode, AckMode::Detached);
@@ -303,7 +302,7 @@ mod tests {
         let tokens = to_tokens(
             "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
              PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB ON MESSAGE ERROR LOG;",
+             SIZE 1MiB;",
         );
         let parsed = parse_create_reingestor_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
@@ -362,7 +361,7 @@ mod tests {
         let parsed = parse_alter_reingestor_tokens(&to_tokens(
             "ALTER REINGESTOR repartition SET FILTER WHERE concat(input.tenant, input.region) = \
              'acme-us', SET DETACHED, REPLACE ROUTE TO tenant_notifications INHERIT ALL \
-             UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED FLUSH IMMEDIATE;",
         ))
         .expect("ALTER REINGESTOR should parse");
 

@@ -38,7 +38,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -46,7 +45,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -94,7 +92,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -102,7 +99,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -145,7 +141,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION padded_subscription TO padded_records;
       START;
@@ -194,7 +189,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -202,7 +196,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -246,7 +239,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -254,7 +246,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -296,7 +287,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -304,7 +294,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """

@@ -23,12 +23,10 @@ Feature: Web console execution graph
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER orders_out FROM orders TO kafka_out TOPIC 'orders_out_topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING order_codec
         INHERIT ALL
         FLUSH EACH 1s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -71,7 +69,6 @@ Feature: Web console execution graph
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_orders FROM orders
         UNPARAMETRIZED
@@ -79,15 +76,12 @@ Feature: Web console execution graph
         INHERIT ALL
         WHERE input.amount > 1000
         FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG
         TO routine_orders
         INHERIT ALL
-        FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE KAFKA TOPIC EMITTER high_value_out FROM high_value_orders TO kafka_out TOPIC 'high_value_topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING order_codec
         INHERIT ALL
         FLUSH EACH 1s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -122,8 +116,7 @@ Feature: Web console execution graph
         USING MATERIALIZED STATE readings REQUIRED SKIP
         TO enriched_readings
           INHERIT ALL
-          FLUSH EACH 250ms MAX BATCH SIZE 512kb
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -163,7 +156,6 @@ Feature: Web console execution graph
         PARAMETRIZED BY by_tenant_user
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR notification_forwarder FROM notifications
         DEDUPLICATE ON input.tenant, input.user_id
@@ -171,8 +163,7 @@ Feature: Web console execution graph
         PARAMETRIZED BY by_tenant_user
         TO validated_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -207,7 +198,6 @@ Feature: Web console execution graph
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node

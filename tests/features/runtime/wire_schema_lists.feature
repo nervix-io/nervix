@@ -38,8 +38,7 @@ Feature: Wire schema list fields
       CREATE HTTP ENDPOINT INGESTOR measurement_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING measurement_codec
-        TO measurements INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO measurements INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT avro_lists CONFIG {
         'endpoint' = '{{http_receiver.avro_lists}}', 'timeout_ms' = 5000
       };
@@ -48,8 +47,7 @@ Feature: Wire schema list fields
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING measurement_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION measurement_subscription TO measurements;
       START;
       """
@@ -108,8 +106,7 @@ Feature: Wire schema list fields
       CREATE HTTP ENDPOINT INGESTOR capture_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING capture_codec
-        TO captures INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO captures INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT json_lists CONFIG {
         'endpoint' = '{{http_receiver.json_lists}}', 'timeout_ms' = 5000
       };
@@ -118,8 +115,7 @@ Feature: Wire schema list fields
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING capture_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION capture_subscription TO captures;
       START;
       """
@@ -164,8 +160,7 @@ Feature: Wire schema list fields
       CREATE HTTP ENDPOINT INGESTOR capture_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING capture_codec
-        TO captures INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO captures INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT cbor_lists CONFIG {
         'endpoint' = '{{http_receiver.cbor_lists}}', 'timeout_ms' = 5000
       };
@@ -174,8 +169,7 @@ Feature: Wire schema list fields
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING capture_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION capture_subscription TO captures;
       START;
       """

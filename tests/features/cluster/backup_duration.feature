@@ -25,7 +25,7 @@ Feature: Backup and restore of DURATION values
           PARAMETRIZED BY by_policy
           SET tenant = message.tenant,
               timeout = message.timeout
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
       """

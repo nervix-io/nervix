@@ -26,7 +26,7 @@ Feature: Practical string search and normalization
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
-        TO source_texts INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO source_texts INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE JUNCTION search FROM source_texts UNPARAMETRIZED
         TO searched_texts INHERIT ALL
@@ -43,7 +43,7 @@ Feature: Practical string search and normalization
               END,
               normalized = normalize_nfc(input.raw)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO search_errors
+          ON ANY ERROR SEND TO search_errors
             SET source_id = input.id,
                 error_code = error.class,
                 error_message = error.message;

@@ -124,8 +124,7 @@ CREATE DEDUPLICATOR enrich_zip
     SET city = LOOKUP_HASH_MAP("zip_codes_by_zip", input.zip, "city"),
         region = LOOKUP_HASH_MAP("zip_codes_by_zip", input.zip, "region")
     WHERE NOT is_null(output.city)
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 Lookup models are domain-owned. A hash map name must be unique within the active domain, and `CREATE IF NOT EXISTS HASH MAP ...` follows the same idempotent-create behavior as other model create statements.

@@ -32,7 +32,7 @@ sees as one message.
 - One source record is still one payload value, one event, one row, one document or one data point.
   Nervix never merges two records into one, never rewrites a destination schema so that an array
   fits into it, and never creates an external entity.
-- `FLUSH`, `COLLECT`, `MODE`, `ATTACHED`/`DETACHED`, `ON MESSAGE ERROR`, `ON GENERAL ERROR`,
+- `FLUSH`, `COLLECT`, `MODE`, `ATTACHED`/`DETACHED`, error arms, `ON GENERAL ERROR`,
   materialized-state dependencies, branch semantics, sensitivity and leakage, header invocations
   and ordering groups keep their current meanings.
 - Payloads, prepared attempts and acknowledgement state stay in memory. Nothing about batching is
@@ -87,7 +87,7 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> EMITTER <name>
   TO <emitter clause, including MODE, ENCODE USING and construction>
   [BATCH MAX MESSAGES <n> MAX SIZE <bytes>]
   FLUSH EACH <duration> MAX BATCH SIZE <bytes> | FLUSH IMMEDIATE
-  ON MESSAGE ERROR <policy>
+  [<error arm> ...]
   ON GENERAL ERROR <policy>;
 ```
 
@@ -265,13 +265,13 @@ each bounded by `MAX SIZE`.
 ### Oversize records
 
 A single member whose batch payload still exceeds `MAX SIZE` after an actual bounded encoding has
-been attempted is rejected: it follows `ON MESSAGE ERROR` with a validation error whose message
-names the limit and the encoding that exceeded it. Packing then continues with the members that
-follow it. A record is never rejected on the strength of an estimate, and never rejected without
-the encoder having tried to encode it alone.
+been attempted is rejected: it follows the emitter's error arms with a validation error whose
+message names the limit and the encoding that exceeded it. Packing then continues with the members
+that follow it. A record is never rejected on the strength of an estimate, and never rejected
+without the encoder having tried to encode it alone.
 
 A payload that fits the emitter's `MAX SIZE` but whose message does not fit the destination's own
-limit is rejected with every member it carries, through `ON MESSAGE ERROR` with one shared
+limit is rejected with every member it carries, through the emitter's error arms with one shared
 reference. Where the connector learns that limit, it measures the complete message, framing
 outside the bound included, and rejects it before writing anything, as the
 [native limits](#byte-boundary-and-native-limits) below list. Where it cannot, the destination's
@@ -301,8 +301,8 @@ single-record path would have encoded for that record:
 | `PROTOBUF` | The protobuf JSON view the codec's `ON EMITTING` transformation produced |
 | `SYSLOG` | The complete RFC 5424 message the record encodes to on its own |
 
-A record whose member value cannot be produced is rejected individually through `ON MESSAGE ERROR`
-before packing, exactly as a failed per-record encoding is rejected today.
+A record whose member value cannot be produced is rejected individually through the emitter's error
+arms before packing, exactly as a failed per-record encoding is rejected today.
 
 ### Containers by format
 
@@ -479,13 +479,13 @@ cannot read, so a larger message reaches the broker, which closes the channel it
 refusal that names the limit and discards every message written on that channel after it. The
 connector takes that refusal as the destination's definitive rejection of the first message of the
 attempt the broker had not answered whose body exceeds the limit, so every member of that batch
-follows `ON MESSAGE ERROR`, and it writes the discarded messages again on a new channel of the same
-connection. A message written ahead of the refused one that the broker had not confirmed may already
-be in its queue, so the attempt then fails as an infrastructure failure and its unresolved payloads
-are retried. In `NO ACK` a RabbitMQ write completes with one round trip on its channel, which the
-broker answers only after it has taken every message written before it, so a refused message is
-found before any member is acknowledged. Redis answers a value above `proto-max-bulk-len` with a
-rejection, and ZeroMQ fixes no limit of its own.
+follows the emitter's error arms, and it writes the discarded messages again on a new channel of the
+same connection. A message written ahead of the refused one that the broker had not confirmed may
+already be in its queue, so the attempt then fails as an infrastructure failure and its unresolved
+payloads are retried. In `NO ACK` a RabbitMQ write completes with one round trip on its channel,
+which the broker answers only after it has taken every message written before it, so a refused
+message is found before any member is acknowledged. Redis answers a value above `proto-max-bulk-len`
+with a rejection, and ZeroMQ fixes no limit of its own.
 
 A row emitter divides its own writes, so the destination limits it knows bound that division rather
 than reject a whole batch. A MySQL insert carries no more rows than fit the 65,535 placeholders one
@@ -493,11 +493,11 @@ prepared statement binds, whatever `MAX MESSAGES` allows, and a Postgres write i
 largest protocol message the server reads, which bounds the message that carries its arrays. A
 single row within `MAX SIZE` that the destination could never take — a Postgres insert above that
 message, or a MongoDB document above the 16 MiB document limit — is rejected alone through
-`ON MESSAGE ERROR` as the destination's rejection before anything is written, and the rows around it
-are written. MongoDB takes 100,000 writes in one command, more than `MAX MESSAGES` allows, and its
-driver divides a write above the `maxMessageSizeBytes` the server reports into several commands
-whose documents it still answers for one by one. MySQL's `max_allowed_packet` limits packets,
-while the current connector measures statement text and binary bound values without packet
+the emitter's error arms as the destination's rejection before anything is written, and the rows
+around it are written. MongoDB takes 100,000 writes in one command, more than `MAX MESSAGES` allows,
+and its driver divides a write above the `maxMessageSizeBytes` the server reports into several
+commands whose documents it still answers for one by one. MySQL's `max_allowed_packet` limits
+packets, while the current connector measures statement text and binary bound values without packet
 headers, parameter types or the execute null bitmap. It does not learn that server setting to
 narrow writes. Operators must leave protocol headroom below it and keep individual values within
 it; a `MAX SIZE` equal to the packet limit does not guarantee that every insert fits.
@@ -511,8 +511,8 @@ covers several carriers appends several data files whichever bound is larger.
 For a declared `BATCH`, Iceberg measures the full Parquet file, including its footer, before
 staging each accepted segment. It writes one file per segment and checks the file's physical bytes
 and row count before appending its manifest entry. A single row that cannot fit is a per-row
-`validation` error of the `encode` operation through `ON MESSAGE ERROR`. Without the clause, the
-writer uses a 512 MiB rollover target, which `DESCRIBE EMITTER` shows as
+`validation` error of the `encode` operation through the emitter's error arms. Without the clause,
+the writer uses a 512 MiB rollover target, which `DESCRIBE EMITTER` shows as
 `data file target: 512MiB`; the commit-size counter remains the sum of staged Arrow IPC bytes.
 
 ### Success and partial-failure boundary
@@ -530,10 +530,10 @@ writer uses a 512 MiB rollover target, which `DESCRIBE EMITTER` shows as
 | Sentry | The envelope request returns a success status | None |
 | Syslog | The local socket accepts and flushes the complete frame | None |
 | OTEL | The export response arrives; `partial_success` acknowledges the whole request with a warning, as today | None: OTLP does not identify which data points a partial success rejected |
-| ClickHouse | The insert returns | On a record-specific failure the batch is re-executed one row at a time, so healthy rows land and poison rows follow `ON MESSAGE ERROR` |
+| ClickHouse | The insert returns | On a record-specific failure the batch is re-executed one row at a time, so healthy rows land and poison rows follow the emitter's error arms |
 | Postgres | The statement returns | Same record-specific isolation as today, which also writes an `ON CONFLICT DO UPDATE` insert carrying one key twice row by row |
 | MySQL | The statement returns | Same record-specific isolation as today |
-| MongoDB | The write returns | Per document: MongoDB identifies members, so healthy documents acknowledge and poison documents follow `ON MESSAGE ERROR` without an isolation pass |
+| MongoDB | The write returns | Per document: MongoDB identifies members, so healthy documents acknowledge and poison documents follow the emitter's error arms without an isolation pass |
 | Iceberg | The catalog commit succeeds | None: a commit publishes every data file it wrote or none of them |
 
 One successful external confirmation acknowledges every member of the batch it confirms. Native
@@ -554,7 +554,7 @@ runs after the batch failed, not a second way to publish.
 | Database `WITH MAX BATCH <n>` | Deleted. The batching clause declares the same bound for the four database emitters and adds the encoded-size bound. |
 | Iceberg `COMMIT EACH <duration> MAX SIZE <bytes>` | Unchanged. It decides when staged rows are published; batching decides how the published rows are divided into data files. One commit may append several data files. |
 | `ATTACHED` / `DETACHED` | Unchanged. A detached emitter still acknowledges upstream at relay fan-out and still performs its declared confirmations and retries. |
-| `ON MESSAGE ERROR` | Applies per member, as described under [failure semantics](#failure-semantics). `SEND TO` error records travel to a relay, not to the emitter, so they are never batched by this clause. |
+| Error arms | Apply per member, as described under [failure semantics](#failure-semantics). `SEND TO` error records travel to a relay, not to the emitter, so they are never batched by this clause. |
 | `ON GENERAL ERROR` | Unchanged. |
 | Materialized state | Unchanged. Dependencies are node-wide and resolved per record before construction. |
 | Branches | Unchanged, and reinforced: a batch never spans branches, and branch identity still collapses only at a successful external boundary. |
@@ -568,8 +568,8 @@ outcome; a connector receives a payload and answers for it.
 
 - One successful external confirmation acknowledges every member of that batch, at the emitter
   completion point `MODE` selects.
-- A definitive rejection of the batch rejects every member through `ON MESSAGE ERROR`, with one
-  shared error reference so an operator can see that they failed together.
+- A definitive rejection of the batch rejects every member through the emitter's error arms, with
+  one shared error reference so an operator can see that they failed together.
 - An infrastructure failure or an ambiguous outcome retains the accepted prepared payload and its
   membership verbatim. The retry writes the same bytes with the same members; it does not re-pack,
   re-encode or re-run a batch transformation, so a duplicate that a retry produces is the same
@@ -586,12 +586,12 @@ outcome; a connector receives a payload and answers for it.
 
 | Failure | Attribution | Operation | Effect |
 | --- | --- | --- | --- |
-| A member value cannot be produced for one record | That record | `encode` | The record follows `ON MESSAGE ERROR`; the batch continues without it |
+| A member value cannot be produced for one record | That record | `encode` | The record follows the emitter's error arms; the batch continues without it |
 | The ordering group cannot be evaluated for one record | That record | `publish` | Unchanged from today |
-| A batch transformation yields no output, more than one output, an evaluation failure, or a value the format cannot write | Every member of that batch | `encode` | All members follow `ON MESSAGE ERROR` with one shared reference; the diagnostic names the codec and the cause and quotes no payload value |
-| A single member still exceeds `MAX SIZE` after a bounded encoding of it alone | That record | `encode` | The record follows `ON MESSAGE ERROR` with a validation error naming the measured limit |
-| The destination definitively rejects the batch, or the connector finds its message larger than a limit the destination declared | Every member of that batch | `publish` | All members follow `ON MESSAGE ERROR` with one shared reference |
-| The destination names a member it rejected | That member | `publish` | That member follows `ON MESSAGE ERROR`; the others are unaffected |
+| A batch transformation yields no output, more than one output, an evaluation failure, or a value the format cannot write | Every member of that batch | `encode` | All members follow the emitter's error arms with one shared reference; the diagnostic names the codec and the cause and quotes no payload value |
+| A single member still exceeds `MAX SIZE` after a bounded encoding of it alone | That record | `encode` | The record follows the emitter's error arms with a validation error naming the measured limit |
+| The destination definitively rejects the batch, or the connector finds its message larger than a limit the destination declared | Every member of that batch | `publish` | All members follow the emitter's error arms with one shared reference |
+| The destination names a member it rejected | That member | `publish` | That member follows the emitter's error arms; the others are unaffected |
 | The destination fails for an infrastructure reason, or the outcome is ambiguous | No member | `publish` | The prepared payload is retained and retried on the declared backoff, with backpressure |
 
 A batch transformation failure is a property of the array the transformation received, not of any
@@ -662,7 +662,6 @@ CREATE IF NOT EXISTS KAFKA TOPIC EMITTER kafka_notifications
     ENCODE USING notification_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -822,7 +821,7 @@ existing emission scenarios already provision.
 | Area | Must be demonstrated | Observed through |
 | --- | --- | --- |
 | Plexus, Models and execution plans | The clause parses, completes, renders in `SHOW CREATE` and `DESCRIBE`, validates its limits, is required for the four database emitters, and reaches the runtime as a typed plan; `WITH MAX BATCH` no longer exists | Plexus statements and `DESCRIBE EMITTER` |
-| Wire-size upper bounds and bounded encoders | Encoding stops at `MAX SIZE`, the measured size is exact for every format, subdivision halves and re-measures without assuming monotonicity, and a singleton is rejected only after a bounded encoding of it alone | Consumed payload bytes and `ON MESSAGE ERROR` records |
+| Wire-size upper bounds and bounded encoders | Encoding stops at `MAX SIZE`, the measured size is exact for every format, subdivision halves and re-measures without assuming monotonicity, and a singleton is rejected only after a bounded encoding of it alone | Consumed payload bytes and error arm records |
 | Batch-aware jaq and format-native containers | Every container in the [container table](#containers-by-format), the protobuf batch message with and without a transformation, and the zero-output, multiple-output, evaluation-failure and unwritable-value failures | Kafka, and a protobuf consumer for the batch message |
 | Bounded payload assembly | Packing order across Arrow carriers, compatibility on source relay, exact branch, key, headers and ordering group, singleton shape, nothing for an empty carrier, partial batches, and no batch cadence of its own | Kafka and SQS, with interleaved records from at least two branches and source relays |
 | Membership through acknowledgements and retries | One confirmation acknowledging every member, a retained prepared payload across an ambiguous retry, a smaller retry where the contract names members, and upstream leases kept alive | Kafka with a stalled broker, and MongoDB with a poison document |

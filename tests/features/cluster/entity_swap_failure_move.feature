@@ -54,7 +54,6 @@ Feature: A move whose swap fails holds the moved unit until every node applied i
           PARAMETRIZED BY by_move_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR move_unacked
         FROM move_kafka TOPIC 'move_unacked_{{test_id}}'
@@ -66,13 +65,12 @@ Feature: A move whose swap fails holds the moved unit until every node applied i
           PARAMETRIZED BY by_move_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR move_dedup FROM move_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
         PARAMETRIZED BY by_move_tenant
-        TO move_unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO move_unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER move_output
         FROM move_unique_events
         ATTACHED
@@ -82,7 +80,6 @@ Feature: A move whose swap fails holds the moved unit until every node applied i
           ENCODE USING move_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

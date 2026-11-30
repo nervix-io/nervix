@@ -39,7 +39,6 @@ Feature: Emitter relay inputs
           PARAMETRIZED BY by_source_a
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR ingestor_b
         FROM source_b_ingress MODE NO ACK
@@ -49,7 +48,6 @@ Feature: Emitter relay inputs
           PARAMETRIZED BY by_source_b
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT emitter
         CONFIG {
@@ -63,7 +61,6 @@ Feature: Emitter relay inputs
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

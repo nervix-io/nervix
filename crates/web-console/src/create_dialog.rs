@@ -74,6 +74,8 @@ mod emitter_state_editor;
 mod endpoint_draft;
 mod endpoint_editor;
 mod endpoint_pause_editor;
+mod error_arms_draft;
+mod error_arms_editor;
 
 mod hash_map_draft;
 mod hash_map_editor;
@@ -170,7 +172,7 @@ use hash_map_draft::{HashMapDraft, HashMapDraftError};
 use hash_map_editor::HashMapEditor;
 use ingestor_draft::{IngestorDraft, IngestorDraftError, TimestampDraft};
 use ingestor_editor::IngestorEditor;
-use ingestor_route_draft::{InheritDraft, MessageErrorDraft, RouteParametrizationDraft};
+use ingestor_route_draft::{InheritDraft, RouteParametrizationDraft};
 use ingestor_source_draft::IngestorEntityDraftError;
 use labels_draft::{CreationLabelsDraft, LabelEditDraft, LabelsDraftError};
 pub(crate) use labels_draft::{LabelTarget, LabelTargetKind};
@@ -1895,7 +1897,7 @@ impl CreateSignals {
                     return Err("Add a route before choosing an output field");
                 };
                 let relay = if control == ChoiceControl::IngestErrorField {
-                    route.message_error.current_relay()
+                    route.error_arms.current_relay()
                 } else {
                     route.current_relay()
                 };
@@ -2487,7 +2489,7 @@ fn open_form_controls(signals: CreateSignals, kind: CreateKind) -> Vec<ChoiceCon
                     controls.push(ChoiceControl::IngestBranchField);
                 }
                 controls.push(ChoiceControl::IngestOutputField);
-                if matches!(route.message_error, MessageErrorDraft::SendTo { .. }) {
+                if route.error_arms.active_record().is_some() {
                     controls.push(ChoiceControl::IngestErrorRelay);
                     controls.push(ChoiceControl::IngestErrorField);
                 }

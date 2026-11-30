@@ -87,7 +87,7 @@ mod tests {
         let statement = format!(
             "CREATE REDIS PUBSUB INGESTOR intake FROM redis_main {locator} MODE NO ACK ON QUIESCE \
              DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE \
-             ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             ON GENERAL ERROR LOG;"
         );
         let Some(Model::Ingestor(ingestor)) = created_model(&statement) else {
             panic!("the composed grammar accepts the locator: {statement}");
@@ -166,7 +166,7 @@ mod tests {
             let statement = format!(
                 "CREATE REDIS PUBSUB INGESTOR intake FROM redis_main {keywords} '{name}' MODE NO \
                  ACK ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL \
-                 UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+                 UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
             );
             assert!(
                 refused(&statement),
@@ -183,7 +183,7 @@ mod tests {
         let statement = format!(
             "CREATE REDIS PUBSUB INGESTOR intake FROM redis_main {locators} MODE NO ACK ON \
              QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             IMMEDIATE ON GENERAL ERROR LOG;"
         );
         assert!(
             refused(&statement),

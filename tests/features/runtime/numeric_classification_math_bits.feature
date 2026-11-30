@@ -49,7 +49,6 @@ Feature: Numeric classification, math and bit functions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION derive_readings
         FROM readings
@@ -67,7 +66,7 @@ Feature: Numeric classification, math and bit functions
               angle = degrees(atan2(input.y, input.x)),
               binary_log = log2(input.magnitude)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO reading_errors
+          ON ANY ERROR SEND TO reading_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION derived_readings_subscription TO derived_readings;
@@ -140,7 +139,6 @@ Feature: Numeric classification, math and bit functions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION decode_registers
         FROM register_samples
@@ -157,7 +155,7 @@ Feature: Numeric classification, math and bit functions
               halved = shift_right(input.value, input.right_count),
               rounded = round(input.value, -1)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO register_errors
+          ON ANY ERROR SEND TO register_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION decoded_registers_subscription TO decoded_registers;
@@ -206,8 +204,7 @@ Feature: Numeric classification, math and bit functions
         TO derived_samples
           SET id = input.id,
               derived = <expression>
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

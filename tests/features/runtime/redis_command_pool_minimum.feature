@@ -26,7 +26,6 @@ Feature: Redis command pool minimum
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN <minimum> MAX 4 CONFIG {
         'addr' = '{{redis_counted}}'
@@ -35,7 +34,6 @@ Feature: Redis command pool minimum
         TO redis_main CHANNEL 'pool_minimum_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING metric_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

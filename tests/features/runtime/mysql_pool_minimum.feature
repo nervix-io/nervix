@@ -26,7 +26,6 @@ Feature: MySQL pool minimum
         VALUES { "mysql_user_id" = input.user_id, "mysql_action" = input.action }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

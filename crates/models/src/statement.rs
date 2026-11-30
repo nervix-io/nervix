@@ -1879,6 +1879,12 @@ pub enum AlterGeneratorOperation {
     ReplaceRoute {
         route: ProcessorOutput,
     },
+    /// `ALTER ROUTE TO <relay> <alteration>`: changes the error arms of the one route to `relay`
+    /// where they stand.
+    AlterRouteErrorArms {
+        relay: RelayName,
+        alteration: crate::ErrorArmsAlteration,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1894,6 +1900,8 @@ pub enum AlterGeneratorError {
     RouteTargetAmbiguous { relay: RelayName },
     #[error("a generator must retain at least one route")]
     CannotDropLastRoute,
+    #[error("ALTER ROUTE TO `{relay}` cannot change that route's error arms")]
+    RouteErrorArms { relay: RelayName },
 }
 
 impl CreateGenerator {
@@ -1934,6 +1942,15 @@ impl CreateGenerator {
                     let index = candidate.unique_route_index(&route.relay)?;
                     candidate.output_routes.routes[index] = route.clone();
                 }
+                AlterGeneratorOperation::AlterRouteErrorArms { relay, alteration } => {
+                    let index = candidate.unique_route_index(relay)?;
+                    candidate.output_routes.routes[index]
+                        .error_arms
+                        .apply_alteration(alteration)
+                        .change_context(AlterGeneratorError::RouteErrorArms {
+                            relay: relay.clone(),
+                        })?;
+                }
             }
         }
         *self = candidate;
@@ -1962,35 +1979,6 @@ impl CreateGenerator {
         }
         Ok(index)
     }
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub struct ErrorPolicies {
-    pub message: MessageErrorPolicy,
-    pub general: GeneralErrorPolicy,
-}
-
-impl ErrorPolicies {
-    pub const fn handled_by_log() -> Self {
-        Self {
-            message: MessageErrorPolicy::Log,
-            general: GeneralErrorPolicy::Log,
-        }
-    }
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum MessageErrorPolicy {
-    Ignore,
-    Log,
-    Dlq {
-        relay: RelayName,
-        assignments: Vec<crate::Assignment>,
-    },
 }
 
 #[derive(
@@ -2340,6 +2328,15 @@ impl CreateIngestor {
                         relay: relay.clone(),
                     })?;
             }
+            AlterIngestorOperation::AlterRouteErrorArms { relay, alteration } => {
+                let index = self.unique_route_index(relay)?;
+                self.output_routes.routes[index]
+                    .error_arms
+                    .apply_alteration(alteration)
+                    .change_context(AlterIngestorError::RouteErrorArms {
+                        relay: relay.clone(),
+                    })?;
+            }
             AlterIngestorOperation::SetGeneralError { policy } => {
                 self.general_error_policy = policy.clone();
             }
@@ -2439,6 +2436,12 @@ pub enum AlterIngestorOperation<Source: crate::IngestorEntityModel> {
         relay: RelayName,
         alteration: crate::ConstructionAlteration,
     },
+    /// `ALTER ROUTE TO <relay> <alteration>`: changes the error arms of the one route to `relay`
+    /// where they stand.
+    AlterRouteErrorArms {
+        relay: RelayName,
+        alteration: crate::ErrorArmsAlteration,
+    },
     SetGeneralError {
         policy: GeneralErrorPolicy,
     },
@@ -2512,6 +2515,8 @@ pub enum AlterIngestorError {
     },
     #[error("ALTER ROUTE TO `{relay}` cannot change that route's construction")]
     RouteConstruction { relay: RelayName },
+    #[error("ALTER ROUTE TO `{relay}` cannot change that route's error arms")]
+    RouteErrorArms { relay: RelayName },
 }
 
 #[derive(

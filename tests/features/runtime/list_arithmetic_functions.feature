@@ -31,7 +31,7 @@ Feature: Explicit element-wise list arithmetic
         FROM source_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TO sources INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE JUNCTION arithmetic FROM sources UNPARAMETRIZED
         TO results
@@ -46,7 +46,7 @@ Feature: Explicit element-wise list arithmetic
               normalized = list_div_scalar(input.items, input.scale),
               absolute = list_abs(input.items),
               selected = CASE WHEN input.id = 'unselected' THEN first(list_div_scalar(input.items, 0 AS <element>)) ELSE first(input.items) END
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION results_subscription TO results;
       START;
       """
@@ -94,12 +94,12 @@ Feature: Explicit element-wise list arithmetic
         FROM source_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TO sources INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE JUNCTION arithmetic FROM sources UNPARAMETRIZED
         TO results SET id = input.id, value = <expression>
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO failures SET input_id = input.id, reason = error.message;
+          ON ANY ERROR SEND TO failures SET input_id = input.id, reason = error.message;
       CREATE SUBSCRIPTION results_subscription TO results;
       CREATE SUBSCRIPTION failures_subscription TO failures;
       START;
@@ -150,13 +150,13 @@ Feature: Explicit element-wise list arithmetic
         FROM source_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TO sources INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE JUNCTION arithmetic FROM sources UNPARAMETRIZED
         TO results
           SET matrix = list_mul_scalar([[input.first, input.second], [input.second, input.first]], 2),
               combined = list_add(vec(input.first, input.second), [input.second, input.first])
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION results_subscription TO results;
       START;
       """
@@ -192,7 +192,7 @@ Feature: Explicit element-wise list arithmetic
       """
       CREATE JUNCTION invalid_arithmetic FROM sources UNPARAMETRIZED
         TO results SET value = <expression>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:

@@ -275,7 +275,7 @@ pub(super) async fn flush_ready_window_processor(
     let WindowFlushContext {
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
         branch,
         output_routes,
         materialized_state,
@@ -290,7 +290,7 @@ pub(super) async fn flush_ready_window_processor(
             &branch.domain,
             node_kind,
             processor,
-            error_policies,
+            general_error_policy,
             state.entries.iter().map(|entry| &entry.message.acks),
             &Report::new(WindowProcessorError::AggregateProgramCount {
                 routes: output_routes.routes.len(),
@@ -312,7 +312,7 @@ pub(super) async fn flush_ready_window_processor(
                     &branch.domain,
                     node_kind,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     state.entries.iter().map(|entry| &entry.message.acks),
                     &error.change_context(WindowProcessorError::EmitAggregate),
                 );
@@ -331,7 +331,7 @@ pub(super) async fn flush_ready_window_processor(
                         &branch.domain,
                         node_kind,
                         processor,
-                        error_policies,
+                        general_error_policy,
                         state.entries.iter().map(|entry| &entry.message.acks),
                         &error,
                     );
@@ -354,7 +354,7 @@ pub(super) async fn flush_ready_window_processor(
                         &branch.domain,
                         node_kind,
                         processor,
-                        error_policies,
+                        general_error_policy,
                         state.entries.iter().map(|entry| &entry.message.acks),
                         &error.change_context(WindowProcessorError::RouteAggregate {
                             relay: output_relay.clone(),
@@ -373,7 +373,7 @@ pub(super) async fn flush_ready_window_processor(
                             &branch.domain,
                             node_kind,
                             processor,
-                            error_policies,
+                            general_error_policy,
                             state.entries.iter().map(|entry| &entry.message.acks),
                             &error.change_context(WindowProcessorError::OutputRow {
                                 relay: output_relay.clone(),
@@ -398,7 +398,7 @@ pub(super) async fn flush_ready_window_processor(
                             &branch.domain,
                             node_kind,
                             processor,
-                            error_policies,
+                            general_error_policy,
                             state.entries.iter().map(|entry| &entry.message.acks),
                             &error.change_context(WindowProcessorError::OutputBatch {
                                 relay: output_relay.clone(),
@@ -414,7 +414,7 @@ pub(super) async fn flush_ready_window_processor(
                     node_kind,
                     entity_kind: ModelKind::WindowProcessor,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
                         materialized_state,
                     ),
