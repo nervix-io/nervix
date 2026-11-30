@@ -35,7 +35,6 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -95,7 +94,6 @@ Feature: Kafka ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER kafka_forward
         FROM forwarding_events
@@ -105,7 +103,6 @@ Feature: Kafka ingestion
         ENCODE USING forwarding_event_codec
         INHERIT ALL
         FLUSH EACH 500ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -157,7 +154,6 @@ Feature: Kafka ingestion
         SET group_clock = now()
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION grouped_events_subscription TO grouped_events;
       """
@@ -208,7 +204,6 @@ Feature: Kafka ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION mixed_events_subscription TO mixed_events;
       """
@@ -274,7 +269,6 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_nested_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION nested_events_subscription TO nested_events;
       """
@@ -340,7 +334,6 @@ Feature: Kafka ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION poison_events_subscription TO poison_events;
       """
@@ -418,7 +411,6 @@ Feature: Kafka ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR IGNORE;
       CREATE SUBSCRIPTION poison_events_subscription TO poison_events;
       """
@@ -485,7 +477,6 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -537,7 +528,7 @@ Feature: Kafka ingestion
         OFFSET BY DOMAIN MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING down_codec
         TO down_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION down_subscription TO down_events;
       START;
       """
@@ -585,7 +576,7 @@ Feature: Kafka ingestion
           RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING refused_commit_codec
         TO refused_commit_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION refused_commit_subscription TO refused_commit_records;
       START;
@@ -651,14 +642,14 @@ Feature: Kafka ingestion
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING retired_event_codec
         TO retired_events INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE VHOST edge retire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR healthy_ingestor
         FROM intake MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retired_event_codec
         TO retired_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION retirement_subscription TO retired_events;
       START;
       """
@@ -753,7 +744,6 @@ Feature: Kafka ingestion
         WHERE message.user_id > 10
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION events_subscription TO events;
       """
@@ -850,7 +840,6 @@ Feature: Kafka ingestion
             route_count = count(read_headers('route'))
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION sourced_events_subscription TO sourced_events;
       """
@@ -920,12 +909,10 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -979,12 +966,10 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -1039,12 +1024,10 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -1099,7 +1082,6 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -1155,12 +1137,10 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications DETACHED TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -1214,12 +1194,10 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -1277,7 +1255,6 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR passthrough FROM notifications
         DETACHED
@@ -1286,12 +1263,10 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_kafka_notifications
         TO forwarded_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM forwarded_notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -1350,7 +1325,6 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR passthrough FROM notifications
         DEDUPLICATE ON input.user_id
@@ -1358,12 +1332,10 @@ Feature: Kafka ingestion
         PARAMETRIZED BY by_kafka_notifications
         TO forwarded_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM forwarded_notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION forwarded_notifications_subscription TO forwarded_notifications;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
@@ -1427,7 +1399,6 @@ Feature: Kafka ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -1513,7 +1484,6 @@ Feature: Kafka ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC INGESTOR kafka_grouped
         FROM kafka_main TOPIC 'dropped_{{test_id}}' OFFSET BY CONSUMER GROUP 'operator_{{test_id}}' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
@@ -1522,7 +1492,6 @@ Feature: Kafka ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;

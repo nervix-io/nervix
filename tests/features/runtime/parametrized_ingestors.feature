@@ -57,7 +57,6 @@ Feature: Ingestor branch consistency
         PARAMETRIZED BY by_mqtt_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE IF NOT EXISTS PARAMETRIZER by_redis_notifications SCHEMA user_branch TTL 5m; CREATE REDIS PUBSUB INGESTOR redis_notifications
@@ -68,7 +67,6 @@ Feature: Ingestor branch consistency
         PARAMETRIZED BY by_redis_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
 
@@ -131,7 +129,6 @@ Feature: Ingestor branch consistency
         PARAMETRIZED BY by_mqtt_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG; CREATE MQTT TOPIC INGESTOR mqtt_notifications_secondary
         FROM mqtt_secondary TOPIC 'notifications_b_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
@@ -140,7 +137,6 @@ Feature: Ingestor branch consistency
         PARAMETRIZED BY by_mqtt_notifications_secondary
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;

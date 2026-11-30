@@ -187,7 +187,7 @@ mod tests {
             ),
             (
                 "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO more INHERIT ALL FLUSH \
-                 IMMEDIATE ON MESSAGE ERROR SEND TO ",
+                 IMMEDIATE ON ANY ERROR SEND TO ",
                 "ref:error_relay",
             ),
             (&format!("{CORRELATOR} SEND TO "), "ref:left_timeout_relay"),

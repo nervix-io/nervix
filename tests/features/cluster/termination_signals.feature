@@ -39,7 +39,6 @@ Feature: Process termination signals
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT stalled_api CONFIG {
         'endpoint' = 'http://{{stalled_api}}', 'timeout_ms' = 600000
@@ -47,7 +46,7 @@ Feature: Process termination signals
       CREATE HTTP REQUEST EMITTER held_output FROM held_events
         TO stalled_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When http payload is posted to the server process with host "held-{{test_id}}.example.com" path "/events"

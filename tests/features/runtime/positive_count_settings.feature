@@ -57,7 +57,7 @@ Feature: Positive count settings
           MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     And these Plexus commands fail with "parallel max in-flight must be greater than zero"
       """
@@ -67,7 +67,7 @@ Feature: Positive count settings
           RETRY POLICY BACKOFF 10ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
   Scenario: Emitter BATCH MAX MESSAGES must be a positive count
@@ -84,7 +84,7 @@ Feature: Positive count settings
       CREATE POSTGRES TABLE EMITTER postgres_out FROM notifications
         TO postgres_main TABLE 'notifications'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "tenant" = input.tenant } BATCH MAX MESSAGES 0 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
   Scenario: WASM processor MAX FUEL and MAX MEMORY must be positive counts
@@ -104,8 +104,7 @@ Feature: Positive count settings
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
-        TO processed SET tenant = tenant
-        ON MESSAGE ERROR LOG ON GLOBAL ERROR LOG;
+        TO processed SET tenant = tenant ON GLOBAL ERROR LOG;
       """
     And these Plexus commands fail with "MAX MEMORY must be greater than zero"
       """
@@ -116,8 +115,7 @@ Feature: Positive count settings
         MAX MEMORY 0B
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
-        TO processed SET tenant = tenant
-        ON MESSAGE ERROR LOG ON GLOBAL ERROR LOG;
+        TO processed SET tenant = tenant ON GLOBAL ERROR LOG;
       """
 
   Scenario: Array lengths and inferencer tensor dimensions must be positive counts
@@ -143,8 +141,7 @@ Feature: Positive count settings
         UNPARAMETRIZED
         TO scores
         SET score = score
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
   Scenario: Placement RANK must be a positive count
@@ -154,7 +151,7 @@ Feature: Positive count settings
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RELAY forwarded SCHEMA notification UNPARAMETRIZED;
       CREATE JUNCTION forwarder FROM notifications UNPARAMETRIZED
-        TO forwarded INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO forwarded INHERIT ALL FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "RANK 0"
       """

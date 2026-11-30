@@ -51,8 +51,9 @@ pub(super) enum DomainRoutingError {
 #[cfg_attr(any(test, feature = "benchmarks"), derive(Default))]
 pub(crate) struct DomainRoutingSnapshot {
     pub(super) passive_only: bool,
-    pub(super) message_error_plans: Arc<BoundMessageErrorRoutes>,
-    /// The error counters of every node of the revision, resolved when it was installed.
+    pub(super) error_arms: Arc<BoundErrorArms>,
+    /// The error counters of every node of the revision, resolved when it was installed, which
+    /// each binding of its error arms holds beside the arms.
     pub(super) message_errors: MessageErrorCounters,
     pub(super) relay_schemas: HashMap<RelayName, Arc<CompiledSchema>>,
     pub(super) relay_services: HashMap<RelayName, Arc<RelayBoundaryServices>>,
@@ -76,7 +77,8 @@ pub(crate) struct DomainRoutingSnapshot {
 }
 
 /// The counters of every error each node of an installed revision handles, resolved once when the
-/// revision is installed so that counting an error looks up nothing but this map.
+/// revision is installed. Its error arms are bound with them, so that one lookup of a failed row's
+/// node finds both.
 #[derive(Clone, Default)]
 pub(crate) struct MessageErrorCounters {
     nodes: Arc<HashMap<NodeRef, NodeMessageErrors>>,
@@ -102,9 +104,21 @@ impl MessageErrorCounters {
         }
     }
 
-    /// The counters of `node`, when the installed revision declares it.
-    pub(super) fn node(&self, node: &NodeRef) -> Option<&NodeMessageErrors> {
-        self.nodes.get(node)
+    /// The counters of each node the installed revision declares.
+    pub(super) fn nodes(&self) -> impl Iterator<Item = (&NodeRef, &NodeMessageErrors)> {
+        self.nodes.iter()
+    }
+}
+
+#[cfg(test)]
+impl FromIterator<(NodeRef, NodeMessageErrors)> for MessageErrorCounters {
+    fn from_iter<Nodes>(nodes: Nodes) -> Self
+    where
+        Nodes: IntoIterator<Item = (NodeRef, NodeMessageErrors)>,
+    {
+        Self {
+            nodes: Arc::new(nodes.into_iter().collect()),
+        }
     }
 }
 
@@ -249,7 +263,7 @@ impl DomainRouting {
 
     pub(super) fn activate(&mut self, runtime: &Runtime, domain: &DomainName) {
         if !self.current.passive_only {
-            self.current.message_error_plans.activate(runtime, domain);
+            self.current.error_arms.activate(runtime, domain);
         }
     }
 
@@ -1018,12 +1032,14 @@ impl Runtime {
         .await
         .change_context(ExecutionBuildError::BindProcessorPlans)
         .change_context_lazy(build)?;
-        let message_error_plans = Arc::new(
-            BoundMessageErrorRoutes::bind(
+        let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
+        let error_arms = Arc::new(
+            BoundErrorArms::bind(
                 revision.message_errors.clone(),
                 MessageErrorRouteBindingContext {
                     immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                     vm_settings: self.inner.vm_settings,
+                    counters: &message_errors,
                     relay_services: &relay_services,
                     materialized_stream_specs: &materialized_stream_specs,
                     lookups: &lookup_runtimes,
@@ -1144,7 +1160,6 @@ impl Runtime {
             Some(state) => state.start_version,
             None => 0,
         };
-        let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
         self.install_domain_execution(
             domain,
             DomainExecution {
@@ -1157,7 +1172,7 @@ impl Runtime {
                     domain,
                     DomainRoutingSnapshot {
                         passive_only: false,
-                        message_error_plans,
+                        error_arms,
                         message_errors,
                         relay_schemas,
                         relay_services,
@@ -1213,7 +1228,7 @@ mod tests {
         CreateEndpoint, CreateGenerator, CreateLookup, CreateParametrizer, CreateReingestor,
         CreateRelay, CreateSchema, CreateSignalingProtocol, CreateVhost, CreateWireSchema,
         DomainClockState, DomainConfig, DomainPace, DomainState, DomainStatus, DomainTick,
-        DomainTimeRate, FlushPolicy, JsonType, MaterializedRelayState, MessageErrorPolicy, Model,
+        DomainTimeRate, ErrorArms, FlushPolicy, JsonType, MaterializedRelayState, Model,
         NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
         RelayParametrization, RouteParametrization, SchemaField, SchemaFingerprint,
         SignalingProtocolOnConnect, SignalingWireFormat, Timestamp, WireSchemaField,
@@ -1867,7 +1882,7 @@ mod tests {
                 )
                 .assured("the fixture route is valid Plexus"),
                 flush_policy: Some(FlushPolicy::Immediate),
-                message_error_policy: MessageErrorPolicy::Log,
+                error_arms: ErrorArms::NONE,
                 parametrization: None,
             }]),
         });

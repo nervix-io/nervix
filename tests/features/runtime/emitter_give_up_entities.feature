@@ -3,7 +3,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
   alike. Each emitter below publishes through its own transport to a destination that refuses every
   connection, so each of its attempts fails; once GIVE UP AFTER has passed since the first failed
   attempt, the row fails with an `unavailable` error of the `publish` operation, which the emitter's
-  ON MESSAGE ERROR policy receives. A client consumer emitter's destination is its application,
+  error arms receive. A client consumer emitter's destination is its application,
   whose request to receive a batch again is its failed attempt.
 
   @emitter_give_up
@@ -29,8 +29,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_down CONFIG {
         'bootstrap.servers' = '127.0.0.1:1', 'socket.timeout.ms' = '1000'
       };
@@ -88,7 +87,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE PULSAR TOPIC EMITTER pulsar_stranded FROM events
@@ -96,7 +95,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ QUEUE EMITTER rabbitmq_queue_stranded FROM events
@@ -104,7 +103,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ EXCHANGE EMITTER rabbitmq_exchange_stranded FROM events
@@ -112,7 +111,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_stranded FROM events
@@ -120,7 +119,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE NATS SUBJECT EMITTER nats_subject_stranded FROM events
@@ -128,7 +127,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE NATS STREAM EMITTER nats_stream_stranded FROM events
@@ -136,7 +135,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE REDIS PUBSUB EMITTER redis_stranded FROM events
@@ -144,7 +143,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER zeromq_stranded FROM events
@@ -152,7 +151,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE SQS QUEUE EMITTER sqs_stranded FROM events
@@ -160,7 +159,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE SENTRY EVENT EMITTER sentry_stranded FROM events
@@ -168,7 +167,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER http_stranded FROM events
@@ -176,7 +175,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE OTEL LOGS EMITTER otel_logs_stranded FROM events
@@ -184,7 +183,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           VALUES { 'time' = now(), 'body' = input.id }
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE OTEL TRACES EMITTER otel_traces_stranded FROM events
@@ -200,7 +199,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
             'status_code' = 'OK'
           }
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE OTEL METRICS EMITTER otel_metrics_stranded FROM events
@@ -210,7 +209,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           VALUES { 'time' = now(), 'start_time' = now(), 'value' = 1 }
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE POSTGRES TABLE EMITTER postgres_stranded FROM events
@@ -219,7 +218,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE MYSQL TABLE EMITTER mysql_stranded FROM events
@@ -228,7 +227,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE CLICKHOUSE TABLE EMITTER clickhouse_stranded FROM events
@@ -237,7 +236,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE MONGODB COLLECTION EMITTER mongodb_stranded FROM events
@@ -246,7 +245,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER syslog_stranded FROM events
@@ -255,7 +254,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           ENCODE USING syslog_codec
         SET facility = 1 AS U8, severity = 3 AS U8, message = input.id
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE ICEBERG TABLE EMITTER iceberg_stranded FROM events
@@ -264,7 +263,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           VALUES { 'id' = input.id }
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
@@ -325,7 +324,6 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
@@ -334,7 +332,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         SET cents = input.amount * 100
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_orders
+        ON ANY ERROR SEND TO failed_orders
           SET id = input.id, amount = input.amount, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION failed_orders_subscription TO failed_orders;

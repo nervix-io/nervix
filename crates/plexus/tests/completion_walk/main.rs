@@ -54,7 +54,7 @@ struct Cli {
     max_label_repeats: usize,
 
     /// Stop after evaluating this many states.
-    #[arg(long, default_value_t = 200_000)]
+    #[arg(long, default_value_t = 300_000)]
     max_states: usize,
 
     /// Maximum width of one breadth-first level.

@@ -447,7 +447,7 @@ and the command-history reclamation report a failed commit resume, inactive-tran
 tombstone removal or history reclamation with that whole chain.
 
 Reports remain typed until these reporting decisions; sensitivity rules continue to apply to every
-context. A boundary renders a failure once and reuses the text: a failed dead-letter dispatch
+context. A boundary renders a failure once and reuses the text: an error arm that fails
 renders its report once and uses that chain in both its runtime event and its negative
 acknowledgement. Clock arithmetic and attachment, ingestor cadence and lifecycle, Kafka partition
 inspection, relay dispatch and acknowledgement delivery, and state checkpoint publication and
@@ -670,7 +670,7 @@ errors remain typed values in the batch outcome and are formatted only when a me
 reported; this conversion does not turn them into report allocations per row.
 
 A compile failure fails validation or binding as a report. An evaluation failure of one row is a
-row error in the batch's outcome, which the route's `ON MESSAGE ERROR` policy receives as a message
+row error in the batch's outcome, which the route's error arms receive as a message
 error with the `evaluation` class, and only a failure of the batch as a whole is a runtime report.
 [Row Errors And Batch Errors](./vm-functions.md#row-errors-and-batch-errors) owns which failure is
 which.
@@ -787,7 +787,7 @@ In endpoint `MODE ACK`, the public HTTP or WebSocket reply exposes exactly the s
 submission outcome's class and cause labels. A codec or local route refusal is HTTP 400 with
 `processing_failed` / `rejected`; downstream NACK has the same cause with HTTP 503. Capacity,
 timeout and interruption retain their existing typed client causes. No rendered report, payload,
-or error detail enters that object. Decode rejection and route error policies still consume the
+or error detail enters that object. Decode rejection and error arms still consume the
 full typed report through their normal owner. Invalid request durations and ACK quiesce contracts
 are entrypoint-planning errors naming the ingestor and clause. A WebSocket ACK without a declared
 signaling protocol fails planning; an outbound format that cannot encode every outcome fails
@@ -1288,7 +1288,7 @@ drops without a delivery report keeps the report channel's cancellation the same
 the connector's description of the failure for the emitter's transient error, and a missed `ACK
 TIMEOUT` is again the confirmation window's `ConfirmationWindowError`. A delivery error about the
 record itself, an invalid or oversized message, timestamp or record, rejects that record through
-`ON MESSAGE ERROR` instead. A record whose `TIMESTAMP` falls before the Unix epoch's first
+the emitter's error arms instead. A record whose `TIMESTAMP` falls before the Unix epoch's first
 millisecond, which a Kafka record cannot carry, is a record rejection in either mode before the
 producer takes it, rendered from `KafkaCreateTimeError::BeforeFirstMillisecond` with the timestamp.
 A producer that librdkafka cannot create keeps its `KafkaError` beneath
@@ -1650,7 +1650,7 @@ key and the expected type with its typed inference or admission failure beneath 
 exactly `STRING` or `BYTES`; it neither casts another type nor turns a nullable expression into an
 absent transport key. Its `branch` binding retains the branch schema's sensitivity, including
 during `ALTER`. Omitting `KEY` carries no key. A per-record evaluation failure instead rejects
-that record through the emitter's message error policy, retaining the same outcome as other
+that record through the emitter's error arms, retaining the same outcome as other
 computed envelope values. `PARTITION FROM BRANCH` requires a named source branch before the
 emitter can become active. An `SQS QUEUE` emitter that
 writes `DELAY` for a FIFO queue, a `DELAY` other than whole seconds up to 900s, or a
@@ -1857,16 +1857,16 @@ These are configuration refusals before activation.
 
 Every inferencer runs its model at admission. A message that fails alone, because its `INPUTS`
 evaluation fails, its mapped values do not form the declared tensors, the model refuses it, its
-outputs do not match their declaration, or its outputs exceed the relay operation limit, goes
-through each route's `ON MESSAGE ERROR` policy with the original input and captured
-materialized-state snapshot. Its error is value-free: a model refusal keeps only ONNX Runtime's
-status (`the ONNX model refused this row with status ...`), and no native message text or tensor
-value is copied into the error, the log, an event or an acknowledgement reason. It does not advance
-the branch's tensors or discard other rows of the input batch. A batched call the model refuses
-fails its messages through the inferencer's general error policy with
-`InferencerError::Refused { status }` beneath `InferencerAdmissionError::Execute`, again without
-the native text. A message whose working set exceeds the relay operation limit fails through the
-general error policy with `InferencerError::WorkingSet`. A worker admission refusal that evaluated
+outputs do not match their declaration, or its outputs exceed the relay operation limit, is offered
+to each route's error arms with the original input and captured materialized-state snapshot. Its
+error is value-free: a model refusal keeps only ONNX Runtime's status (`the ONNX model refused this
+row with status ...`), and no native message text or tensor value is copied into the error, the log,
+an event or an acknowledgement reason. It does not advance the branch's tensors or discard other
+rows of the input batch. A batched call the model refuses fails its messages through the
+inferencer's general error policy with `InferencerError::Refused { status }` beneath
+`InferencerAdmissionError::Execute`, again without the native text. A message whose working set
+exceeds the relay operation limit fails through the general error policy with
+`InferencerError::WorkingSet`. A worker admission refusal that evaluated
 nothing remains an execution failure, with its typed cause; it is not a model rejection. A route
 construction error occurs after the model's successful invocation and does not undo that
 invocation; its error record carries the admitted input message as `input`. A later flush
@@ -2000,7 +2000,7 @@ staging, so a projection failure there remains an `IcebergColumnError` beneath
 `EmitterWriteError::Publish`. Its Parquet size measurement retains the Parquet cause beneath that
 publish error if encoding fails. A successfully measured row whose complete Parquet file exceeds
 the declared `MAX SIZE` is instead a definitive per-row `limit` message error of the `encode`
-operation; `ON MESSAGE ERROR` routes it before the other rows are staged. A data file whose
+operation; the emitter's error arms receive it before the other rows are staged. A data file whose
 physical count or byte length violates a bound after a table schema change is a commit failure:
 the emitter does not append it and keeps the staged rows and acknowledgements for retry.
 A failed staging append keeps the typed `StagingError` of the staging file beneath
@@ -2244,8 +2244,8 @@ passes are `unavailable`, and a broken invariant of the emitter's own bookkeepin
 reports holds no record, but it carries a class too, which the step that failed names: a decode
 rejection is `codec`, a payload over a `RATE LIMIT` burst is `limit`, a guest trap is `internal`,
 and a general error that an emitter's connector reports itself carries the class the connector
-names. When a route cannot deliver an error record to its `DLQ` relay, the event that reports the
-failed delivery carries the class and node of the error it could not deliver.
+names. When an error arm fails, the event that reports the failure carries the class and node of the
+error the arm could not handle.
 
 An emitter's retry policy produces `unavailable` once its [`GIVE UP AFTER`](./emitters.md#giving-up)
 passes: every row the given-up unit still holds fails with operation `publish`, a message that
@@ -2276,20 +2276,20 @@ its own leave the field null. No code space quotes a row's values.
 the registry's validation and the runtime's compiled error programs read.
 
 `nervix_message_errors_total` counts every message error a node handles, whatever its route's
-policy does with it: every record a route's `ON MESSAGE ERROR` receives, and every payload an
+arms do with it: every record offered to a route's error arms, and every payload an
 ingestor's codec or `RATE LIMIT` rejects. A failure that ends a node's work without a record, which
 only `ON GENERAL ERROR` reports, is not counted. Its labels are `domain`, `node_kind`, `node`,
 `class` and `operation`; no label carries a branch key or a payload value. The domain's routing snapshot resolves each node's counters when the revision is
 installed, and a counter cell is registered the first time its class and operation occur, so a node
 exposes only the series it produced; the series leave with the node.
 
-A route's `LOG` and a node's `ON GENERAL ERROR LOG` publish their error as a runtime event that
-carries the class and the producing node as typed fields beside its text. The node fans the event
-out to every peer through the interconnect's `RuntimeErrorEvent`, and every session receives it as a
-`Runtime` [server notice](./client-session-protocol.md) whose optional error holds the class and the
-node's kind and name. A runtime event that reports no classified error, such as a connector failure
-the emitter recovered from, carries none. The log line beside it records `error_class`, `node_kind`
-and `node` as fields.
+A `LOG` action, an error no arm handles and a node's `ON GENERAL ERROR LOG` publish their error as a
+runtime event that carries the class and the producing node as typed fields beside its text. The
+node fans the event out to every peer through the interconnect's `RuntimeErrorEvent`, and every
+session receives it as a `Runtime` [server notice](./client-session-protocol.md) whose optional
+error holds the class and the node's kind and name. A runtime event that reports no classified
+error, such as a connector failure the emitter recovered from, carries none. The log line beside it
+records `error_class`, `node_kind` and `node` as fields.
 
 Paced ingest admission reports a rejected event timestamp as a message error with class
 `validation` and operation `admit`. A null declared timestamp has the same classification and
@@ -2298,24 +2298,33 @@ with a description of it, such as an AMQP or Kafka timestamp after the last `DAT
 wherever the ingestor's programs or its `TIMESTAMP AT` read that field: the host refuses the
 message after `FILTER WHERE` and before event-time selection, and the message names
 `metadata.<field>` and that description, never a payload value.
-The host keeps the rejected row's source metadata and ACK attached while each output route applies
-its message-error policy. Accepted rows from the same decoded group continue through their normal
+The host keeps the rejected row's source metadata and ACK attached while each output route's arms
+handle it. Accepted rows from the same decoded group continue through their normal
 routes.
 
-Before a domain execution or replacement becomes active, the registry selects each DLQ route and
-resolves its source, partial-output and destination schemas, parametrizations and flush
-contract, then lowers its ordered SET assignments. The runtime binds that program, lookups, state
-and UDFs once for that installed revision. Missing inputs, codecs or relays fail planning;
-missing runtime relay services, invalid flush settings or a failed VM compilation fail binding
-with the owning node and DLQ relay. A failed record uses the installed plan and never reads the
-scheduled Model or compiles its handler. If unavailable, it reports the delivery failure and does
-not acknowledge the source record. Binding a buffered route prepares its bounded queue; successful
-running publication starts the worker once and the plan retains its exact delivery handle. A failed
-record sends directly through that handle. Replacement cancels the preceding handle before
-installing the new worker and drains the earlier task, preserving its pending acknowledgements.
-Changing to immediate delivery or withdrawing the route also retires its buffered worker.
+Before a domain execution or replacement becomes active, the registry plans every list of error
+arms: it resolves the schemas each list's programs read, the destination, parametrization and flush
+contract of every `SEND TO`, and lowers each `WHERE` and each ordered `SET`. The runtime binds those
+programs, lookups, state and UDFs once for that installed revision, and finds a list by its node and
+the place of its route there. Missing inputs, codecs or relays fail planning; missing runtime relay
+services, invalid flush settings or a failed VM compilation fail binding with the owning node and
+the arm or error relay. A failed record is offered to the installed arms and never reads the
+scheduled Model or compiles a program. Binding a buffered route prepares its bounded queue;
+successful running publication starts the worker once and the plan retains its exact delivery
+handle. A failed record sends directly through that handle. Replacement cancels the preceding handle
+before installing the new worker and drains the earlier task, preserving its pending
+acknowledgements. Changing to immediate delivery or withdrawing the `SEND TO` also retires its
+buffered worker. A row that failed under the preceding revision and finds its worker retired has its
+record published at once, so a planned change neither refuses the row nor loses its record.
 
-`ON MESSAGE ERROR` belongs to the route and handles record-specific work. Ingestor and emitter
+Error arms belong to the route, or to an emitter, which has no routes, and handle record-specific
+work. A handled error's row is resolved by how its arm ends, as [Message
+Errors](./processors.md#message-errors) states: the arm's records each hold a share of the row's
+acknowledgement, and an arm that rethrows or fails refuses a share, which refuses the row. Reporting
+belongs to `LOG`, to an error no arm handles and to an arm that fails; `RETHROW` reports nothing.
+Matching, rethrowing and dropping an error gather no scope and build no program input, which happens
+once for an error when the first `WHERE` or `SEND TO` reads it. Error handling never recurses: an
+arm that fails refuses its row, and no arm is offered that failure. Ingestor and emitter
 `ON GENERAL ERROR` handles node-wide ingestor and emitter failures, and an ingestor's also reports the
 [decode rejections](#decode-rejections) of payloads that never reached a route. A WASM processor's node-wide `ON
 GLOBAL ERROR` handles guest failures outside an individual message route. Error delivery preserves
@@ -2369,7 +2378,7 @@ refuser is the connector, with no transport position and no field, and the conne
 rendered once as its message, such as `connector PROMETHEUS refused the payload: prometheus
 ingestor could not decode one message it read: invalid Prometheus sample value: …`. It follows the
 same `ON GENERAL ERROR` policy, the same counters and the same last decode rejection as a codec's
-refusal. Such a message has no row, so no route's `ON MESSAGE ERROR` can receive it.
+refusal. Such a message has no row, so no route's error arms can receive it.
 
 A payload an ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) can never admit, because it
 costs more than a clause's `BURST`, or whose measure fails, is consumed the same way as a
@@ -2399,7 +2408,7 @@ one, as the all-optional `partial_output`, and the materialized-state snapshot i
 admitted with, as [The Message Error Record](#the-message-error-record) promises. The error route
 is checked against the emitter's input schema and, for `partial_output`, its codec's or client
 consumer's `TO SCHEMA` schema, so it builds its record from what it was written against;
-[Error routes](./emitters.md#error-routes) describes what an emitter keeps to answer a row that
+[Error arms](./emitters.md#error-arms) describes what an emitter keeps to answer a row that
 fails after its route ran.
 
 A batch payload's rejection becomes one message error per member, each a copy of the emitter's
@@ -2412,7 +2421,7 @@ preparation that breaks its contract: one that answers for a row the write did n
 answers twice for a row, prepares rows out of source order, prepares a request that carries no row,
 or leaves a handed-over row unanswered. Either fails the attempt without a retry as the typed
 emitter error that names the violation, the preparation keeps nothing, and the emitter's unresolved
-rows then follow `ON MESSAGE ERROR` as a failed publish.
+rows are then offered to its error arms as a failed publish.
 
 The Sentry emitter prepares its envelope before the host retains the payload. Invalid event JSON and
 invalid event fields become definitive `validation` payload rejections at that boundary, and a final
@@ -2525,11 +2534,11 @@ acknowledgements. That report already names the node, so the planned failure doe
 
 Branch construction keeps the outcome of each row as a typed value. A row whose branch `SET`
 recorded an error holds that `SideError`, and a row the program did not select says so; neither
-builds a report or a message until the row is reported. An ingestor route reports such a row
-through its `ON MESSAGE ERROR` policy with the `evaluation` class and the `set` operation. A
-reingestor route fails its whole batch with a `PlannedGeneralError` naming the input row, with the
-row's failure beneath it. On either kind of route, a branch field that cannot be read or is null,
-and a program that writes no branch field, fail the whole batch.
+builds a report or a message until the row is reported. An ingestor route offers such a row to its
+error arms with the `evaluation` class and the `set` operation. A reingestor route fails its whole
+batch with a `PlannedGeneralError` naming the input row, with the row's failure beneath it. On
+either kind of route, a branch field that cannot be read or is null, and a program that writes no
+branch field, fail the whole batch.
 
 A failure that ends a node's work as a whole, rather than one message of it, reaches the node's
 policy as a typed `error_stack::Report`. An ingestor and an emitter apply their `ON GENERAL ERROR`
@@ -2590,7 +2599,7 @@ Each failure reports its owner's typed context above the cause it kept:
   dispatch task failed, and input a processor receives before it has restored its branches.
 - `EmitterRuntimeError` for an emitter's own processing: a publish batch whose rows stopped
   agreeing, a source filter that failed for its named input relay, and a batch whose publish failed
-  but which cannot be split into the messages its message-error policy decides, which keeps the
+  but which cannot be split into the messages its error arms decide, which keeps the
   emitter's description of the publish failure.
 
 The relay interaction a node consumes its inputs through fails with a `RelayInteractionFailure`:
@@ -3268,8 +3277,8 @@ A consumer open is either `Opened` or a typed `EmitterOpenRefusal` for the domai
 schema, execution availability or capacity. A settlement is an ordinary typed outcome:
 `Confirmed`, `StaleReference`, `WrongConsumer`, `InvalidReason`, or `ConsumerEnded`. It is never
 inferred from a timeout or from reading a batch. A bounded application rejection reason is
-treated as non-sensitive display text and applies the emitter route's message error policy to
-each member. IPC encoding failures and an output row above the declared byte limit follow that
+treated as non-sensitive display text and is offered with each member to the emitter's error arms.
+IPC encoding failures and an output row above the declared byte limit follow that
 policy, without quoting the row. Owner or forwarder loss revokes the attempt; the delivery remains
 volatile, and a client must not interpret a lost ACK reply as successful processing.
 

@@ -24,7 +24,7 @@ Feature: Kafka emission
         FROM queue_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING queue_ingest_codec
         TO queue_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT small_queue CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
         'queue.buffering.max.messages' = '2',
@@ -35,7 +35,7 @@ Feature: Kafka emission
           MODE ACK PARALLEL MAX 8 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING queue_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When http payload is posted to node "node-1" with host "small-queue-{{test_id}}.example.com" path "/events"
@@ -112,13 +112,13 @@ Feature: Kafka emission
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING incoming_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER kafka_events FROM events
         TO kafka_main TOPIC 'columnar_json_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING outgoing_codec
         INHERIT ALL EXCEPT secret
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-{{test_id}}.example.com" path "/events"
@@ -206,7 +206,6 @@ Feature: Kafka emission
           PARAMETRIZED BY by_mqtt_notifications
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE KAFKA CLIENT kafka_main
@@ -225,7 +224,6 @@ Feature: Kafka emission
                write_header(lower("ROUTE"), "primary"),
                write_header(lower("ROUTE"), output.normalized)
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -286,7 +284,6 @@ Feature: Kafka emission
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -295,7 +292,6 @@ Feature: Kafka emission
         CREATE KAFKA TOPIC EMITTER kafka_notifications FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -364,7 +360,6 @@ Feature: Kafka emission
           PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER kafka_mode_boundary FROM notifications
         ATTACHED
@@ -373,7 +368,6 @@ Feature: Kafka emission
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -423,7 +417,6 @@ Feature: Kafka emission
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER kafka_detached_confirming
       FROM notifications
@@ -433,7 +426,6 @@ Feature: Kafka emission
         ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -497,7 +489,6 @@ Feature: Kafka emission
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER kafka_stale_copy
       FROM notifications
@@ -507,7 +498,6 @@ Feature: Kafka emission
         ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -571,7 +561,6 @@ Feature: Kafka emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_sink CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}',
@@ -584,7 +573,6 @@ Feature: Kafka emission
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -643,7 +631,6 @@ Feature: Kafka emission
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT lingering_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
@@ -655,7 +642,6 @@ Feature: Kafka emission
         ENCODE USING held_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -729,7 +715,6 @@ Feature: Kafka emission
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT refusing_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}'
@@ -740,7 +725,6 @@ Feature: Kafka emission
         ENCODE USING unsent_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -821,7 +805,7 @@ Feature: Kafka emission
         FROM swap_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING swap_codec
         TIMESTAMP NOW
-        TO swap_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO swap_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT refusing_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}'
@@ -833,7 +817,7 @@ Feature: Kafka emission
         TO refusing_kafka TOPIC 'swap_out_{{test_id}}' MODE NO ACK
           RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING swap_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "swap_leader"
@@ -902,7 +886,7 @@ Feature: Kafka emission
       CREATE HTTP ENDPOINT INGESTOR healthy_ingestor
         FROM intake MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retired_event_codec
         TO retired_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT retiring_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}'
       };
@@ -910,7 +894,7 @@ Feature: Kafka emission
         TO retiring_kafka TOPIC 'retired_out_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING retired_event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION retirement_subscription TO retired_events;
       START;
       """
@@ -1005,7 +989,6 @@ Feature: Kafka emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER timestamped FROM events
@@ -1015,7 +998,7 @@ Feature: Kafka emission
           TIMESTAMP input.event_at
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -1103,7 +1086,6 @@ Feature: Kafka emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_sink CONFIG { 'bootstrap.servers' = '{{mock_kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER timestamped FROM events
@@ -1113,7 +1095,6 @@ Feature: Kafka emission
           TIMESTAMP input.event_at
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -1170,7 +1151,6 @@ Feature: Kafka emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER timestamped FROM events
@@ -1180,7 +1160,6 @@ Feature: Kafka emission
           TIMESTAMP input.event_at
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -1218,7 +1197,7 @@ Feature: Kafka emission
       | 3            |
 
   @kafka_broker_refusal
-  Scenario Outline: A record the Kafka broker refuses follows ON MESSAGE ERROR with the broker's error name and the rest are written
+  Scenario Outline: A record the Kafka broker refuses reaches the error arms with the broker's error name and the rest are written
     Given Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -1252,7 +1231,6 @@ Feature: Kafka emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER limited FROM events
@@ -1262,7 +1240,7 @@ Feature: Kafka emission
         INHERIT ALL EXCEPT note
         SET note = repeat(input.note, 1000)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,

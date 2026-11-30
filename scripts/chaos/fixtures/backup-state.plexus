@@ -17,8 +17,7 @@ CREATE DEDUPLICATOR chaos_dedup
   PARAMETRIZED BY chaos_branch
   TO chaos_unique
     INHERIT ALL
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC EMITTER chaos_unique_emitter
   FROM chaos_unique
@@ -28,7 +27,6 @@ CREATE KAFKA TOPIC EMITTER chaos_unique_emitter
     ENCODE USING chaos_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SCHEMA chaos_window_summary (
@@ -64,8 +62,7 @@ CREATE WINDOW PROCESSOR chaos_window
         records = count(input.sequence),
         first_sequence = min(input.sequence),
         last_sequence = max(input.sequence),
-        sequence_sum = sum(input.sequence)
-    ON MESSAGE ERROR LOG;
+        sequence_sum = sum(input.sequence);
 
 CREATE KAFKA TOPIC EMITTER chaos_window_emitter
   FROM chaos_windows
@@ -75,7 +72,6 @@ CREATE KAFKA TOPIC EMITTER chaos_window_emitter
     ENCODE USING chaos_window_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

@@ -35,7 +35,7 @@ pub struct RuntimeErrorEvent {
 /// The node's runtime event bus, and the one way a connector failure becomes observable.
 ///
 /// A failure that arrives here has already been recovered from: the connector reconnects, retries,
-/// or hands the message to its route's error policy, and the node keeps serving. What is left is
+/// or offers the message to its route's error arms, and the node keeps serving. What is left is
 /// to make that recovery visible, which is why publishing goes through [`Self::report_error`]
 /// rather than through the sender directly. Dropping the send result at each call site would leave
 /// the recovery silent, and a recovery nobody can observe is indistinguishable from data loss.

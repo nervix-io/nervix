@@ -55,14 +55,14 @@ Feature: Placement rules are created through the console's visual forms
       CREATE HTTP ENDPOINT visual_place_endpoint ON visual_place_host PATH '/place';
       CREATE HTTP ENDPOINT INGESTOR visual_place_listener FROM visual_place_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_place_codec
-        TO visual_place_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO visual_place_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE JUNCTION visual_place_junction FROM visual_place_input UNPARAMETRIZED
-        TO visual_place_middle INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO visual_place_middle INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION visual_place_finish FROM visual_place_middle UNPARAMETRIZED
-        TO visual_place_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO visual_place_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION visual_place_shared FROM visual_place_shared UNPARAMETRIZED
-        TO visual_place_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO visual_place_output INHERIT ALL FLUSH IMMEDIATE;
       """
     When the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -137,7 +137,7 @@ Feature: Placement rules are created through the console's visual forms
       CREATE RELAY visual_nodes_input SCHEMA visual_nodes_event UNPARAMETRIZED;
       CREATE RELAY visual_nodes_output SCHEMA visual_nodes_event UNPARAMETRIZED;
       CREATE JUNCTION visual_nodes_junction FROM visual_nodes_input UNPARAMETRIZED
-        TO visual_nodes_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO visual_nodes_output INHERIT ALL FLUSH IMMEDIATE;
       """
     When the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -220,7 +220,7 @@ Feature: Placement rules are created through the console's visual forms
       CREATE RELAY visual_refuse_output SCHEMA visual_refuse_event UNPARAMETRIZED;
       CREATE RELAY visual_refuse_dropped SCHEMA visual_refuse_event UNPARAMETRIZED;
       CREATE JUNCTION visual_refuse_junction FROM visual_refuse_input UNPARAMETRIZED
-        TO visual_refuse_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO visual_refuse_output INHERIT ALL FLUSH IMMEDIATE;
       """
     When the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -306,7 +306,7 @@ Feature: Placement rules are created through the console's visual forms
       CREATE RELAY visual_context_input SCHEMA visual_context_event UNPARAMETRIZED;
       CREATE RELAY visual_context_output SCHEMA visual_context_event UNPARAMETRIZED;
       CREATE JUNCTION visual_context_junction FROM visual_context_input UNPARAMETRIZED
-        TO visual_context_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO visual_context_output INHERIT ALL FLUSH IMMEDIATE;
       """
     When the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists

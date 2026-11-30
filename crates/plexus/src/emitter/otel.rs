@@ -322,7 +322,7 @@ mod tests {
                 "CREATE OTEL {signal} EMITTER outgoing FROM events TO collector {metric} MODE ACK \
                  RETRY POLICY BACKOFF 1s MAX 30s VALUES {{ {} }} ATTRIBUTES {{'nested' = [true, \
                  false]}} RESOURCE {{'service.name' = 'nervix'}} SCOPE 'nervix' VERSION '1' FLUSH \
-                 IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
+                 IMMEDIATE ON GENERAL ERROR LOG;",
                 values.join(", ")
             );
             let emitter = crate::emitter::parse_create_emitter(&text)

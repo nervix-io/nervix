@@ -40,8 +40,7 @@ Feature: Resource version bindings
         UNPARAMETRIZED
         TO scored
         SET score = score
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "expected VERSION"
       """
@@ -54,7 +53,6 @@ Feature: Resource version bindings
         UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       """
     And these Plexus commands fail with "expected VERSION"
@@ -157,8 +155,7 @@ Feature: Resource version bindings
         UNPARAMETRIZED
         TO scored
         SET score = score
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SCHEMA metric ( value I32 );
       CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
@@ -171,7 +168,6 @@ Feature: Resource version bindings
         UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
@@ -417,7 +413,6 @@ Feature: Resource version bindings
         UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       START;
       """
@@ -848,8 +843,7 @@ Feature: Resource version bindings
         UNPARAMETRIZED
         TO scored
         SET score = score
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SCHEMA lookup_entry (id STRING, value I64);
       CREATE WIRE JSON SCHEMA lookup_wire MODE STRICT (id string, value integer);
       CREATE WIRE JSON CODEC lookup_codec FROM WIRE SCHEMA lookup_wire TO SCHEMA lookup_entry;
@@ -1018,7 +1012,6 @@ Feature: Resource version bindings
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_model FROM features
         USING RESOURCE fraud_model VERSION LATEST
@@ -1028,8 +1021,7 @@ Feature: Resource version bindings
         UNPARAMETRIZED
         TO scored
         SET score = score
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION scored_subscription TO scored;
       START;
       """

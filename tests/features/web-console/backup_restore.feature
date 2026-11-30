@@ -337,7 +337,7 @@ Feature: Web console backup and restore
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor FROM metric_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR latency_window FROM metrics
         WIDTH 2 MESSAGES
@@ -345,8 +345,7 @@ Feature: Web console backup and restore
         PARAMETRIZED BY by_tenant
         TO metric_summaries
           SET tenant = FIRST(input.tenant), samples = COUNT(input.latency),
-              latency_p0 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 0, 10, 0, 100, '10m')
-          ON MESSAGE ERROR LOG;
+              latency_p0 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 0, 10, 0, 100, '10m');
       START;
       CREATE SUBSCRIPTION source_summaries TO metric_summaries;
       """

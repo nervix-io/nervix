@@ -46,7 +46,6 @@ CREATE KAFKA TOPIC INGESTOR kafka_in_{{ lane }}
     INHERIT ALL
     UNPARAMETRIZED
     FLUSH EACH {{ parameters.ingestor_flush_each }} MAX BATCH SIZE {{ parameters.ingestor_max_batch_size }}
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 CREATE DEDUPLICATOR benchmark_dedup_{{ lane }}
   FROM benchmark_ingested_{{ lane }}
@@ -56,8 +55,7 @@ CREATE DEDUPLICATOR benchmark_dedup_{{ lane }}
   UNPARAMETRIZED
   TO benchmark_unique_{{ lane }}
     INHERIT ALL
-    FLUSH EACH {{ parameters.dedup_flush_each }} MAX BATCH SIZE {{ parameters.dedup_max_batch_size }}
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH {{ parameters.dedup_flush_each }} MAX BATCH SIZE {{ parameters.dedup_max_batch_size }};
 CREATE WINDOW PROCESSOR benchmark_window_{{ lane }}
   FROM benchmark_unique_{{ lane }}
   WIDTH {{ parameters.window_messages }} MESSAGES {{ parameters.window_max_delay }} DURATION
@@ -67,8 +65,7 @@ CREATE WINDOW PROCESSOR benchmark_window_{{ lane }}
   UNPARAMETRIZED
   TO benchmark_summaries_{{ lane }}
     SET record_count = COUNT(input.key){% if parameters.sketch_enabled %},
-        distinct_estimate = APPROX_COUNT_DISTINCT(input.key, {{ parameters.sketch_precision }}){% endif %}
-    ON MESSAGE ERROR LOG;
+        distinct_estimate = APPROX_COUNT_DISTINCT(input.key, {{ parameters.sketch_precision }}){% endif %};
 CREATE KAFKA TOPIC EMITTER kafka_out_{{ lane }}
   FROM benchmark_summaries_{{ lane }}
   TO kafka_output TOPIC '{{ output_topic }}'
@@ -76,7 +73,6 @@ CREATE KAFKA TOPIC EMITTER kafka_out_{{ lane }}
     ENCODE USING benchmark_summary_codec
   INHERIT ALL
   FLUSH EACH {{ parameters.emitter_flush_each }} MAX BATCH SIZE {{ parameters.emitter_max_batch_size }}
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 {% endfor %}
 COMMIT;

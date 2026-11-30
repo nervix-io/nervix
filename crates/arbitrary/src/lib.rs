@@ -33,6 +33,7 @@ mod control;
 mod emitter;
 mod entity_labels;
 mod entropy;
+mod error_arm;
 mod expression;
 mod external_name;
 mod impact;

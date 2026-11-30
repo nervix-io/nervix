@@ -854,12 +854,14 @@ impl Runtime {
         .await
         .change_context(ExecutionBuildError::BindProcessorPlans)
         .change_context_lazy(build)?;
-        let message_error_plans = Arc::new(
-            BoundMessageErrorRoutes::bind(
+        let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
+        let error_arms = Arc::new(
+            BoundErrorArms::bind(
                 revision.message_errors.clone(),
                 MessageErrorRouteBindingContext {
                     immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                     vm_settings: self.inner.vm_settings,
+                    counters: &message_errors,
                     relay_services: &relay_services,
                     materialized_stream_specs: &materialized_stream_specs,
                     lookups: &lookup_runtimes,
@@ -1003,12 +1005,8 @@ impl Runtime {
                     domain,
                     DomainRoutingSnapshot {
                         passive_only: false,
-                        message_error_plans,
-                        message_errors: MessageErrorCounters::resolve(
-                            &self.inner.metrics,
-                            domain,
-                            &revision,
-                        ),
+                        error_arms,
+                        message_errors,
                         relay_schemas,
                         relay_services,
                         lookups: lookup_runtimes,
@@ -1182,12 +1180,14 @@ impl Runtime {
                 )
             })
             .collect::<HashMap<_, _>>();
-        let message_error_plans = Arc::new(
-            BoundMessageErrorRoutes::bind(
+        let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
+        let error_arms = Arc::new(
+            BoundErrorArms::bind(
                 revision.message_errors.clone(),
                 MessageErrorRouteBindingContext {
                     immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                     vm_settings: self.inner.vm_settings,
+                    counters: &message_errors,
                     relay_services: &relay_services,
                     materialized_stream_specs: &materialized_stream_specs,
                     lookups: &lookups,
@@ -1202,7 +1202,6 @@ impl Runtime {
             None => 0,
         };
         let transitions = relay_transitions(&revision);
-        let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
         Ok(DomainExecution {
             mqtt_ingestor_clients: HashMap::default(),
             revision,
@@ -1213,7 +1212,7 @@ impl Runtime {
                 domain,
                 DomainRoutingSnapshot {
                     passive_only: true,
-                    message_error_plans,
+                    error_arms,
                     message_errors,
                     relay_schemas,
                     relay_services,

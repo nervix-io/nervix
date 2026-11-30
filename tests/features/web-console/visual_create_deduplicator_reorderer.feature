@@ -19,7 +19,7 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE HTTP ENDPOINT INGESTOR visual_dedup_ingestor FROM visual_dedup_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_dedup_codec
         TO visual_dedup_input INHERIT ALL PARAMETRIZED BY visual_dedup_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -41,7 +41,6 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-processor-route-relay [data-value='visual_dedup_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE DEDUPLICATOR visual_dedup_stage"
     And selector ".create-preview" contains "DEDUPLICATE ON input.event_id MAX TIME 10m PARAMETRIZED BY visual_dedup_tenant"
     When selector ".create-submit" is clicked
@@ -110,7 +109,7 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE HTTP ENDPOINT INGESTOR visual_reorder_ingestor FROM visual_reorder_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_reorder_codec
         TO visual_reorder_input INHERIT ALL PARAMETRIZED BY visual_reorder_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -132,7 +131,6 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-processor-route-relay [data-value='visual_reorder_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE REORDERER visual_reorder_stage"
     And selector ".create-preview" contains "BY input.sequence MAX TIME 10s PARAMETRIZED BY visual_reorder_tenant"
     When selector ".create-submit" is clicked
@@ -221,10 +219,19 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "FLUSH IMMEDIATE or FLUSH EACH"
     When selector ".create-processor-flush [data-flush='immediate']" is clicked
+    And selector ".create-error-arm-add" is clicked
     And selector ".create-submit" is clicked
-    Then selector ".create-validation" contains "ON MESSAGE ERROR"
-    When selector ".create-processor-message-error [data-error='log']" is clicked
+    Then selector ".create-validation" contains "Choose the class of error each error arm handles"
+    When selector ".create-error-arm-class" is set to option "EVALUATION"
     And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "Add an action or RETHROW to each error arm"
+    When selector ".create-error-arm-where" is filled with "error.node ="
+    And selector ".create-error-arm-rethrow" is clicked
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "Enter a valid error arm WHERE expression"
+    When selector ".create-error-arm-where" is filled with "error.operation = 'set'"
+    Then selector ".create-preview" contains "ON EVALUATION ERROR WHERE error.operation = 'set' RETHROW"
+    When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Failed"
     And selector ".create-error" contains "missing_field"
     When selector ".create-processor-key-expression" is filled with "input.event_id"
@@ -268,7 +275,6 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-processor-route-relay [data-value='visual_bound_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "BY expression 1"
     When selector ".create-processor-key-expression" is filled with "input.sequence"
@@ -321,7 +327,6 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-processor-route-relay [data-value='visual_staged_ordered']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "BY input.priority, input.sequence MAX TIME 30s UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
@@ -369,7 +374,6 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-processor-route-relay [data-value='visual_scope_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE DEDUPLICATOR visual_scope_dedup"
     When selector ".create-close" is clicked
     And selector ".domain-select" is clicked
@@ -416,7 +420,6 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-processor-route-relay [data-value='visual_reconnect_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     Then node "{{old_leader}}" eventually reports leader "{{new_leader}}"
     And selector ".topbar-status .pill.ok" contains "CONNECTED"

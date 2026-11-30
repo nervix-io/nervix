@@ -45,15 +45,13 @@ Feature: Runtime startup admission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE JUNCTION admission_forwarder FROM admission_input
         UNPARAMETRIZED
         TO admission_output
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -67,7 +65,6 @@ Feature: Runtime startup admission
         ENCODE USING admission_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;

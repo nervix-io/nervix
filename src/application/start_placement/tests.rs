@@ -146,7 +146,7 @@ const UNADMITTED_DEDUPLICATOR: [&str; 5] = [
     "CREATE RELAY inbound SCHEMA transaction UNPARAMETRIZED;",
     "CREATE RELAY deduped SCHEMA transaction UNPARAMETRIZED;",
     "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX TIME 10m \
-     UNPARAMETRIZED TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+     UNPARAMETRIZED TO deduped INHERIT ALL FLUSH IMMEDIATE;",
     "CREATE PLACEMENT mars_dedup FOR dedup_txns REQUIRE NODES WHERE tag('zone') = 'mars';",
 ];
 

@@ -1,7 +1,8 @@
 //! Browser-local emitter construction until every required choice is complete.
 //!
 //! Layer: edges.
-//! - **Owns.** Ordered emitter inputs, construction, state, batching and required error policies.
+//! - **Owns.** Ordered emitter inputs, construction, state, batching, error arms and the required
+//!   general error policy.
 //! - **Depends on.** Current semantic Models, expression parsing and shared field drafts.
 //! - **Must not know.** Registry snapshots, emitter drivers or command recovery.
 
@@ -16,8 +17,8 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
     AckMode, CodecName, CreateEmitter, EmitterBatchLegality, EmitterBatchPolicy, EmitterBody,
-    EmitterBodyForm, EmitterName, ErrorPolicies, GeneralErrorPolicy, InputCollectPolicy, ModelKind,
-    NodeRef, ProcessorInputWhere, ProcessorInputs, RouteConstruction,
+    EmitterBodyForm, EmitterName, GeneralErrorPolicy, InputCollectPolicy, ModelKind, NodeRef,
+    ProcessorInputWhere, ProcessorInputs, RouteConstruction,
 };
 use nervix_plexus::parse_expression;
 use thiserror::Error;
@@ -26,9 +27,8 @@ use super::{
     SelectedReference,
     emitter_destination_draft::EmitterDestinationDraft,
     emitter_envelope_draft::EnvelopeDraft,
-    ingestor_route_draft::{
-        AssignmentDraft, FlushDraft, InheritDraft, InvocationDraft, MessageErrorDraft,
-    },
+    error_arms_draft::ErrorArmsDraft,
+    ingestor_route_draft::{AssignmentDraft, FlushDraft, InheritDraft, InvocationDraft},
     processor_draft::StateDependencyDraft,
     processor_input_draft::InputDraft,
 };
@@ -70,7 +70,7 @@ pub(super) struct EmitterDraft {
     pub(super) envelope: EnvelopeDraft,
     pub(super) batch: BatchDraft,
     pub(super) flush: FlushDraft,
-    pub(super) message_error: MessageErrorDraft,
+    pub(super) error_arms: ErrorArmsDraft,
     pub(super) general_error: Option<GeneralErrorPolicy>,
 }
 
@@ -96,7 +96,7 @@ impl Default for EmitterDraft {
             envelope: EnvelopeDraft::default(),
             batch: BatchDraft::default(),
             flush: FlushDraft::Unselected,
-            message_error: MessageErrorDraft::Unselected,
+            error_arms: ErrorArmsDraft::default(),
             general_error: None,
         }
     }
@@ -199,7 +199,7 @@ impl EmitterDraft {
         for state in &mut self.state {
             state.invalidate();
         }
-        self.message_error.invalidate();
+        self.error_arms.invalidate();
         self.inherit.invalidate();
     }
 
@@ -224,7 +224,7 @@ impl EmitterDraft {
             for state in &mut self.state {
                 state.invalidate();
             }
-            self.message_error.invalidate();
+            self.error_arms.invalidate();
         }
     }
 
@@ -258,7 +258,7 @@ impl EmitterDraft {
         for assignment in &mut self.assignments {
             assignment.invalidate();
         }
-        self.message_error.invalidate();
+        self.error_arms.invalidate();
     }
 
     fn build_inputs(&self) -> error_stack::Result<ProcessorInputs, EmitterDraftError> {
@@ -443,15 +443,14 @@ impl EmitterDraft {
                 .flush
                 .build()
                 .change_context(EmitterDraftError::Invalid("flush policy"))?,
-            error_policies: ErrorPolicies {
-                message: self
-                    .message_error
-                    .build()
-                    .change_context(EmitterDraftError::Invalid("message error policy"))?,
-                general: self.general_error.clone().ok_or_else(|| {
-                    Report::new(EmitterDraftError::Missing("general error policy"))
-                })?,
-            },
+            error_arms: self
+                .error_arms
+                .build()
+                .change_context(EmitterDraftError::Invalid("error arms"))?,
+            general_error_policy: self
+                .general_error
+                .clone()
+                .ok_or_else(|| Report::new(EmitterDraftError::Missing("general error policy")))?,
             mode: self.mode,
             construction,
             materialized_state,

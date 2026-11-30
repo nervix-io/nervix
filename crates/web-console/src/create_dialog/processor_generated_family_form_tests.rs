@@ -25,7 +25,7 @@ use nervix_plexus::client_statement::{ClientStatement, parse_client_statement};
 
 use super::{
     ChoiceControl, CreateDialog, CreateDialogProps, CreateDispatch, CreateKind, CreateSignals,
-    ingestor_route_draft::{FlushDraft, MessageErrorDraft},
+    ingestor_route_draft::FlushDraft,
     processor_draft::ProcessorDraftError,
     processor_inferencer_draft::{DimensionDraft, StateInitialDraft},
     resource_pin_draft::ResourcePinError,
@@ -125,7 +125,7 @@ fn generated_family_forms_render_their_own_sections_and_omit_what_they_do_not_de
                 "create-generator-state-fields",
                 "create-processor-branch-key-fields",
                 "create-processor-flush",
-                "create-processor-message-error",
+                "create-error-arm-add",
             ],
             &[
                 "create-processor-input-list",
@@ -611,7 +611,6 @@ fn generated_family_submissions_render_their_canonical_statements() {
                 route.add_assignment(field("total"));
                 route.assignments[0].expression = "relay_state.notifications.amount".into();
                 route.flush = FlushDraft::Immediate;
-                route.message_error = MessageErrorDraft::Log;
             }
         });
         let generator = submitted_statement(signals);
@@ -657,7 +656,6 @@ fn generated_family_submissions_render_their_canonical_statements() {
                 route.add_assignment(field("score"));
                 route.assignments[0].expression = "score".into();
                 route.flush = FlushDraft::Immediate;
-                route.message_error = MessageErrorDraft::Log;
             }
         });
         let inferencer = submitted_statement(signals);
@@ -702,7 +700,6 @@ fn generated_family_submissions_render_their_canonical_statements() {
                 route.select_relay(&node(ModelKind::Relay, "tagged"));
                 route.add_assignment(field("value"));
                 route.assignments[0].expression = "value".into();
-                route.message_error = MessageErrorDraft::Log;
             }
         });
         let wasm = submitted_statement(signals);

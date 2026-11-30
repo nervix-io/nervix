@@ -24,7 +24,7 @@ Feature: Fields named like keywords inside expressions
         TO routed
           SET id = input.id, to = input.to, on = to + 1, by = input.by, `end` = input.end,
             path = input.path
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       SHOW CREATE JUNCTION route_trips;
       """
     Then the last command output contains
@@ -40,8 +40,7 @@ Feature: Fields named like keywords inside expressions
               by = input.by,
               `end` = input.end,
               path = input.path
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -71,8 +70,7 @@ Feature: Fields named like keywords inside expressions
               by = input.by,
               `end` = input.end,
               path = input.path
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       SHOW CREATE JUNCTION route_trips;
       """
     Then the last command output contains

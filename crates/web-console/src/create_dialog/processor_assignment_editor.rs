@@ -1,4 +1,4 @@
-//! Ordered SET rows shared by processor routes, branch keys, error routes, and state defaults.
+//! Ordered SET rows shared by processor routes, branch keys, and state defaults.
 //!
 //! Layer: edges.
 //!
@@ -15,7 +15,7 @@ use leptos::prelude::*;
 
 use super::{
     CreateSignals, event_target_value,
-    ingestor_route_draft::{AssignmentDraft, MessageErrorDraft, RouteParametrizationDraft},
+    ingestor_route_draft::{AssignmentDraft, RouteParametrizationDraft},
     processor_draft::{ProcessorFamily, StatePolicyDraft},
     processor_editor::indices,
 };
@@ -25,7 +25,6 @@ pub(super) enum AssignmentArea {
     State,
     Output,
     Branch,
-    Error,
 }
 
 impl AssignmentArea {
@@ -48,13 +47,6 @@ impl AssignmentArea {
                     RouteParametrizationDraft::Parametrized { assignments, .. } => {
                         assignments.clone()
                     }
-                    _ => Vec::new(),
-                },
-                None => Vec::new(),
-            },
-            Self::Error => match draft.active_route() {
-                Some(route) => match &route.message_error {
-                    MessageErrorDraft::SendTo { assignments, .. } => assignments.clone(),
                     _ => Vec::new(),
                 },
                 None => Vec::new(),
@@ -89,13 +81,6 @@ impl AssignmentArea {
                     action(assignments);
                 }
             }
-            Self::Error => {
-                if let Some(route) = draft.active_route_mut()
-                    && let MessageErrorDraft::SendTo { assignments, .. } = &mut route.message_error
-                {
-                    action(assignments);
-                }
-            }
         });
         signals.edit();
     }
@@ -105,7 +90,6 @@ impl AssignmentArea {
             Self::State => "create-processor-state-assignment-expression",
             Self::Output => "create-processor-assignment-expression",
             Self::Branch => "create-processor-branch-assignment-expression",
-            Self::Error => "create-processor-error-assignment-expression",
         }
     }
 }
@@ -174,7 +158,7 @@ mod tests {
     use crate::create_dialog::{CreateKind, ingestor_route_draft::RouteParametrizationDraft};
 
     #[test]
-    fn assignment_areas_keep_state_output_branch_and_error_rows_independent() {
+    fn assignment_areas_keep_state_output_and_branch_rows_independent() {
         Owner::new().with(|| {
             let signals = CreateSignals::new();
             signals.open(
@@ -191,10 +175,6 @@ mod tests {
                     parametrizer: None,
                     assignments: Vec::new(),
                 };
-                route.message_error = MessageErrorDraft::SendTo {
-                    relay: None,
-                    assignments: Vec::new(),
-                };
             });
 
             for (area, class_name) in [
@@ -209,10 +189,6 @@ mod tests {
                 (
                     AssignmentArea::Branch,
                     "create-processor-branch-assignment-expression",
-                ),
-                (
-                    AssignmentArea::Error,
-                    "create-processor-error-assignment-expression",
                 ),
             ] {
                 assert_eq!(area.expression_class(), class_name);

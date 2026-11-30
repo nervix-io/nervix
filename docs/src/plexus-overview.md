@@ -189,7 +189,8 @@ ALTER REORDERER <name>
   SET ATTACHED | SET DETACHED |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
-  ADD|DROP|REPLACE ROUTE ...
+  ADD|DROP|REPLACE ROUTE ... |
+  ALTER ROUTE TO <relay> <error arm change>
   [, ...];
 
 ALTER <CONNECTOR> <ENTITY> EMITTER <name>
@@ -213,6 +214,7 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <name>
   SET INSTANCES <count> | SET INSTANCES PER PARTITION |
   SET BATCH MAX MESSAGES <n> MAX SIZE <bytes> | DROP BATCH |
   SET FLUSH EACH <duration> MAX BATCH SIZE <bytes> | SET FLUSH IMMEDIATE |
+  <error arm change> |
   SET GENERAL ERROR IGNORE|LOG
   [, ...];
 
@@ -229,6 +231,7 @@ ALTER <CONNECTOR> <ENTITY> INGESTOR <name>
   SET FILTER WHERE <expr> | DROP FILTER WHERE |
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <construction change> |
+  ALTER ROUTE TO <relay> <error arm change> |
   SET GENERAL ERROR IGNORE|LOG
   [, ...];
 
@@ -238,14 +241,16 @@ ALTER REINGESTOR <name>
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
-  ADD|DROP|REPLACE ROUTE TO <relay> <construction> PARAMETRIZED BY <parametrizer>|UNPARAMETRIZED ...
+  ADD|DROP|REPLACE ROUTE TO <relay> <construction> PARAMETRIZED BY <parametrizer>|UNPARAMETRIZED ... |
+  ALTER ROUTE TO <relay> <error arm change>
   [, ...];
 
 ALTER GENERATOR <name>
   SET MATERIALIZED STATE <relay> |
   SET EACH <duration> |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
-  ADD|DROP|REPLACE ROUTE ...
+  ADD|DROP|REPLACE ROUTE ... |
+  ALTER ROUTE TO <relay> <error arm change>
   [, ...];
 
 ALTER PLACEMENT <placement>
@@ -470,7 +475,7 @@ TO <relay>
   [SET <field> = <expr>, ...]
   [WHERE <expr>]
   FLUSH ...
-  ON MESSAGE ERROR ...
+  [ON <class> ERROR [WHERE <expr>] <action> ... [RETHROW]] ...
 [TO <relay> ...]
 ```
 
@@ -708,7 +713,6 @@ CREATE HTTP ENDPOINT INGESTOR notifications_in
         normalized = lower(input.raw)
     PARAMETRIZED BY by_tenant SET tenant = message.tenant
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -726,7 +730,6 @@ CREATE KAFKA TOPIC EMITTER outbound
   WHERE (output.active AND output.amount > 5) OR contains(lower(trim(input.raw)), 'urgent')
   INVOKE write_header('tenant', input.tenant)
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -743,8 +746,7 @@ CREATE GENERATOR synth_notifications
   TO generated_notifications
     SET user_id = relay_state.notifications.user_id,
         amount = relay_state.notifications.amount
-    FLUSH EACH 1s MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 1s MAX BATCH SIZE 1MiB;
 ```
 
 Generator-specific rules:
@@ -763,15 +765,47 @@ Generator-specific rules:
 The [Errors And Diagnostics](./errors-and-diagnostics.md) chapter explains how failures are
 classified before these policies receive them.
 
-Every `TO` route on an ingestor or relay-consuming processor must declare its message error policy after that route's construction clauses:
+A route of an ingestor, a reingestor, a processor or a generator handles the errors of its rows with
+the error arms it writes after its construction and flush, and an emitter with the arms it writes
+after its flush:
 
 ```plexus,ignore
-ON MESSAGE ERROR IGNORE | LOG | SEND TO error_stream
+ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]
+
+<class>  ::= ANY
+           | REJECTED | CODEC | VALIDATION | EVALUATION | LIMIT | DESTINATION LIMIT | REFUSED
+           | FAILED | UNAVAILABLE | THROTTLED | TIMEOUT | INTERRUPTED | INTERNAL
+<action> ::= SEND TO <relay> SET <field> = <expr>, ...
+           | LOG
+           | DROP
+```
+
+```plexus,ignore
+ON EVALUATION ERROR SEND TO error_stream
 SET error_reference = error.reference,
     error_class = error.class,
     source_id = input.id,
     attempted_total = partial_output.total
+ON REFUSED ERROR WHERE error.external_code = '23505' DROP
+ON REJECTED ERROR LOG RETHROW
 ```
+
+The first arm, from top to bottom, whose class covers the error and whose `WHERE` holds handles it,
+and no other runs. A row whose arm ends normally is acknowledged. A row whose arm ends with
+`RETHROW` is not, and neither is a row that no arm handles, which is reported as `LOG` reports it. A
+route that writes no arm is valid. An `ALTER` changes a list by position:
+
+```plexus,ignore
+<error arm change> ::=
+    ADD <arm> [AT <n>]
+  | DROP ON ERROR <n>
+  | REPLACE ON ERROR <n> <arm>
+  | SET <arm> ...
+  | DROP ON ERROR
+```
+
+[Message errors](processors.md#message-errors) defines matching, the scopes an arm reads, every
+outcome and [altering error arms](processors.md#altering-error-arms).
 
 An ingestor additionally declares its node-level general policy after the ingestor configuration:
 
@@ -784,19 +818,19 @@ codec refuses. Either form consumes the payload rather than having its ingestor 
 `LOG` reports the rejection and `IGNORE` does not. See
 [When The Codec Refuses A Payload](ingestors.md#when-the-codec-refuses-a-payload).
 
-Emitters attach `ON MESSAGE ERROR` to their single external route and retain `ON GENERAL ERROR` at
+Emitters write their error arms for their single external route and retain `ON GENERAL ERROR` at
 node level. WASM processors keep `ON GLOBAL ERROR` at node level for guest failures that are not
 tied to a message.
 
-`MESSAGE` errors carry a stable UUIDv7 reference, code, operation, optional operation index, sorted
+Message errors carry a stable UUIDv7 reference, class, operation, optional operation index, sorted
 affected field paths, timestamp, and a non-sensitive message. Error construction can read the
 eligible original input, the exact materialized-state snapshot, an all-optional `partial_output`,
 and the structured `error` scope. The error route preserves the branch in which the failure
 occurred. On flush-based nodes, `SEND TO` records are buffered independently for the owning `TO`
-route and branch, then emitted when that route's `FLUSH` interval or maximum batch size
-fires. They are not dispatched immediately. Error-record construction failures are logged and
-no-acked without recursively invoking the same policy. General and global errors remain node-wide
-and do not inherit a route-local `FLUSH` policy.
+route and branch, then emitted when that route's `FLUSH` interval or maximum batch size fires. They
+are not dispatched immediately. An arm that fails while it handles an error is reported, and its row
+is not acknowledged; no arm is tried for that second failure. General and global errors remain
+node-wide and do not inherit a route-local `FLUSH` policy.
 
 Plexus names a client's connector in its head, such as `CREATE KAFKA CLIENT` or
 `CREATE HTTP CLIENT`. Configuration remains an ordered key-value block. A client may mount a

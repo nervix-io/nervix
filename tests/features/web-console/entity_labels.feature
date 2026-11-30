@@ -81,7 +81,7 @@ Feature: Web console entity labels
       CREATE RELAY labelled_input SCHEMA readings UNPARAMETRIZED;
       CREATE RELAY labelled_output SCHEMA readings UNPARAMETRIZED;
       CREATE JUNCTION labelled_junction FROM labelled_input UNPARAMETRIZED
-        TO labelled_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO labelled_output INHERIT ALL FLUSH IMMEDIATE
         LABELS { 'stage' = 'one' };
       """
     When the web console is opened on the leader node

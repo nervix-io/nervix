@@ -55,7 +55,6 @@ Feature: List conversions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION convert_lists
         FROM raw_lists
@@ -71,7 +70,6 @@ Feature: List conversions
               numbers = TRY_CAST(input.texts AS <i64_vec>),
               numbers_converted = NOT is_null(output.numbers)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO strict_lists
           SET id = input.id,
               route = 'strict',
@@ -79,7 +77,7 @@ Feature: List conversions
               triple_converted = NOT is_null(output.triple),
               numbers = input.texts AS <i64_vec>
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO list_errors
+          ON ANY ERROR SEND TO list_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION tolerant_lists_subscription TO tolerant_lists;
@@ -171,7 +169,6 @@ Feature: List conversions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_lists
         FROM routed_lists
@@ -185,7 +182,7 @@ Feature: List conversions
               END,
               converted = NOT is_null(output.total)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO routed_errors
+          ON ANY ERROR SEND TO routed_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION routed_totals_subscription TO routed_totals;
@@ -246,7 +243,6 @@ Feature: List conversions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER transform_grid FROM integer_grids
         USING RESOURCE inference VERSION 1
@@ -256,8 +252,7 @@ Feature: List conversions
         UNPARAMETRIZED
         TO transformed_grids
           SET transformed = transformed
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION transformed_grids_subscription TO transformed_grids;
       START;
       """
@@ -307,49 +302,49 @@ Feature: List conversions
       """
       CREATE JUNCTION list_to_text FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, text = <open>input.counts AS STRING<close>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "an ARRAY or VEC value converts only to an ARRAY or VEC type"
       """
       CREATE JUNCTION array_to_number FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, number = <open>input.pair AS I64<close>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "only an ARRAY or VEC value converts to an ARRAY or VEC type"
       """
       CREATE JUNCTION text_to_list FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, texts = <open>input.id AS <text_vec><close>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "an ARRAY or VEC value nested 1 deep converts only to a type nested 1 deep, found one nested 2 deep"
       """
       CREATE JUNCTION deeper_list FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, nested = <open>input.counts AS <i64_rows><close>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "an ARRAY of length 2 never converts to an ARRAY of length 3"
       """
       CREATE JUNCTION longer_array FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, triple = <open>input.pair AS <i64_triple><close>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "an ARRAY of length 3 never converts to an ARRAY of length 4"
       """
       CREATE JUNCTION wider_grid FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, wide_grid = <open>input.grid AS <i64_wide_grid><close>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions"
       """
       CREATE JUNCTION bytes_to_text FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, texts = <open>input.chunks AS <text_vec><close>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions"
       """
       CREATE JUNCTION numbers_to_bytes FROM list_sources UNPARAMETRIZED
         TO converted_values SET id = input.id, payloads = <open>input.counts AS <bytes_vec><close>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:

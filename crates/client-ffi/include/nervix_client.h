@@ -1038,7 +1038,7 @@ void nx_domain_clock_release(nx_domain_clock *clock);
 
 /* Waits for the next server notice: a condition worth an operator's attention that belongs to no
    request, such as a node joining the cluster or a message error a graph node's route reported
-   with ON MESSAGE ERROR LOG. Each notice the session receives is read once, in the order it
+   with. Each notice the session receives is read once, in the order it
    arrived. Notices end with the session that delivered them, including those not read yet: the
    wait continues across a lost session with the notices of the next session the library opens,
    and never opens a session itself. When notices arrive faster than they are read, the library
@@ -1277,7 +1277,7 @@ nx_error *nx_delivery_ack(const nx_delivery *delivery, const nx_cancel *cancel,
 /* Asks the server to deliver the batch again, unchanged, after the emitter's retry backoff. */
 nx_error *nx_delivery_retry(const nx_delivery *delivery, const nx_cancel *cancel,
                             nx_settlement *settlement);
-/* Rejects the batch for good: every row follows the emitter's ON MESSAGE ERROR policy. `reason` is
+/* Rejects the batch for good: every row reaches the emitter's error arms. `reason` is
    UTF-8, 1 to 1024 bytes, and must not hold sensitive values; another fails with
    NX_ERROR_INVALID_ARGUMENT and sends nothing. */
 nx_error *nx_delivery_reject(const nx_delivery *delivery, const uint8_t *reason,

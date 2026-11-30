@@ -84,7 +84,6 @@ async fn runtime_report_chain_admitted_client_batch_log() {
                 relay: named("orders"),
                 program: route,
                 parametrization: BoundRouteParametrization::Unparametrized,
-                message_error_policy: MessageErrorPolicy::Log,
             }],
             metadata: IngestMetadataProjection::none(),
         }),

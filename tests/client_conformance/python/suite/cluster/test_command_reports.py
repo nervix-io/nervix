@@ -26,11 +26,10 @@ def rows_resting_in_a_window(session: nx.Session, domain: str, unique: str) -> I
             FROM SCHEMA reading_{unique}
               MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
             ON QUIESCE SUSPEND
-            TIMESTAMP NOW TO readings_{unique} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;""",
+            TIMESTAMP NOW TO readings_{unique} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;""",
         f"""CREATE WINDOW PROCESSOR {window} FROM readings_{unique}
             WIDTH 100 MESSAGES STEP 100 MESSAGES UNPARAMETRIZED
-            TO summaries_{unique} SET samples = COUNT(input.id) ON MESSAGE ERROR LOG;""",
+            TO summaries_{unique} SET samples = COUNT(input.id);""",
     ):
         completed(session, statement)
     fields = nx.Fields()

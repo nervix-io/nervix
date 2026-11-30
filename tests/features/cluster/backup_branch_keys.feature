@@ -21,13 +21,13 @@ Feature: Archived branch keys checked against the restored parametrizations
       CREATE HTTP ENDPOINT INGESTOR order_ingestor FROM order_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant_shard SET tenant = message.tenant, shard = message.shard
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR unique_order_filter FROM orders
         DEDUPLICATE ON input.order_id
         MAX TIME 30m
         PARAMETRIZED BY by_tenant_shard
-        TO unique_orders INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO unique_orders INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
 

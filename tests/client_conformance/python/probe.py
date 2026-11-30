@@ -1026,7 +1026,7 @@ class Endpoints:
         del retained, retained_batch, view
         report(f"OUTCOME {self.outcome(producer, first)}")
 
-        # An application rejection finishes the batch through the emitter's message error policy.
+        # An application rejection finishes the batch through the emitter's error arms.
         second = producer.submit(build(input_schema, [plain_row(10, "beta")]))
         report("SUBMITTED second")
         rejected = self.next(consumer)

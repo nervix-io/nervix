@@ -68,18 +68,18 @@ use nervix_models::{
     CommandExecutionReference, CoordinationIdentity, CorrelationTimeoutAction,
     CorrelatorMatchPolicy, DomainClockAuthority, DomainConfig, DomainName, DomainNodeRef,
     DomainNodeUnitRef, DomainState, EmitterName, EndpointName, EndpointType, EntityGateTargets,
-    ErrorPolicies, FieldName, FieldPath, FlushPolicy, GeneralErrorPolicy, GeneratorName,
-    InferencerTensorDeclaration, IngestQuiesceMode, IngestQuiesceOverflow, IngestTimestampSource,
-    IngestorName, Literal as ModelLiteral, LookupName, MaterializedStatePolicy, MessageErrorClass,
-    MessageErrorOperation, MessageErrorPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef,
-    OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, ParametrizerName, ParseAsType, PartitionSeed, RaisedMessageError,
-    RejectedErrorClass, RelayName, RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution,
-    RemoteRuntimeField, ReportedError, ResolvedParametrization, ResolvedParametrizerPartitions,
-    ResourceId, ResourceName, RetryPolicy, RouteConstruction, SchemaFingerprint,
-    SignalingProtocolName, SignalingWireFormat, StructuredMessageError, SubscriptionName,
-    Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy, WasmSavedStateRejection,
-    WasmStateGeneration, WasmStateResetScope, message_error_scope,
+    ErrorArmPosition, ErrorClassSelector, FieldName, FieldPath, FlushPolicy, GeneralErrorPolicy,
+    GeneratorName, InferencerTensorDeclaration, IngestQuiesceMode, IngestQuiesceOverflow,
+    IngestTimestampSource, IngestorName, Literal as ModelLiteral, LookupName,
+    MaterializedStatePolicy, MessageErrorClass, MessageErrorOperation, ModelKind, ModelName,
+    NodeRef, NodeUnitRef, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
+    OwnershipStateReset, OwnershipStateResetCause, ParametrizerName, ParseAsType, PartitionSeed,
+    RaisedMessageError, RejectedErrorClass, RelayName, RemoteAckOutcome, RemoteAckRegistration,
+    RemoteAckResolution, RemoteRuntimeField, ReportedError, ResolvedParametrization,
+    ResolvedParametrizerPartitions, ResourceId, ResourceName, RetryPolicy, RouteConstruction,
+    SchemaFingerprint, SignalingProtocolName, SignalingWireFormat, StructuredMessageError,
+    SubscriptionName, Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy,
+    WasmSavedStateRejection, WasmStateGeneration, WasmStateResetScope, message_error_scope,
 };
 #[cfg(test)]
 #[cfg_attr(
@@ -155,8 +155,6 @@ use upon::Engine as TemplateEngine;
 #[cfg(test)]
 use crate::registry::ActiveGraph;
 #[cfg(test)]
-use crate::registry::MessageErrorRouteSpec;
-#[cfg(test)]
 use crate::runtime_schema::test_runtime_row;
 use crate::{
     ConfiguredFaultInjection, cluster,
@@ -172,13 +170,14 @@ use crate::{
     registry::{
         BranchAckBoundary, ClientIngestorPlan, ClientIngestorStartPlan, DomainActivationPlan,
         DynamicExecutionUpdate, EndpointIntakeStartPlan, EndpointRequestPlan, EntitySwapExecution,
-        EntrypointPlans, ExecutionDelta, ExecutionNode, ExecutionRevision, ExecutionUnit,
+        EntrypointPlans, ErrorArmActionSpec, ErrorArmSpec, ErrorArmsSite, ErrorArmsSpec,
+        ErrorArmsSpecs, ExecutionDelta, ExecutionNode, ExecutionRevision, ExecutionUnit,
         GeneratorExecutionPlan, GeneratorRoutePlan, HttpEndpointIngestorStartPlan,
         HttpIngestorStartPlan, HttpRequestIngestorStartPlan, IngestorConnectorPlan,
         IngestorInputPlan, IngestorSpec, IngestorStartPlan, KafkaDomainOffsetPlacement,
         KafkaIngestorStartPlan, KafkaOffsetPlan, KafkaTopicIngestorStartPlan, LookupResourcePlan,
         LoweredConstruction, MessageErrorCompileSchemas, MessageErrorRouteKey,
-        MessageErrorRouteSpecs, MqttIngestorStartPlan, MqttTopicIngestorStartPlan,
+        MessageErrorRouteSpec, MqttIngestorStartPlan, MqttTopicIngestorStartPlan,
         NatsIngestorStartPlan, NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan,
         ParametrizedNodeSpecs, ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
         ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec,
@@ -304,9 +303,11 @@ mod materialized_read;
 mod materialized_snapshot;
 mod materialized_state;
 mod message_error;
+mod message_error_arms;
 mod message_error_decode;
 mod message_error_delivery;
 mod message_error_plan;
+mod message_error_program;
 mod native_checkpoint_encoding;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -426,8 +427,8 @@ use branch_lru_state::{
 use branch_runtime::{
     BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedBatchWaitContext,
     MaterializedDomainHandles, ParkedMaterializedBatch, PendingMaterializedBatch, RouteStop,
-    branch_lru_placement, flush_branch_junction, internal_processor_error_policies,
-    persist_branch_lru_snapshot, publish_branch_lru_snapshot,
+    branch_lru_placement, flush_branch_junction, persist_branch_lru_snapshot,
+    publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
 pub(crate) use client_emitter::{
@@ -587,16 +588,19 @@ use materialized_state::{
     MaterializedRelayStateRead, ReplicatedMaterializedRelayState,
 };
 use message_error::{
-    InvalidOutputRows, MessageErrorFailure, MessageErrorHandling, MessageErrorSourceContext,
+    InvalidOutputRows, MessageErrorFailure, MessageErrorSourceContext,
     SingleRecordFilterMapOutcome, captured_partial_output, finalized_partial_output,
     planned_message_error, raised_message_error, vm_partial_output_row_to_runtime_batch,
 };
+use message_error_arms::{MessageErrorHandling, MessageErrorOutcome};
 use message_error_delivery::{
     MessageErrorDelivery, MessageErrorRouteRuntime, MessageErrorRouteTarget,
 };
 use message_error_plan::{
-    BoundMessageErrorRoute, BoundMessageErrorRoutes, MessageErrorRouteBindingContext,
+    BoundErrorArm, BoundErrorArmAction, BoundErrorArms, BoundMessageErrorRoute,
+    MessageErrorRouteBindingContext,
 };
+use message_error_program::MessageErrorProgramScope;
 use nervix_connector::DomainOffsetPosition;
 pub(in crate::runtime) use nervix_models::IngestorMetadataDeclaration;
 use nervix_models::{DeduplicatorName, ReingestorName};
@@ -742,11 +746,12 @@ use vm_compile::{
     bind_processor_output_filter_map_program, bind_scoped_filter_program,
     collect_expression_field_paths, compile_emitter_filter_map_part,
     compile_finalized_output_filter_program, compile_generator_set_program,
-    compile_message_error_set_program, compile_processor_output_filter_map_program,
-    compile_reorderer_program, compile_scoped_filter_program,
-    compile_wasm_output_filter_map_program, compiled_message_error_sites,
-    evaluate_constant_expression_vm, referenced_materialized_stream_bindings,
-    relay_schema_for_routing, runtime_udf_compile_options, runtime_udf_signatures,
+    compile_message_error_condition, compile_message_error_set_program,
+    compile_processor_output_filter_map_program, compile_reorderer_program,
+    compile_scoped_filter_program, compile_wasm_output_filter_map_program,
+    compiled_message_error_sites, evaluate_constant_expression_vm,
+    referenced_materialized_stream_bindings, relay_schema_for_routing, runtime_udf_compile_options,
+    runtime_udf_signatures,
 };
 use vm_input::{
     SharedBatchColumns, VmInputProjectionSources, compute_lookup_hash_map_columns,

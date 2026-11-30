@@ -74,7 +74,6 @@ Feature: Relay correlation
         PARAMETRIZED BY by_left_profile_ingestor
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR left_profile_alias_ingestor
         FROM left_alias_ingress MODE NO ACK
@@ -84,7 +83,6 @@ Feature: Relay correlation
         PARAMETRIZED BY by_left_profile_ingestor
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR right_profile_ingestor
         FROM right_ingress MODE NO ACK
@@ -94,7 +92,6 @@ Feature: Relay correlation
         PARAMETRIZED BY by_left_profile_ingestor
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR right_profile_alias_ingestor
         FROM right_alias_ingress MODE NO ACK
@@ -104,7 +101,6 @@ Feature: Relay correlation
         PARAMETRIZED BY by_left_profile_ingestor
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE CORRELATOR correlate_profiles
         LEFT FROM left_profiles WHERE left.marker > 0,
@@ -123,13 +119,11 @@ Feature: Relay correlation
           surname = upper(right.surname),
           memo = NULL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         TO correlation_audits
         SET tenant = right.tenant,
           audit_name = concat(upper(left.first_name), ' ', upper(right.surname))
         WHERE right.surname != 'private'
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE SUBSCRIPTION correlated_profiles_subscription TO correlated_profiles WHERE tenant = 'acme';
         CREATE SUBSCRIPTION correlation_audits_subscription TO correlation_audits WHERE tenant = 'acme';
         START;
@@ -242,12 +236,12 @@ Feature: Relay correlation
       CREATE HTTP ENDPOINT INGESTOR settle_orders_ingestor FROM settle_orders_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING settle_order_codec
         TO settle_orders INHERIT ALL PARAMETRIZED BY settle_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR settle_payments_ingestor FROM settle_payments_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING settle_payment_codec
         TO settle_payments INHERIT ALL PARAMETRIZED BY settle_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CORRELATOR settle_payments_to_orders
         LEFT FROM settle_orders
@@ -263,8 +257,7 @@ Feature: Relay correlation
               order_id = left.order_id,
               item = left.item,
               amount = right.amount
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION settled_orders_subscription TO settled_orders;
       CREATE SUBSCRIPTION unpaid_orders_subscription TO unpaid_orders;
       CREATE SUBSCRIPTION unclaimed_payments_subscription TO unclaimed_payments;

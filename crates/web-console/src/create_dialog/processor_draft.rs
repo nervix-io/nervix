@@ -1478,9 +1478,7 @@ mod tests {
 
     use super::*;
     use crate::create_dialog::{
-        ingestor_route_draft::{
-            FlushDraft, InheritDraft, MessageErrorDraft, RouteParametrizationDraft,
-        },
+        ingestor_route_draft::{FlushDraft, InheritDraft, RouteParametrizationDraft},
         processor_window_draft::WindowBoundDraft,
     };
 
@@ -1502,7 +1500,6 @@ mod tests {
         draft.routes[0].select_relay(&node(ModelKind::Relay, "outgoing"));
         draft.routes[0].inherit = InheritDraft::All;
         draft.routes[0].flush = FlushDraft::Immediate;
-        draft.routes[0].message_error = MessageErrorDraft::Log;
         if family.declares_node_parametrization() {
             draft.choose_unparametrized();
             draft.select_input(&node(ModelKind::Relay, "incoming"));
@@ -1575,7 +1572,6 @@ mod tests {
         draft.routes[1].select_relay(&node(ModelKind::Relay, "audit"));
         draft.routes[1].inherit = InheritDraft::All;
         draft.routes[1].flush = FlushDraft::Immediate;
-        draft.routes[1].message_error = MessageErrorDraft::Ignore;
         let built = draft.build_junction().assured("complete junction builds");
         assert_eq!(
             built
@@ -1640,7 +1636,6 @@ mod tests {
         draft.routes[1].select_relay(&node(ModelKind::Relay, "audit"));
         draft.routes[1].inherit = InheritDraft::All;
         draft.routes[1].flush = FlushDraft::Immediate;
-        draft.routes[1].message_error = MessageErrorDraft::Log;
         draft.move_route(true);
 
         let built = draft.build_junction().assured("complete junction builds");
@@ -1738,7 +1733,6 @@ mod tests {
             assignments[0].expression = "input.tenant".into();
         }
         draft.routes[1].flush = FlushDraft::Immediate;
-        draft.routes[1].message_error = MessageErrorDraft::Log;
         let built = draft
             .build_reingestor()
             .assured("complete reingestor builds");
@@ -2113,7 +2107,6 @@ mod tests {
         route.select_relay(&node(ModelKind::Relay, "outgoing"));
         route.add_assignment(FieldName::parse("samples").assured("valid field"));
         route.assignments[0].expression = "COUNT(input.latency)".into();
-        route.message_error = MessageErrorDraft::Log;
         draft
     }
 
@@ -2137,7 +2130,6 @@ mod tests {
         route.add_assignment(FieldName::parse("amount").assured("valid field"));
         route.assignments[0].expression = "right.amount".into();
         route.flush = FlushDraft::Immediate;
-        route.message_error = MessageErrorDraft::Log;
         draft
     }
 
@@ -2206,19 +2198,19 @@ mod tests {
         error_route.select_relay(&node(ModelKind::Relay, "audit"));
         error_route.add_assignment(FieldName::parse("samples").assured("valid field"));
         error_route.assignments[0].expression = "COUNT(input.latency) + 1".into();
-        error_route.message_error = MessageErrorDraft::SendTo {
-            relay: None,
-            assignments: Vec::new(),
-        };
+        error_route.error_arms.start_send();
         error_route
-            .message_error
+            .error_arms
             .select_relay(&node(ModelKind::Relay, "errors"));
-        if let MessageErrorDraft::SendTo { assignments, .. } = &mut error_route.message_error {
-            assignments.push(AssignmentDraft::selected(
-                FieldName::parse("reason").assured("valid field"),
-            ));
-            assignments[0].expression = "error.message".into();
-        }
+        error_route
+            .error_arms
+            .add_assignment(FieldName::parse("reason").assured("valid field"));
+        error_route
+            .error_arms
+            .active_record_mut()
+            .assured("the added SEND TO is being edited")
+            .assignments[0]
+            .expression = "error.message".into();
         let Model::WindowProcessor(built) = draft.build().assured("the window is complete") else {
             panic!("a window draft builds a window processor");
         };
@@ -2235,12 +2227,12 @@ mod tests {
         assert!(
             canonical.contains(
                 "\n    SET samples = count(input.latency),\n        spread = max(input.latency) - \
-                 min(input.latency)\n    WHERE output.samples > 0\n    ON MESSAGE ERROR LOG\n"
+                 min(input.latency)\n    WHERE output.samples > 0\n"
             ),
             "{canonical}"
         );
         assert!(
-            canonical.contains("ON MESSAGE ERROR SEND TO errors"),
+            canonical.contains("ON ANY ERROR SEND TO errors"),
             "{canonical}"
         );
         assert_eq!(
@@ -2359,7 +2351,7 @@ mod tests {
         assert!(
             canonical.contains(
                 "\n    SET amount = right.amount\n    WHERE output.amount > 0\n    FLUSH EACH \
-                 100ms MAX BATCH SIZE 1MiB\n    ON MESSAGE ERROR LOG;"
+                 100ms MAX BATCH SIZE 1MiB;"
             ),
             "{canonical}"
         );

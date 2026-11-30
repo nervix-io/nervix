@@ -67,12 +67,13 @@ shared emitter pipeline with `relay="-"` because one flush may contain work from
 
 An emitter's sent metrics count the records its destination delivered, each once, however many
 attempts it took: a flush that completes after retries counts its delivered records once, and a
-record the destination refused follows `ON MESSAGE ERROR` and is not sent. When a flush fails for
-good, the records its emitter delivered before the failure are counted as its other records are routed
-to their error policy. An emitter that publishes on its own commit, such as Iceberg, counts what each
-commit publishes. Sent bytes measure a delivered record's payload as the emitter's buffer measures
-it; an HTTP request's method, target and headers are not payload, and a request without a body
-carries none. See [HTTP inspection and metrics](./emitters.md#http-inspection-and-metrics).
+record the destination refused is offered to the emitter's error arms and is not sent. When a flush
+fails for good, the records its emitter delivered before the failure are counted as its other
+records are offered to their error arms. An emitter that publishes on its own commit, such as
+Iceberg, counts what each commit publishes. Sent bytes measure a delivered record's payload as the
+emitter's buffer measures it; an HTTP request's method, target and headers are not payload, and a
+request without a body carries none. See [HTTP inspection and
+metrics](./emitters.md#http-inspection-and-metrics).
 
 `DESCRIBE` output uses the same concepts but renders `physical_node_id` as `physical_node` for readability.
 
@@ -119,8 +120,8 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_branch_evictions_total`: total branches evicted on the physical node, split by
   `reason="lru"` or `reason="ttl"`
 - `nervix_message_errors_total{domain,node_kind,node,class,operation}`: total message errors each
-  graph node handled, every record a route's `ON MESSAGE ERROR` received and every payload an
-  ingestor's codec, connector or `RATE LIMIT` rejected, whatever the policy did with them. A failure
+  graph node handled, every record offered to a route's error arms and every payload an ingestor's
+  codec, connector or `RATE LIMIT` rejected, whatever was done with them. A failure
   that ends a node's work without a record, which only `ON GENERAL ERROR` reports, is not counted
   here. `class` is one of the eleven [error
   classes](./errors-and-diagnostics.md#the-message-error-record) (`codec`, `validation`,
