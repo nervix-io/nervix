@@ -1066,7 +1066,10 @@ nodes whose Raft heartbeat, gossip interval or clock-skew tolerance differs from
 no leader or no record the leader published. Each live node's newest run follows in node name
 order, with its incarnation and its committed capacity claim: the capability line, ending with its
 [control-plane, session and client-link capabilities](node-settings.md#control-plane-and-session-capabilities),
-then its interconnect, membership, DNS, database and consensus capacities, or what the claim awaits. A node
+then its interconnect, membership, DNS, database and consensus capacities, or what the claim awaits. A
+node whose run is [recorded lost](interconnect.md#judging-a-run-lost) shows that beneath its
+incarnation, departed or not, with the lost run, since when and the leader term that recorded it, such
+as `lost: incarnation 7 since 2026-11-08T12:00:00Z (leader term 5)`. A node
 that publishes its running cluster parameters shows its interconnect liveness timings next, and
 every prerequisite follows in the order nodes compare them. A timing that differs from the leader's
 carries the leader's value beside it, and a node that has not published a record this node can
