@@ -265,7 +265,7 @@ Feature: Pulsar subscriptions belong to their declared owner
   # removals of one subscription take turns: neither refuses the other, and the subscription goes
   # with neither reported. The junction the transaction creates makes the change a rebuild.
   @pulsar_subscription_replacement
-  Scenario Outline: A rebuild that retires two ingestors owning one subscription removes it without a refusal
+  Scenario Outline: A rebuild that retires two ingestors owning one subscription removes it and reports no failure
     Given Pulsar is running
     And a <cluster_size> node nervix cluster is started
     And the node that runs the Pulsar ingestors is saved as placeholder "runner"

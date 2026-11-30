@@ -110,14 +110,14 @@ tracked lock and remain outside Deloxide's detector.
 Pulsar input retirement uses the same cold lifecycle boundary: it snapshots typed plans, releases
 the registry guard and stops the exact ingestor tasks before comparing resolved subscription
 identities and removing an unused owned subscription. Matching replacements retain their backlog. A
-rebuild removes the subscriptions of every ingestor it replaces at once, one connection each, and a
-removal takes its turn at its subscription through one async `Mutex` that the rebuild's removals of
-that subscription share; each removal ends at its own ten-second budget, the wait for its turn
-included. Entity swaps and drops remove one subscription at a time. The public drop and replacement
-outlines cover running and passive installation in active, order and stressed diagnostics, and the
-two rebuild outlines cover concurrent and shared removals in the ordinary ones. No new
-synchronization protocol or hot-path map access is added; the turn locks belong to one cold
-retirement, and broker I/O, asynchronous waits and concurrent-map internals remain outside the
+rebuild removes the subscriptions of every ingestor it replaces at once, one connection each. The
+removals of one subscription that the broker refuses because another of them is connected try once
+more when the others have ended, one after another, and each removal ends at its own ten-second
+budget, that wait included. Entity swaps and drops remove one subscription at a time. The public drop
+and replacement outlines cover running and passive installation in active, order and stressed
+diagnostics, and the two rebuild outlines cover concurrent and shared removals in the ordinary ones.
+No new lock, synchronization protocol or hot-path map access is added; the removals are futures of one
+cold retirement, and broker I/O, asynchronous waits and concurrent-map internals remain outside the
 detector's scope.
 
 Transaction pause release is a cold control-plane lifecycle path. Application completion uses the

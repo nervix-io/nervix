@@ -1260,8 +1260,8 @@ Pulsar input retirement reports `RuntimeError::RetireIngestorEntity` above the c
 `PulsarTopicIngestorError::RemoveSubscription`, which names the subscription and its qualified topic.
 Beneath it is the step that failed: the client's connection failure, `JoinSubscription` or
 `Unsubscribe` above the driver's `pulsar::Error`, which keeps a refusal's server error and reason,
-or `RemovalDeadline` with the connection budget it exceeded, also when a removal's turn does not
-come within it. A client whose configuration does not
+or `RemovalDeadline` with the connection budget it exceeded, also when a removal the broker refused
+has no time left to try again. A client whose configuration does not
 resolve keeps `IngestorConnectorStartError::ClientConfiguration` beneath the retirement context instead. Each
 report is rendered once into runtime error events and never fails the drop or replacement.
 Comparing a replacement's subscription retains URL parse causes beneath `PulsarTopicIngestorError::ClientConfig`,

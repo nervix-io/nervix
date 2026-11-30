@@ -18,10 +18,10 @@
 use error_stack::ResultExt as _;
 use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
 use nervix_connector_pulsar::{
-    PulsarAckReceipts, PulsarTopicIngestor, PulsarTopicIngestorPlan, PulsarTopicIngestorSettings,
+    PulsarAckReceipts, PulsarSubscriptionRemoval, PulsarTopicIngestor, PulsarTopicIngestorPlan,
+    PulsarTopicIngestorSettings,
 };
 use nervix_models::{ClientConfigEntry, IngestAcknowledgement};
-use nervix_primitives::sync::Mutex;
 
 use super::{
     super::*,
@@ -92,9 +92,10 @@ impl Runtime {
     /// failure. A broker that does not answer never fails the change.
     ///
     /// The removals run at once, so brokers that do not answer delay a change no longer than one
-    /// removal's budget, however many subscriptions it removes. Two removals of one subscription take
-    /// turns, because the broker refuses to unsubscribe while another consumer is connected to the
-    /// subscription. Each removal opens one connection.
+    /// removal's budget, however many subscriptions it removes, and one that does not answer holds
+    /// up no other ingestor's removal. Several ingestors may own one subscription, whose removals the
+    /// broker refuses while another of them is connected; a removal it refuses tries again when the
+    /// others have ended. Each removal opens one connection.
     pub(super) async fn retire_pulsar_inputs(&self, retiring: &[&RetiringIngestorInput]) {
         let mut subscriptions = Vec::new();
         for retirement in retiring {
@@ -106,40 +107,37 @@ impl Runtime {
                 Err(error) => self.events().report_error(format!("{error:#}")),
             }
         }
-        let mut turns = BTreeMap::new();
-        let mut removals = FuturesUnordered::new();
+        let mut owners = BTreeMap::new();
         for subscription in &subscriptions {
-            let turn = turns
+            owners
                 .entry(subscription.settings().owned_subscription())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone();
-            removals.push(Box::pin(
-                self.remove_pulsar_subscription(subscription, turn),
-            ));
+                .or_insert_with(Vec::new)
+                .push(subscription);
         }
+        let mut removals = owners
+            .into_values()
+            .map(|owners| Box::pin(self.remove_pulsar_subscription(owners)))
+            .collect::<FuturesUnordered<_>>();
         while removals.next().await.is_some() {
             nervix_primitives::task::consume_budget().await;
         }
     }
 
-    /// Removes one retiring subscription when its turn is due, and reports a failure.
-    async fn remove_pulsar_subscription(
-        &self,
-        subscription: &RetiringPulsarSubscription<'_>,
-        turn: Arc<Mutex<()>>,
-    ) {
-        let removed = async {
-            let removal = PulsarTopicIngestorPlan::connect_removal(
-                subscription.settings(),
-                subscription.host.handle(),
-            )
-            .await?;
-            removal.remove(&turn).await
-        }
-        .await;
-        if let Err(error) = removed {
-            let report = error.change_context(subscription.retirement_failure());
-            self.events().report_error(format!("{report:#}"));
+    /// Removes one subscription for each of the ingestors `owners` that owned it, and reports every
+    /// failure.
+    async fn remove_pulsar_subscription(&self, owners: Vec<&RetiringPulsarSubscription<'_>>) {
+        let connecting = owners
+            .iter()
+            .map(|owner| {
+                PulsarTopicIngestorPlan::connect_removal(owner.settings(), owner.host.handle())
+            })
+            .collect();
+        let removed = PulsarSubscriptionRemoval::remove_each(connecting).await;
+        for (owner, removed) in owners.iter().zip(removed) {
+            if let Err(error) = removed {
+                let report = error.change_context(owner.retirement_failure());
+                self.events().report_error(format!("{report:#}"));
+            }
         }
     }
 

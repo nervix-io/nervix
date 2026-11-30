@@ -2608,13 +2608,19 @@ revision, so the removals must not add up: however many ingestors a rebuild reti
 brokers that do not answer no longer than one removal, the driver's ten-second connection timeout.
 An entity swap retires its inputs one after another.
 
-Ingestors that own one subscription take turns joining and unsubscribing it, in no set order, because
-the broker refuses to unsubscribe while another consumer is connected to the subscription. The
-connection is not part of the turn, so a broker that does not answer never holds up another
-ingestor's removal. The wait for a turn counts toward the removal's time, and a removal whose turn
-does not come within it ends with `RemovalDeadline`. One topic and one subscription name are one
-subscription, whatever broker address each ingestor was given, because a node cannot tell whether two
-addresses reach one broker.
+Several ingestors may own one subscription. Their removals run at once like every other, and the
+broker refuses to unsubscribe while another consumer is connected to the subscription. A removal the
+broker refuses for that tries once more, one after another, when every other removal of the
+subscription has ended. The broker itself says who else is connected, so this does not depend on the
+address each ingestor was given: one broker cluster answers at several addresses, and a node cannot
+tell which of them name the same one.
+
+Nothing waits for another removal before the broker has refused it. A broker that does not answer, or
+stops answering after the connection, therefore holds up only the removal it was asked for, also when
+another cluster has a subscription of the same topic and name. A removal the broker refused waits for
+the others, and that wait counts toward its own time: one whose time is over by then ends with
+`RemovalDeadline`. A lone removal the broker refuses, because someone else is connected, is reported
+at once.
 
 Opening an owned subscription joins it. A provisioned subscription is joined by the instance's
 first resume instead, because a failed open ends the domain's execution start while a failed resume
