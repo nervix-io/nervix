@@ -28,7 +28,7 @@ fn pubsub_declarations_match_the_unacknowledged_transport() {
 
     assert_eq!(ingest.delivery, &[DeclaredDelivery::NO_ACK]);
     assert_eq!(ingest.position_class, PositionClass::None);
-    assert!(!ingest.executes_on_every_cluster_node);
+    assert!(!ingest.host.execution.is_every_node());
     assert_eq!(
         ingest.acknowledgement_confirmation,
         AcknowledgementConfirmation::None

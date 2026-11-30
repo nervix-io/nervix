@@ -4102,10 +4102,15 @@ never reports itself as cancelled. The executor keeps admission, charges and can
 the protocol it runs is the one the models explore.
 
 Connector entity regrouping preserves the existing production owners and synchronization protocols.
-The host composition lives in `runtime::ingestors::<connector>` and
-`runtime::emitter_connectors::<connector>`; concrete engines live below entity modules in their
-connector crates. Kind declarations and startup label derivation add no hot-path shared state,
-lock, concurrent map or memory-ordering protocol. OTEL entities delegate to one private encoder.
+One composition path on each side, `runtime::ingestors::composition` and
+`runtime::emitter_connectors::composition`, opens every connector; the conversion of each entity's
+plan lives in `runtime::ingestors::<connector>` and `runtime::emitter_connectors::<connector>`, and
+concrete engines live below entity modules in their connector crates. Kind declarations, the host
+policy an entity declares and startup label derivation add no hot-path shared state, lock,
+concurrent map or memory-ordering protocol: a unit's host keeps the intake its entity declares as a
+copied value for its whole lifetime. The registered `composition_shuttle_tests` compose units through
+the production path under each read policy and explore a pause that meets the read, the dispatch and
+the replay. OTEL entities delegate to one private encoder.
 The HTTP and WebSockets endpoint wrappers share an intake owner whose drop still ends the exact
 binding lifetime. Their existing host Shuttle checks and lifecycle Deloxide lanes remain the
 concurrency evidence; moving these owners requires current inventory paths, not a new protocol model.

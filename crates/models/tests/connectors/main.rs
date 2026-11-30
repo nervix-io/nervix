@@ -19,27 +19,29 @@ use nervix_models::{
     AckWindow, AlterEmitter, AlterEmitterError, AlterEmitterOperation, BatchMessageLimit,
     BatchUnavailability, ClickHouseEmitter, ClickHouseEmitterEntity, ClickHouseTableEmitter,
     ClickHouseValueMapping, ClientConsumerEmitter, ClientEmitterEntity, ClientIngestMode,
-    ClientIngestorEntity, ClientName, ConnectorKind, EmitterBatchLegality, EmitterBatchPolicy,
-    EmitterBodyForm, EmitterClientReference, EmitterEntity, EmitterEntityKind, EmitterReference,
-    EmitterValueMapping, EndpointIngestMode, EndpointType, Expression, HeaderLayout, HeaderModel,
-    HttpEmitterEntity, HttpEndpointIngestor, HttpIngestor, HttpIngestorEntity, IcebergCatalog,
-    IcebergEmitter, IcebergEmitterEntity, IcebergTableEmitter, IngestAcknowledgement,
-    IngestQuiesceMode, IngestQuiesceOverflow, IngestorEntity, IngestorEntityKind,
-    IngestorMetadataType, IngestorReferenceKind, KafkaEmitterEntity, KafkaIngestMode,
-    KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model,
-    ModelKind, MongoDbCollectionEmitter, MongoDbConflictAction, MongoDbEmitter,
-    MongoDbEmitterEntity, MqttEmitterEntity, MqttIngestMode, MqttIngestorEntity, MqttQos,
-    MqttSession, MqttTopicIngestor, MySqlConflictAction, MySqlEmitter, MySqlEmitterEntity,
-    MySqlTableEmitter, NatsEmitterEntity, NatsIngestorEntity, OtelEmitter, OtelEmitterEntity,
-    OtelLogsEmitter, OtelMappings, OtelMetric, OtelMetricKind, OtelMetricsEmitter,
-    OtelTracesEmitter, PostgresConflictAction, PostgresEmitter, PostgresEmitterEntity,
-    PostgresTableEmitter, PrometheusIngestorEntity, PulsarEmitterEntity, PulsarIngestorEntity,
-    PulsarTopicEmitter, RabbitMqEmitterEntity, RabbitMqIngestorEntity, RedisEmitter,
-    RedisEmitterEntity, RedisIngestor, RedisIngestorEntity, RedisPubSubEmitter,
-    RedisPubSubIngestMode, RedisPubSubIngestor, RetryPolicy, SchemaName, SentryEmitter,
-    SentryEmitterEntity, SentryEventEmitter, SqsEmitterEntity, SqsIngestorEntity,
-    SyslogEmitterEntity, SyslogIngestorEntity, WebsocketsEndpointIngestor,
-    WebsocketsIngestorEntity, ZeroMqEmitterEntity, ZeroMqIngestorEntity,
+    ClientIngestorEntity, ClientName, ConnectorKind, DeclaredIntakeBatch, DeclaredPolls,
+    EmitterBatchLegality, EmitterBatchPolicy, EmitterBodyForm, EmitterClientReference,
+    EmitterEntity, EmitterEntityKind, EmitterReference, EmitterValueMapping, EndpointIngestMode,
+    EndpointType, Expression, FirstPoll, HeaderLayout, HeaderModel, HttpEmitterEntity,
+    HttpEndpointIngestor, HttpIngestor, HttpIngestorEntity, IcebergCatalog, IcebergEmitter,
+    IcebergEmitterEntity, IcebergTableEmitter, IngestAcknowledgement, IngestQuiesceMode,
+    IngestQuiesceOverflow, IngestorDrive, IngestorEntity, IngestorEntityKind, IngestorExecution,
+    IngestorHostPolicy, IngestorMetadataType, IngestorReferenceKind, IntakeFlush,
+    KafkaEmitterEntity, KafkaIngestMode, KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicEmitter,
+    KafkaTopicIngestor, Literal, Model, ModelKind, MongoDbCollectionEmitter, MongoDbConflictAction,
+    MongoDbEmitter, MongoDbEmitterEntity, MqttEmitterEntity, MqttIngestMode, MqttIngestorEntity,
+    MqttQos, MqttSession, MqttTopicIngestor, MySqlConflictAction, MySqlEmitter, MySqlEmitterEntity,
+    MySqlTableEmitter, NatsEmitterEntity, NatsIngestorEntity, NodeResolverUse, OtelEmitter,
+    OtelEmitterEntity, OtelLogsEmitter, OtelMappings, OtelMetric, OtelMetricKind,
+    OtelMetricsEmitter, OtelTracesEmitter, PollIntakeBatch, PostgresConflictAction,
+    PostgresEmitter, PostgresEmitterEntity, PostgresTableEmitter, PrometheusIngestorEntity,
+    PulsarEmitterEntity, PulsarIngestorEntity, PulsarTopicEmitter, QuiescedIntake,
+    RabbitMqEmitterEntity, RabbitMqIngestorEntity, RedisEmitter, RedisEmitterEntity, RedisIngestor,
+    RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubIngestMode, RedisPubSubIngestor,
+    RetryPolicy, SchemaName, SentryEmitter, SentryEmitterEntity, SentryEventEmitter,
+    SqsEmitterEntity, SqsIngestorEntity, SyslogEmitterEntity, SyslogIngestorEntity,
+    WebsocketsEndpointIngestor, WebsocketsIngestorEntity, ZeroMqEmitterEntity,
+    ZeroMqIngestorEntity,
 };
 use rstest::rstest;
 use strum::IntoEnumIterator as _;
@@ -257,22 +259,60 @@ struct IngestorDeclaration {
     headers: Option<HeaderModel>,
     /// The metadata fields it declares, by name and type, in declared order.
     metadata: &'static [(&'static str, IngestorMetadataType)],
-    every_node: bool,
+    host: IngestorHostPolicy,
+    /// What becomes of input it takes in while it is paused.
+    quiesced: QuiescedIntake,
     reference: IngestorReferenceKind,
 }
 
+/// The policy of an entity whose transport the host reads on the node each unit is scheduled on,
+/// and whose driver resolves what it connects to.
+fn reads(flush: IntakeFlush) -> IngestorHostPolicy {
+    IngestorHostPolicy {
+        execution: IngestorExecution::ScheduledNode,
+        drive: IngestorDrive::Reads { flush },
+        resolver: NodeResolverUse::Unused,
+    }
+}
+
+/// The policy of an entity whose transport the host reads on the node each unit is scheduled on,
+/// and whose connector dials through its node's resolver.
+fn reads_through_the_resolver(flush: IntakeFlush) -> IngestorHostPolicy {
+    IngestorHostPolicy {
+        resolver: NodeResolverUse::Required,
+        ..reads(flush)
+    }
+}
+
+/// The policy of an entity the host polls on the node each unit is scheduled on.
+fn polls(first: FirstPoll, batch: PollIntakeBatch) -> IngestorHostPolicy {
+    IngestorHostPolicy {
+        execution: IngestorExecution::ScheduledNode,
+        drive: IngestorDrive::Polls(DeclaredPolls { first, batch }),
+        resolver: NodeResolverUse::Required,
+    }
+}
+
+/// The policy of an entity whose input every node's own listeners hand to the host.
+fn listens() -> IngestorHostPolicy {
+    IngestorHostPolicy {
+        execution: IngestorExecution::EveryNode,
+        drive: IngestorDrive::Requests,
+        resolver: NodeResolverUse::Unused,
+    }
+}
+
 fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
-    let headers_only = |headers, connector| IngestorDeclaration {
-        headers,
-        metadata: &[],
-        every_node: false,
-        reference: IngestorReferenceKind::Client(connector),
-    };
     match kind {
         IngestorEntityKind::Client(ClientIngestorEntity::Producer) => IngestorDeclaration {
             headers: None,
             metadata: &[("user", IngestorMetadataType::String)],
-            every_node: false,
+            host: IngestorHostPolicy {
+                execution: IngestorExecution::ScheduledNode,
+                drive: IngestorDrive::Sessions,
+                resolver: NodeResolverUse::Unused,
+            },
+            quiesced: QuiescedIntake::Decided,
             reference: IngestorReferenceKind::Schema,
         },
         IngestorEntityKind::Http(HttpIngestorEntity::Request) => IngestorDeclaration {
@@ -281,7 +321,8 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("status", IngestorMetadataType::U16),
                 ("polled_at", IngestorMetadataType::Datetime),
             ],
-            every_node: false,
+            host: polls(FirstPoll::Immediate, PollIntakeBatch::OneMessage),
+            quiesced: QuiescedIntake::Decided,
             reference: IngestorReferenceKind::Client(ConnectorKind::Http),
         },
         IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic) => IngestorDeclaration {
@@ -295,7 +336,8 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("timestamp_type", IngestorMetadataType::String),
                 ("tombstone", IngestorMetadataType::Bool),
             ],
-            every_node: false,
+            host: reads(IntakeFlush::WithIngestGroup),
+            quiesced: QuiescedIntake::Dispatched,
             reference: IngestorReferenceKind::Client(ConnectorKind::Kafka),
         },
         IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic) => IngestorDeclaration {
@@ -312,7 +354,8 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("redelivery_count", IngestorMetadataType::I64),
                 ("partition", IngestorMetadataType::I32),
             ],
-            every_node: false,
+            host: reads(IntakeFlush::WithIngestGroup),
+            quiesced: QuiescedIntake::Dispatched,
             reference: IngestorReferenceKind::Client(ConnectorKind::Pulsar),
         },
         IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic) => IngestorDeclaration {
@@ -327,7 +370,8 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("correlation_data", IngestorMetadataType::Bytes),
                 ("message_expiry", IngestorMetadataType::U32),
             ],
-            every_node: false,
+            host: reads_through_the_resolver(IntakeFlush::EachIntakeOfAcknowledgedMode),
+            quiesced: QuiescedIntake::Decided,
             reference: IngestorReferenceKind::Client(ConnectorKind::Mqtt),
         },
         IngestorEntityKind::Nats(NatsIngestorEntity::Subject) => IngestorDeclaration {
@@ -336,7 +380,8 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("subject", IngestorMetadataType::String),
                 ("reply", IngestorMetadataType::String),
             ],
-            every_node: false,
+            host: reads(IntakeFlush::WithIngestGroup),
+            quiesced: QuiescedIntake::Decided,
             reference: IngestorReferenceKind::Client(ConnectorKind::Nats),
         },
         IngestorEntityKind::Nats(NatsIngestorEntity::Stream) => IngestorDeclaration {
@@ -350,7 +395,8 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("timestamp", IngestorMetadataType::Datetime),
                 ("delivered", IngestorMetadataType::U64),
             ],
-            every_node: false,
+            host: reads(IntakeFlush::WithIngestGroup),
+            quiesced: QuiescedIntake::Decided,
             reference: IngestorReferenceKind::Client(ConnectorKind::Nats),
         },
         IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue) => IngestorDeclaration {
@@ -372,7 +418,8 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("expiration", IngestorMetadataType::String),
                 ("timestamp", IngestorMetadataType::Datetime),
             ],
-            every_node: false,
+            host: reads_through_the_resolver(IntakeFlush::WithIngestGroup),
+            quiesced: QuiescedIntake::Dispatched,
             reference: IngestorReferenceKind::Client(ConnectorKind::RabbitMq),
         },
         IngestorEntityKind::Redis(RedisIngestorEntity::PubSub) => IngestorDeclaration {
@@ -381,7 +428,8 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("channel", IngestorMetadataType::String),
                 ("pattern", IngestorMetadataType::String),
             ],
-            every_node: false,
+            host: reads_through_the_resolver(IntakeFlush::WithIngestGroup),
+            quiesced: QuiescedIntake::Decided,
             reference: IngestorReferenceKind::Client(ConnectorKind::Redis),
         },
         IngestorEntityKind::Prometheus(PrometheusIngestorEntity::Query) => IngestorDeclaration {
@@ -390,12 +438,24 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("query", IngestorMetadataType::String),
                 ("evaluated_at", IngestorMetadataType::Datetime),
             ],
-            every_node: false,
+            host: polls(
+                FirstPoll::AfterOnePeriod,
+                PollIntakeBatch::Declared(DeclaredIntakeBatch {
+                    holds: "samples the host takes in as one intake batch",
+                    messages: 1024,
+                    unit: "samples",
+                }),
+            ),
+            quiesced: QuiescedIntake::Decided,
             reference: IngestorReferenceKind::Client(ConnectorKind::Prometheus),
         },
-        IngestorEntityKind::ZeroMq(ZeroMqIngestorEntity::Pull) => {
-            headers_only(None, ConnectorKind::ZeroMq)
-        }
+        IngestorEntityKind::ZeroMq(ZeroMqIngestorEntity::Pull) => IngestorDeclaration {
+            headers: None,
+            metadata: &[],
+            host: reads(IntakeFlush::WithIngestGroup),
+            quiesced: QuiescedIntake::Decided,
+            reference: IngestorReferenceKind::Client(ConnectorKind::ZeroMq),
+        },
         IngestorEntityKind::Sqs(SqsIngestorEntity::Queue) => IngestorDeclaration {
             headers: Some(HeaderModel::exact(HeaderLayout::LastWins)),
             metadata: &[
@@ -408,7 +468,8 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("sequence_number", IngestorMetadataType::String),
                 ("sender_id", IngestorMetadataType::String),
             ],
-            every_node: false,
+            host: reads_through_the_resolver(IntakeFlush::WithIngestGroup),
+            quiesced: QuiescedIntake::Dispatched,
             reference: IngestorReferenceKind::Client(ConnectorKind::Sqs),
         },
         IngestorEntityKind::Http(HttpIngestorEntity::Endpoint) => IngestorDeclaration {
@@ -421,14 +482,16 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("host", IngestorMetadataType::String),
                 ("remote_ip", IngestorMetadataType::String),
             ],
-            every_node: true,
+            host: listens(),
+            quiesced: QuiescedIntake::Decided,
             reference: IngestorReferenceKind::Endpoint(EndpointType::Http),
         },
         IngestorEntityKind::Websockets(WebsocketsIngestorEntity::Connection) => {
             IngestorDeclaration {
                 headers: Some(HeaderModel::lowercase(HeaderLayout::RepeatsByName)),
                 metadata: &[("frame_type", IngestorMetadataType::String)],
-                every_node: false,
+                host: reads_through_the_resolver(IntakeFlush::EachIntake),
+                quiesced: QuiescedIntake::Decided,
                 reference: IngestorReferenceKind::Client(ConnectorKind::Websockets),
             }
         }
@@ -440,7 +503,8 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("path", IngestorMetadataType::String),
                 ("remote_ip", IngestorMetadataType::String),
             ],
-            every_node: true,
+            host: listens(),
+            quiesced: QuiescedIntake::Decided,
             reference: IngestorReferenceKind::Endpoint(EndpointType::Websockets),
         },
         IngestorEntityKind::Syslog(SyslogIngestorEntity::Listener) => IngestorDeclaration {
@@ -451,14 +515,18 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
                 ("tls_peer", IngestorMetadataType::String),
                 ("remote_ip", IngestorMetadataType::String),
             ],
-            every_node: true,
+            host: IngestorHostPolicy {
+                execution: IngestorExecution::EveryNode,
+                ..reads(IntakeFlush::WithIngestGroup)
+            },
+            quiesced: QuiescedIntake::Decided,
             reference: IngestorReferenceKind::Client(ConnectorKind::Syslog),
         },
     }
 }
 
 #[test]
-fn every_source_pair_declares_its_headers_metadata_execution_and_reference() {
+fn every_source_pair_declares_its_headers_metadata_host_policy_and_reference() {
     for kind in IngestorEntityKind::all() {
         let expected = source_declaration(kind);
         let declared = kind.capabilities();
@@ -471,10 +539,8 @@ fn every_source_pair_declares_its_headers_metadata_execution_and_reference() {
             .map(|field| (field.name(), field.ty()))
             .collect::<Vec<_>>();
         assert_eq!(metadata, expected.metadata, "{kind:?}");
-        assert_eq!(
-            declared.executes_on_every_cluster_node, expected.every_node,
-            "{kind:?}"
-        );
+        assert_eq!(declared.host, expected.host, "{kind:?}");
+        assert_eq!(declared.quiesced_intake(), expected.quiesced, "{kind:?}");
         assert_eq!(declared.reference, expected.reference, "{kind:?}");
         assert_eq!(
             kind.client_connector(),
@@ -522,7 +588,7 @@ fn a_transport_source_states_what_its_pair_declares() {
             assert_eq!(source.reads_headers(), declared.reads_headers());
             assert_eq!(
                 source.executes_on_every_cluster_node(),
-                declared.executes_on_every_cluster_node
+                declared.host.execution.is_every_node()
             );
             assert_eq!(source.entity_kind(), declared.reference.model_kind());
             assert!(source.supports_quiesce(source.quiesce()), "{source:?}");

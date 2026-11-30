@@ -57,9 +57,10 @@ use crate::{
     AcknowledgementConfirmation, ClientConfigEntry, ClientDeclaration, ClientName, ClientPooling,
     ClientResourceMount, ConnectorKind, DeclaredDelivery, DeclaredQuiesce, EndpointIngestMode,
     EndpointName, EndpointType, HeaderLayout, HeaderModel, IngestAcknowledgement,
-    IngestQuiesceMode, IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
+    IngestQuiesceMode, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
+    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
+    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
+    IntakeFlush, NodeResolverUse, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
     PositionClass, SignalingProtocolName,
 };
 
@@ -314,7 +315,13 @@ impl IngestorDeclaration for WebsocketsConnectionIngestor {
         headers: Some(HeaderModel::lowercase(HeaderLayout::RepeatsByName)),
         metadata: WEBSOCKETS_CONNECTION_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::EachIntake,
+            },
+            resolver: NodeResolverUse::Required,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Websockets),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -404,7 +411,11 @@ impl IngestorDeclaration for WebsocketsEndpointIngestor {
         headers: Some(HeaderModel::lowercase(HeaderLayout::RepeatsByName)),
         metadata: WEBSOCKETS_ENDPOINT_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: true,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::EveryNode,
+            drive: IngestorDrive::Requests,
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Endpoint(EndpointType::Websockets),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,

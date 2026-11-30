@@ -29,7 +29,7 @@ fn subject_ingestion_declares_an_unacknowledged_queue_subscription() {
         ingest.reference,
         IngestorReferenceKind::Client(ConnectorKind::Nats)
     );
-    assert!(!ingest.executes_on_every_cluster_node);
+    assert!(!ingest.host.execution.is_every_node());
     assert_eq!(ingest.delivery, &[DeclaredDelivery::NO_ACK]);
     assert_eq!(
         ingest.declared_delivery(IngestDeliveryKind::AckSequential),
@@ -640,7 +640,7 @@ fn stream_ingestion_declares_acknowledged_pulls_answered_by_the_server() {
         ingest.reference,
         IngestorReferenceKind::Client(ConnectorKind::Nats)
     );
-    assert!(!ingest.executes_on_every_cluster_node);
+    assert!(!ingest.host.execution.is_every_node());
     assert_eq!(
         ingest.delivery,
         &[
