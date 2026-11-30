@@ -563,8 +563,7 @@ async fn run_paced(
     sleep(Duration::from_secs(60)).await;
     shutdown_tx.send_replace(true);
     running.await.assured("the paced loop ends without a panic");
-    let failures = lifecycle.lock().transport_failures.clone();
-    failures
+    lifecycle.lock().transport_failures.clone()
 }
 
 fn transient(wait: u64) -> (ConnectorOutcome, Duration) {
