@@ -68,7 +68,7 @@ The semantic shape carries the selected kind through each boundary:
 | Vocabulary | Each connector module declares its client Model, per-entity Models and modes, entity enums, external-name rules and capabilities. `IngestorEntity` and `EmitterEntity` nest connector then entity; the entity Model carries only that entity's fields. |
 | Language | The chosen head selects that entity's body parser and produces its structured Model once. Alterations retain the selected pair and its typed replacement operations. |
 | Decisions | Validation resolves the declared references and capabilities. `IngestorConnectorPlan` and `EmitterConnectorPlan` nest connector then entity, with a typed leaf for each implementation. |
-| Data plane | A per-connector composition module consumes the leaf plan and opens the matching concrete entity implementation. The host executes the plan without reading a Model. |
+| Data plane | One composition path on each side opens the matching concrete entity implementation; each leaf plan supplies only its conversion to its connector's own plan. The host executes the plan without reading a Model. |
 
 The vocabulary's shared declaration macros derive kind accessors, metadata and conversions from
 the per-connector entity declarations. Their outer unions list connectors, so a second entity
@@ -88,11 +88,32 @@ signal-dependent encoding and transport.
 
 `IngestorConnector::KIND` is the concrete ingestor's compile-time vocabulary declaration.
 `EmitterLifecycle::kind()` returns the emitter's declaration through the object-safe lifecycle
-contract; concrete emitters expose the same declaration as `KIND`. The server's external-connector
-composition arms contain constant assertions matching each concrete `KIND` to the entity its plan
-arm constructs.
-A mismatched declaration fails compilation. Exhaustive plan matches select the constructor; the
-assertion checks its declared identity, while owner tests and public scenarios verify its behavior.
+contract; concrete emitters expose the same declaration as `KIND`. The server's conversion of each
+leaf plan contains a constant assertion matching the concrete `KIND` to the entity the plan
+constructs.
+A mismatched declaration fails compilation. One exhaustive match on each side selects the leaf plan
+a variant carries; the assertion checks its declared identity, while owner tests and public scenarios
+verify its behavior.
+
+Every unit then takes the same steps, in the same order. An ingestor unit's path parses the
+acknowledgement its delivery mode declares, refuses a node without the resolver its entity requires,
+renders the client it reads through with its templates and resource mounts, prepares what its
+connector reaches on this node beyond the shared services, converts its start plan to its
+connector's plan, opens the connector, and pairs it with the host loop and the intake its entity
+[declares](#ingestor-host-policy). A plan that pairs its entity with a loop the entity does not
+declare fails compilation. An emitter's path prepares the input the host hands the connector, which
+is its codec, its request body or its compiled `VALUES` columns, takes the handle with the lease of a
+client its entity shares, converts its start plan, opens the connector, and pairs it with that input.
+A step that fails ends the composition before the next one runs, and an ingestor unit is registered
+only after the last, so one that cannot start leaves nothing running.
+
+A leaf plan supplies only what its statement decided and what is particular to its connector: the
+client it reads through, the domain offsets or compiled signaling protocol its connector reaches, the
+input its connector takes, and the conversion itself. It states nothing of how the host runs it.
+Rendering a client for the unit that connects is one function on both sides, which names the unit's
+index only for a connector whose clients render it. The MQTT ingestor's connector compares the
+sessions of all its instances, so its node renders every instance once and shares that rendering
+between the units it runs.
 
 HTTP request and WebSockets connection ingestors live in their connector crates. Their endpoint
 entities are concrete host-owned ingestors over a shared private intake binding mechanism. The
@@ -110,10 +131,10 @@ resolves its label once outside batch publication. There is no separate server s
 table.
 
 Adding a second entity keeps this ownership: extend the connector's vocabulary declaration and
-typed union, add its own grammar body, plan leaf, implementation and composition assertion, and
-extend the entity-based generators, conformance tests and runtime capability inventory. Console
-choices and previews consume the declared pair. Shared encoders stay private, and neither a body
-selector nor an implementation mode substitutes for the new entity. The
+typed union, add its own grammar body, plan leaf, implementation, and plan conversion with its
+assertion, and extend the entity-based generators, conformance tests and runtime capability
+inventory. Console choices and previews consume the declared pair. Shared encoders stay private,
+and neither a body selector nor an implementation mode substitutes for the new entity. The
 [integration checklist](#adding-an-integration) applies to an additional entity as well as a new
 connector crate.
 
@@ -122,7 +143,7 @@ connector crate.
 | Layer | Responsibility |
 | --- | --- |
 | Vocabulary and registry | Define and validate ingestor capabilities, schemas, delivery modes, header availability, branches, and references before activation. The vocabulary nests every ingestor and emitter Model by connector and entity, and each pair declares its capabilities once there. The registry names no connector crate. |
-| Decision and composition | Convert a validated Model into a typed ingestor or emitter start plan once. The registry decides every ingestor's connector plan together with its codec and lowered routes, validating the ingestor name, kind, client and route identities as one decision. The server is the composition root and the only crate that names every integration. It resolves client resource mounts before opening a connector. |
+| Decision and composition | Convert a validated Model into a typed ingestor or emitter start plan once. The registry decides every ingestor's connector plan together with its codec and lowered routes, validating the ingestor name, kind, client and route identities as one decision. The server is the composition root and the only crate that names every integration. One composition path on each side resolves client resource mounts, opens the connector and pairs it with the host. |
 | `nervix-connector` | Define ingestor and emitter operations, typed boundary values, the host handle of each side with the services it hands over, and the pooled client a host opens and leases. It knows neither a driver nor graph execution state. |
 | `nervix-connector-*` | Own one integration's driver, connection and configuration interpretation, transport headers, protocol acknowledgements, and per-record results. A crate implements the ingestor contract, the emitter contract, or both. |
 | Host data plane | Own tasks, intake and Arrow decoding, branch routing and retention of held emitter work, ACK trees, quiesce, buffering, retry and flush scheduling, metrics, events, and drain. It executes typed plans; it does not parse Plexus or read a Model during data-plane execution. |
@@ -305,7 +326,8 @@ nothing leased, so the host's next attempt opens it again.
 dev-dependency. Product code never names it. It implements the broker and paced ingestor
 boundaries and the record, mapped-row, row-request and HTTP-request emitter boundaries. Its
 family kinds use the vocabulary's existing entity declarations; it introduces no connector
-kind or Plexus statement.
+kind or Plexus statement. `FakeEntityIngestor` is the scripted ingestor of any one entity a
+connector serves, so a test observes what a host makes of that entity's own declaration.
 
 `FakeIngestorHost` and `FakeEmitterHost` put scripted services behind the two host handles. A
 test gives its host exactly the services its connector takes, such as a resolver, an executor, a
@@ -1209,7 +1231,7 @@ The declaration crosses each boundary once, without becoming runtime graph polic
 | --- | --- |
 | Plexus grammar and completion | The connector/entity head, locator and option forms, mode bodies, header, metadata and payload names, and valid choices. |
 | Registry and planner | Reference kinds, exact value and option requirements, legal modes, envelopes and batching; validation produces a typed plan before execution. |
-| Connector host | The validated plan and declared metadata, payload facts, bounds and waits; the host owns routing, retry, quiesce, flush and acknowledgements. |
+| Connector host | The validated plan, the declared [host policy](#ingestor-host-policy), metadata, payload facts, bounds and waits; the host owns routing, retry, quiesce, flush and acknowledgements. |
 | Console and inspection | Entity choices, confidential client keys, effective defaults and the canonical or descriptive presentation. |
 | Manuals and checks | The generated capability matrix, conformance tests and scenario inventory described below. |
 
@@ -1222,7 +1244,7 @@ or scenario registration, but neither substitutes for observing the transport.
 
 | Side | What the entity declares |
 | --- | --- |
-| Ingestor | Header reads, the typed metadata fields in their order, every-node execution, the reference its body names, its position class and acknowledgement confirmation; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
+| Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
 | Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there and an example, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, and every entity refuses clauses and keys it does not declare. |
 | Client | Whether it is pooled and bounds its pool with `POOL SIZE`, who reads its `CONFIG` keys (Nervix, the driver, or Nervix while the driver reads the address URL's query or the object store's and catalog's property namespaces), and the options its statement writes, such as a WebSocket client's signaling protocol. Every client declares its CONFIG key names, required or optional presence, value type, confidentiality, file role and Nervix or driver ownership, and which of its entities read each key: every ingestor and emitter that references the client, or only its ingestors or only its emitters. Only a client both sides reference declares a key for one side; a SYSLOG client does. The registry enforces that declaration where a statement binds a client, at `CREATE` and at every alteration that changes the client: an entity refuses a client that sets a key only the other side reads, naming the key and the side that reads it. A key may also be conditioned on another key's declared choice, as a SYSLOG TLS file is on `protocol`, which `CREATE CLIENT` holds it to. What an entity demands of a client beyond those declarations is the entity's own rule, which it applies at the same binding: a SYSLOG LISTENER binds only a literal socket address, requires a TLS identity, and refuses `connect_timeout_ms` where it performs no handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Validation, composed-grammar completion, public inspection and the generated key reference read this one schema. |
 
@@ -1997,7 +2019,7 @@ The host runs four ingestor loop families, with a listener using the broker loop
 | Family | Host behavior | Ingestor behavior |
 | --- | --- | --- |
 | Broker and listener | Open instances, manage readiness and quiesce, request batches and await each read to completion, cancelling a read that a quiesce change or a stop meets, decode and dispatch, wait for ACK roots when configured, then acknowledge or reject positions and pace retry. | Subscribe, receive and end a cancelled read with what it already took, expose transport positions and metadata, and perform transport ACK or rejection. Syslog is a listener with no broker ACK. |
-| Paced | Bind and wait on the domain cadence, hand the scheduled instant to one poll, admit its returned messages without broker ACKs in intake batches no larger than the bound its composition declares, each executed as its own ingest group, and report poll failures. | HTTP and Prometheus perform one transport poll; they do not bind a domain clock or choose the cadence. An HTTP poll answers one message; Prometheus declares 1024 samples per intake batch. |
+| Paced | Bind and wait on the domain cadence, hand the scheduled instant to one poll, admit its returned messages without broker ACKs in intake batches no larger than the bound its entity declares, each executed as its own ingest group, and report poll failures. | HTTP and Prometheus perform one transport poll; they do not bind a domain clock or choose the cadence. An HTTP poll answers one message; Prometheus declares 1024 samples per intake batch. |
 | Request scoped | Bind endpoint routes to request intake, admit and dispatch each request there, replay retained quiesce work, then unbind on close. | The endpoint ingestor has no polling transport or broker position. |
 | Client batches | Keep the producers of one client ingestor, admit their batches one at a time through one admission worker per execution, give each admitted batch one ACK root, and answer each batch with its outcome. | There is no ingestor connector: producers submit Arrow IPC batches through the session protocol. |
 
@@ -2125,6 +2147,38 @@ sequenceDiagram
         Host->>Host: Apply declared retry policy
     end
 ```
+
+### Ingestor host policy
+
+Every ingestor entity declares, once in the vocabulary beside its other capabilities, how the host
+runs all of its ingestors. The composition path reads that declaration through the connector's
+`KIND`, and the generated [capability matrix](./connector-capabilities.md) renders it. A start plan
+states none of it, so no composer decides any of it a second time.
+
+| Part of the policy | What it says |
+| --- | --- |
+| Execution | Whether the node a unit is scheduled on runs it, or every live node, because each binds a listener of its own: `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT` and `SYSLOG LISTENER`. |
+| Drive | Which host loop drives the connector: the broker loop reads one batch after another, the paced loop polls on the statement's `EVERY`, this node's listeners hand each request over on its own path, or application sessions submit batches. |
+| Flush of a read intake | When an intake the graph acknowledges nothing for leaves its ingest group: with the group, once it is full or idle, after every intake, as for `WEBSOCKETS CONNECTION`, or after every intake of a mode that acknowledges, as for `MQTT TOPIC`. An acknowledged batch dispatched as it is read is always a group of its own. A request is one too, and so is each intake batch of a poll. |
+| First poll and intake batch | Whether a polled entity's first poll is due as soon as its cadence binds (`HTTP REQUEST`) or one period later (`PROMETHEUS QUERY`), and the most messages of one poll that enter the graph together, which the host lowers to the rows one ingest group holds on its node. |
+| Node resolver | Whether the connector resolves every host it dials through its node's resolver. A node that runs without one refuses the start before anything of such a connector runs. |
+
+Two parts of how an ingestor runs follow from other declarations instead of being stated again.
+What becomes of input the broker loop takes in while its ingestor is paused follows from the
+entity's quiesce modes: where the entity declares `BUFFER` or `DROP`, the loop keeps reading and
+that input passes through the ingestor's quiesce control, and where the entity only suspends, the
+loop reads nothing further and what it had already read is dispatched, never dropped. A poll's
+messages, a request and a session's batch always pass through the control. How many units an
+ingestor runs follows from its declared instancing and the count its statement writes.
+
+No entity declares what happens when the node has no place for an intake: every intake waits for
+one, as [Ingestor boundary](#ingestor-boundary) describes.
+
+Unit tests compose the scripted connector of every entity through the production path and hold each
+one to its declaration: the intake it runs with, what a pause makes of input it had read, its wait
+for a place, the resolver it needs and the instant of its first poll. Registered Shuttle checks
+compose units of each read policy and explore a pause that meets the read, the dispatch and the
+replay.
 
 ### Ingestor loops while a delivery is held
 
@@ -2400,7 +2454,7 @@ however the template spells its `{{instance}}` placeholder.
 Stopping an execution retains its persistent broker state. Retiring a declared input is a
 separate host operation after its exact ingestor tasks stop. The host compares the previous and
 replacement typed plans, including a stopped domain's passive plan, on the previous scheduled
-owner. The MQTT composition root resolves their client entries and retains their resource mounts
+owner. The MQTT retirement resolves their client entries and retains their resource mounts
 through the operation. The connector validates an immutable catalog of configured broker
 endpoints and effective client identities; matching subscription settings retain their sessions.
 Each distinct obsolete identity is retired once, including a declaration that repeats an explicit
@@ -2518,7 +2572,7 @@ redelivery request as a rewind on a `FAILOVER` or `EXCLUSIVE` subscription, and 
 clear its receive queue, so a rejection there can deliver the messages behind it twice; the
 position class stays replayable and delivery at least once.
 
-The Pulsar composition root resolves the preceding input's client entries through its pinned mounts
+The Pulsar retirement resolves the preceding input's client entries through its pinned mounts
 and keeps their lease through the removal. The connector connects a client, joins the subscription
 with a durable consumer of its declared type registered under `<domain>~<ingestor>-removal` and
 unsubscribes it,
@@ -4011,12 +4065,12 @@ answer:
   The host reconnects on its policy. Suspension closes the connection while retaining successful
   handshake payloads, which drain before another connection opens; close clears the queue.
   Transport failure requires another resume of the retained ingestor.
-  The host composer currently resolves the named signaling protocol and chooses buffered intake
-  and a flush after each intake. While the host holds its loop, such as while a frame waits for
-  the node's extension workers, the ingestor's hold hook keeps reading so it answers the peer's
-  pings, parking the first data frame it reads for its next read. These transport requirements
-  belong in a connector-owned contract declaration; the composer currently hard-codes them
-  instead. The source ownership header names this boundary violation.
+  The entity's [host policy](#ingestor-host-policy) declares that each intake flushes its ingest
+  group, and its quiesce modes that what it reads while paused passes through the quiesce control.
+  The composition path hands the connector the compiled signaling protocol its client names. While
+  the host holds its loop, such as while a frame waits for the node's extension workers, the
+  ingestor's hold hook keeps reading so it answers the peer's pings, parking the first data frame it
+  reads for its next read.
   The ingestor's position carries no external acknowledgement, and its acknowledge and reject operations are
   no-ops; reconnection supplies no durable replay guarantee. The host owns graph intake, routing,
   quiesce, admission and retry cadence. Server endpoint listeners use the server's request-scoped
@@ -4349,7 +4403,8 @@ drain boundary. This chapter does not redefine those output formats.
 
 1. Declare each entity it serves in the vocabulary: one Model per entity with its
    [declaration](#entity-declarations), which states its modes, quiesce modes, locator, options,
-   body, batching, connector events, [bounds](#bounds-and-deadlines), an ingestor's position class and acknowledgement
+   body, batching, connector events, [bounds](#bounds-and-deadlines), an ingestor's
+   [host policy](#ingestor-host-policy), its position class and acknowledgement
    confirmation as its transport gives them, and every other fact a statement can say about it,
    and a typed name, checked by the entity's own rule, for each external name its statement
    writes. The connector and entity together name the statement's head, such as
@@ -4369,7 +4424,7 @@ drain boundary. This chapter does not redefine those output formats.
    configuration per entity. An additional entity extends that crate; host-owned endpoint and
    native-client entities retain their declared host boundary. Declare `IngestorConnector::KIND`
    or the emitter's `KIND` and `EmitterLifecycle::kind()`, and add the plan-to-implementation
-   compile-time assertion in its server composition module. Derive labels from the vocabulary
+   compile-time assertion beside its plan conversion in the server. Derive labels from the vocabulary
    declaration. A brokered emitter that awaits its broker's answers in
    `MODE ACK` does so through the contract's `ConfirmationWindow`, never a window of its own. An
    emitter answers `finish` for what its client can still hold once a publish returns, as
@@ -4377,8 +4432,9 @@ drain boundary. This chapter does not redefine those output formats.
    ingestor ends a read the host cancels with every message it already took, as
    [Interrupted reads](#interrupted-reads) describes, and adds its row to that table. Its
    `acknowledge` returns at the confirmation its entity declares. The
-   [connector delivery standard](#connector-delivery-standard) lists the remaining rules. Add its
-   composition mapping in the server; do not teach the contract or registry about the driver.
+   [connector delivery standard](#connector-delivery-standard) lists the remaining rules. Add the
+   conversion of its start plan in the server and its arm in that side's one selection; the
+   composition path does the rest. Do not teach the contract or registry about the driver.
 4. Extend entity-based Model, statement and plan generators and their registered Bolero
    properties, preserving every field and the selected pair. Update domain versions and corpora
    when their generated shapes change. Add unit coverage for transport behavior and feature
