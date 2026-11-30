@@ -478,8 +478,7 @@ pub enum ConsensusCommand {
         request_id: uuid::Uuid,
     },
     ActivateLicense {
-        binding: Box<ActivationBinding>,
-        decision: Box<ReceivedLicenseDecision>,
+        reference: nervix_models::CommandExecutionReference,
     },
     ApplyLicenseDecision {
         decision: Box<ReceivedLicenseDecision>,

@@ -10,14 +10,65 @@ use nervix_licensing_protocol::{
     documents::{Decision, DecisionResponse},
     test_fixture::{self, Fixture},
 };
-use nervix_models::Timestamp;
+use nervix_models::{CommandExecutionReference, Timestamp, UserName};
 use nervix_primitives::sync::Arc;
 
 use super::*;
 use crate::{
-    ConsensusCommand, ConsensusConflict, ConsensusResponse, StateMachineData,
-    apply_consensus_command, cluster_identity,
+    CommandExecution, CommandExecutionAdmissionPolicy, CommandExecutionEffect, ConsensusCommand,
+    ConsensusConflict, ConsensusResponse, StateMachineData, apply_consensus_command,
+    cluster_identity,
 };
+
+pub(crate) fn activation_commands(
+    sequence: usize,
+    binding: ActivationBinding,
+    decision: ReceivedLicenseDecision,
+) -> [ConsensusCommand; 2] {
+    let reference =
+        CommandExecutionReference::parse(format!("018bcfe5-6800-7000-8ac7-{sequence:012x}"))
+            .assured("the fixture uses a UUIDv7 command reference");
+    let admitted_at = reference
+        .retry_issued_at()
+        .assured("the UUIDv7 holds its issue time");
+    let execution = CommandExecution::applying(
+        reference.clone(),
+        UserName::parse("operator").assured("fixture user"),
+        None,
+        [3; 32],
+        admitted_at,
+        CommandExecutionEffect::ActivateLicense {
+            binding: Box::new(binding),
+            decision: Box::new(decision),
+            outcome: None,
+        },
+    );
+    [
+        ConsensusCommand::AdmitCommandExecution {
+            execution: Box::new(execution),
+            mutation_domains: Default::default(),
+            policy: CommandExecutionAdmissionPolicy::at(
+                admitted_at,
+                std::time::Duration::from_secs(60),
+                32,
+            ),
+        },
+        ConsensusCommand::ActivateLicense { reference },
+    ]
+}
+
+pub(super) fn admit_activation(
+    state: &mut StateMachineData,
+    binding: ActivationBinding,
+    decision: ReceivedLicenseDecision,
+) -> ConsensusCommand {
+    let [admit, activate] = activation_commands(state.command_executions.len(), binding, decision);
+    assert_eq!(
+        apply_consensus_command(state, &admit).response,
+        ConsensusResponse::Applied
+    );
+    activate
+}
 
 pub(crate) struct SignedFixture {
     pub(crate) signing: Fixture,
@@ -130,10 +181,7 @@ fn activation_refresh_ordering_exact_replay_and_time_are_committed_together() {
     let mut state = fixture.state();
     let received = fixture.received(&fixture.decision, &[]);
     let binding = fixture.binding(&received);
-    let initial = ConsensusCommand::ActivateLicense {
-        binding: Box::new(binding),
-        decision: Box::new(received.clone()),
-    };
+    let initial = admit_activation(&mut state, binding, received.clone());
     assert_eq!(
         apply_consensus_command(&mut state, &initial).response,
         ConsensusResponse::Applied
@@ -252,10 +300,7 @@ fn invalid_signed_binding_never_changes_committed_state_and_reload_is_semantic()
     let binding = fixture.binding(&received);
     let mut wrong = fixture.decision.clone();
     wrong.activation.generation += 1;
-    let rejected = ConsensusCommand::ActivateLicense {
-        binding: Box::new(binding.clone()),
-        decision: Box::new(fixture.received(&wrong, &[])),
-    };
+    let rejected = admit_activation(&mut state, binding.clone(), fixture.received(&wrong, &[]));
     let before = state.licensing.clone();
     assert!(matches!(
         apply_consensus_command(&mut state, &rejected).response,
@@ -447,13 +492,8 @@ fn a_decision_rejected_at_apply_names_its_reason_once_at_the_proposer() {
     let binding = fixture.binding(&received);
     let mut damaged = received.clone();
     damaged.bytes.push('!');
-    let result = apply_consensus_command(
-        &mut state,
-        &ConsensusCommand::ActivateLicense {
-            binding: Box::new(binding),
-            decision: Box::new(damaged),
-        },
-    );
+    let activate = admit_activation(&mut state, binding, damaged);
+    let result = apply_consensus_command(&mut state, &activate);
     assert_eq!(
         result.response,
         ConsensusResponse::Conflict(ConsensusConflict::LicenseDecision {
@@ -481,15 +521,9 @@ fn trust_installation_retains_a_revoked_committed_decision_and_refuses_new_signa
     let mut state = fixture.state();
     let received = fixture.received(&fixture.decision, &[]);
     let binding = fixture.binding(&received);
+    let activate = admit_activation(&mut state, binding, received);
     assert_eq!(
-        apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::ActivateLicense {
-                binding: Box::new(binding),
-                decision: Box::new(received),
-            }
-        )
-        .response,
+        apply_consensus_command(&mut state, &activate).response,
         ConsensusResponse::Applied
     );
     let revocation = WorkingKeyRevocation {

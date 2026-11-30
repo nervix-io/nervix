@@ -535,7 +535,10 @@ feature, so creation and restore commands capture no domain quota, membership ve
 quota refusal and committed grace periods protect no member names. These shapes advance the same
 fingerprint as every other consensus and prerequisite shape.
 
-The current fingerprint also fences signed licensing activation and decision commands, retained trust documents, committed licensing time and transaction refusals projected without executable Models. These consensus request and snapshot shapes share the contract with emitter instance identities.
+The current fingerprint also fences license activation by admitted execution reference, its
+recorded effect, signed licensing decisions, retained trust documents, committed licensing time
+and transaction refusals projected without executable Models. These consensus request and
+snapshot shapes share the contract with emitter instance identities.
 
 It also fences the licensing stop gate: the stop cause a `StopDomain` command carries and a domain
 record retains, and the typed `LicensingStop` refusal of a change that would run a domain, the start

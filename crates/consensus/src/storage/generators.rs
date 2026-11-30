@@ -1221,6 +1221,10 @@ fn command_execution_effect(
         8 => CommandExecutionEffect::ActivateLicense {
             binding: Box::new(crate::licensing::tests::activation_binding(arbitrary)),
             decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
+            outcome: arbitrary
+                .entropy()
+                .flag()
+                .then_some(crate::LicensingCommandOutcome::Applied),
         },
         _ => CommandExecutionEffect::Restore(Box::new(restore_execution(arbitrary))),
     }
@@ -2117,8 +2121,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
             decision: optional(arbitrary, crate::licensing::tests::received_decision).map(Box::new),
         },
         CommandVariant::ActivateLicense => ConsensusCommand::ActivateLicense {
-            binding: Box::new(crate::licensing::tests::activation_binding(arbitrary)),
-            decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
+            reference: arbitrary.retry_reference(),
         },
         CommandVariant::ApplyLicenseDecision => ConsensusCommand::ApplyLicenseDecision {
             decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
