@@ -168,7 +168,7 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
         declaration.acknowledgement_confirmation,
         AcknowledgementConfirmation::Written
     );
-    assert!(!declaration.executes_on_every_cluster_node);
+    assert!(!declaration.host.execution.is_every_node());
     assert_eq!(declaration.options, &[OptionDeclaration::INSTANCES]);
     let mut metadata = Vec::new();
     for field in declaration.metadata.fields() {
