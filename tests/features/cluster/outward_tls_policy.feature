@@ -125,7 +125,7 @@ Feature: Committed outward TLS algorithm policy
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ON GENERAL ERROR LOG;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 MOUNT policy_tls VERSION 1 CONFIG {
         'addr' = '{{redis_restricted_tls_addr}}',
         'tls_ca_file' = '{{policy_tls}}/ca.pem',
@@ -137,12 +137,12 @@ Feature: Committed outward TLS algorithm policy
         FROM redis_main CHANNEL 'policy_in_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
         TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ON GENERAL ERROR LOG;
       CREATE REDIS PUBSUB EMITTER redis_out FROM outgoing
         TO redis_main CHANNEL 'policy_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ON GENERAL ERROR LOG;
       """
     Given constructions of emitter "redis_out" are observed
     When these Plexus commands are executed
