@@ -172,7 +172,7 @@ use crate::{
     registry::{
         BranchAckBoundary, BranchedNodeSpecs, BranchedProcessorNodeSpec,
         BranchedProcessorOperationSpec, BranchedProcessorOutputSpec, BranchedProcessorOutputsSpec,
-        BranchedProcessorSpec, ClientIngestorStartPlan, DomainActivationPlan,
+        BranchedProcessorSpec, ClientIngestorPlan, ClientIngestorStartPlan, DomainActivationPlan,
         DynamicExecutionUpdate, EndpointIntakeStartPlan, EndpointRequestPlan, EntitySwapExecution,
         EntrypointPlans, ExecutionDelta, ExecutionNode, ExecutionRevision, ExecutionUnit,
         GeneratorExecutionPlan, GeneratorRoutePlan, HttpEndpointIngestorStartPlan,

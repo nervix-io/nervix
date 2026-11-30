@@ -12,7 +12,7 @@ use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_client_core::{CommandDisposition, CommandOutcome};
 use nervix_models::{
     ClusterNodeName, DomainName, DomainStopReport, ModelKind, ModelName, NodeRef, NodeStopReport,
-    StopRequestId,
+    StopCuts, StopRequestId,
 };
 use strum::IntoEnumIterator as _;
 
@@ -77,7 +77,11 @@ fn discarded_work_kind(kind: DiscardedWorkKind) -> nervix_models::DiscardedWorkK
 
 fn stop_cut_kind(kind: StopCutKind) -> nervix_models::StopCutKind {
     match kind {
-        StopCutKind::Enforced => nervix_models::StopCutKind::Enforced,
+        StopCutKind::NodeWorkInMotion => nervix_models::StopCutKind::NodeWorkInMotion,
+        StopCutKind::RelayBatchesInMotion => nervix_models::StopCutKind::RelayBatchesInMotion,
+        StopCutKind::RelayAdmitting => nervix_models::StopCutKind::RelayAdmitting,
+        StopCutKind::EmitterRecordsInMotion => nervix_models::StopCutKind::EmitterRecordsInMotion,
+        StopCutKind::PublishOnTheWire => nervix_models::StopCutKind::PublishOnTheWire,
         StopCutKind::WindowAcknowledgements => nervix_models::StopCutKind::WindowAcknowledgements,
         StopCutKind::ReordererRows => nervix_models::StopCutKind::ReordererRows,
         StopCutKind::CorrelatorRecords => nervix_models::StopCutKind::CorrelatorRecords,
@@ -126,8 +130,7 @@ fn rebuilt_cut(cut: &StopCut) -> nervix_models::StopCut {
     let kind = stop_cut_kind(cut.kind);
     assert_eq!(stop_cut_reason(cut.reason), kind.reason());
     nervix_models::StopCut {
-        entity_kind: model_kind(cut.entity_kind()),
-        entity: model_name(cut.entity()),
+        entity: NodeRef::new(model_kind(cut.entity_kind()), model_name(cut.entity())),
         kind,
         items: cut.items,
     }
@@ -155,9 +158,16 @@ fn rebuilt_stop(report: &StopReport) -> nervix_models::StopReport {
     for node in report.nodes() {
         let name = ClusterNodeName::parse(node.node()).assured("a view names a node validly");
         let teardown = match node.cuts() {
-            Some(cuts) => NodeStopReport::Reported {
-                cuts: cuts.iter().map(rebuilt_cut).collect(),
-            },
+            Some(cuts) => {
+                let listed = cuts.iter().map(rebuilt_cut).collect::<Vec<_>>();
+                let cuts = StopCuts::from(listed.clone());
+                assert_eq!(
+                    cuts.list(),
+                    listed,
+                    "a view lists each entity and kind once, in order"
+                );
+                NodeStopReport::Reported { cuts }
+            }
             None => NodeStopReport::Unreported,
         };
         if let Some((latest, _)) = nodes.last_key_value() {

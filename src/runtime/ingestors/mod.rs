@@ -3,10 +3,10 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Starting an ingestor: preparing its quiescence, refusing a second start, compiling
-//!   its dependencies, and mapping its input plan to the connector that runs a transport or to the
-//!   client ingestor the node hosts, which is the only place an input plan's kind selects anything.
-//! - **Depends on.** Ingestor start plans, the host ingestor launcher, every ingestor connector, and
-//!   the endpoint and client ingestors the server keeps.
+//!   its dependencies, and handing its input plan to the composition path that opens a transport's
+//!   connector, or to the client ingestor the node hosts.
+//! - **Depends on.** Ingestor start plans, the composition path, the host ingestor launcher, and the
+//!   client ingestor the server keeps.
 //! - **Must not know.** Plexus parsing, registry validation, or placement computation.
 
 #![cfg_attr(
@@ -23,6 +23,13 @@
 
 use super::{ingestor_start::RetiringIngestorInput, *};
 
+mod composition;
+#[cfg(test)]
+mod composition_fixture;
+#[cfg(all(test, feature = "shuttle"))]
+mod composition_shuttle_tests;
+#[cfg(test)]
+mod composition_tests;
 mod connector;
 mod connector_host;
 pub(in crate::runtime) mod endpoint;
@@ -369,53 +376,7 @@ impl Runtime {
                 return Ok(());
             }
         };
-        let connector = match entity {
-            IngestorConnectorPlan::Http(HttpIngestorStartPlan::Request(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Kafka(KafkaIngestorStartPlan::Topic(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Pulsar(PulsarIngestorStartPlan::Topic(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Mqtt(MqttIngestorStartPlan::Topic(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Nats(NatsIngestorStartPlan::Subject(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Nats(NatsIngestorStartPlan::Stream(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::RabbitMq(RabbitMqIngestorStartPlan::Queue(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Redis(RedisIngestorStartPlan::PubSub(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Prometheus(PrometheusIngestorStartPlan::Query(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::ZeroMq(ZeroMqIngestorStartPlan::Pull(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Sqs(SqsIngestorStartPlan::Queue(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Http(HttpIngestorStartPlan::Endpoint(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Endpoint(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Connection(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Syslog(SyslogIngestorStartPlan::Listener(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-        };
+        let connector = self.compose_transport(entity, ingestor).await?;
         self.host_ingestor(ingestor, quiesce, dependencies, codec, connector);
         Ok(())
     }
@@ -459,7 +420,10 @@ mod tests {
 
     /// The models of a domain whose ingestor `orders_ingestor` reads `entity` through
     /// `client_model` with a JSON codec into the relay `events`.
-    fn transport_ingestor_models(entity: IngestorEntity, client_model: Model) -> Vec<Model> {
+    pub(super) fn transport_ingestor_models(
+        entity: IngestorEntity,
+        client_model: Model,
+    ) -> Vec<Model> {
         let ingestor = CreateIngestor {
             labels: Default::default(),
             name: named("orders_ingestor"),
@@ -736,70 +700,6 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_broker_unit_opens_its_global_index_independently() {
-        use nervix_connector_fake::{FakeIngestor, FakeIngestorPlan, IngestorObservations};
-        use nervix_primitives::sync::blocking::Mutex;
-        let domain = named("instances");
-        let plans = planned_transport_ingestor(
-            &domain,
-            IngestorEntity::Kafka(nervix_models::KafkaIngestor::Topic(
-                nervix_models::KafkaTopicIngestor {
-                    client: named("broker"),
-                    topic: named("events"),
-                    offset_mode: nervix_models::KafkaOffsetMode::Domain,
-                    instances: nervix_models::IngestorInstances::Count(nonzero_ext::nonzero!(3u64)),
-                    mode: nervix_models::KafkaIngestMode::NoAck,
-                    rate_limits: nervix_models::RateLimits::NONE,
-                    quiesce: IngestQuiesceMode::Suspend,
-                },
-            )),
-            Model::ClientKafka(nervix_models::CreateClientKafka {
-                labels: Default::default(),
-                name: named("broker"),
-                mount: None,
-                config: vec![],
-            }),
-        );
-        let runtime = Runtime::with_executor(Executor::default());
-        for index in [2, 0] {
-            let connector = FakeIngestorPlan::new(
-                [(
-                    index,
-                    Ok(FakeIngestor::empty(Arc::new(Mutex::new(
-                        IngestorObservations::default(),
-                    )))),
-                )]
-                .into_iter()
-                .collect(),
-            );
-            let plan = plans
-                .ingestor(
-                    &named("orders_ingestor"),
-                    Unit::try_instance(index)
-                        .assured("the fixture index fits the execution-unit range"),
-                )
-                .expect("each global unit has its plan");
-            let start = connector::BrokerIngestorStart {
-                connector,
-                host: runtime.ingestor_connector_host(
-                    &plan.ingestor,
-                    connector_host::IngestorEntityServices::default(),
-                ),
-                instances: nonzero_ext::nonzero!(3u64),
-                acknowledgement: nervix_models::IngestAcknowledgement::Unacknowledged,
-                buffered_intake: true,
-                flush_each_intake: true,
-                client_mounts: Vec::new(),
-            };
-            // Only the selected global slot exists, even when index 2 is the first local unit.
-            start
-                .open::<FakeIngestor>(&runtime, &plan.ingestor)
-                .await
-                .expect("only the selected global index opens");
-        }
-    }
-
-    #[nervix_primitives::test]
     async fn an_ingestor_without_its_domain_execution_names_the_missing_execution() {
         let runtime = Runtime::default();
         let domain: DomainName = named("sales");
@@ -1036,27 +936,9 @@ mod tests {
             let IngestorInputPlan::Transport(transport) = &plan.input else {
                 panic!("the fixture ingestor reads a transport");
             };
-            let result = match transport.source.clone() {
-                IngestorConnectorPlan::Http(HttpIngestorStartPlan::Request(source)) => {
-                    source.compose(&runtime, &plan.ingestor).await
-                }
-                IngestorConnectorPlan::Prometheus(PrometheusIngestorStartPlan::Query(source)) => {
-                    source.compose(&runtime, &plan.ingestor).await
-                }
-                IngestorConnectorPlan::RabbitMq(RabbitMqIngestorStartPlan::Queue(source)) => {
-                    source.compose(&runtime, &plan.ingestor).await
-                }
-                IngestorConnectorPlan::Redis(RedisIngestorStartPlan::PubSub(source)) => {
-                    source.compose(&runtime, &plan.ingestor).await
-                }
-                IngestorConnectorPlan::Mqtt(MqttIngestorStartPlan::Topic(source)) => {
-                    source.compose(&runtime, &plan.ingestor).await
-                }
-                IngestorConnectorPlan::Sqs(SqsIngestorStartPlan::Queue(source)) => {
-                    source.compose(&runtime, &plan.ingestor).await
-                }
-                _ => panic!("the fixture only includes ingestors that resolve names"),
-            };
+            let result = runtime
+                .compose_transport(transport.source.clone(), &plan.ingestor)
+                .await;
             let Err(report) = result else {
                 panic!(
                     "an ingestor that resolves names must fail without node DNS before it opens"
@@ -1116,12 +998,9 @@ mod tests {
         let IngestorInputPlan::Transport(transport) = &plan.input else {
             panic!("the fixture ingestor reads a transport");
         };
-        let IngestorConnectorPlan::ZeroMq(ZeroMqIngestorStartPlan::Pull(zeromq)) =
-            transport.source.clone()
-        else {
-            panic!("the fixture ingestor reads a ZeroMQ client");
-        };
-        zeromq.compose(runtime, &plan.ingestor).await
+        runtime
+            .compose_transport(transport.source.clone(), &plan.ingestor)
+            .await
     }
 
     #[nervix_primitives::test]
@@ -1204,9 +1083,8 @@ mod tests {
             Ok(start) => start,
             Err(report) => panic!("a ZeroMQ source over an installed mount composes: {report:?}"),
         };
-        assert_eq!(
-            start.client_mounts.len(),
-            1,
+        assert!(
+            start.client_mounts.is_some(),
             "the source keeps its client mount for as long as its instance runs"
         );
     }

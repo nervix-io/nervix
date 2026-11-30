@@ -1182,6 +1182,36 @@ test_target = "test:representations"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/models/tests/representations/__fuzz__/stop_cuts__bolero_stop_cuts_round_trip_through_every_representation/corpus"
+domain_version = 1
+features = []
+id = "models-stop-cuts"
+invariant = "What a teardown cut keeps every entity, kind and full-width count through its list, JSON and the archive, and lists each entity and kind once in order, with none of nothing."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-models"
+random_iterations = 256
+source = "crates/models/tests/representations/stop_cuts.rs"
+test = "stop_cuts::bolero_stop_cuts_round_trip_through_every_representation"
+test_target = "test:representations"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/models/tests/representations/__fuzz__/stop_cuts__bolero_listed_stop_cuts_read_as_one_count_for_each_entity_and_kind/corpus"
+domain_version = 1
+features = []
+id = "models-stop-cut-lists"
+invariant = "Cuts listed in any order, repeated or of nothing, read directly and from JSON as one count for each entity and kind, the sum of its entries."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-models"
+random_iterations = 256
+source = "crates/models/tests/representations/stop_cuts.rs"
+test = "stop_cuts::bolero_listed_stop_cuts_read_as_one_count_for_each_entity_and_kind"
+test_target = "test:representations"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/sqs_receive_windows__bolero_sqs_receive_windows_round_trip_through_every_representation/corpus"
 domain_version = 2
 features = []
@@ -1393,7 +1423,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/domain_stop/__fuzz__/domain_stop__wire_properties__bolero_domain_stop_messages_round_trip/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "domain-stop-wire"
 invariant = "A domain stop's drain requests of every action, node views with entries of every wait kind for an entity or the whole domain, report requests and every report answer with cuts of every kind, including every refusal, retain complete values through their declared class's production wire codec, with zero/full-width counts, obligations, motion and start versions."
@@ -2023,7 +2053,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 40
+domain_version = 41
 features = []
 id = "client-replies"
 invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, diagnostics, metadata, typed label owners, drop and stop reports of every kind, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O."
@@ -2053,7 +2083,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__streams__bolero_stream_frames_keep_values_and_chunk_ownership/corpus"
-domain_version = 29
+domain_version = 30
 features = []
 id = "client-streams"
 invariant = "Every upload, restore and backup stream root preserves complete typed values and retained chunk ownership."
@@ -2818,7 +2848,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 109
+domain_version = 110
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including unit-keyed schedules with their branch partition epochs and completed transaction drop publications, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field."
@@ -2833,7 +2863,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 109
+domain_version = 110
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged."
@@ -2848,7 +2878,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 109
+domain_version = 110
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for."
@@ -2863,7 +2893,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 91
+domain_version = 92
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record."
@@ -3883,10 +3913,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/columnar-json/src/__fuzz__/properties__bolero_rows_match_an_independent_json_rendering_of_their_values/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "columnar-json-rows"
-invariant = "Every row of a generated batch of every supported scalar, list, fixed-size and nested list column, sliced, with every null policy and number and bytes encoding, writes exactly the bytes an independent rendering of its logical values expects, floats as JSON numbers of at most their type's digits that read back to their bits, or fails with the first null a field's policy refuses; a row past the batch is out of bounds."
+invariant = "Every row of a generated batch of every supported scalar, list, fixed-size and nested list column, sliced, with every null policy, number and bytes encoding and duration form a codec rule gives, writes exactly the bytes an independent rendering of its logical values expects, floats as JSON numbers of at most their type's digits that read back to their bits, or fails with the first null a field's policy refuses or duration a field's form cannot write, naming the field and the row, and for a duration the typed reason; a row past the batch is out of bounds."
 manifest = "Cargo.toml"
 max_input_bytes = 8192
 package = "nervix-columnar-json"
@@ -5674,7 +5704,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/command_reports/__fuzz__/command_reports__tests__bolero_command_reports_keep_every_entity_kind_count_node_and_request/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "client-wire-command-reports"
 invariant = "A typed command outcome preserves every dropped entity with every discarded kind and full-width count, every unreported node, and a stop's domain, ending, enforcing request and every node's reported or unreported cuts, beside each other or alone."
@@ -5689,7 +5719,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-host/src/tests/__fuzz__/tests__command_reports__bolero_command_report_views_preserve_complete_reports/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "client-host-command-reports"
 invariant = "The drop report and the stop report rebuilt from the host views alone equal the complete originals, in their declared order, after the outcome they came from is gone."
@@ -5704,7 +5734,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-python/src/__fuzz__/tests__command_reports__bolero_command_reports_reach_python_complete/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "client-python-command-reports"
 invariant = "Every entity, kind, full-width count, node, ending, request, cut and reason of both reports reads back from the Python classes as its exact name and value."
@@ -5719,7 +5749,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 30
 corpus = "crates/client-jvm/src/tests/__fuzz__/tests__command_reports__bolero_command_reports_reach_java_complete/corpus"
-domain_version = 1
+domain_version = 2
 features = ["jvm-tests"]
 id = "client-jvm-command-reports"
 invariant = "Every entity, kind, full-width count, node, ending, request, cut and reason of both reports, present or absent, reads back from the Java records the JNI arrays decode into, after their outcome closes."

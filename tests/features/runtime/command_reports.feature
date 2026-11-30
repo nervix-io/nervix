@@ -410,20 +410,31 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       """
       STOP ENFORCE AFTER 0s;
       """
-    Then the typed stop report without counts is
+    # The one record is in three states of the emitter at once: the step that publishes it, the
+    # record still to publish and the publish on the wire. Each state has a name and a count of its
+    # own, and the answer lists the entity once.
+    Then the typed stop report is
       """
       domain: {{domain}}
       enforced by this command
-      emitter published: enforced
+      emitter published: emitter_records_in_motion 1
+      emitter published: node_work_in_motion 1
+      emitter published: publish_on_the_wire 1
+      """
+    And the last command output contains
+      """
+      emitter 'published': steps and batches in hand (1), records still to publish (1), publishes on the wire (1)
       """
     And the typed stop report has a report of every node
     # The first stop was plain: its outcome reports the same stop and names the other request.
     And the background command request succeeds
-    And the typed stop report without counts is
+    And the typed stop report is
       """
       domain: {{domain}}
       enforced by another command
-      emitter published: enforced
+      emitter published: emitter_records_in_motion 1
+      emitter published: node_work_in_motion 1
+      emitter published: publish_on_the_wire 1
       """
     And HTTP receiver "stuck" eventually sees the client abandon at least 1 unfinished response
 

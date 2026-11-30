@@ -10,10 +10,8 @@
 //! - **Depends on.** The ingestor contract, typed plans and host services, compiled signaling engine,
 //!   vocabulary values, execution primitives, TLS configuration, and WebSocket transport.
 //! - **Must not know.** Configuration Models, Plexus, runtime collectors, relays, branches,
-//!   schedules, registry state, endpoint listeners, or host intake, admission and retry loops.
-//!
-//! Current boundary violation: the composer hard-codes the ingestor's buffering, flush and
-//! admission requirements instead of reading a connector-owned declaration from the contract.
+//!   schedules, registry state, endpoint listeners, or host intake, admission and retry loops. Its
+//!   entity declares how the host buffers and flushes what it reads.
 
 #![cfg_attr(
     nervix_lint,

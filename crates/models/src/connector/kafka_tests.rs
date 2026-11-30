@@ -54,7 +54,7 @@ fn topic_declarations_match_the_replayable_log_and_its_producer() {
         ingest.acknowledgement_confirmation,
         AcknowledgementConfirmation::Answered
     );
-    assert!(!ingest.executes_on_every_cluster_node);
+    assert!(!ingest.host.execution.is_every_node());
     assert_eq!(ingest.quiesce, &[DeclaredQuiesce::SUSPEND]);
     for undeclared in [
         IngestQuiesceKind::Buffer,

@@ -1938,11 +1938,25 @@ union StopEnding {
   StopEnforced
 }
 
-/// What a stop's teardown cut. Every kind but Enforced is held work that has no saved form yet, or
-/// was discarded with the ingestor session that held it.
+/// What a stop's teardown cut. The first five are the states of motion a stop waits for; every other
+/// kind is held work that has no saved form yet, or was discarded with the ingestor session that held
+/// it. The counts of the states of motion overlap: a record whose publish is on the wire is also one
+/// of the records its emitter holds to publish and part of the step in hand that publishes it. A
+/// count says what its own state held, and counts of different states never add up to a number of
+/// records.
 enum StopCutKind : ubyte {
-  /// Work still in motion that an enforcement cut.
-  Enforced,
+  /// Steps a node had in hand, and batches it had queued, collected or buffered for a route.
+  NodeWorkInMotion,
+  /// Batches a relay was still delivering to consumers that take them.
+  RelayBatchesInMotion,
+  /// A relay that took a batch while the node looked at what the domain held. The batch can also be
+  /// counted among the relay's batches or in its consumer's work.
+  RelayAdmitting,
+  /// Records an emitter held to publish, the records of a publish on the wire included. A batch
+  /// published in part counts whole until the rest of it is published.
+  EmitterRecordsInMotion,
+  /// Publish attempts of an emitter that were on the wire.
+  PublishOnTheWire,
   /// The acknowledgements still pending for rows resting in a window.
   WindowAcknowledgements,
   /// Rows a reorderer holds until their release time.
@@ -1963,20 +1977,20 @@ enum StopCutKind : ubyte {
   IngestorPauseBuffer
 }
 
-/// One cut of one entity's work on one node. An entity that held work in several states of motion,
-/// such as a publish on the wire beside records waiting for the next flush, has a cut of the same
-/// kind for each of them, and one record can be part of more than one, so cuts of one kind do not
-/// add up to a number of records.
+/// One cut of one entity's work on one node.
 table StopCut {
   entity: NodeRef (required);
   /// Required.
   kind: StopCutKind = null;
-  /// Rows, records, messages, batches or payloads, as the kind counts them.
+  /// Rows, records, messages, batches, steps, publishes or payloads, as the kind counts them. Never
+  /// zero: a kind nothing was cut of has no entry.
   items: ulong;
 }
 
 /// Every cut of one node's teardown, empty when it cut nothing.
 table ReportedStopCuts {
+  /// In strictly ascending order of the entity's kind's text, such as `window_processor`, then of
+  /// its name, then of the cut's StopCutKind. An entity and a kind have at most one cut.
   cuts: [StopCut] (required);
 }
 

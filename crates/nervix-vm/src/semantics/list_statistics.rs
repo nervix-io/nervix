@@ -57,7 +57,7 @@ impl ListStatistic {
 }
 
 /// Requires elements `min`, `max`, `list_argmin` and `list_argmax` can order: numbers, `BOOL`,
-/// `STRING` and `DATETIME`.
+/// `STRING`, `DATETIME` and `DURATION`.
 pub(super) fn require_ordered_elements(
     function: &FunctionName,
     element: &DataType,

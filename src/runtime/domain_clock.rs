@@ -938,6 +938,16 @@ pub(super) enum DomainCadenceStart {
     AfterInterval,
 }
 
+/// Where the cadence of a polled ingestor starts, as its entity declares its first poll.
+impl From<nervix_models::FirstPoll> for DomainCadenceStart {
+    fn from(first: nervix_models::FirstPoll) -> Self {
+        match first {
+            nervix_models::FirstPoll::Immediate => Self::Immediate,
+            nervix_models::FirstPoll::AfterOnePeriod => Self::AfterInterval,
+        }
+    }
+}
+
 /// One occurrence on a domain-bound recurring schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DomainCadenceOccurrence {
