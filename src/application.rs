@@ -155,6 +155,7 @@ mod client_producers;
 mod client_traffic;
 mod cluster_description;
 mod cluster_identity;
+mod cluster_inspection;
 mod cluster_parameters;
 mod cluster_status;
 mod command_execution;
