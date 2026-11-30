@@ -168,8 +168,19 @@ keeps running whatever the outcome, so its own status only says how the session 
 
 ## Interrupting A Statement
 
+A statement that waits with no time limit, such as a `STOP`, prints its id when it begins to wait:
+
+```text
+STOP waits since 2026-11-30T10:15:00+00:00 under id '01a1f3c2-7e4b-7a10-9c3d-5b2e8f6a1d00': CANCEL '01a1f3c2-7e4b-7a10-9c3d-5b2e8f6a1d00' calls it off, ENFORCE '01a1f3c2-7e4b-7a10-9c3d-5b2e8f6a1d00' forces it through
+```
+
 Ctrl-C while a statement runs interrupts that statement, in the REPL, in `--command`, and in the
-node administration subcommands. For a command the server runs, the CLI asks the server to cancel
+node administration subcommands. Ctrl-C on a statement that waits this way sends `CANCEL` with its
+id, which calls the operation off, and the CLI then prints the statement's own outcome. A second
+Ctrl-C stops waiting for that outcome. Both commands can also be typed in another session; see
+[Ending A Waiting Operation By Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand).
+
+For any other command the server runs, the CLI asks the server to cancel
 it and reports what the server decided:
 
 - When the server had not admitted the command yet, it never will, and nothing happened:

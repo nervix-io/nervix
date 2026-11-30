@@ -32,8 +32,10 @@ fn check(input: &[u8]) {
         _ => StateInspectionStage::Stored,
     };
     let mut state = fixture::page(unit, stage, value);
-    if input.get(10).copied().unwrap_or(0) % 2 == 1 {
-        state.entity = StateInspectionEntity::ClusterLicense;
+    match input.get(10).copied().unwrap_or(0) % 3 {
+        1 => state.entity = StateInspectionEntity::ClusterLicense,
+        2 => state.entity = StateInspectionEntity::ClusterOperations,
+        _ => {}
     }
     let inspection = Inspection::new(state.clone());
     assert_eq!(inspection.state(), &state);
@@ -50,6 +52,11 @@ fn check(input: &[u8]) {
         StateInspectionEntity::ClusterLicense => {
             assert_eq!(inspection.domain(), None);
             assert_eq!(inspection.entity_kind(), "LICENSE");
+            assert_eq!(inspection.entity_name(), None);
+        }
+        StateInspectionEntity::ClusterOperations => {
+            assert_eq!(inspection.domain(), None);
+            assert_eq!(inspection.entity_kind(), "OPERATIONS");
             assert_eq!(inspection.entity_name(), None);
         }
     }

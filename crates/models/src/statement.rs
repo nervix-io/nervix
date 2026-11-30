@@ -72,6 +72,8 @@ pub enum Statement {
     Restore(Restore),
     StartDomain(StartDomain),
     StopDomain(StopDomain),
+    ResolveOperation(crate::ResolveOperation),
+    ShowOperations(crate::ShowOperations),
     Create(CreateStatement<Box<Model<RequestedResourceVersion>>>),
     AlterSchema(AlterSchema),
     AlterWireJsonSchema(AlterWireSchema<JsonType>),
@@ -189,6 +191,8 @@ impl Statement {
             | Self::Restore(_)
             | Self::StartDomain(_)
             | Self::StopDomain(_)
+            | Self::ResolveOperation(_)
+            | Self::ShowOperations(_)
             | Self::DropNode(_)
             | Self::CordonNode(_)
             | Self::UncordonNode(_)

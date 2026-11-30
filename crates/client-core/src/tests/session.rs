@@ -108,6 +108,7 @@ fn node(name: &str) -> ClusterNodeName {
 
 fn tenant_domains() -> Vec<DomainInfo> {
     vec![DomainInfo {
+        waiting: Vec::new(),
         start_version: 1,
         domain: domain("tenant"),
         status: DomainStatus::Running,

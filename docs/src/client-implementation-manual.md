@@ -288,7 +288,13 @@ archive; see [Restore Streams](#restore-streams).
   `RequestProgress` reply completes nothing and MUST NOT be taken as the request's terminal reply or
   as the protocol violation of C-11: the client restarts its wait for the request at each report.
   A report for a request no longer waiting, which can arrive after the request's terminal reply,
-  MUST be ignored.
+  MUST be ignored. A report's `waiting` operation, when present, names what the request's command
+  waits with. A client SHOULD show its id once, with `CANCEL '<id>'` and `ENFORCE '<id>'` as the ways
+  to end it, and MAY offer both. It sends either as an ordinary command under a new execution
+  reference, alone in its source and without a transaction position, and MUST NOT hold it back until
+  the waiting command answers: the server serves it beside the ordered lane. The waiting command's
+  own outcome still decides what became of it. A `CancelRequest` (C-9) ends only the wait and leaves
+  the operation as it is.
 
 ## Structured Choice Lookups
 
@@ -930,7 +936,9 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
     completed outcome reports `Running` at the archived generation after all state is published;
     the default reports `Stopped`. Clients MUST also decode the required `start_version` in each
     `DomainInfo` from domain lists and domain-change events, and MUST reject missing required
-    generation or status fields rather than supply a default.
+    generation or status fields rather than supply a default. Each `DomainInfo` also carries the
+    required list of waiting operations; a client MUST accept an entry without an id and offer no
+    command for it.
 - **W-5.** When a call fails in transport, or a frame or the reply does not arrive in time, the
   restore's outcome is uncertain. The same holds when the reply fails W-3 validation; an invalid
   reply cannot establish that the restore changed nothing. A client MUST stream the whole archive

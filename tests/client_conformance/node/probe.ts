@@ -1424,7 +1424,7 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
           return [`REPLY ${id} EMITTER_CLOSE disposition=${wire.EmitterCloseDisposition[member(outcome.disposition())]} message=${text(bytesOf((encoding) => outcome.message(encoding)))}`];
         }
         case wire.ReplyBody.RequestProgress:
-          return [`REPLY ${id} PROGRESS`];
+          return requestProgressLines(id, member(reply.body(new wire.RequestProgress()) as wire.RequestProgress | null));
         default:
           throw new Error(`the corpus holds no ${wire.ReplyBody[reply.bodyType()]} reply`);
       }
@@ -1817,6 +1817,14 @@ function wasmDescriptionLines(branch: string, description: wire.WasmGuestStateDe
   }
 }
 
+function requestProgressLines(id: bigint, progress: wire.RequestProgress): string[] {
+  const waiting = progress.waiting();
+  if (waiting === null) return [`REPLY ${id} PROGRESS`];
+  const operation = waiting.id() ?? 'none';
+  const kind = wire.WaitingOperationKind[member(waiting.kind())];
+  return [`REPLY ${id} PROGRESS WAITING id=${operation} kind=${kind} since=${waiting.sinceUnixNanos()}`];
+}
+
 function stateInspectionLines(state: wire.StateInspection): string[] {
   const lines: string[] = [];
   if (state.entityType() === wire.StateInspectionEntity.DomainNodeInspectionEntity) {
@@ -1825,6 +1833,8 @@ function stateInspectionLines(state: wire.StateInspection): string[] {
     lines.push(`STATE domain=${scope.domain()} kind=${wire.ModelKind[member(entity.kind())]} name=${entity.name()}`);
   } else if (state.entityType() === wire.StateInspectionEntity.ClusterLicenseInspectionEntity) {
     lines.push('STATE scope=cluster_license kind=LICENSE');
+  } else if (state.entityType() === wire.StateInspectionEntity.ClusterOperationsInspectionEntity) {
+    lines.push('STATE scope=cluster_operations kind=OPERATIONS');
   } else throw new Error('unknown inspection entity scope');
   if (state.resultType() === wire.StateInspectionResult.StateInspectionRefused) {
     const refused = member(state.result(new wire.StateInspectionRefused()) as wire.StateInspectionRefused | null);

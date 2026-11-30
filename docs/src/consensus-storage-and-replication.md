@@ -569,8 +569,8 @@ Transaction commit plans and step effects hold no lifecycle step.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_efcdbe8044305698_logs`, `raft_efcdbe8044305698_meta`, `raft_efcdbe8044305698_state` and
-`raft_efcdbe8044305698_snapshots`, named by the stored-shape marker `efcdbe8044305698` ([Keyspace
+`raft_53a40136aa84dc74_logs`, `raft_53a40136aa84dc74_meta`, `raft_53a40136aa84dc74_state` and
+`raft_53a40136aa84dc74_snapshots`, named by the stored-shape marker `53a40136aa84dc74` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -609,7 +609,8 @@ committed node records under record-family tag `C`, each with the revision that 
 incarnation-bound capacity claim, including transport, DNS, database (each database's open-file limit included), consensus, engine, connector
 host, membership, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities, its detected properties and its tags. The boxed node record
 announcement keeps unrelated command variants within the inline payload-size bound. Its state metadata
-requires the current `ClusterState` encoding, 64. The state carries the runtime publication
+requires the current `ClusterState` encoding, 65. The state carries the outcome a `CANCEL` or
+`ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster

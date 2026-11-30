@@ -376,6 +376,7 @@ checks = [
   "planning_parameter_fence_tests::shuttle_partition_observation_and_instance_assignment_publish_one_epoch",
   "restore::tests::shuttle_restore_publication_and_handle_clear_precede_resume_and_fence_delayed_publishers",
   "domain_pause_recovery::tests::shuttle_checks::shuttle_transaction_adoption_and_reconcile_fence_delayed_recovery",
+  "domain_stop_shuttle_tests::shuttle_a_cancel_an_enforce_and_completion_give_a_request_exactly_one_outcome",
   "domain_stop_shuttle_tests::shuttle_requests_whose_clauses_act_together_commit_exactly_one_ending",
   "domain_pause_recovery::tests::shuttle_checks::shuttle_a_new_lease_fences_a_delayed_recovery",
   "restore::tests::shuttle_restore_reclamation_holds_the_revision_through_queued_installation",

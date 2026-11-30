@@ -1777,7 +1777,9 @@ table StateInspectionRefused { reason: StateInspectionRejection = null; }
 union StateInspectionResult { StateInspectionPage, StateInspectionRefused }
 table DomainNodeInspectionEntity { domain: string (required); node: NodeRef (required); }
 table ClusterLicenseInspectionEntity {}
-union StateInspectionEntity { DomainNodeInspectionEntity, ClusterLicenseInspectionEntity }
+/// Every operation of the cluster that waits, as SHOW OPERATIONS answers.
+table ClusterOperationsInspectionEntity {}
+union StateInspectionEntity { DomainNodeInspectionEntity, ClusterLicenseInspectionEntity, ClusterOperationsInspectionEntity }
 table StateInspection { entity: StateInspectionEntity (required); result: StateInspectionResult (required); }
 
 enum WasmInspectionFormat : ubyte { Text, Jsonl }
@@ -2126,6 +2128,22 @@ union DomainPace {
   PacedDomain
 }
 
+enum WaitingOperationKind : ubyte {
+  /// A domain STOP.
+  Stop
+}
+
+/// One request for an operation that still waits, with no time limit of its own.
+table WaitingOperation {
+  /// The id CANCEL and ENFORCE name: the execution reference the operation was requested under.
+  /// Absent for a request Nervix made itself, such as the licensing stop's, which nothing calls off.
+  id: string;
+  /// Required.
+  kind: WaitingOperationKind = null;
+  /// When the request was made, in nanoseconds since the Unix epoch.
+  since_unix_nanos: long;
+}
+
 table DomainInfo {
   domain: string (required);
   /// Required.
@@ -2133,6 +2151,8 @@ table DomainInfo {
   pace: DomainPace (required);
   /// Required lifecycle generation.
   start_version:ulong = null;
+  /// Every request for an operation on the domain that still waits; empty when none does.
+  waiting: [WaitingOperation] (required);
 }
 
 table DomainList {
@@ -2322,8 +2342,13 @@ table RequestRejected {
 /// request's terminal reply follows it. The server sends one at the interval the request's
 /// ClientMessage.progress_interval_ms asked for, and only for a request that asked. A client restarts
 /// its wait for the request at each one, and ignores one for a request it no longer waits on: one
-/// queued just before the terminal reply can arrive after it.
-table RequestProgress {}
+/// queued just before the terminal reply can arrive after it. While the request's command waits, each
+/// report carries the waiting operation, and the first one is sent as soon as the command begins to
+/// wait.
+table RequestProgress {
+  /// The operation the request's command waits with. Absent while it does not wait.
+  waiting: WaitingOperation;
+}
 
 /// One part of a reply too large for a single frame. The parts of one reply share its request_id
 /// and total_bytes, arrive in order with contiguous offsets starting at zero, and concatenate to a

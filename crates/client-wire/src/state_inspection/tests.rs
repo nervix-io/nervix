@@ -688,14 +688,14 @@ fn bolero_state_inspection_envelope_round_trips() {
             let mut arbitrary =
                 nervix_arbitrary::Arbitrary::new(bytes, nervix_arbitrary::Domain::Vocabulary);
             let mut state = inspection(arbitrary.positive_u64().get());
-            state.entity = if arbitrary.entropy().flag() {
-                StateInspectionEntity::ClusterLicense
-            } else {
-                StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
+            state.entity = match arbitrary.entropy().byte() % 3 {
+                0 => StateInspectionEntity::ClusterOperations,
+                1 => StateInspectionEntity::ClusterLicense,
+                _ => StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
                     arbitrary.name(),
                     ModelKind::Relay,
                     arbitrary.name::<nervix_models::RelayName>(),
-                ))
+                )),
             };
             if arbitrary.entropy().flag() {
                 let reason = codec::ALL_STATE_INSPECTION_REJECTIONS[arbitrary.entropy().index(

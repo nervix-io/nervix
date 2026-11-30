@@ -601,8 +601,9 @@ The current fingerprint also covers materialized inspection page requests and th
 descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
 covers processor state pages whose sections name every one of their bounded bodies, the drop
 report request's revision bounds and its answers with the kinds of discarded work, the recorded
-runtime publication of each transaction drop step, and the drop report and the stop report a
-command's replicated result carries.
+runtime publication of each transaction drop step, the drop report and the stop report a
+command's replicated result carries, and the replicated command that calls off or forces through a
+waiting operation with the outcome its own record keeps.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current

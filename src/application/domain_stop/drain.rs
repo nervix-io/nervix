@@ -32,7 +32,7 @@ use nervix_models::{
 use nervix_primitives::time::sleep;
 use thiserror::Error;
 
-use super::{CancelledStop, NodeStopWaits, StopWaits};
+use super::{NodeStopWaits, StopWaits};
 use crate::application::{
     backup::cut_reach::CutReach, domain_clock::current_timestamp,
     session_service::SessionServiceImpl,
@@ -335,20 +335,12 @@ pub(super) async fn drain_stopping_domain(
         let now = current_timestamp();
         let cancelled = stopping.cancelled_by(now);
         if !cancelled.is_empty() {
-            let waits = service
-                .inner
-                .domain_stops
-                .waits(&domain)
-                .unwrap_or_default();
             let mut withdrawn = true;
             for reference in cancelled {
-                service.inner.domain_stops.record_cancelled(
-                    &reference,
-                    CancelledStop {
-                        domain: domain.clone(),
-                        waits: waits.clone(),
-                    },
-                );
+                service
+                    .inner
+                    .domain_stops
+                    .record_cancelled(&reference, &domain);
                 if let Err(error) = service
                     .inner
                     .consensus

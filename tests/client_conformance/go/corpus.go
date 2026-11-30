@@ -1151,7 +1151,22 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 			return []string{fmt.Sprintf("REPLY %d EMITTER_CLOSE disposition=%s message=%s", id,
 				session.EnumNamesEmitterCloseDisposition[*disposition], text(outcome.Message()))}, nil
 		case session.ReplyBodyRequestProgress:
-			return []string{fmt.Sprintf("REPLY %d PROGRESS", id)}, nil
+			progress := new(session.RequestProgress)
+			if err := union(value.Body, progress); err != nil {
+				return nil, err
+			}
+			waiting := progress.Waiting(nil)
+			if waiting == nil {
+				return []string{fmt.Sprintf("REPLY %d PROGRESS", id)}, nil
+			}
+			if waiting.Kind() == nil {
+				return nil, errors.New("waiting operation lacks its kind")
+			}
+			operation := "none"
+			if waiting.Id() != nil {
+				operation = string(waiting.Id())
+			}
+			return []string{fmt.Sprintf("REPLY %d PROGRESS WAITING id=%s kind=%s since=%d", id, operation, session.EnumNamesWaitingOperationKind[*waiting.Kind()], waiting.SinceUnixNanos())}, nil
 		}
 		return nil, fmt.Errorf("the corpus holds no %s reply", value.BodyType())
 	case session.ServerBodySubscriptionRows:
@@ -1782,6 +1797,8 @@ func stateInspectionLines(state *session.StateInspection) ([]string, error) {
 		lines = []string{fmt.Sprintf("STATE domain=%s kind=%s name=%s", scope.Domain(), session.EnumNamesModelKind[*entity.Kind()], entity.Name())}
 	case session.StateInspectionEntityClusterLicenseInspectionEntity:
 		lines = []string{"STATE scope=cluster_license kind=LICENSE"}
+	case session.StateInspectionEntityClusterOperationsInspectionEntity:
+		lines = []string{"STATE scope=cluster_operations kind=OPERATIONS"}
 	default:
 		return nil, errors.New("inspection has unknown entity scope")
 	}

@@ -371,11 +371,16 @@ active transaction is an error. `COMMIT` and `REVERT` also require an active
 transaction. Queueable content is limited to that domain's model mutations,
 including `REBIND RESOURCE`, domain configuration, and `CREATE RESOURCE`. A `SET LABELS` on a
 Model or a logical resource queues with them. `CREATE DOMAIN`,
-`CREATE USER`, a `SET LABELS` on a domain or a user, `START`, `STOP`, most read-only statements,
+`CREATE USER`, a `SET LABELS` on a domain or a user, `START`, `STOP`, `CANCEL`, `ENFORCE`, most
+read-only statements,
 subscriptions, resource uploads, and
 node administration are not valid inside a transaction and must be sent separately. `START` and
 `STOP` switch the domain's processing on and off rather than change its configuration; queuing one
 is refused at once and the transaction keeps what it holds, so run them after `COMMIT`.
+A statement that waits with no time limit, such as `STOP`, is ended by its id from any session:
+`CANCEL '<id>';` calls it off and `ENFORCE '<id>';` forces it through. `SHOW OPERATIONS;` lists every
+operation that waits, with its id and what it waits for. See [Ending A Waiting Operation By
+Hand](domains-and-time.md#ending-a-waiting-operation-by-hand).
 `SHOW TRANSACTIONS;` and `DESCRIBE TRANSACTION` run separately beside an attached
 transaction without entering its queue or changing its binding. Use `SHOW TRANSACTIONS;`
 to inspect live transactions and retained outcomes. See

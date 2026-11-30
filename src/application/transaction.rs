@@ -717,6 +717,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::UncordonNode(_) => "UNCORDON",
         Statement::DrainNode(_) => "DRAIN",
         Statement::Relocate(_) => "RELOCATE",
+        Statement::ResolveOperation(resolve) => resolve.resolution.keyword(),
         Statement::LookupQuery(_) => "LOOKUP",
         Statement::ShowLabels(_)
         | Statement::ShowCreate(_)
@@ -729,6 +730,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         | Statement::ShowWasmProcessorState(_)
         | Statement::ShowClusterStatus(_)
         | Statement::ShowNodes(_)
+        | Statement::ShowOperations(_)
         | Statement::ShowTransactions(_) => "SHOW",
         Statement::DescribeRelay(_)
         | Statement::DescribeDomain(_)

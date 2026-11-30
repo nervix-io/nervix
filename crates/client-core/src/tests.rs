@@ -190,6 +190,7 @@ fn command_reply(disposition: CommandDisposition, message: &str) -> ReplyBody {
 fn domain_list_reply() -> ReplyBody {
     ReplyBody::DomainList(DomainList {
         domains: vec![DomainInfo {
+            waiting: Vec::new(),
             start_version: 1,
             domain: domain("orders"),
             status: DomainStatus::Running,
@@ -1368,6 +1369,7 @@ async fn observations_keep_only_their_latest_value() {
             domains: names
                 .iter()
                 .map(|name| DomainInfo {
+                    waiting: Vec::new(),
                     start_version: 1,
                     domain: domain(name),
                     status: DomainStatus::Running,
@@ -1435,6 +1437,7 @@ async fn the_client_reads_the_latest_observations_of_its_exchange() {
             domains: names
                 .iter()
                 .map(|name| DomainInfo {
+                    waiting: Vec::new(),
                     start_version: 1,
                     domain: domain(name),
                     status: DomainStatus::Stopped,

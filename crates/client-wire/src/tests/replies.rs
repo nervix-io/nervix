@@ -420,18 +420,21 @@ fn domain_lists_and_selections_round_trip() {
     assert_round_trips(ReplyBody::DomainList(DomainList {
         domains: vec![
             DomainInfo {
+                waiting: Vec::new(),
                 start_version: 1,
                 domain: name("stopped"),
                 status: DomainStatus::Stopped,
                 pace: DomainPace::Unpaced,
             },
             DomainInfo {
+                waiting: Vec::new(),
                 start_version: 1,
                 domain: name("running"),
                 status: DomainStatus::Running,
                 pace: paced,
             },
             DomainInfo {
+                waiting: Vec::new(),
                 start_version: 1,
                 domain: name("paused"),
                 status: DomainStatus::Paused,
@@ -461,6 +464,8 @@ fn a_paced_domain_needs_a_period() {
             skew_nanos: 0,
         },
     );
+    let waiting =
+        builder.create_vector::<flatbuffers::ForwardsUOffset<wire::WaitingOperation<'_>>>(&[]);
     let info = wire::DomainInfo::create(
         &mut builder,
         &wire::DomainInfoArgs {
@@ -469,6 +474,7 @@ fn a_paced_domain_needs_a_period() {
             pace_type: wire::DomainPace::PacedDomain,
             pace: Some(paced.as_union_value()),
             start_version: Some(1),
+            waiting: Some(waiting),
         },
     );
     let domains = builder.create_vector(&[info]);

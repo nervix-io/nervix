@@ -971,6 +971,12 @@ impl Statement {
                 None => "STOP;".to_string(),
                 Some(limit) => format!("STOP {};", wait_limit_clause(limit)),
             }),
+            Self::ResolveOperation(resolve) => Ok(format!(
+                "{} {};",
+                resolve.resolution.keyword(),
+                string_literal(resolve.operation.as_str())
+            )),
+            Self::ShowOperations(_) => Ok("SHOW OPERATIONS;".to_string()),
             Self::AlterSchema(alter) => alter.to_canonical_plexus(),
             Self::AlterWireJsonSchema(alter) => alter_json_wire_schema_to_canonical_plexus(alter),
             Self::AlterWireCborSchema(alter) => alter_cbor_wire_schema_to_canonical_plexus(alter),

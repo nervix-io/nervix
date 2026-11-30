@@ -20,6 +20,8 @@ use crate::{BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, Unit};
 pub enum StateInspectionEntity {
     DomainNode(DomainNodeRef),
     ClusterLicense,
+    /// Every operation of the cluster that waits.
+    ClusterOperations,
 }
 
 impl From<DomainNodeRef> for StateInspectionEntity {
@@ -32,7 +34,7 @@ impl StateInspectionEntity {
     pub fn domain_node(&self) -> Option<&DomainNodeRef> {
         match self {
             Self::DomainNode(entity) => Some(entity),
-            Self::ClusterLicense => None,
+            Self::ClusterLicense | Self::ClusterOperations => None,
         }
     }
 }

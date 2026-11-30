@@ -27,7 +27,7 @@
     )
 )]
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
@@ -38,6 +38,7 @@ use nervix_interconnect::{
     RelayGrantRefusal, RequestOutcome, RequestSubquota, StreamResetReason, TransferDirection,
     Transport, TransportSnapshot,
 };
+use nervix_models::{Timestamp, WaitingOperation};
 use nervix_primitives::{
     sync::{
         Arc, CancellationToken,
@@ -506,6 +507,18 @@ const SERIES: &[SeriesSpec] = &[
         labels: NO_LABELS,
     },
     SeriesSpec {
+        name: "nervix_waiting_operations",
+        help: "Requests for an operation that still wait, in this node's applied consensus state.",
+        kind: SeriesKind::Gauge,
+        labels: &["domain", "kind"],
+    },
+    SeriesSpec {
+        name: "nervix_waiting_operations_oldest_seconds",
+        help: "How long the oldest request that still waits has waited, on this node's clock.",
+        kind: SeriesKind::Gauge,
+        labels: &["domain", "kind"],
+    },
+    SeriesSpec {
         name: "nervix_cluster_timing_drift_nodes",
         help: "Live nodes whose timing prerequisites differ from the leader's, or -1 while no \
                leader record is known.",
@@ -537,6 +550,7 @@ impl InterconnectionCollector {
         let log = sources.inner.consensus.raft_log_retention();
         let snapshots = sources.inner.consensus.snapshot_retention();
         let history = sources.inner.consensus.command_execution_history();
+        let waiting = sources.inner.consensus.waiting_operations();
         let scheduler = sources.inner.scheduler.read();
         let drifting_nodes = sources.drifting_nodes();
 
@@ -546,6 +560,7 @@ impl InterconnectionCollector {
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &history);
+        waiting_operation_families(&mut families, &waiting, Timestamp::now());
         cluster_families(&mut families, drifting_nodes);
         families.finish()
     }
@@ -1031,6 +1046,39 @@ fn command_execution_families(families: &mut Families, history: &CommandExecutio
     }
 }
 
+/// How many requests of each kind wait on each domain, and for how long the oldest has waited. A
+/// domain without a waiting request has no series.
+fn waiting_operation_families(
+    families: &mut Families,
+    waiting: &[WaitingOperation],
+    now: Timestamp,
+) {
+    let mut oldest = BTreeMap::new();
+    for operation in waiting {
+        let entry = oldest
+            .entry((operation.domain.as_str(), operation.kind.as_str()))
+            .or_insert((0_u64, operation.since));
+        entry.0 = entry
+            .0
+            .checked_add(1)
+            .assured("the count never exceeds the listed operations");
+        entry.1 = entry.1.min(operation.since);
+    }
+    let mut counts = families.open("nervix_waiting_operations");
+    for ((domain, kind), (count, _)) in &oldest {
+        counts.sample(
+            &[("domain", domain), ("kind", kind)],
+            (*count).approx_into(),
+        );
+    }
+    let mut ages = families.open("nervix_waiting_operations_oldest_seconds");
+    for ((domain, kind), (_, since)) in &oldest {
+        // A request made on another node's clock can lie ahead of this node's: it has not waited.
+        let age = now.duration_since(*since).unwrap_or_default();
+        ages.sample(&[("domain", domain), ("kind", kind)], age.as_secs_f64());
+    }
+}
+
 /// A Raft position that does not exist yet reports as `-1`, which no real index can take, rather
 /// than as a zero that would read as a position the node actually holds.
 fn optional_index(index: Option<u64>) -> f64 {
@@ -1116,6 +1164,7 @@ mod tests {
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &CommandExecutionHistory::default());
+        waiting_operation_families(&mut families, &[], Timestamp::from_unix_nanos(0));
         cluster_families(&mut families, None);
         families.finish()
     }
@@ -1194,6 +1243,50 @@ mod tests {
         assert_eq!(
             families[1].get_metric()[0].get_gauge().value(),
             1_700_000_000.125
+        );
+    }
+
+    #[test]
+    fn waiting_operations_report_their_count_and_the_oldest_wait_per_domain_and_kind() {
+        let waiting = |domain: &str, since: i64| WaitingOperation {
+            id: None,
+            kind: nervix_models::WaitingOperationKind::Stop,
+            domain: nervix_models::DomainName::parse(domain)
+                .assured("the literal follows the name rule"),
+            since: Timestamp::from_unix_nanos(since),
+            limit: None,
+        };
+        let operations = [
+            waiting("a", 7_000_000_000),
+            waiting("a", 4_000_000_000),
+            waiting("b", 99_000_000_000),
+        ];
+        let mut families = Families::new();
+        waiting_operation_families(
+            &mut families,
+            &operations,
+            Timestamp::from_unix_nanos(10_000_000_000),
+        );
+        let families = families.finish();
+        let values = |family: &MetricFamily| {
+            family
+                .get_metric()
+                .iter()
+                .map(|metric| {
+                    (
+                        metric.get_label()[0].value().to_string(),
+                        metric.get_label()[1].value().to_string(),
+                        metric.get_gauge().value(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let stop = |domain: &str, value: f64| (domain.to_string(), "stop".to_string(), value);
+        assert_eq!(values(&families[0]), vec![stop("a", 2.0), stop("b", 1.0)]);
+        assert_eq!(
+            values(&families[1]),
+            vec![stop("a", 6.0), stop("b", 0.0)],
+            "a request of a clock ahead of this node's has not waited"
         );
     }
 

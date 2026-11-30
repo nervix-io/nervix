@@ -189,6 +189,7 @@ mod node_records;
 mod node_settings;
 mod observability_http;
 mod observation;
+mod operation;
 mod ownership_handoff;
 mod partition_transition;
 mod placement_groups;

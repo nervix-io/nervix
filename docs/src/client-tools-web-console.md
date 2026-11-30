@@ -591,7 +591,15 @@ continuous, both between 25% and 300%; **FIT** frames the whole graph, which is 
 start with; the fullscreen button expands the graph over the whole window. Dragging pans. The
 graph moves only when the topology changes, and never because traffic changed.
 
-The header carries the domain's lifecycle state — `RUNNING`, `PAUSED`, or `STOPPED` — and the state
+While an operation of the selected domain waits, such as a `STOP` with work still in motion, the
+topbar shows it with a **Cancel** and an **Enforce** button, whoever requested it. Cancel calls that
+request off; Enforce forces it through, cutting unfinished work. Several requests are shown one by
+one, and the licensing stop, which nothing calls off, has no buttons. The terminal prints the id of
+a statement of its own when it begins to wait. The buttons run `CANCEL '<id>';` and
+`ENFORCE '<id>';`, described in [Ending A Waiting Operation By
+Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand).
+
+The header carries the domain's lifecycle state — `RUNNING`, `PAUSED`, `STOPPING`, or `STOPPED` — and the state
 of the feed: `LIVE` while snapshots arrive, `STALE` when they stop, and `OFFLINE` when the session
 is disconnected. The node sends a snapshot every `--session-snapshot-interval`, which its session
 opening announces; the feed reads `STALE` once five intervals pass without one, and the console

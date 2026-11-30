@@ -203,9 +203,11 @@ use domain_mutation::DomainMutationAdmission;
 pub use storage_fault::{StorageBoundary, StorageFault, StoragePause};
 use transaction_report::TransactionReportRecords;
 mod entity_labels;
+mod operation_resolution;
 pub use entity_labels::{
     EntityLabelReadError, EntityLabelTransactionSnapshot, EntityLabelWriteError,
 };
+pub use operation_resolution::{OperationResolutionOutcome, StopRequestWithdrawal};
 mod wire;
 
 pub use transaction::{
@@ -576,6 +578,11 @@ pub enum ConsensusCommand {
     /// calls the stop off and the domain runs on.
     WithdrawDomainStopRequest {
         domain_id: DomainName,
+        reference: nervix_models::CommandExecutionReference,
+    },
+    /// Calls off or forces through the waiting operation that the command executing under
+    /// `reference` names, and records what it did with that command.
+    ResolveOperation {
         reference: nervix_models::CommandExecutionReference,
     },
     /// Ends the stop that began at `began_at_revision`, if the domain is still in it. An enforced
@@ -966,6 +973,9 @@ impl std::fmt::Display for ConsensusCommand {
             }
             Self::WithdrawDomainStopRequest { domain_id, .. } => {
                 write!(f, "withdraw-domain-stop-request:{}", domain_id.as_str())
+            }
+            Self::ResolveOperation { reference } => {
+                write!(f, "resolve-operation:{reference}")
             }
             Self::EndDomainStop { domain_id, .. } => {
                 write!(f, "end-domain-stop:{}", domain_id.as_str())
@@ -2062,10 +2072,11 @@ impl StateMachineData {
         let Some(domain) = self.domains.get_mut(domain_id) else {
             return false;
         };
-        !matches!(
-            domain.withdraw_stop_request(reference),
-            nervix_models::StopWithdrawal::NotHeld
-        )
+        if domain.withdraw_stop_request(reference) == nervix_models::StopWithdrawal::NotHeld {
+            return false;
+        }
+        self.record_stop_withdrawal(reference, StopRequestWithdrawal::Clause);
+        true
     }
 
     /// Ends the stop that began at `began_at_revision`, if the domain is still in it. Returns
@@ -6360,16 +6371,21 @@ fn refuse_stopping_domain(
     state: &StateMachineData,
     domain: &DomainName,
 ) -> error_stack::Result<(), DomainMutationError> {
-    if state
+    let Some(stopping) = state
         .domains
         .get(domain)
-        .is_some_and(|current| current.status == DomainStatus::Stopping)
-    {
-        return Err(Report::new(DomainMutationError::Stopping {
-            domain: domain.clone(),
-        }));
+        .filter(|current| current.status == DomainStatus::Stopping)
+    else {
+        return Ok(());
+    };
+    let mut waiting = Vec::new();
+    for operation in stopping.waiting_operations() {
+        waiting.extend(operation.id);
     }
-    Ok(())
+    Err(Report::new(DomainMutationError::Stopping {
+        domain: domain.clone(),
+        waiting,
+    }))
 }
 
 fn admit_domain_mutation(
@@ -6858,6 +6874,9 @@ fn apply_consensus_command_at(
             reference,
         } => {
             changes.domains_changed = state.withdraw_domain_stop_request(domain_id, reference);
+        }
+        ConsensusCommand::ResolveOperation { reference } => {
+            return operation_resolution::apply_operation_resolution(state, reference);
         }
         ConsensusCommand::EndDomainStop {
             domain_id,

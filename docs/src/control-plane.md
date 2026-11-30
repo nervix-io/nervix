@@ -670,8 +670,17 @@ a second `STOP` joins the first rather than waiting for a lease the stop never r
 stopping domain holds each request: an operator's under the execution reference it was admitted
 with, the instant it was admitted and its `ENFORCE AFTER` or `CANCEL AFTER` clause, and the
 licensing stop gate's under its expiry. A stopping domain refuses every other mutation lease, so
-`START`, `ALTER`, transactions, `DROP`, `BACKUP` and relocation wait until the stop ends or is called
-off.
+`START`, `ALTER`, transactions, `DROP`, `BACKUP` and relocation are refused until the stop ends or is
+called off; the refusal names every operator request that waits.
+
+`CANCEL '<id>'` and `ENFORCE '<id>'` take no lease either: they act on a domain its stop already
+owns. Each is a durable command whose one consensus entry finds the stop that holds the named
+request, withdraws the request or ends the stop, and records what it did with the command itself.
+A withdrawal, the command's or a `CANCEL AFTER`'s, is recorded with the withdrawn `STOP` in the same
+entry. A leader that resumes either command answers with the recorded decision, and one that resumes
+a withdrawn `STOP` answers that it was cancelled and never requests the stop again. The log orders
+these entries with the owner's own ending, so a request is cancelled, enforced or completed exactly
+once.
 
 One leader task owns each stopping domain, and the next leader resumes it from the committed
 record. It drains in rounds over every live node and every node the schedule assigns the domain's
