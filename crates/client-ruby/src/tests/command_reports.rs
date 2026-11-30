@@ -13,7 +13,7 @@ use nervix_client_core::{CommandDisposition, CommandExecutionReference, CommandO
 use nervix_client_host as host;
 use nervix_models::{
     ClusterNodeName, DiscardedWorkKind, DomainName, DomainStopReport, DropReport, ModelKind,
-    ModelName, NodeRef, NodeStopReport, StopCut, StopCutKind, StopEnding, StopReport,
+    ModelName, NodeRef, NodeStopReport, StopCutKind, StopCuts, StopEnding, StopReport,
     StopRequestId,
 };
 
@@ -86,25 +86,24 @@ fn dropped() -> crate::command_reports::DropReport {
 /// A stop that ended as `ending` and cut work of every kind on one node, nothing on another, and an
 /// unknown amount on a third.
 fn stopped(ending: StopEnding) -> crate::command_reports::StopReport {
-    let mut cuts = Vec::new();
+    let mut cuts = StopCuts::default();
     for (items, kind) in [
-        (1, StopCutKind::Enforced),
-        (2, StopCutKind::WindowAcknowledgements),
-        (3, StopCutKind::ReordererRows),
-        (4, StopCutKind::CorrelatorRecords),
-        (5, StopCutKind::RequiredWaitMessages),
-        (6, StopCutKind::EmitterUndelivered),
-        (7, StopCutKind::BranchLimitEntry),
-        (8, StopCutKind::RelayBatches),
-        (9, StopCutKind::NodeBatches),
+        (1, StopCutKind::NodeWorkInMotion),
+        (2, StopCutKind::RelayBatchesInMotion),
+        (3, StopCutKind::RelayAdmitting),
+        (4, StopCutKind::EmitterRecordsInMotion),
+        (5, StopCutKind::PublishOnTheWire),
+        (6, StopCutKind::WindowAcknowledgements),
+        (7, StopCutKind::ReordererRows),
+        (8, StopCutKind::CorrelatorRecords),
+        (9, StopCutKind::RequiredWaitMessages),
+        (10, StopCutKind::EmitterUndelivered),
+        (11, StopCutKind::BranchLimitEntry),
+        (12, StopCutKind::RelayBatches),
+        (13, StopCutKind::NodeBatches),
         (u64::MAX, StopCutKind::IngestorPauseBuffer),
     ] {
-        cuts.push(StopCut {
-            entity_kind: ModelKind::Emitter,
-            entity: ModelName::parse("published").assured("the fixture's entity name is valid"),
-            kind,
-            items,
-        });
+        cuts.add(entity(ModelKind::Emitter, "published"), kind, items);
     }
     let report = StopReport {
         domain: DomainName::parse("tenant").assured("the fixture's domain name is valid"),
@@ -114,7 +113,9 @@ fn stopped(ending: StopEnding) -> crate::command_reports::StopReport {
                 (node("node-1"), NodeStopReport::Reported { cuts }),
                 (
                     node("node-2"),
-                    NodeStopReport::Reported { cuts: Vec::new() },
+                    NodeStopReport::Reported {
+                        cuts: StopCuts::default(),
+                    },
                 ),
                 (node("node-3"), NodeStopReport::Unreported),
             ]),
@@ -181,11 +182,13 @@ endings = nx::StopEnding
   cuts = nx::StopCutKind
   reasons = nx::StopCutReason
   expected = [
-    [cuts::ENFORCED, reasons::ENFORCEMENT, 1], [cuts::WINDOW_ACKNOWLEDGEMENTS, reasons::NOT_SAVED_YET, 2],
-    [cuts::REORDERER_ROWS, reasons::NOT_SAVED_YET, 3], [cuts::CORRELATOR_RECORDS, reasons::NOT_SAVED_YET, 4],
-    [cuts::REQUIRED_WAIT_MESSAGES, reasons::NOT_SAVED_YET, 5], [cuts::EMITTER_UNDELIVERED, reasons::NOT_SAVED_YET, 6],
-    [cuts::BRANCH_LIMIT_ENTRY, reasons::NOT_SAVED_YET, 7], [cuts::RELAY_BATCHES, reasons::NOT_SAVED_YET, 8],
-    [cuts::NODE_BATCHES, reasons::NOT_SAVED_YET, 9], [cuts::INGESTOR_PAUSE_BUFFER, reasons::SESSION_ENDED, 2**64 - 1]
+    [cuts::NODE_WORK_IN_MOTION, reasons::ENFORCEMENT, 1], [cuts::RELAY_BATCHES_IN_MOTION, reasons::ENFORCEMENT, 2],
+    [cuts::RELAY_ADMITTING, reasons::ENFORCEMENT, 3], [cuts::EMITTER_RECORDS_IN_MOTION, reasons::ENFORCEMENT, 4],
+    [cuts::PUBLISH_ON_THE_WIRE, reasons::ENFORCEMENT, 5], [cuts::WINDOW_ACKNOWLEDGEMENTS, reasons::NOT_SAVED_YET, 6],
+    [cuts::REORDERER_ROWS, reasons::NOT_SAVED_YET, 7], [cuts::CORRELATOR_RECORDS, reasons::NOT_SAVED_YET, 8],
+    [cuts::REQUIRED_WAIT_MESSAGES, reasons::NOT_SAVED_YET, 9], [cuts::EMITTER_UNDELIVERED, reasons::NOT_SAVED_YET, 10],
+    [cuts::BRANCH_LIMIT_ENTRY, reasons::NOT_SAVED_YET, 11], [cuts::RELAY_BATCHES, reasons::NOT_SAVED_YET, 12],
+    [cuts::NODE_BATCHES, reasons::NOT_SAVED_YET, 13], [cuts::INGESTOR_PAUSE_BUFFER, reasons::SESSION_ENDED, 2**64 - 1]
   ]
   raise 'every cut' unless first.cuts.map { |cut| [cut.kind, cut.reason, cut.items] } == expected
   raise 'every cut entity' unless first.cuts.all? { |cut| [cut.entity_kind, cut.entity] == %w[EMITTER published] }

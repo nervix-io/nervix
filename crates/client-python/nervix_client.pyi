@@ -1068,7 +1068,11 @@ class StopEnding:
 
 @final
 class StopCutKind:
-    ENFORCED: ClassVar[StopCutKind]
+    NODE_WORK_IN_MOTION: ClassVar[StopCutKind]
+    RELAY_BATCHES_IN_MOTION: ClassVar[StopCutKind]
+    RELAY_ADMITTING: ClassVar[StopCutKind]
+    EMITTER_RECORDS_IN_MOTION: ClassVar[StopCutKind]
+    PUBLISH_ON_THE_WIRE: ClassVar[StopCutKind]
     WINDOW_ACKNOWLEDGEMENTS: ClassVar[StopCutKind]
     REORDERER_ROWS: ClassVar[StopCutKind]
     CORRELATOR_RECORDS: ClassVar[StopCutKind]

@@ -284,8 +284,8 @@ pub use domain_clock::{
 pub use domain_stop::{
     DomainStop, DomainStopCause, DomainStopEnding, DomainStopReport, DomainStopping,
     LICENSING_STOP_ENFORCE_AFTER, NodeStopReport, OperatorStopRequest, StopCut, StopCutKind,
-    StopCutReason, StopEnding, StopReport, StopRequest, StopRequestAdmission, StopRequestId,
-    StopWithdrawal,
+    StopCutReason, StopCuts, StopEnding, StopReport, StopRequest, StopRequestAdmission,
+    StopRequestId, StopWithdrawal,
 };
 pub use duration_text::{DurationTextError, DurationTextUnit, parse_duration_text};
 pub use duration_value::{

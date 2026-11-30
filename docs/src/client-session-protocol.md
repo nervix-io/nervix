@@ -2815,19 +2815,33 @@ It names the domain, and its `ending` is `StopCompleted`, or `StopEnforced` with
 enforced the stop: an operator's, by its execution reference, or the licensing stop's. `nodes` lists
 every node that ran the domain, in ascending name order. Each is either `ReportedStopCuts`, with every
 `StopCut` its teardown made, empty when it cut nothing, or `UnreportedStopCuts`
-when the node left or restarted before its report was collected. An entity that held work in several
-states of motion, such as a publish on the wire beside records waiting for the next flush, has a cut
-of the same kind for each, so cuts of one kind do not add up to a number of records. Every request
-that joined one stop receives the same report. A `STOP` that was refused, cancelled or withdrawn
-carries none.
+when the node left or restarted before its report was collected. The cuts of a node are listed in
+ascending order of their entity's kind's text and name and then of their `StopCutKind`, an entity
+and a kind at most once and never with a count of zero. Every request that joined one stop receives
+the same report. A `STOP` that was refused, cancelled or withdrawn carries none.
+
+`StopCutKind` first names the states of motion work was cut in: `NodeWorkInMotion` counts the
+steps a node had in hand and the batches it had queued, collected or buffered for a route,
+`RelayBatchesInMotion` the batches a relay was still delivering, `RelayAdmitting` a relay that took a
+batch as its node looked at what the domain held, `EmitterRecordsInMotion` the records an emitter
+held to publish, the records of a publish on the wire included, and `PublishOnTheWire` the publish
+attempts on the wire. An enforced stop can carry each of them, and a completed one
+`RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its drain had rested. The
+other kinds are held work that has no saved form yet and an ingestor's discarded pause buffer. Each
+kind names what its count is, and the counts of the states of motion overlap: one record whose
+publish is on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one
+`PublishOnTheWire`. A reader reports each count under its own kind and never adds the counts of
+different kinds together. [Stopping A Domain](domains-and-time.md#stopping-a-domain) owns what each
+state counts.
 
 The message of either answer is rendered from the same value, so a client reads the tables and shows
 the message. Every entity and node name, domain and execution reference is validated as the
 vocabulary spells it, and the receiver refuses an undeclared kind, an ending or a node without its
-union value, and a list that repeats an entry or leaves its declared order. The `DROP` entry of the
-[statement catalog](plexus-overview.md#statement-catalog) owns what a drop discards, and [Stopping A
-Domain](domains-and-time.md#stopping-a-domain) what a stop cuts. Counts use unsigned 64-bit integers,
-and large reports use the ordinary reply-transfer and `ReplyTooLarge` contracts.
+union value, a cut of nothing, and a list that repeats an entry or leaves its declared order. The
+`DROP` entry of the [statement catalog](plexus-overview.md#statement-catalog) owns what a drop
+discards, and [Stopping A Domain](domains-and-time.md#stopping-a-domain) what a stop cuts. Counts use
+unsigned 64-bit integers, and large reports use the ordinary reply-transfer and `ReplyTooLarge`
+contracts.
 
 ## State Inspection Envelope
 

@@ -150,7 +150,7 @@ async fn a_teardown_begun_by_a_dropped_interconnect_handler_still_completes_the_
     assert_eq!(ended.status, DomainStatus::Stopped);
     assert_eq!(
         service.inner.runtime.stop_report(&domain, start_version),
-        StopReportAnswer::Reported(Vec::new()),
+        StopReportAnswer::Reported(nervix_models::StopCuts::default()),
         "the teardown the dropped handler began ran whole, so the node reports the stop, which \
          cut nothing"
     );
