@@ -13,13 +13,16 @@ use futures_util::{
 };
 use lapin::{ChannelState, Confirmation, ErrorKind};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_connector::{AckConfirmation, EmitterRecordId, PerRecordOutcome};
-use nervix_primitives::{sync::oneshot, time::Instant};
+use nervix_connector::{
+    AckConfirmation, ConfirmationWindow, ConfirmationWindowError, EmitterRecordId, PerRecordOutcome,
+};
+use nervix_primitives::sync::oneshot;
 
-use super::{AnsweredMessage, ConfirmedStop, RabbitMqChannel, RabbitMqConfirmationWindow};
+use super::{AnsweredMessage, ConfirmedStop, RabbitMqChannel, RabbitMqMessage};
 use crate::publisher::tests::{keyed, no_route, returned, settled};
 
 type Answer = Pin<Box<dyn Future<Output = lapin::Result<Confirmation>> + Send>>;
+type Window = ConfirmationWindow<Answer, RabbitMqMessage, ()>;
 
 fn settings() -> AckConfirmation {
     AckConfirmation {
@@ -28,14 +31,58 @@ fn settings() -> AckConfirmation {
     }
 }
 
-fn window() -> RabbitMqConfirmationWindow<Answer> {
-    RabbitMqConfirmationWindow::new(settings())
+fn window() -> Window {
+    ConfirmationWindow::grouped(settings())
 }
 
-fn deadline() -> Instant {
-    Instant::now()
-        .checked_add(settings().timeout)
-        .assured("one second fits the monotonic clock")
+fn track(window: &mut Window, message: RabbitMqMessage, answer: Answer) {
+    window
+        .track(message, answer)
+        .assured("the group has room and its deadline fits the monotonic clock");
+}
+
+#[nervix_primitives::test]
+async fn a_full_group_refuses_another_record_and_can_be_reused_after_settlement() {
+    let mut window = window();
+    for id in 0..2 {
+        let message = keyed(id, "notifications", b"on time");
+        track(
+            &mut window,
+            message,
+            ready(Ok(Confirmation::Ack(None))).boxed(),
+        );
+    }
+
+    let third = keyed(2, "notifications", b"after the group");
+    let Err(error) = window.track(third, ready(Ok(Confirmation::Ack(None))).boxed()) else {
+        panic!("the full window must refuse another record");
+    };
+    assert_eq!(
+        error.current_context(),
+        &ConfirmationWindowError::AtCapacity {
+            maximum: settings().max_in_flight,
+        }
+    );
+
+    let mut outcome = PerRecordOutcome::empty();
+    assert!(
+        RabbitMqChannel::settle_confirmation_group(&mut window, "", &mut outcome)
+            .await
+            .is_ok()
+    );
+    assert!(window.is_empty());
+    let next = keyed(3, "notifications", b"next group");
+    track(
+        &mut window,
+        next,
+        ready(Ok(Confirmation::Ack(None))).boxed(),
+    );
+    assert!(
+        RabbitMqChannel::settle_confirmation_group(&mut window, "", &mut outcome)
+            .await
+            .is_ok()
+    );
+    assert_eq!(settled(outcome), (vec![0, 1, 3], Vec::new()));
 }
 
 #[nervix_primitives::test]
@@ -52,11 +99,12 @@ async fn every_return_is_attributed_before_a_mandatory_ack_is_delivered() {
         } else {
             (Confirmation::Ack(None), Confirmation::Ack(Some(returned)))
         };
-        window.push(first, deadline(), ready(Ok(first_answer)).boxed());
-        window.push(second, deadline(), ready(Ok(second_answer)).boxed());
+        track(&mut window, first, ready(Ok(first_answer)).boxed());
+        track(&mut window, second, ready(Ok(second_answer)).boxed());
         assert!(window.is_full());
         let mut outcome = PerRecordOutcome::empty();
-        let result = window.settle("events", &mut outcome).await;
+        let result =
+            RabbitMqChannel::settle_confirmation_group(&mut window, "events", &mut outcome).await;
         assert!(result.is_ok(), "both publishes were confirmed");
         assert_eq!(settled(outcome), (vec![0], vec![(1, no_route())]));
     }
@@ -68,17 +116,24 @@ async fn an_incomplete_window_keeps_a_mandatory_ack_unresolved() {
     first.record.envelope.mandatory = true;
     let second = keyed(1, "order.created", b"second");
     let mut window = window();
-    window.push(
+    track(
+        &mut window,
         first,
-        deadline(),
         ready(Ok(Confirmation::Ack(None))).boxed(),
     );
-    window.push(second, deadline(), pending().boxed());
+    track(&mut window, second, pending().boxed());
     let mut outcome = PerRecordOutcome::empty();
-    assert!(matches!(
-        window.settle("events", &mut outcome).await,
-        Err(ConfirmedStop::Failed(_))
-    ));
+    let Err(ConfirmedStop::Failed(error)) =
+        RabbitMqChannel::settle_confirmation_group(&mut window, "events", &mut outcome).await
+    else {
+        panic!("a missing reply must end the group at its deadline");
+    };
+    assert_eq!(
+        error.downcast_ref::<ConfirmationWindowError>(),
+        Some(&ConfirmationWindowError::AnswerTimedOut {
+            timeout: settings().timeout,
+        })
+    );
     assert_eq!(settled(outcome), (Vec::new(), Vec::new()));
 }
 
@@ -88,18 +143,22 @@ async fn queue_returns_match_the_body_under_the_same_default_exchange_key() {
     let second = keyed(1, "notifications", b"second");
     let returned = returned("", &second);
     let mut window = window();
-    window.push(
+    track(
+        &mut window,
         first,
-        deadline(),
         ready(Ok(Confirmation::Ack(Some(returned)))).boxed(),
     );
-    window.push(
+    track(
+        &mut window,
         second,
-        deadline(),
         ready(Ok(Confirmation::Ack(None))).boxed(),
     );
     let mut outcome = PerRecordOutcome::empty();
-    assert!(window.settle("", &mut outcome).await.is_ok());
+    assert!(
+        RabbitMqChannel::settle_confirmation_group(&mut window, "", &mut outcome)
+            .await
+            .is_ok()
+    );
     assert_eq!(settled(outcome), (vec![0], vec![(1, no_route())]));
 }
 
@@ -114,21 +173,21 @@ async fn a_timeout_keeps_a_known_return_and_a_safe_nonmandatory_ack() {
     third.record.envelope.mandatory = false;
     let mut settings = settings();
     settings.max_in_flight = NonZeroUsize::new(3).assured("three messages are outstanding");
-    let mut window = RabbitMqConfirmationWindow::<Answer>::new(settings);
-    window.push(first, deadline(), pending().boxed());
-    window.push(
+    let mut window: Window = ConfirmationWindow::grouped(settings);
+    track(&mut window, first, pending().boxed());
+    track(
+        &mut window,
         second,
-        deadline(),
         ready(Ok(Confirmation::Ack(Some(returned)))).boxed(),
     );
-    window.push(
+    track(
+        &mut window,
         third,
-        deadline(),
         ready(Ok(Confirmation::Ack(None))).boxed(),
     );
     let mut outcome = PerRecordOutcome::empty();
     assert!(matches!(
-        window.settle("events", &mut outcome).await,
+        RabbitMqChannel::settle_confirmation_group(&mut window, "events", &mut outcome).await,
         Err(ConfirmedStop::Failed(_))
     ));
     assert_eq!(settled(outcome), (vec![1, 2], vec![(0, no_route())]));
@@ -140,23 +199,23 @@ async fn a_channel_failure_keeps_returns_carried_by_other_ready_answers() {
     let second = keyed(1, "order.unrouted", b"second");
     let returned = returned("events", &second);
     let mut window = window();
-    window.push(
+    track(
+        &mut window,
         first,
-        deadline(),
         ready(Err(lapin::Error::from(ErrorKind::InvalidChannelState(
             ChannelState::Closed,
             "basic.publish",
         ))))
         .boxed(),
     );
-    window.push(
+    track(
+        &mut window,
         second,
-        deadline(),
         ready(Ok(Confirmation::Ack(Some(returned)))).boxed(),
     );
     let mut outcome = PerRecordOutcome::empty();
     let Err(ConfirmedStop::ChannelLost { answered, .. }) =
-        window.settle("events", &mut outcome).await
+        RabbitMqChannel::settle_confirmation_group(&mut window, "events", &mut outcome).await
     else {
         panic!("the channel failure must retain its window");
     };
@@ -178,15 +237,13 @@ fn a_publish_failure_collects_ready_returns_without_losing_unanswered_records() 
     };
     let mut window = window();
     assert!(window.is_empty());
-    window.push(
+    track(
+        &mut window,
         first,
-        deadline(),
         ready(Ok(Confirmation::Ack(Some(returned)))).boxed(),
     );
-    window.push(second, deadline(), ready(Err(lost())).boxed());
-    let ConfirmedStop::ChannelLost { answered, .. } = window.channel_lost(lost()) else {
-        panic!("a failed publish ends the current channel's window");
-    };
+    track(&mut window, second, ready(Err(lost())).boxed());
+    let answered = window.take_given_group();
     let mut outcome = PerRecordOutcome::empty();
     let attribution = RabbitMqChannel::settle_answered("events", &answered, &mut outcome)
         .assured("the return belongs to the unanswered message");
@@ -200,19 +257,19 @@ async fn disabled_confirms_fail_without_hiding_another_messages_return() {
     let second = keyed(1, "order.unrouted", b"second");
     let returned = returned("events", &second);
     let mut window = window();
-    window.push(
+    track(
+        &mut window,
         first,
-        deadline(),
         ready(Ok(Confirmation::NotRequested)).boxed(),
     );
-    window.push(
+    track(
+        &mut window,
         second,
-        deadline(),
         ready(Ok(Confirmation::Ack(Some(returned)))).boxed(),
     );
     let mut outcome = PerRecordOutcome::empty();
     assert!(matches!(
-        window.settle("events", &mut outcome).await,
+        RabbitMqChannel::settle_confirmation_group(&mut window, "events", &mut outcome).await,
         Err(ConfirmedStop::Failed(_))
     ));
     assert_eq!(settled(outcome), (Vec::new(), vec![(1, no_route())]));
@@ -224,19 +281,19 @@ async fn a_nack_fails_its_record_while_an_attached_return_rejects_its_actual_mes
     let second = keyed(1, "order.unrouted", b"second");
     let returned = returned("events", &second);
     let mut window = window();
-    window.push(
+    track(
+        &mut window,
         first,
-        deadline(),
         ready(Ok(Confirmation::Nack(Some(returned)))).boxed(),
     );
-    window.push(
+    track(
+        &mut window,
         second,
-        deadline(),
         ready(Ok(Confirmation::Ack(None))).boxed(),
     );
     let mut outcome = PerRecordOutcome::empty();
     assert!(matches!(
-        window.settle("events", &mut outcome).await,
+        RabbitMqChannel::settle_confirmation_group(&mut window, "events", &mut outcome).await,
         Err(ConfirmedStop::Failed(_))
     ));
     assert_eq!(settled(outcome), (Vec::new(), vec![(1, no_route())]));
@@ -247,7 +304,7 @@ fn an_unattributed_return_fails_without_settling_any_record() {
     let message = keyed(0, "order.created", b"first");
     let stray = keyed(9, "elsewhere", b"other");
     let answered = [AnsweredMessage {
-        message,
+        record: message,
         answer: Some(Confirmation::Ack(Some(returned("events", &stray)))),
     }];
     let mut outcome = PerRecordOutcome::empty();
@@ -272,20 +329,24 @@ async fn a_later_return_is_not_lost_after_an_earlier_positive_answer() {
             .assured("the window keeps its receiver");
     });
     let mut window = window();
-    window.push(
+    track(
+        &mut window,
         first,
-        deadline(),
         ready(Ok(Confirmation::Ack(None))).boxed(),
     );
-    window.push(
+    track(
+        &mut window,
         second,
-        deadline(),
         receiver
             .map(|result| result.assured("the broker sends the answer"))
             .boxed(),
     );
     let mut outcome = PerRecordOutcome::<EmitterRecordId>::empty();
-    assert!(window.settle("events", &mut outcome).await.is_ok());
+    assert!(
+        RabbitMqChannel::settle_confirmation_group(&mut window, "events", &mut outcome)
+            .await
+            .is_ok()
+    );
     broker.await.assured("the broker task must complete");
     assert_eq!(settled(outcome), (vec![1], vec![(0, no_route())]));
 }

@@ -1618,9 +1618,9 @@ Transport-specific expectations:
   `'security.protocol' = 'ssl'`, `'ssl.ca.location' = '{{ tls_resource }}/ca.pem'`, and optional
   `'ssl.certificate.location'` plus `'ssl.key.location'`.
 - `RABBITMQ`: use `amqps://...` in `addr`; Nervix honors `tls_ca_file` and presents `tls_cert_file` with `tls_key_file` as its client certificate; see [RabbitMQ](./ingestors.md#rabbitmq).
-- `REDIS`: use `rediss://...` in `addr`; Nervix trusts the host's trust store, or only
-  `tls_ca_file` when it is set, and presents `tls_cert_file` with `tls_key_file` as its client
-  certificate. A plaintext `redis://` address reads none of the three files; see
+- `REDIS`: use `rediss://...` or `valkeys://...` in `addr`; Nervix trusts the host's trust store, or
+  only `tls_ca_file` when it is set, and presents `tls_cert_file` with `tls_key_file` as its client
+  certificate. A plaintext `redis://` or `valkey://` address reads none of the three files; see
   [Redis Pub/Sub](#redis-pubsub).
 - `MQTT`: use `mqtts://...` in `addr`; Nervix requires `tls_ca_file` and supports `tls_cert_file` plus `tls_key_file`. A plaintext `mqtt://` address reads no TLS file, so `CREATE MQTT CLIENT` refuses all three with it.
 - `NATS`: use `tls://...` in `addr`; Nervix trusts the platform's native roots, or only `tls_ca_file` when it is set, and presents `tls_cert_file` with `tls_key_file` as its client certificate; a `nats://` address uses TLS only when the server requires it. See [NATS](./ingestors.md#nats).
@@ -2320,13 +2320,14 @@ retire a command connection that sat idle or grew old; see
 Each physical pooled command connection resolves the `addr` hostname through the node's
 asynchronous DNS resolver when it opens. A replacement connection can use a changed DNS answer;
 an established connection stays open until Redis or the network closes it or the pool retires it.
-For `rediss://`, TLS still verifies the configured hostname. It trusts the host's trust store, or
-only the certificates in `tls_ca_file` when the client sets it, and presents `tls_cert_file` with
-`tls_key_file` as its client certificate; a plaintext `redis://` address reads none of these
-files. A command connection fails to open when part of the host's trust store cannot be read,
-where a Pub/Sub subscription logs a warning and continues. Neither connects with an address that
-carries the driver's `#insecure` fragment, although `CREATE REDIS CLIENT` accepts it; see
-[Redis Pub/Sub](ingestors.md#redis-pubsub).
+For `rediss://`, TLS still verifies the configured hostname. A command connection is secured as a
+Pub/Sub subscription of the same client is: what it trusts, which client certificate it presents,
+which algorithms it negotiates, what an unreadable part of the host's trust store leaves trusted, and
+the refusal of an address with the driver's `#insecure` fragment are described once, in
+[Redis Pub/Sub](ingestors.md#redis-pubsub) ingestion. While the pool cannot open its `POOL SIZE MIN`
+connections, `DESCRIBE EMITTER` shows the same reason `DESCRIBE INGESTOR` does, such as a certificate
+that names another host; a publish that later waits for a connection that cannot be opened shows the
+`connect_timeout_ms` its checkout ran out of.
 
 ### MQTT
 

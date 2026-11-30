@@ -386,7 +386,7 @@ async fn opened_pool(config: &[(&str, &str)]) -> FakePooledClient {
     FakePooledClient::open(
         &entries,
         bounds(),
-        &PooledClientHost::new(None, Executor::default()),
+        &PooledClientHost::new(None, Executor::default(), OutwardTlsPolicy::default()),
     )
     .await
     .assured("the scripted pool opens")
@@ -503,11 +503,19 @@ async fn a_leased_checkout_publishes_its_wait_only_while_the_pool_has_not_answer
 #[nervix_primitives::test]
 async fn a_pool_opens_through_the_services_its_node_provides_and_names_one_it_lacks() {
     let executor = Executor::default();
-    let without_resolver = PooledClientHost::new(None, executor.clone());
+    let tls_policy = OutwardTlsPolicy::default();
+    let without_resolver = PooledClientHost::new(None, executor.clone(), tls_policy.clone());
     assert!(is_the_nodes_executor(
         without_resolver.executor(),
         &executor
     ));
+    assert!(
+        StdArc::ptr_eq(
+            &without_resolver.tls_policy().provider(),
+            &tls_policy.provider()
+        ),
+        "the handle hands over the node's own policy publication"
+    );
 
     let refused =
         FakePooledClient::open(&entries(&[(REFUSE_OPEN, "")]), bounds(), &without_resolver)
@@ -539,7 +547,7 @@ async fn a_pool_opens_through_the_services_its_node_provides_and_names_one_it_la
     let resolved = OtherFakePooledClient::open(
         &entries(&[(RESOLVE_THROUGH_NODE, "")]),
         bounds(),
-        &PooledClientHost::new(Some(dns), Executor::default()),
+        &PooledClientHost::new(Some(dns), executor, tls_policy),
     )
     .await
     .assured("the node provides its resolver");

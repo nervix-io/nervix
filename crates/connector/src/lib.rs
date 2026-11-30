@@ -77,7 +77,9 @@ pub use client_config::{
 };
 pub use client_deadline::{ConfiguredDeadline, DeadlineElapsed};
 pub use confirmation_window::{
-    BrokerAnswer, BrokerVerdict, ConfirmationWindow, ConfirmationWindowError,
+    BrokerAnswer, BrokerVerdict, ConfirmationGroup, ConfirmationGroupEnd, ConfirmationReply,
+    ConfirmationWindow, ConfirmationWindowError, EmitterConfirmation,
+    EmitterConfirmationSettlement,
 };
 pub use connector_events::{
     ConnectorEventCounter, ConnectorEventProvider, UndeclaredConnectorEvent,
@@ -133,7 +135,10 @@ pub use row_requests::{
     ExceededLimit, MeasuredRequest, RowOversize, RowRequest, RowRequestLimits, RowRequests,
 };
 pub use service_url::{ServiceUrl, ServiceUrlError};
-pub use tls::{RustlsClientConfigProvider, ServerCertificateTrust, TlsClientConfigError};
+pub use tls::{
+    HostTrustReading, ReplacementCaTls, RustlsClientConfigProvider, ServerCertificateTrust,
+    TlsClientConfigError,
+};
 
 mod retry_settings;
 pub use retry_settings::{
