@@ -107,6 +107,10 @@ where
         self.ingestor.resume(host).await
     }
 
+    fn verify_entity<'a>(&'a mut self, host: &'a IngestorHost) -> Option<EntityVerification<'a>> {
+        self.ingestor.verify_entity(host)
+    }
+
     async fn close(&mut self) -> IngestorResult<()> {
         self.ingestor.close().await
     }

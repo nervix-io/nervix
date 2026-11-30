@@ -23,15 +23,15 @@ use std::{pin::pin, time::Duration};
 use async_trait::async_trait;
 use error_stack::{FrameKind, Report, ResultExt as _};
 use nervix_connector::{
-    BackoffHint, BrokerIngestorConnector, ClientResourceMounts, IngestMetadataRow,
-    IngestorAckPolicy, IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport,
-    IngestorBatch, IngestorBatchAcknowledgement, IngestorBatchRequest, IngestorCapabilities,
-    IngestorConnector, IngestorError, IngestorHost, IngestorIntakeError, IngestorIntakeMessage,
-    IngestorIntakeResult, IngestorLoopHost, IngestorLoopServices, IngestorMessage, IngestorPoll,
-    IngestorReadBudget, IngestorReadHold, IngestorReadOutcome, IngestorResume,
-    IngestorResumeOutcome, IngestorSettlement, IngestorSettlementOperation,
-    IngestorSettlementOutcome, IngestorSuspendCause, PacedIngestorConnector, ParsedRetryPolicy,
-    next_retry_delay, physical_time::actual_utc_now,
+    BackoffHint, BrokerIngestorConnector, ClientResourceMounts, EntityVerificationError,
+    IngestMetadataRow, IngestorAckPolicy, IngestorAcknowledgementOutcome,
+    IngestorAcknowledgementSupport, IngestorBatch, IngestorBatchAcknowledgement,
+    IngestorBatchRequest, IngestorCapabilities, IngestorConnector, IngestorError, IngestorHost,
+    IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult, IngestorLoopHost,
+    IngestorLoopServices, IngestorMessage, IngestorPoll, IngestorReadBudget, IngestorReadHold,
+    IngestorReadOutcome, IngestorResult, IngestorResume, IngestorResumeOutcome, IngestorSettlement,
+    IngestorSettlementOperation, IngestorSettlementOutcome, IngestorSuspendCause,
+    PacedIngestorConnector, ParsedRetryPolicy, next_retry_delay, physical_time::actual_utc_now,
 };
 use nervix_models::{ConnectorOutcome, IngestorEntityCapabilities, PositionClass, QuiescedIntake};
 use nervix_primitives::sync::CancellationToken;
@@ -409,6 +409,9 @@ impl Runtime {
 /// connector reports beneath it, such as a refused connection or a conflicting client identity, is
 /// what the ingestor's transient status shows.
 fn ingestor_failure_reason(error: &Report<IngestorError>) -> String {
+    if let Some(verification) = error.downcast_ref::<EntityVerificationError>() {
+        return verification.to_string();
+    }
     let mut cause = None;
     for frame in error.frames() {
         if let FrameKind::Context(context) = frame.kind() {
@@ -2049,6 +2052,28 @@ impl BatchSettlement {
     }
 }
 
+/// A transport can be ready before the external entity it addresses has been verified.
+async fn resume_ingestor<C: IngestorConnector>(
+    connector: &mut C,
+    host: &IngestorHost,
+) -> IngestorResult<IngestorResume> {
+    let resumed = connector.resume(host).await?;
+    if let IngestorResume::Ready = resumed
+        && let Some(verification) = connector.verify_entity(host)
+        && let Err(error) = verification.await
+    {
+        let connector = C::KIND.connector().keyword();
+        let context = if let ConnectorOutcome::Misconfiguration = error.current_context().outcome()
+        {
+            IngestorError::Misconfigured { connector }
+        } else {
+            IngestorError::Resume { connector }
+        };
+        return Err(error.change_context(context));
+    }
+    Ok(resumed)
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -2082,7 +2107,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
     let mut ready = false;
     // Whether the latest read failed, which suspends a connector that then needs a resume.
     let mut read_failed = false;
-    let mut resume_misconfigured = false;
+    let mut clear_resume_error = false;
     let mut pending_rejection: Option<Vec<C::Position>> = None;
 
     loop {
@@ -2133,7 +2158,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                     continue;
                 }
                 _ = host.wait_for_quiesce_change() => continue,
-                resumed = connector.resume(&connector_host) => resumed,
+                resumed = resume_ingestor(&mut connector, &connector_host) => resumed,
             };
             host.record_resume(IngestorResumeOutcome::from(&resumed));
             match resumed {
@@ -2149,11 +2174,11 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                     }
                     if pending_rejection.is_none() {
                         host.mark_ready();
-                        if resume_misconfigured {
+                        if clear_resume_error {
                             host.clear_transient_error();
                         }
                     }
-                    resume_misconfigured = false;
+                    clear_resume_error = false;
                     // A quiesce released while the ingestor was resuming was not waited on by
                     // anything, so the iteration starts over and replays what it buffered
                     // before the loop blocks on the next batch.
@@ -2170,8 +2195,9 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                 Err(error) => {
                     ready = false;
                     host.mark_unready();
-                    resume_misconfigured =
-                        error.current_context().outcome() == ConnectorOutcome::Misconfiguration;
+                    clear_resume_error = error.current_context().outcome()
+                        == ConnectorOutcome::Misconfiguration
+                        || error.contains::<EntityVerificationError>();
                     let delay =
                         ingestor_failure_delay(&error, ordinary_retry, retry_policy.max_backoff);
                     host.record_transport_failure(&error, delay);

@@ -28,6 +28,8 @@ mod postgres;
 mod pulsar;
 mod rabbitmq;
 mod redis;
+#[cfg(feature = "testing")]
+mod scripted_topic;
 mod sentry;
 mod sqs;
 mod syslog;
@@ -104,6 +106,12 @@ impl EmitterConnectorStarter {
             output_schema,
             codec,
         };
+        #[cfg(feature = "testing")]
+        if let EmitterConnectorPlan::Kafka(KafkaEmitterPlan::Topic(_)) = &plan.connector
+            && let Some(topic) = scripted_topic::ScriptedKafkaTopic::of(context)
+        {
+            return ComposedEmitter::open(&topic, &unit).await;
+        }
         Self::composed(&plan.connector).open(&unit).await
     }
 }

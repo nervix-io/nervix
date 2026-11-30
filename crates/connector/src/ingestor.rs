@@ -44,8 +44,8 @@ use nervix_tls::OutwardTlsPolicy;
 use thiserror::Error;
 
 use crate::{
-    DomainOffsets, HostServiceError, IngestMessageHeaders, IngestMetadataRow, ParsedRetryPolicy,
-    RetainedIngestHeaders, RetainedIngestMetadata,
+    DomainOffsets, EntityVerification, HostServiceError, IngestMessageHeaders, IngestMetadataRow,
+    ParsedRetryPolicy, RetainedIngestHeaders, RetainedIngestMetadata,
 };
 
 /// The acknowledgement behavior an ingestor transport supports for the selected plan.
@@ -360,6 +360,12 @@ pub trait IngestorConnector: Send + Sized + 'static {
     /// Acquires or repairs the transport, with the same `host` the instance was opened with.
     async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
         Ok(IngestorResume::Ready)
+    }
+
+    /// Checks an operator-provisioned entity after resume with a bounded, read-only request.
+    /// Return `None` when the ingestor performs no separate verification.
+    fn verify_entity<'a>(&'a mut self, _host: &'a IngestorHost) -> Option<EntityVerification<'a>> {
+        None
     }
 
     #[cfg_attr(

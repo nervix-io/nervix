@@ -18,6 +18,8 @@ use nervix_primitives::{
     time::Instant,
 };
 
+use crate::ProvisionedTopic;
+
 /// The answer to one member, in the order the host handed members over.
 #[derive(Clone, Debug)]
 pub enum MemberAnswer {
@@ -370,6 +372,7 @@ pub struct FakeEmitter<F: EmitterFamily> {
     pub resume_gate: Option<Arc<nervix_primitives::sync::Notify>>,
     /// The refusal its open answers with, instead of opening.
     pub open_refusal: Option<Report<EmitterOpenError>>,
+    topic: Option<ProvisionedTopic>,
     staging: Option<Staging>,
     /// The handle the emitter was opened with, which it keeps for as long as it lives.
     host: Option<EmitterHost>,
@@ -389,9 +392,15 @@ impl<F: EmitterFamily> FakeEmitter<F> {
             resume_started: None,
             resume_gate: None,
             open_refusal: None,
+            topic: None,
             host: None,
             family: PhantomData,
         }
+    }
+
+    pub fn with_provisioned_topic(mut self, topic: ProvisionedTopic) -> Self {
+        self.topic = Some(topic);
+        self
     }
 
     pub fn observations(&self) -> Arc<Mutex<EmitterObservations<F::Write>>> {
@@ -512,6 +521,11 @@ impl<F: EmitterFamily> EmitterLifecycle for FakeEmitter<F> {
                 None => Ok(EmitterResume::Ready),
             }
         })
+    }
+
+    fn verify_entity(&mut self) -> Option<EntityVerification<'_>> {
+        let topic = self.topic.as_ref()?;
+        Some(Box::pin(async move { topic.verify() }))
     }
 
     #[cfg_attr(
@@ -670,6 +684,17 @@ impl RecordEmitter for FakeEmitter<Records> {
         )
     )]
     async fn publish(&mut self, records: Vec<EmitterRecord>) -> PerRecordOutcome<EmitterRecordId> {
+        if let Some(topic) = &self.topic
+            && topic.write_reports_missing()
+        {
+            let mut outcome = PerRecordOutcome::with_capacity(records.len());
+            outcome.fail(Report::new(topic.missing_entity()).change_context(
+                EmitterWriteError::Misconfigured {
+                    connector: Self::KIND.connector().keyword(),
+                },
+            ));
+            return outcome;
+        }
         let members: Vec<_> = records
             .iter()
             .map(|record| (record.id, record.occurred_at))

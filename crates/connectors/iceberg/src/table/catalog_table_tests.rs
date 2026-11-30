@@ -269,11 +269,7 @@ async fn a_catalog_without_the_namespace_reports_the_namespace_as_the_missing_en
 
         assert_eq!(
             report.current_context(),
-            &EmitterOpenError::MissingExternalEntity {
-                connector: ICEBERG,
-                kind: "namespace",
-                name: NAMESPACE.to_string(),
-            },
+            &EmitterOpenError::missing_external_entity(ICEBERG, "namespace", NAMESPACE.to_string()),
             "{answers:?}"
         );
         assert_eq!(
@@ -303,11 +299,11 @@ async fn a_catalog_holding_the_namespace_without_the_table_reports_the_table_as_
 
         assert_eq!(
             report.current_context(),
-            &EmitterOpenError::MissingExternalEntity {
-                connector: ICEBERG,
-                kind: "table",
-                name: "Analytics.Events.orders".to_string(),
-            },
+            &EmitterOpenError::missing_external_entity(
+                ICEBERG,
+                "table",
+                "Analytics.Events.orders".to_string()
+            ),
             "{answers:?}"
         );
         assert_eq!(

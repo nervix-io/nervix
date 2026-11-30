@@ -61,6 +61,11 @@ The shared [inspection block](connector-contract.md#shared-entity-presentation) 
 envelope, batching, output flush policies and error policies. `SHOW INGESTORS` prints the pair
 alone, such as `from=KAFKA TOPIC`.
 
+A connector that verifies a provisioned input checks it before reading. If the input is missing,
+`DESCRIBE INGESTOR` names it and shows a misconfiguration. See
+[Verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities)
+for the checks and their permissions.
+
 Every ingestor defines:
 
 - the destination relay or relays
