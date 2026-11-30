@@ -306,6 +306,7 @@ pub enum CommandExecutionEffect {
     ActivateLicense {
         binding: Box<crate::ActivationBinding>,
         decision: Box<crate::ReceivedLicenseDecision>,
+        outcome: Option<LicensingCommandOutcome>,
     },
     CreateUser {
         if_not_exists: bool,
@@ -367,6 +368,10 @@ impl crate::StateMachineData {
                 | CommandExecutionEffect::ReleaseLicense {
                     outcome: Some(outcome),
                     ..
+                }
+                | CommandExecutionEffect::ActivateLicense {
+                    outcome: Some(outcome),
+                    ..
                 },
             ) => match outcome {
                 LicensingCommandOutcome::Applied => matches!(
@@ -389,6 +394,7 @@ impl crate::StateMachineData {
     ) -> Option<LicensingCommandOutcome> {
         match self.command_executions.get(reference)?.effect()? {
             CommandExecutionEffect::RotateLicenseClusterKey { outcome, .. }
+            | CommandExecutionEffect::ActivateLicense { outcome, .. }
             | CommandExecutionEffect::ReleaseLicense { outcome, .. } => *outcome,
             _ => None,
         }
@@ -406,6 +412,7 @@ impl crate::StateMachineData {
             return;
         };
         let (CommandExecutionEffect::RotateLicenseClusterKey { outcome, .. }
+        | CommandExecutionEffect::ActivateLicense { outcome, .. }
         | CommandExecutionEffect::ReleaseLicense { outcome, .. }) = effect.as_mut()
         else {
             return;

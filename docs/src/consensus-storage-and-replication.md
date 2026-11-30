@@ -183,6 +183,11 @@ A crash or lost connection after durable application but before delivery of the 
 the client uncertain even though the command took effect; persistent administrative requests use
 their stable execution reference to join or retrieve that result.
 
+An activation log entry carries its admitted command reference. The state machine reads the
+signed decision and binding from that execution and stores the activation and the completed
+effect together. Consensus recovery and snapshot installation preserve that effect even when
+the license is later released and the activation's final reply is still being recorded.
+
 Transaction tombstone removal evaluates age and the current applying command records together in
 the state machine. An applying transaction request retains its finished target, and an applying
 ordinary command retains its internal transactions, including planning refresh attempts, by their
@@ -590,8 +595,8 @@ Transaction commit plans and step effects hold no lifecycle step.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_081476a45c8b5ae5_logs`, `raft_081476a45c8b5ae5_meta`, `raft_081476a45c8b5ae5_state` and
-`raft_081476a45c8b5ae5_snapshots`, named by the stored-shape marker `081476a45c8b5ae5` ([Keyspace
+`raft_54d83ab724998459_logs`, `raft_54d83ab724998459_meta`, `raft_54d83ab724998459_state` and
+`raft_54d83ab724998459_snapshots`, named by the stored-shape marker `54d83ab724998459` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -630,7 +635,7 @@ committed node records under record-family tag `C`, each with the revision that 
 incarnation-bound capacity claim, including transport, DNS, database (each database's open-file limit included), consensus, engine, connector
 host, membership, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities, its detected properties and its tags. The boxed node record
 announcement keeps unrelated command variants within the inline payload-size bound. Its state metadata
-requires the current `ClusterState` encoding, 66. The state carries the runtime publication
+requires the current `ClusterState` encoding, 67. The state carries the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster
