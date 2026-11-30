@@ -120,8 +120,8 @@ A leader that caught up is answered at once, from what its node knows about itse
 node, and a cluster that cannot reach a quorum changes nothing for it. The wait has no limit of its
 own. It ends once the node caught up, when its caller gives up, and, as a loss of leadership, with
 the tenure and with the node's consensus. A leader cut off before its first entry commits therefore
-waits until its tenure ends, as a proposal Raft already accepted does. Reads through an `Observer`
-keep their contract: they return what their node applied, and wait for nothing.
+waits until it reaches a quorum or its tenure ends. Reads through an `Observer` keep their contract:
+they return what their node applied, and wait for nothing.
 
 ### Storage Working Sets
 

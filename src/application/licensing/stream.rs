@@ -148,10 +148,15 @@ async fn connect(
 ) -> error_stack::Result<(), StreamError> {
     // A leader that has not caught up would ask with an activation or a key its predecessor already
     // replaced, and the service would refuse it.
-    let basis = service
-        .operation_basis()
-        .await
-        .change_context(StreamError::Ended)?;
+    let basis = match service.operation_basis().await {
+        Ok(basis) => basis,
+        // The coordinator ends this task with the tenure it belongs to.
+        Err(error) if error.current_context().is_leadership_loss() => {
+            tracing::debug!(error = %format_args!("{error:#}"), "licensing notification stream ends with its leadership");
+            return Ok(());
+        }
+        Err(error) => return Err(error.change_context(StreamError::Ended)),
+    };
     let LicensingMode::Activated(activation) = &basis.state.record.mode else {
         return Err(Report::new(StreamError::Ended));
     };

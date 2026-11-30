@@ -167,7 +167,7 @@ use leader_catch_up::OpenedLog;
 pub use leadership::LeadershipObservation;
 use lease_refusal::LeaseRefusal;
 #[cfg(feature = "testing")]
-use lease_refusal::RefusalTarget;
+use lease_refusal::NamedWrite;
 #[cfg(any(test, feature = "testing"))]
 pub use lease_refusal::{CommandWrite, LicensingWrite};
 pub use restore::{
@@ -2838,7 +2838,7 @@ impl ConsensusTestProbe {
     ) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::Command { reference, write })
+            .arm(NamedWrite::Command { reference, write })
             .await;
     }
 
@@ -2848,7 +2848,7 @@ impl ConsensusTestProbe {
         reference: &nervix_models::CommandExecutionReference,
         write: CommandWrite,
     ) -> bool {
-        let target = RefusalTarget::Command {
+        let target = NamedWrite::Command {
             reference: reference.clone(),
             write,
         };
@@ -2860,7 +2860,7 @@ impl ConsensusTestProbe {
     pub async fn refuse_next_licensing_write_as_lapsed_lease(&self, write: LicensingWrite) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::Licensing(write))
+            .arm(NamedWrite::Licensing(write))
             .await;
     }
 
@@ -2868,7 +2868,7 @@ impl ConsensusTestProbe {
     pub async fn licensing_write_refused_as_lapsed_lease(&self, write: LicensingWrite) -> bool {
         self.inner
             .lease_refusal
-            .delivered(&RefusalTarget::Licensing(write))
+            .delivered(&NamedWrite::Licensing(write))
             .await
     }
 
@@ -2876,16 +2876,43 @@ impl ConsensusTestProbe {
     /// everything the log holds after it, until the hold is released. The node keeps replicating,
     /// so it can become the leader with those entries still unapplied.
     pub fn hold_next_licensing_application(&self, write: LicensingWrite) {
-        self.inner.application_hold.arm(write);
+        self.inner
+            .application_hold
+            .arm(NamedWrite::Licensing(write));
     }
 
     /// Whether this node holds back its application of a committed licensing `write`.
     pub fn holds_licensing_application(&self, write: LicensingWrite) -> bool {
-        self.inner.application_hold.holds(write)
+        self.inner
+            .application_hold
+            .holds(&NamedWrite::Licensing(write))
     }
 
-    /// Lets this node apply the licensing write it holds back and everything after it.
-    pub fn release_licensing_application(&self) {
+    /// Holds back this node's application of `reference`'s committed `write` the same way.
+    pub fn hold_command_application(
+        &self,
+        reference: nervix_models::CommandExecutionReference,
+        write: CommandWrite,
+    ) {
+        self.inner
+            .application_hold
+            .arm(NamedWrite::Command { reference, write });
+    }
+
+    /// Whether this node holds back its application of `reference`'s committed `write`.
+    pub fn holds_command_application(
+        &self,
+        reference: &nervix_models::CommandExecutionReference,
+        write: CommandWrite,
+    ) -> bool {
+        self.inner.application_hold.holds(&NamedWrite::Command {
+            reference: reference.clone(),
+            write,
+        })
+    }
+
+    /// Lets this node apply the entry it holds back and everything after it.
+    pub fn release_held_application(&self) {
         self.inner.application_hold.release();
     }
 
@@ -2894,7 +2921,7 @@ impl ConsensusTestProbe {
     pub async fn refuse_next_domain_stop_ending_as_lapsed_lease(&self, domain: DomainName) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::DomainStopEnding { domain })
+            .arm(NamedWrite::DomainStopEnding { domain })
             .await;
     }
 
@@ -2902,7 +2929,7 @@ impl ConsensusTestProbe {
     pub async fn domain_stop_ending_refused_as_lapsed_lease(&self, domain: &DomainName) -> bool {
         self.inner
             .lease_refusal
-            .delivered(&RefusalTarget::DomainStopEnding {
+            .delivered(&NamedWrite::DomainStopEnding {
                 domain: domain.clone(),
             })
             .await

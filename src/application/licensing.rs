@@ -471,9 +471,20 @@ impl SessionServiceImpl {
             Ok(basis) => basis,
             Err(error) => return self.licensing_failure_response("", &error).await,
         };
+        // A predecessor may have ended the command in an entry this node applied only while it
+        // caught up. The activation may have been released since, and is not installed again.
+        let execution = self
+            .inner
+            .consensus
+            .current_command_execution(reference)
+            .await;
+        if let Some(answer) = Self::ended_answer(reference, execution.as_ref()) {
+            return answer;
+        }
+        // A predecessor may also have installed the activation without ending the command. A refresh
+        // since then replaced the decision, but kept the binding.
         if let nervix_consensus::LicensingMode::Activated(current) = &basis.state.record.mode
             && current.binding == binding
-            && current.decision.bytes == decision.bytes
         {
             return super::model_mutation::command_ok("License activated".to_owned());
         }
@@ -545,9 +556,24 @@ fn activation_request_id(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use nervix_models::ClusterNodeName;
 
     use super::*;
+    use crate::application::test_fixtures::{TestService, build_test_service};
+
+    /// The service of a cluster's only node, whose licensing record is installed.
+    pub(super) async fn leading_service() -> (SessionServiceImpl, PathBuf) {
+        let TestService { service, path, .. } = build_test_service(false).await;
+        service
+            .inner
+            .consensus
+            .install_cluster_identity(clock::observe(service.inner.runtime.fault_injection()))
+            .await
+            .assured("the fixture's leader installs its identity");
+        (service, path)
+    }
 
     #[test]
     fn an_operation_that_needs_a_leader_keeps_what_the_node_observed_about_leadership() {

@@ -92,26 +92,11 @@ impl SessionServiceImpl {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_consensus::{ConsensusConflict, LicenseDecisionError};
     use nervix_recovery::Discarded as _;
 
-    use super::{super::clock, *};
-    use crate::application::test_fixtures::{TestService, build_test_service};
-
-    /// The service of a cluster's only node, whose licensing record is installed.
-    async fn leading_service() -> (SessionServiceImpl, PathBuf) {
-        let TestService { service, path, .. } = build_test_service(false).await;
-        service
-            .inner
-            .consensus
-            .install_cluster_identity(clock::observe(service.inner.runtime.fault_injection()))
-            .await
-            .assured("the fixture's leader installs its identity");
-        (service, path)
-    }
+    use super::{super::tests::leading_service, *};
 
     /// The cluster's refusal of a decision that was asked for from another committed decision.
     fn stale_decision() -> Report<ConsensusError> {

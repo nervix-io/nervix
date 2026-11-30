@@ -712,8 +712,9 @@ Before a licensing operation reads the state it decides from, the leader applies
 statement its client repeats there, or a pending one the leader resumes, therefore finds what it
 already changed and completes once, and an automatic refresh asks for nothing its predecessor
 already stored. The wait is normally a few milliseconds and has no limit of its own. It ends once
-the leader caught up, once it no longer leads, when the node stops, or when the statement's client
-stops waiting. A node that stops leading, or stops, first answers that it cannot act as the leader.
+the leader caught up, once it no longer leads, and when the node stops. A leader that stops leading
+first answers that it cannot act as the leader. A client that cancels the statement or disconnects
+does not end the wait, as it does not end a request to the licensing service.
 
 ```plexus
 ROTATE LICENSE CLUSTER KEY;

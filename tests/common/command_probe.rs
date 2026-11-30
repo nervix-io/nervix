@@ -1,8 +1,9 @@
 //! Boundaries an intentionally interrupted command must reach before its raw outcome is observed.
 //!
 //! Layer: test harness, outside the product layer order.
-//! - **Owns.** The command pauses and exact-reference lease refusal a scenario armed, and
-//!   retained node and stage witnesses that stop prerequisite recovery at an eligible reply.
+//! - **Owns.** The command pauses, the exact-reference lease refusal and the repetition without a
+//!   confirmed lease a scenario armed, and retained node and stage witnesses that stop prerequisite
+//!   recovery at an eligible reply.
 //! - **Depends on.** The fault harness's existing one-shot barriers, consensus write probes,
 //!   public command outcomes and the future awaiting a command's reply.
 //! - **Must not know.** Assertion policy, expected command success or failure, or product recovery decisions.
@@ -40,14 +41,25 @@ impl CommandRefusalPhase {
             Self::Admission => "was being admitted",
             Self::Finalization => "was being finalized",
         };
-        matches!(
-            outcome.disposition,
-            CommandDisposition::OutcomeUnknown(UnknownOutcomeCause::LeadershipLost)
-        ) && outcome
-            .message
-            .starts_with("the leader could not confirm its lease in term ")
-            && outcome.message.contains(phase)
+        lease_was_unconfirmed(outcome) && outcome.message.contains(phase)
     }
+}
+
+/// Whether the command's outcome is unknown because its leader could not confirm its lease.
+fn lease_was_unconfirmed(outcome: &CommandOutcome) -> bool {
+    matches!(
+        outcome.disposition,
+        CommandDisposition::OutcomeUnknown(UnknownOutcomeCause::LeadershipLost)
+    ) && outcome
+        .message
+        .starts_with("the leader could not confirm its lease in term ")
+}
+
+/// Whether the answer came from a node that does not lead, or could not confirm that it still does.
+/// A client sends the command again, and nothing a scenario did to its leadership shows in it.
+fn lacks_confirmed_lease(outcome: &CommandOutcome) -> bool {
+    matches!(outcome.disposition, CommandDisposition::NotLeader(_))
+        || lease_was_unconfirmed(outcome)
 }
 
 pub(crate) enum ProbeReply {
@@ -137,6 +149,7 @@ struct ArmedRefusal {
 pub(crate) struct CommandProbes {
     pauses: HashSet<ArmedPause>,
     refusal: Option<ArmedRefusal>,
+    repeats_without_confirmed_lease: bool,
 }
 
 impl CommandProbes {
@@ -159,6 +172,12 @@ impl CommandProbes {
         self.refusal = Some(ArmedRefusal { reference, phase });
     }
 
+    /// Every later command that no other arm observes is repeated until a leader that confirmed its
+    /// lease answers it. A loaded host delays a quorum past the lease of a leader that keeps leading.
+    pub(crate) fn repeat_without_confirmed_lease(&mut self) {
+        self.repeats_without_confirmed_lease = true;
+    }
+
     pub(crate) fn for_command(
         &self,
         reference: &CommandExecutionReference,
@@ -179,14 +198,20 @@ impl CommandProbes {
         let refusal = self
             .refusal
             .as_ref()
-            .filter(|armed| armed.reference == *reference)?;
-        Some(CommandProbe {
-            boundary: ProbeBoundary::Refusal {
-                faults,
-                armed: refusal.clone(),
-                reached: false,
-            },
-        })
+            .filter(|armed| armed.reference == *reference);
+        if let Some(refusal) = refusal {
+            return Some(CommandProbe {
+                boundary: ProbeBoundary::Refusal {
+                    faults,
+                    armed: refusal.clone(),
+                    reached: false,
+                },
+            });
+        }
+        self.repeats_without_confirmed_lease
+            .then_some(CommandProbe {
+                boundary: ProbeBoundary::ConfirmedLease,
+            })
     }
 }
 
@@ -310,6 +335,8 @@ enum ProbeBoundary {
         armed: ArmedRefusal,
         reached: bool,
     },
+    /// The first answer of a leader that confirmed its lease.
+    ConfirmedLease,
 }
 
 pub(crate) struct CommandProbe {
@@ -372,6 +399,14 @@ impl CommandProbe {
                     Ok(ProbeReply::BeforeBoundary(outcome))
                 }
             }
+            ProbeBoundary::ConfirmedLease => {
+                let outcome = request.await?;
+                if lacks_confirmed_lease(&outcome) {
+                    Ok(ProbeReply::BeforeBoundary(outcome))
+                } else {
+                    Ok(ProbeReply::AfterBoundary(outcome))
+                }
+            }
         }
     }
 
@@ -398,6 +433,8 @@ impl CommandProbe {
                 }
                 *reached
             }
+            // Only an answer tells whether its leader confirmed its lease.
+            ProbeBoundary::ConfirmedLease => false,
         }
     }
 }

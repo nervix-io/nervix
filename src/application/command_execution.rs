@@ -692,29 +692,33 @@ impl SessionServiceImpl {
         })
     }
 
-    pub(in crate::application) async fn admit_persistent_command(
+    /// The record `reference` already has, which `request` was admitted under.
+    async fn recorded_persistent_command(
         &self,
-        reference: CommandExecutionReference,
-        owner: UserName,
+        reference: &CommandExecutionReference,
+        owner: &UserName,
         request: &PersistentCommandRequest,
-    ) -> Result<CommandAdmission, Box<CommandResult>> {
-        if let Some(existing) = self
+    ) -> Result<Option<CommandExecution>, Box<CommandResult>> {
+        let Some(existing) = self
             .inner
             .consensus
-            .current_command_execution(&reference)
+            .current_command_execution(reference)
             .await
-        {
-            self.validate_persistent_command_retry(&reference, &owner, request, &existing)
-                .await?;
-            return Ok(CommandAdmission::Existing(existing));
-        }
+        else {
+            return Ok(None);
+        };
+        self.validate_persistent_command_retry(reference, owner, request, &existing)
+            .await?;
+        Ok(Some(existing))
+    }
 
-        #[cfg(feature = "testing")]
-        self.inner
-            .runtime
-            .pause_command_reference_lookup_if_armed(self.inner.consensus.local_node_id())
-            .await;
-
+    /// The effect `request` is admitted with under `reference`, or the answer of one that is not
+    /// admitted.
+    async fn prepare_persistent_command(
+        &self,
+        reference: &CommandExecutionReference,
+        request: &PersistentCommandRequest,
+    ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
         let effect = match &request.body {
             PersistentCommandRequestBody::Statement {
                 statement: Statement::RotateLicenseClusterKey(_),
@@ -727,10 +731,7 @@ impl SessionServiceImpl {
             PersistentCommandRequestBody::Statement {
                 statement: Statement::ActivateLicense(activate),
                 ..
-            } => {
-                self.prepare_license_activation(&reference, activate)
-                    .await?
-            }
+            } => self.prepare_license_activation(reference, activate).await?,
             PersistentCommandRequestBody::Statement {
                 statement: Statement::AlterCluster(alter),
                 ..
@@ -849,6 +850,43 @@ impl SessionServiceImpl {
                 restore.clone(),
                 *archive,
             ))),
+        };
+        Ok(effect)
+    }
+
+    pub(in crate::application) async fn admit_persistent_command(
+        &self,
+        reference: CommandExecutionReference,
+        owner: UserName,
+        request: &PersistentCommandRequest,
+    ) -> Result<CommandAdmission, Box<CommandResult>> {
+        if let Some(existing) = self
+            .recorded_persistent_command(&reference, &owner, request)
+            .await?
+        {
+            return Ok(CommandAdmission::Existing(existing));
+        }
+
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
+            .pause_command_reference_lookup_if_armed(self.inner.consensus.local_node_id())
+            .await;
+
+        let effect = match self.prepare_persistent_command(&reference, request).await {
+            Ok(effect) => effect,
+            Err(refused) => {
+                // A licensing command waits, before it is prepared, until this leader applied what
+                // its predecessors committed. Its own admission may be part of that, and then the
+                // refusal only reports what the command itself did.
+                let admitted = self
+                    .recorded_persistent_command(&reference, &owner, request)
+                    .await?;
+                return match admitted {
+                    Some(existing) => Ok(CommandAdmission::Existing(existing)),
+                    None => Err(refused),
+                };
+            }
         };
         let admitted_at = current_timestamp();
         let policy = self.command_execution_policy().admission_at(admitted_at);
@@ -1200,6 +1238,21 @@ impl SessionServiceImpl {
                 }
                 Ok(command_result(*result))
             }
+        }
+    }
+
+    /// The answer of an admitted command that ended, or nothing while it applies. A command whose
+    /// record was reclaimed has ended too.
+    pub(in crate::application) fn ended_answer(
+        reference: &CommandExecutionReference,
+        execution: Option<&CommandExecution>,
+    ) -> Option<CommandResult> {
+        match execution.map(|execution| &execution.state) {
+            Some(CommandExecutionState::Applying { .. }) => None,
+            Some(CommandExecutionState::Finished { result, .. }) => {
+                Some(command_result(result.as_ref().clone()))
+            }
+            Some(CommandExecutionState::Expired) | None => Some(expired_reference(reference)),
         }
     }
 

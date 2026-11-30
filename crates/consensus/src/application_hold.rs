@@ -1,13 +1,15 @@
-//! A test harness's hold on the application of one committed licensing entry.
+//! A test harness's hold on the application of one committed entry.
 //!
 //! Layer: engines and infrastructure; arming is exposed only to test harnesses.
 //! - **Owns.** One armed hold, whether an entry met it, and its release.
-//! - **Depends on.** The licensing entries a harness names, the entries Raft hands the state
-//!   machine, and value publication.
+//! - **Depends on.** The writes a harness names, the entries Raft hands the state machine, and value
+//!   publication.
 //! - **Must not know.** What the held entry changes, who reads the state without it, or elections.
 //!
 //! Only the application waits. The node keeps appending entries and saving votes, so it can become
-//! the leader with the held entry, and everything the log holds after it, still unapplied.
+//! the leader with the held entry, and everything the log holds after it, still unapplied. A held
+//! entry that was read together with later ones keeps their working set of the Commands class, so a
+//! harness holds one back only on nodes whose class has room for another.
 
 use futures_util::Stream;
 use openraft::storage::EntryResponder;
@@ -52,7 +54,7 @@ mod enabled {
     use openraft::entry::EntryPayload;
 
     use super::*;
-    use crate::lease_refusal::LicensingWrite;
+    use crate::lease_refusal::NamedWrite;
 
     /// The hold a test harness armed on this node.
     #[derive(Clone, Debug, Default)]
@@ -60,26 +62,33 @@ mod enabled {
         held: Arc<watch::Sender<Held>>,
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     enum Held {
         #[default]
         Nothing,
-        /// The next entry that carries this licensing write is held back.
-        Next(LicensingWrite),
-        /// An entry that carries this licensing write waits to be applied.
-        Waiting(LicensingWrite),
+        /// The next entry that carries this write is held back.
+        Next(NamedWrite),
+        /// An entry that carries this write waits to be applied.
+        Waiting(NamedWrite),
+    }
+
+    impl Held {
+        /// Whether an entry that carries `write` waits to be applied.
+        fn is_waiting(&self, write: &NamedWrite) -> bool {
+            matches!(self, Self::Waiting(waiting) if waiting == write)
+        }
     }
 
     impl ApplicationHold {
         /// Holds back the next committed entry that carries `write`, replacing any hold armed
         /// before and releasing an entry it held.
-        pub(crate) fn arm(&self, write: LicensingWrite) {
+        pub(crate) fn arm(&self, write: NamedWrite) {
             self.held.send_replace(Held::Next(write));
         }
 
         /// Whether an entry that carries `write` waits to be applied.
-        pub(crate) fn holds(&self, write: LicensingWrite) -> bool {
-            *self.held.borrow() == Held::Waiting(write)
+        pub(crate) fn holds(&self, write: &NamedWrite) -> bool {
+            self.held.borrow().is_waiting(write)
         }
 
         /// Lets the held entry, and everything after it, apply. A hold no entry met yet is disarmed.
@@ -97,7 +106,7 @@ mod enabled {
                 let hold = hold.clone();
                 let write = match &committed {
                     Ok((entry, _responder)) => match &entry.payload {
-                        EntryPayload::Normal(command) => LicensingWrite::for_proposal(command),
+                        EntryPayload::Normal(command) => NamedWrite::for_proposal(command),
                         EntryPayload::Blank | EntryPayload::Membership(_) => None,
                     },
                     Err(_) => None,
@@ -113,20 +122,20 @@ mod enabled {
 
         /// Completes once the entry that carries `write` may be applied: at once, unless it is the
         /// entry the hold was armed for.
-        async fn pass(&self, write: LicensingWrite) {
+        async fn pass(&self, write: NamedWrite) {
             let mut released = self.held.subscribe();
             let met = self.held.send_if_modified(|held| {
-                if *held != Held::Next(write) {
+                if !matches!(held, Held::Next(next) if *next == write) {
                     return false;
                 }
-                *held = Held::Waiting(write);
+                *held = Held::Waiting(write.clone());
                 true
             });
             if !met {
                 return;
             }
             let passed = released
-                .wait_for(|held| *held != Held::Waiting(write))
+                .wait_for(|held| !held.is_waiting(&write))
                 .await
                 .assured("this hold keeps the sender it waits on");
             drop(passed);
@@ -154,7 +163,7 @@ mod tests {
     use super::ApplicationHold;
     use crate::{
         ConsensusCommand, FjallStore, LicensingEnvironment, LicensingWrite, LogIdOf,
-        RaftOperationSettings, StorageFault, TypeConfig,
+        RaftOperationSettings, StorageFault, TypeConfig, lease_refusal::NamedWrite,
     };
 
     /// How long the test waits for the application to reach the held entry, or to end.
@@ -205,13 +214,14 @@ mod tests {
         store
             .apply(futures_util::stream::iter([Ok((trust(1), None))]))
             .await?;
-        hold.arm(LicensingWrite::Release);
+        hold.arm(NamedWrite::Licensing(LicensingWrite::Release));
         store
             .apply(futures_util::stream::iter([Ok((trust(2), None))]))
             .await?;
         assert_eq!(applied_index(&store), 2);
 
-        hold.arm(LicensingWrite::Trust);
+        let trusted = NamedWrite::Licensing(LicensingWrite::Trust);
+        hold.arm(trusted.clone());
         let applying = {
             let mut store = store.clone();
             let entries = [blank(3), trust(4), blank(5), trust(6)];
@@ -221,7 +231,7 @@ mod tests {
             })
         };
         timeout(APPLICATION, async {
-            while !hold.holds(LicensingWrite::Trust) {
+            while !hold.holds(&trusted) {
                 consume_budget().await;
                 sleep(Duration::from_millis(5)).await;
             }
@@ -248,7 +258,7 @@ mod tests {
             6,
             "the release lets the held entry, and everything after it, apply"
         );
-        assert!(!hold.holds(LicensingWrite::Trust));
+        assert!(!hold.holds(&trusted));
         Ok(())
     }
 }

@@ -235,6 +235,7 @@ Feature: Cluster licensing key rotation
     Given an HTTPS licensing test service is available
     And the licensing notification stream is "blocked"
     And a 3 node nervix cluster is started
+    And a background command request is repeated while its leader cannot confirm its lease
     When a persistent license is activated through the running quorum
     Then the committed license decision is saved as placeholder "before_rotation"
     And the current leader node is saved as placeholder "rotation_leader"
@@ -260,7 +261,7 @@ Feature: Cluster licensing key rotation
       ROTATE LICENSE CLUSTER KEY;
       """
     Then the background command request has not completed within "2s"
-    When node "{{rotation_successor}}" applies the licensing entries it held back
+    When node "{{rotation_successor}}" applies the entries it held back
     Then the background command request succeeds
     And the rotation preserves identity and every signed deadline from placeholder "before_rotation"
     And the licensing service received one rotation request identity
@@ -280,13 +281,13 @@ Feature: Cluster licensing key rotation
       """
     Then node "{{rotation_successor}}" holds back its application of the committed "key rotation completion"
     When leadership is transferred from node "{{rotation_leader}}" to node "{{rotation_successor}}"
-    And this Plexus command request begins executing in the background on the leader node
+    And these Plexus commands begin executing in the background as "second"
       """
       ROTATE LICENSE CLUSTER KEY;
       """
-    Then the background command request has not completed within "2s"
-    When node "{{rotation_successor}}" applies the licensing entries it held back
-    Then the background command request succeeds
+    Then background Plexus execution "second" is still running after "2s"
+    When node "{{rotation_successor}}" applies the entries it held back
+    Then within "30s" background Plexus execution "second" reaches a successful outcome
     And within "30s" background Plexus execution "first" reaches a successful outcome
     And node "{{rotation_successor}}" eventually has cluster key generation 3
     # The new leader's notification stream asks with the key its predecessor installed, not with the

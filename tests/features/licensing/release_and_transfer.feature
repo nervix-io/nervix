@@ -301,6 +301,7 @@ Feature: Cluster licensing release and transfer
     Given an HTTPS licensing test service is available
     And the licensing notification stream is "blocked"
     And a 3 node nervix cluster is started
+    And a background command request is repeated while its leader cannot confirm its lease
     When these Plexus commands are executed on the leader node
       """
       ALTER CLUSTER SET LICENSING_RETRY_BACKOFF_MAX = 2s, LICENSING_REQUEST_TIMEOUT = 5s;
@@ -344,7 +345,7 @@ Feature: Cluster licensing release and transfer
       RELEASE LICENSE;
       """
     Then the background command request has not completed within "2s"
-    When node "{{release_successor}}" applies the licensing entries it held back
+    When node "{{release_successor}}" applies the entries it held back
     Then the background command request succeeds
     When this Plexus command request with execution reference "finished-rotation-{{test_id}}" is executed on the leader node
       """
@@ -358,6 +359,40 @@ Feature: Cluster licensing release and transfer
       policy: free
       """
     And the licensing service received one rotation request identity
+    And the licensing service received one release request identity
+
+  Scenario: A release repeated on a new leader that has not applied its admission reports what it did
+    Given an HTTPS licensing test service is available
+    And the licensing notification stream is "blocked"
+    And a 3 node nervix cluster is started
+    And a background command request is repeated while its leader cannot confirm its lease
+    When a persistent license is activated through the running quorum
+    Then the current leader node is saved as placeholder "release_leader"
+    And a node other than placeholder "release_leader" is saved as placeholder "release_successor"
+    Given node "{{release_successor}}" holds back its application of the "admission" of execution reference "repeated-release-{{test_id}}"
+    # The leader completes the release, and its successor has applied none of it.
+    When this Plexus command request with execution reference "repeated-release-{{test_id}}" begins in parallel on the leader node
+      """
+      RELEASE LICENSE;
+      """
+    Then node "{{release_leader}}" eventually describes this license without a selected domain
+      """
+      mode: free
+      """
+    And node "{{release_successor}}" holds back its application of the committed "admission" of execution reference "repeated-release-{{test_id}}"
+    When leadership is transferred from node "{{release_leader}}" to node "{{release_successor}}"
+    And this Plexus command request with execution reference "repeated-release-{{test_id}}" begins executing in the background on the leader node
+      """
+      RELEASE LICENSE;
+      """
+    Then the background command request has not completed within "2s"
+    When node "{{release_successor}}" applies the entries it held back
+    Then the background command request succeeds
+    And node "{{release_successor}}" eventually describes this license without a selected domain
+      """
+      mode: free
+      policy: free
+      """
     And the licensing service received one release request identity
 
   Scenario Outline: The former cluster observes transfer and a rebuilt cluster activates anew on <cluster_size> nodes

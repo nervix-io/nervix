@@ -28,7 +28,7 @@ use openraft::{
 use super::*;
 use crate::{
     ConsensusCommand, LicensingEnvironment, LicensingWrite, Node, RaftOperationSettings,
-    StorageFault, VoteOf, application_hold::ApplicationHold,
+    StorageFault, VoteOf, application_hold::ApplicationHold, lease_refusal::NamedWrite,
 };
 
 /// How long a test waits for a step Raft takes on its own, such as an election.
@@ -239,6 +239,11 @@ impl RaftNetworkFactory<TypeConfig> for NoPeers {
     }
 }
 
+/// What the last entry of a [`HeldNode`]'s log writes.
+fn held_write() -> NamedWrite {
+    NamedWrite::Licensing(LicensingWrite::Trust)
+}
+
 /// `node-1`, the only voter of its cluster, on a log whose last entry is a licensing entry it holds
 /// back once Raft hands it over to apply.
 struct HeldNode {
@@ -256,7 +261,7 @@ impl HeldNode {
         term: u64,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let hold = ApplicationHold::default();
-        hold.arm(LicensingWrite::Trust);
+        hold.arm(held_write());
         let mut store = FjallStore::from_database_with_test_hooks(
             crate::tests::temp_database(),
             nervix_execution::Executor::default(),
@@ -320,7 +325,7 @@ impl HeldNode {
             )
             .await?;
         timeout(RAFT_STEP, async {
-            while !self.hold.holds(LicensingWrite::Trust) {
+            while !self.hold.holds(&held_write()) {
                 consume_budget().await;
                 sleep(Duration::from_millis(5)).await;
             }
@@ -395,5 +400,30 @@ async fn a_leader_that_resumes_its_tenure_catches_up_once_it_applied_the_end_of_
         .catches_up_once_it_applied_the_held_entry(led)
         .await?;
     leader.raft.shutdown().await?;
+    Ok(())
+}
+
+#[nervix_primitives::test]
+async fn a_wait_ends_without_a_leader_once_the_nodes_consensus_stopped()
+-> Result<(), Box<dyn std::error::Error>> {
+    let leader = HeldNode::start_on_a_log_of("node-2", 1).await?;
+    leader.leads_with_its_last_entry_held(2).await?;
+    let mut waiting = std::pin::pin!(leader.caught_up());
+    assert!(
+        futures_util::poll!(&mut waiting).is_pending(),
+        "a leader waits while the end of its log is not applied"
+    );
+    let stopping = {
+        let raft = leader.raft.clone();
+        nervix_primitives::task::spawn(async move { raft.shutdown().await })
+    };
+    let ended = timeout(RAFT_STEP, waiting).await?;
+    assert_eq!(ended, CatchUp::NotLeading(LeadershipObservation::NoLeader));
+    assert!(
+        leader.applied_index() < HELD_ENTRY,
+        "the wait ended with the node's consensus, not with what it waited for"
+    );
+    leader.hold.release();
+    timeout(RAFT_STEP, stopping).await???;
     Ok(())
 }

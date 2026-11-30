@@ -10,8 +10,8 @@
 use std::time::Duration;
 
 use meticulous::OptionExt as _;
-use nervix_consensus::LicensingWrite;
-use nervix_models::ClusterNodeName;
+use nervix_consensus::{CommandWrite, LicensingWrite};
+use nervix_models::{ClusterNodeName, CommandExecutionReference};
 
 use super::FaultInjection;
 
@@ -69,16 +69,42 @@ impl FaultInjection {
         state.test_probe.holds_licensing_application(write)
     }
 
-    /// Let `node` apply the licensing write it holds back and everything after it.
-    pub fn release_licensing_application(&self, node: &ClusterNodeName) {
+    /// Hold back `node`'s application of `reference`'s committed `write` the same way.
+    pub fn hold_command_application(
+        &self,
+        node: &ClusterNodeName,
+        reference: CommandExecutionReference,
+        write: CommandWrite,
+    ) {
         let state = self.inner.consensus_probes.entry(node.clone()).or_default();
-        state.test_probe.release_licensing_application();
+        state.test_probe.hold_command_application(reference, write);
+    }
+
+    /// Whether `node` holds back its application of `reference`'s committed `write`.
+    pub fn holds_command_application(
+        &self,
+        node: &ClusterNodeName,
+        reference: &CommandExecutionReference,
+        write: CommandWrite,
+    ) -> bool {
+        let state = self
+            .inner
+            .consensus_probes
+            .get(node)
+            .verified("the harness registered this node before observing consensus");
+        state.test_probe.holds_command_application(reference, write)
+    }
+
+    /// Let `node` apply the entry it holds back and everything after it.
+    pub fn release_held_application(&self, node: &ClusterNodeName) {
+        let state = self.inner.consensus_probes.entry(node.clone()).or_default();
+        state.test_probe.release_held_application();
     }
 
     /// Release every held application, so no node's state machine waits behind its shutdown.
-    pub fn release_all_licensing_applications(&self) {
+    pub fn release_all_held_applications(&self) {
         for probe in self.consensus_test_probes() {
-            probe.release_licensing_application();
+            probe.release_held_application();
         }
     }
 

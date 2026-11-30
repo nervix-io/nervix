@@ -154,13 +154,6 @@ async fn observe_held_licensing_application(
     .unwrap_or_else(|_| panic!("node '{node}' was handed no committed {write} to apply"));
 }
 
-#[when(expr = "node {string} applies the licensing entries it held back")]
-fn release_held_licensing_application(world: &mut ScenarioWorld, node: String) {
-    let node = expand_placeholders(world, &node);
-    let node = super::common::cluster::node_name(&node);
-    world.fault_injection.release_licensing_application(&node);
-}
-
 /// The answer of the background request, which sent one command and kept what it was answered, as
 /// an operator's client reads it before it decides what to do next.
 async fn refused_background_request(
@@ -1507,44 +1500,79 @@ async fn refresh_asked_again(world: &mut ScenarioWorld) {
     );
 }
 
-/// The decision revision a refresh names is the one its leader read before it asked the service.
-#[then(expr = "the last license refresh asked the licensing service from placeholder {string}")]
-async fn last_refresh_asked_from(world: &mut ScenarioWorld, name: String) {
-    use nervix_licensing_protocol::requests::{RefreshState, Request};
-    let saved = saved_license(world, &name);
-    let requests = world
+/// Later steps tell by this count what the service was asked since.
+#[then(expr = "the licensing requests so far are counted as placeholder {string}")]
+async fn count_licensing_requests(world: &mut ScenarioWorld, name: String) {
+    let received = world
         .licensing_service
         .as_ref()
         .verified("fixture started")
         .requests()
-        .await;
-    let ledger = service_ledger(world).await;
-    let applied = requests.iter().rev().find_map(|request| match request {
-        Request::Refresh {
-            state: RefreshState::Committed(applied),
-            ..
-        } => Some(applied),
-        _ => None,
-    });
-    let Some(applied) = applied else {
-        panic!("the service received no refresh of the committed activation; {ledger}");
-    };
-    assert_eq!(
-        applied.applied_decision_revision,
-        described_revision(&saved),
-        "the last refresh was not asked from the saved decision; {ledger}"
-    );
+        .await
+        .len();
+    world.placeholders.insert(name, received.to_string());
 }
 
-#[then(expr = "the licensing service received {int} refresh request identities")]
-async fn refresh_request_identities(world: &mut ScenarioWorld, expected: usize) {
-    let identities = request_identities(
-        world,
-        nervix_licensing_protocol::requests::Operation::Refresh,
-    )
-    .await;
+/// The refreshes the service received after the requests counted as `counted`, oldest first.
+async fn refreshes_since(
+    world: &ScenarioWorld,
+    counted: &str,
+) -> Vec<nervix_licensing_protocol::requests::RefreshState> {
+    use nervix_licensing_protocol::requests::Request;
+
+    let counted = world
+        .placeholders
+        .get(counted)
+        .verified("the licensing requests were counted")
+        .parse::<usize>()
+        .assured("a request count renders as usize");
+    world
+        .licensing_service
+        .as_ref()
+        .verified("fixture started")
+        .requests()
+        .await
+        .into_iter()
+        .skip(counted)
+        .filter_map(|request| match request {
+            Request::Refresh { state, .. } => Some(state),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The decision revision a refresh names is the one its leader read before it asked the service.
+#[then(
+    expr = "every license refresh since placeholder {string} was asked from placeholder {string} \
+            or a newer decision"
+)]
+async fn refreshes_asked_from(world: &mut ScenarioWorld, counted: String, decision: String) {
+    use nervix_licensing_protocol::requests::RefreshState;
+
+    let oldest = described_revision(&saved_license(world, &decision));
+    let refreshes = refreshes_since(world, &counted).await;
     let ledger = service_ledger(world).await;
-    assert_eq!(identities.len(), expected, "{ledger}");
+    assert!(
+        !refreshes.is_empty(),
+        "the service received no refresh since; {ledger}"
+    );
+    for refresh in refreshes {
+        let RefreshState::Committed(applied) = refresh else {
+            panic!("a refresh was asked without a committed decision; {ledger}");
+        };
+        assert!(
+            applied.applied_decision_revision >= oldest,
+            "a refresh was asked from decision {}, which decision {oldest} had replaced; {ledger}",
+            applied.applied_decision_revision
+        );
+    }
+}
+
+#[then(expr = "the licensing service received no refresh since placeholder {string}")]
+async fn no_refresh_since(world: &mut ScenarioWorld, counted: String) {
+    let refreshes = refreshes_since(world, &counted).await;
+    let ledger = service_ledger(world).await;
+    assert!(refreshes.is_empty(), "{ledger}");
 }
 
 #[when("the licensing service revokes its working key")]

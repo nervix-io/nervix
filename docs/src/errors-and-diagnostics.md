@@ -4244,10 +4244,11 @@ leadership tenure or with the node's stop, a request to the licensing service wh
 before its answer arrived, or a proposal that failed after the tenure the operation read its state
 in had ended. It carries what the node observed about leadership and decides nothing about the
 operation. The session answers `REFRESH LICENSE`, and an `ACTIVATE LICENSE`, `RELEASE LICENSE` or
-`ROTATE LICENSE CLUSTER KEY` not yet admitted, with a redirect; an admitted one stays pending and is
-recovered under its original reference. A leadership loss is never reported or counted as the
-cluster rejecting the service's answer, in an operator's command or in the leader's automatic
-refresh, release confirmation and resumed rotation, which log it at debug and are attempted again.
+`ROTATE LICENSE CLUSTER KEY` whose admission was not proposed yet, with a redirect; an admitted one
+stays pending and is recovered under its original reference. A leadership loss is never reported or
+counted as the cluster rejecting the service's answer, in an operator's command or in the leader's
+automatic refresh, release confirmation and resumed rotation, which log it at debug and are
+attempted again.
 
 Every operation reads the state it decides from after its leader caught up, so within that tenure no
 other leader's change can precede its proposal. A proposal that fails in the tenure is therefore

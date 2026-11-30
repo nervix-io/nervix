@@ -1153,8 +1153,9 @@ everything its predecessors committed. The operation asks the service under that
 with it, and the cluster's refusal of one of its writes decides it only while the node still leads
 that tenure. An operator's statement, its preparation before admission, a resumed command, the
 coordinator's own attempts and the stream's connections take their basis the same way, so none
-repeats or contradicts what a predecessor already stored. The wait for it also ends with the node's
-stop.
+repeats or contradicts what a predecessor already stored. A durable command reads its own record
+after its basis, so one a predecessor already ended is answered from the record and changes nothing.
+The wait for a basis also ends with the node's stop.
 
 An operator's release commits without the turn, so it never waits behind a request in flight. The
 commits that end or depend on the activation (the release, the start of a key rotation and a

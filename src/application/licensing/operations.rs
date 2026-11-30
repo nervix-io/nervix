@@ -27,23 +27,40 @@ use crate::application::{
     command_result::CommandResult, model_mutation::command_ok, session_service::SessionServiceImpl,
 };
 
+/// The answer of an applied rotation.
+const ROTATED: &str = "License cluster key rotated";
+
+/// The answer of an applied release.
+const RELEASED: &str = "License released; awaiting service confirmation";
+
 impl SessionServiceImpl {
-    async fn licensing_command_result(
+    /// The answer of the durable command `reference` once it is decided, which is `applied` when the
+    /// cluster applied it, or nothing while it is still to be decided.
+    ///
+    /// A command asks after it has its basis. A predecessor may have decided it, and recorded its
+    /// answer, in entries this node applied only while the command waited for the basis.
+    async fn decided_answer(
         &self,
         reference: &CommandExecutionReference,
-    ) -> Option<Result<(), Report<LicensingOperationError>>> {
+        applied: &str,
+    ) -> Option<Result<CommandResult, Report<LicensingOperationError>>> {
         let execution = self
             .inner
             .consensus
             .current_command_execution(reference)
-            .await?;
-        let outcome = match execution.effect()? {
+            .await;
+        if let Some(answer) = Self::ended_answer(reference, execution.as_ref()) {
+            return Some(Ok(answer));
+        }
+        let outcome = match execution?.effect()? {
             CommandExecutionEffect::RotateLicenseClusterKey { outcome, .. }
             | CommandExecutionEffect::ReleaseLicense { outcome, .. } => *outcome,
             _ => None,
         }?;
         Some(match outcome {
-            nervix_consensus::LicensingCommandOutcome::Applied => Ok(()),
+            nervix_consensus::LicensingCommandOutcome::Applied => {
+                Ok(command_ok(applied.to_owned()))
+            }
             nervix_consensus::LicensingCommandOutcome::Refused { code } => {
                 Err(Report::new(CommittedLicensingRefusal { code })
                     .change_context(LicensingOperationError::Request))
@@ -97,46 +114,50 @@ impl SessionServiceImpl {
         reference: &CommandExecutionReference,
         identity: nervix_consensus::ClusterIdentity,
     ) -> CommandResult {
-        let result = async {
-            let _turn = self.inner.licensing_requests.foreground().await;
-            let basis = self.operation_basis().await?;
-            if let Some(result) = self.licensing_command_result(reference).await {
-                return result;
-            }
-            let request_id = activation_request_id(reference)?;
-            if let Some(rotation) = &basis.state.rotation
-                && rotation.request_id != request_id
-            {
-                self.finish_cluster_key_rotation().await?;
-            }
-            // A release commits without the request turn. Starting the rotation in the order a
-            // release's commit takes keeps a release from committing beside a rotation it did
-            // not finish first.
-            let order = self.inner.licensing_requests.activation_commit().await;
-            let begun = self
-                .inner
-                .consensus
-                .begin_cluster_key_rotation(
-                    identity,
-                    reference.clone(),
-                    request_id,
-                    clock::observe(self.inner.runtime.fault_injection()),
-                )
-                .await;
-            drop(order);
-            begun.map_err(|error| self.unwritten(&basis.tenure, error))?;
-            if let Some(result) = self.licensing_command_result(reference).await {
-                return result;
-            }
-            self.finish_cluster_key_rotation().await?;
-            self.licensing_command_result(reference)
-                .await
-                .unwrap_or(Ok(()))
-        }
-        .await;
-        match result {
-            Ok(()) => command_ok("License cluster key rotated".to_owned()),
+        match self.commit_cluster_key_rotation(reference, identity).await {
+            Ok(answer) => answer,
             Err(error) => self.licensing_failure_response("", &error).await,
+        }
+    }
+
+    async fn commit_cluster_key_rotation(
+        &self,
+        reference: &CommandExecutionReference,
+        identity: nervix_consensus::ClusterIdentity,
+    ) -> Result<CommandResult, Report<LicensingOperationError>> {
+        let _turn = self.inner.licensing_requests.foreground().await;
+        let basis = self.operation_basis().await?;
+        if let Some(decided) = self.decided_answer(reference, ROTATED).await {
+            return decided;
+        }
+        let request_id = activation_request_id(reference)?;
+        if let Some(rotation) = &basis.state.rotation
+            && rotation.request_id != request_id
+        {
+            self.finish_cluster_key_rotation().await?;
+        }
+        // A release commits without the request turn. Starting the rotation in the order a release's
+        // commit takes keeps a release from committing beside a rotation it did not finish first.
+        let order = self.inner.licensing_requests.activation_commit().await;
+        let begun = self
+            .inner
+            .consensus
+            .begin_cluster_key_rotation(
+                identity,
+                reference.clone(),
+                request_id,
+                clock::observe(self.inner.runtime.fault_injection()),
+            )
+            .await;
+        drop(order);
+        begun.map_err(|error| self.unwritten(&basis.tenure, error))?;
+        if let Some(decided) = self.decided_answer(reference, ROTATED).await {
+            return decided;
+        }
+        self.finish_cluster_key_rotation().await?;
+        match self.decided_answer(reference, ROTATED).await {
+            Some(decided) => decided,
+            None => Ok(command_ok(ROTATED.to_owned())),
         }
     }
 
@@ -146,7 +167,7 @@ impl SessionServiceImpl {
         binding: ActivationBinding,
     ) -> CommandResult {
         match self.commit_license_release(reference, binding).await {
-            Ok(()) => command_ok("License released; awaiting service confirmation".to_owned()),
+            Ok(answer) => answer,
             Err(error) => self.licensing_failure_response("", &error).await,
         }
     }
@@ -158,15 +179,15 @@ impl SessionServiceImpl {
         &self,
         reference: &CommandExecutionReference,
         binding: ActivationBinding,
-    ) -> Result<(), Report<LicensingOperationError>> {
+    ) -> Result<CommandResult, Report<LicensingOperationError>> {
         // A node that has not caught up yet waits here, before it takes the order.
         self.operation_basis().await?;
-        if let Some(result) = self.licensing_command_result(reference).await {
-            return result;
-        }
         let request_id = activation_request_id(reference)?;
         let order = self.inner.licensing_requests.activation_commit().await;
         let basis = self.operation_basis().await?;
+        if let Some(decided) = self.decided_answer(reference, RELEASED).await {
+            return decided;
+        }
         if basis.state.rotation.is_none() {
             return self
                 .commit_released_activation(&basis.tenure, binding, reference, request_id)
@@ -176,8 +197,8 @@ impl SessionServiceImpl {
         drop(order);
         let _turn = self.inner.licensing_requests.foreground().await;
         let basis = self.operation_basis().await?;
-        if let Some(result) = self.licensing_command_result(reference).await {
-            return result;
+        if let Some(decided) = self.decided_answer(reference, RELEASED).await {
+            return decided;
         }
         self.finish_cluster_key_rotation().await?;
         let _order = self.inner.licensing_requests.activation_commit().await;
@@ -192,7 +213,7 @@ impl SessionServiceImpl {
         binding: ActivationBinding,
         reference: &CommandExecutionReference,
         request_id: Uuid,
-    ) -> Result<(), Report<LicensingOperationError>> {
+    ) -> Result<CommandResult, Report<LicensingOperationError>> {
         self.inner
             .consensus
             .release_license(
@@ -202,7 +223,8 @@ impl SessionServiceImpl {
                 clock::observe(self.inner.runtime.fault_injection()),
             )
             .await
-            .map_err(|error| self.unwritten(tenure, error))
+            .map_err(|error| self.unwritten(tenure, error))?;
+        Ok(command_ok(RELEASED.to_owned()))
     }
 
     /// The request turn serializes resumption with foreground activation/refresh commands.
@@ -387,5 +409,148 @@ impl SessionServiceImpl {
                 .map_err(|error| self.unapplied_answer(operation, tenure, error))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use meticulous::ResultExt as _;
+    use nervix_consensus::{CommandExecution, CommandExecutionDisposition, CommandExecutionResult};
+    use nervix_models::{ActivationKind, UserName};
+    use nervix_recovery::Discarded as _;
+
+    use super::{super::tests::leading_service, *};
+    use crate::application::{
+        command_result::CommandDisposition, test_fixtures::test_execution_reference,
+    };
+
+    /// What every command of these tests was answered with before.
+    const RECORDED: &str = "recorded by an earlier run";
+
+    /// A command admitted with `effect`, whose outcome an earlier run recorded.
+    async fn ended_command(
+        service: &SessionServiceImpl,
+        effect: CommandExecutionEffect,
+    ) -> CommandExecutionReference {
+        let reference = test_execution_reference();
+        let owner = UserName::parse("operator").assured("the test user name follows its rule");
+        let request_digest = [7; 32];
+        let at = clock::observe(service.inner.runtime.fault_injection());
+        let execution = CommandExecution::applying(
+            reference.clone(),
+            owner.clone(),
+            None,
+            request_digest,
+            at,
+            effect,
+        );
+        service
+            .inner
+            .consensus
+            .admit_command_execution(
+                execution,
+                BTreeSet::new(),
+                service.command_execution_policy().admission_at(at),
+            )
+            .await
+            .assured("the fixture's leader admits the command");
+        let result = CommandExecutionResult {
+            disposition: CommandExecutionDisposition::Completed {
+                already_existed: false,
+            },
+            message: RECORDED.to_owned(),
+            diagnostics: Vec::new(),
+            statements: Vec::new(),
+            transaction: None,
+            transaction_admission: None,
+            backup: None,
+            restore: None,
+            drop_report: None,
+            stop_report: None,
+        };
+        service
+            .inner
+            .consensus
+            .finish_command_execution(reference.clone(), owner, request_digest, at, result)
+            .await
+            .assured("the fixture's leader records the command's outcome");
+        reference
+    }
+
+    #[nervix_primitives::test]
+    async fn a_command_that_ended_already_is_answered_from_its_record_and_changes_nothing() {
+        let (service, path) = leading_service().await;
+        let before = service
+            .operation_basis()
+            .await
+            .assured("the fixture's only node leads and caught up")
+            .state;
+
+        let rotation = ended_command(
+            &service,
+            CommandExecutionEffect::RotateLicenseClusterKey {
+                identity: Box::new(before.identity.clone()),
+                outcome: None,
+            },
+        )
+        .await;
+        let rotated = service
+            .rotate_license_cluster_key(&rotation, before.identity.clone())
+            .await;
+
+        let at = clock::observe(service.inner.runtime.fault_injection());
+        let binding = ActivationBinding {
+            activation_id: Uuid::from_u128(1),
+            kind: ActivationKind::Persistent,
+            created_at: at,
+            ephemeral_expires_at: None,
+            license_key_id: "TESTABCD".to_owned(),
+        };
+        let release = ended_command(
+            &service,
+            CommandExecutionEffect::ReleaseLicense {
+                binding: Box::new(binding.clone()),
+                outcome: None,
+            },
+        )
+        .await;
+        let released = service.release_license(&release, binding.clone()).await;
+
+        let decision = ReceivedLicenseDecision {
+            bytes: String::new(),
+            trust: Vec::new(),
+            received_at: at,
+            request_id: Uuid::from_u128(2),
+        };
+        let activation = ended_command(
+            &service,
+            CommandExecutionEffect::ActivateLicense {
+                binding: Box::new(binding.clone()),
+                decision: Box::new(decision.clone()),
+            },
+        )
+        .await;
+        let activated = service
+            .apply_license_activation(&activation, binding, decision)
+            .await;
+
+        for answer in [rotated, released, activated] {
+            assert_eq!(
+                answer.disposition,
+                CommandDisposition::Completed {
+                    already_existed: false
+                }
+            );
+            assert_eq!(answer.message, RECORDED);
+        }
+        let after = service
+            .operation_basis()
+            .await
+            .assured("the fixture's only node leads and caught up")
+            .state;
+        assert_eq!(after, before);
+        std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
     }
 }
