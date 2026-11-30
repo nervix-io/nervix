@@ -47,6 +47,13 @@ error inspection, and every subsequent `nervix_read_emit` call are one batch-pro
 Module instantiation also receives one budget. Fuel measures guest WebAssembly execution, not
 wall-clock time or host-side work.
 
+A unit of fuel means the same on every node, whatever its Wasmtime version would count by default.
+Entering a function costs one unit, and so does every instruction, except `nop`, `drop`, `block`,
+`loop`, `else`, `end`, `return` and `unreachable`, which cost nothing. A bulk instruction costs one
+more unit for each byte that `memory.copy`, `memory.fill` or `memory.init` works on, each page that
+`memory.grow` asks for, and each slot that `table.copy`, `table.fill`, `table.init` or `table.grow`
+works on.
+
 `MAX MEMORY` is the Wasmtime linear-memory ceiling for each branch store. It applies to the
 initial size of the module's memory and every later `memory.grow`; choose a value large enough for
 the module's initial pages and reusable ABI buffer. Each growth is checked against the size the
@@ -112,7 +119,8 @@ memory, as [Execution Limits](#execution-limits) states.
 A relaxed SIMD instruction returns what the node's processor computes natively, and the proposal
 lets x86-64 and AArch64 processors compute different results for the same input. A guest whose
 output or saved state must not depend on the node that runs it, for example across a failover
-between nodes of different architectures, uses the fixed-width SIMD instructions instead.
+between nodes of different architectures, uses the fixed-width SIMD instructions instead and follows
+[Floating-Point NaN Bits](#floating-point-nan-bits).
 
 A guest may not use threads (shared memories and atomic instructions), shared-everything threads,
 exception handling in its current or its legacy form, garbage-collected references (`externref`,
@@ -123,6 +131,22 @@ and shared memories need; the others are not part of the contract.
 
 A Rust guest built for `wasm32-unknown-unknown` with the target's default features, as the
 [Rust WASM Guest SDK](./wasm-guest-sdk.md) builds it, stays within this set.
+
+## Floating-Point NaN Bits
+
+A floating-point operation without a real result, such as `0 / 0`, returns a NaN, and WebAssembly
+lets the processor choose which of the many NaN bit patterns that is. A guest gets the bits of the
+node's processor, and x86-64 and AArch64 processors choose differently: `0 / 0` as an `f64` is
+`0xfff8000000000000` on x86-64 and `0x7ff8000000000000` on AArch64. Nervix does not replace them
+with one canonical pattern, because that adds a check after every floating-point operation.
+
+Only the bits of a NaN that an operation computes differ. Any other result of an operation is the
+same on every node, apart from relaxed SIMD, and loading, storing, copying, saving or restoring a
+value keeps its bits. A NaN from another architecture is still a NaN, so saved state moves between
+nodes of different architectures, through a failover or a backup and restore, and stays valid.
+
+A guest that hashes or compares the raw bits of a float, uses them as a key, or must emit identical
+bytes on every node replaces a computed NaN with one pattern of its own first.
 
 ## Contract Summary
 
