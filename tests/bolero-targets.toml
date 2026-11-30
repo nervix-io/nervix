@@ -3883,10 +3883,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/columnar-json/src/__fuzz__/properties__bolero_rows_match_an_independent_json_rendering_of_their_values/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "columnar-json-rows"
-invariant = "Every row of a generated batch of every supported scalar, list, fixed-size and nested list column, sliced, with every null policy and number and bytes encoding, writes exactly the bytes an independent rendering of its logical values expects, floats as JSON numbers of at most their type's digits that read back to their bits, or fails with the first null a field's policy refuses; a row past the batch is out of bounds."
+invariant = "Every row of a generated batch of every supported scalar, list, fixed-size and nested list column, sliced, with every null policy, number and bytes encoding and duration form a codec rule gives, writes exactly the bytes an independent rendering of its logical values expects, floats as JSON numbers of at most their type's digits that read back to their bits, or fails with the first null a field's policy refuses or duration a field's form cannot write, naming the field and the row, and for a duration the typed reason; a row past the batch is out of bounds."
 manifest = "Cargo.toml"
 max_input_bytes = 8192
 package = "nervix-columnar-json"

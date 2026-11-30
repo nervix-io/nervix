@@ -320,7 +320,7 @@ deterministic checks of their projections without introducing a second report sh
 | `simd-flag-packing` | `nervix-simd-kernels` packed flag words at every level against scalar shifts, appended to held words | runs of up to 600 flag bytes of any density, v1 | 256 | 2048 bytes |
 | `simd-window-runs` | `nervix-simd-kernels` validity, boolean, sum, extreme, non-finite and reverse folds against scalar folds at every level; compensated sums exact for integers and within their bound of an exact sum for floats | up to 300 values read at every width and as floats, unaligned validity and boolean bitmaps, v1 | 256 | 4096 bytes |
 | `simd-window-moments` | `nervix-simd-kernels` means, M2 and paired cross moments against exact addition/product references, and exact histogram placement | up to 128 finite paired values, independent sliced null masks, constant overflow-scale runs, edges and clamps, v1 | 256 | 4096 bytes |
-| `columnar-json-rows` | `nervix-columnar-json` written rows against an independent rendering of their logical values and the first refused null | every supported scalar, list, fixed-size and nested list column, sliced, every null policy and number and bytes encoding, v1 | 256 | 8192 bytes |
+| `columnar-json-rows` | `nervix-columnar-json` written rows against an independent rendering of their logical values, and the field, row and reason of the first refused null or duration | every supported scalar, list, fixed-size and nested list column, sliced, every null policy and number and bytes encoding, durations in every form a codec rule gives, at whole units, beside and halfway between them, at the range's ends and anywhere, v2 | 256 | 8192 bytes |
 | `bounded-write-limits` | `nervix-bounded-write` whole writes within the limit, capacity within it, and the outcome classification against a reference of the rule | writes, encoder failures and writing on after a refusal under limits of 1 to 1,021 bytes, v1 | 256 | 1024 bytes |
 | `connector-retry-after-valid-fields` | `nervix-connector` the one `Retry-After` reading against the wait each valid field names | delay-seconds and every HTTP-date form, past and future dates, surrounding whitespace and repeated fields, v1 | 256 | 16 bytes |
 | `connector-retry-after-field-values` | `nervix-connector` an arbitrary `Retry-After` value states a hint only in a form RFC 9110 defines, and then the wait it names | arbitrary field values, repeated, v1 | 256 | 64 bytes |
@@ -646,10 +646,15 @@ Registered properties also hold behavioral contracts against independent referen
   A compensated float sum is checked against an exact sum of Shewchuk partials within the bound of
   compensated summation, because the window contract promises no bit equality across run partitions.
 - **JSON rendering.** `columnar-json-rows` renders generated logical values on its own: strings
-  through `serde_json`, bytes through a reference base64 encoder or octet escaping, and instants as
-  RFC 3339. A float must be a JSON number of at most its type's significant digits that reads back
-  to its exact bits; its exponent's spelling is the writer's, which writes `1e172` where `serde_json`
-  writes `1e+172`.
+  through `serde_json`, bytes through a reference base64 encoder or octet escaping, instants as RFC
+  3339, and a duration in its field's form without the writer's conversions, as ISO 8601 text built
+  from its parts, as a whole number rounded in 128-bit integers, or as the float correctly rounded
+  decimal parsing gives, which its exact decimal expansion must read back. A float must be a JSON
+  number of at most its type's significant digits that reads back to its exact bits; its exponent's
+  spelling is the writer's, which writes `1e172` where `serde_json` writes `1e+172`. A row the writer
+  must refuse is expected by the field, the row and the reason of its first refused value, inside
+  lists too. A deterministic sweep beside the property holds every form of a duration column, in
+  every column shape, to the same reference.
 - **Encoded sizes.** The bounded writer, codec row and container encodings, emitter subdivision and
   packing, row request division, row preparations, retained retry payloads, SQS records and batch
   requests, MQTT PUBLISH packets and Postgres inserts are checked against the final bytes, framing,

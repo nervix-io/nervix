@@ -609,8 +609,9 @@ express, such as encoding rules on `SYSLOG` or a JAQ-transformed format without 
 error names by codec. The execution-graph description keeps the JSON encoder's or decoder's error
 beneath its own when the public wire form cannot be written or read. It keeps a typed columnar
 JSON writer error beneath a named codec encode failure. Unsupported columns and invalid string
-offsets fail batch preparation with the codec name. Required nulls identify their field and row;
-write failures retain their source without quoting a payload value. Registry planning keeps an
+offsets fail batch preparation with the codec name. A required null, and a duration its field's form
+cannot write, identify their field and the row being written, inside a list too; write failures
+retain their source without quoting a payload value. Registry planning keeps an
 alteration's report beneath its invalid-model refusal of the named Model, and the refusal quotes the
 rejection's message, so a failed `ALTER` shows the same reason the vocabulary gave. `SHOW CREATE`
 answers a Model canonical Plexus cannot spell with a fixed diagnostic.

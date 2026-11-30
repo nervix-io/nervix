@@ -264,6 +264,79 @@ Feature: Codecs carry DURATION values
       | 3            |
 
   @duration_codecs
+  Scenario Outline: A DURATION its rule cannot write inside a list fails its message, and the error names that message on <cluster_size> nodes
+    Given HTTP receiver "listed_durations" is running
+    And HTTP receiver "listed_durations" answers unscripted requests with "respond 204"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA waiting (id STRING, waits <duration_list>);
+      CREATE SCHEMA refusal (error_code STRING, error_message STRING, id STRING, operation STRING);
+      CREATE WIRE JSON SCHEMA waiting_wire MODE STRICT (id string, waits array);
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA waiting_wire TO SCHEMA waiting
+        ENCODE waits AS NANOS;
+      CREATE WIRE JSON CODEC writing_codec FROM WIRE SCHEMA waiting_wire TO SCHEMA waiting
+        ENCODE waits AS SECONDS;
+      CREATE RELAY waitings SCHEMA waiting UNPARAMETRIZED;
+      CREATE RELAY refusals SCHEMA refusal UNPARAMETRIZED;
+      CREATE VHOST edge listed-durations-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/waitings';
+      CREATE HTTP ENDPOINT INGESTOR waiting_source
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO waitings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP CLIENT listed_durations CONFIG {
+        'endpoint' = '{{http_receiver.listed_durations}}', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST EMITTER waiting_sink FROM waitings
+        TO listed_durations METHOD 'POST' PATH '/waitings'
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
+          ENCODE USING writing_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON MESSAGE ERROR SEND TO refusals
+          SET id = input.id,
+              error_code = error.class,
+              operation = error.operation,
+              error_message = error.message
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION refusals_subscription TO refusals;
+      START;
+      """
+    And http payload is posted to host "listed-durations-{{test_id}}.example.com" path "/waitings"
+      """
+      {"id":"writable","waits":[2000000000,1500000000]}
+      """
+    Then HTTP receiver "listed_durations" eventually receives at least 1 requests
+    And HTTP receiver "listed_durations" request 1 carries this "JSON" payload
+      """
+      {"id":"writable","waits":[2,1.5]}
+      """
+    # No float holds the longest DURATION as a number of seconds, and the rule names no rounding word.
+    # The message is alone in its batch, so the error names row 0, while the value it refuses is the
+    # third of the message's list.
+    When http payload is posted to host "listed-durations-{{test_id}}.example.com" path "/waitings"
+      """
+      {"id":"longest","waits":[2000000000,1500000000,9223372036854775807]}
+      """
+    Then within "10s" the relay subscription receives payloads containing all fragments
+      """
+      "id":"longest" | "error_code":"codec" | "operation":"encode" | JSON field 'waits' cannot be written as a DURATION at row 0: no float holds the duration as a number of seconds
+      """
+    And HTTP receiver "listed_durations" has captured exactly 1 request
+
+    Examples:
+      | cluster_size | duration_list |
+      | 1            | VEC<DURATION> |
+      | 3            | VEC<DURATION> |
+
+  @duration_codecs
   Scenario Outline: A payload whose DURATION does not convert exactly is refused on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
