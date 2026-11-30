@@ -303,10 +303,7 @@ Feature: MQTT sessions belong to their declared ingestor
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION session_output TO output;
       """
-    Then within "60s" DESCRIBE INGESTOR "events" on the leader node contains
-      """
-      ready: true
-      """
+    Then within "60s" every instance of MQTT ingestor "events" is ready
     # Each of the two instances holds a session of its own, so each delivers the message.
     When MQTT QoS 1 message is published to topic "session_{{test_id}}"
       """
