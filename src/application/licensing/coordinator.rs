@@ -241,8 +241,19 @@ async fn reconcile(
             notification_due.take()
         };
         let requester = service.clone();
+        #[cfg(feature = "testing")]
+        let rotation_reference = initialized
+            .rotation
+            .as_ref()
+            .map(|rotation| rotation.reference.clone());
         requests.spawn(async move {
             let result = if pending {
+                // Rotation also has a licensing worker. Its scenario hold applies before either
+                // background owner can take the command away from the explicit request.
+                #[cfg(feature = "testing")]
+                if let Some(reference) = &rotation_reference {
+                    wait_for_rotation_reconciliation(&requester, reference).await;
+                }
                 requester.resume_licensing_operations().await
             } else {
                 requester.refresh_license_in_background(hint).await
@@ -258,6 +269,39 @@ async fn reconcile(
         *announced = Some(policy.state);
     }
     delay
+}
+
+/// A hold belongs to one pending rotation. Foreground completion also ends the wait so the
+/// background worker can process later hints, even while the scenario still owns its hold.
+#[cfg(feature = "testing")]
+async fn wait_for_rotation_reconciliation(
+    service: &SessionServiceImpl,
+    reference: &nervix_models::CommandExecutionReference,
+) {
+    let observer = service.inner.consensus.observer();
+    let mut applied = observer.subscribe_applied();
+    let faults = service.inner.runtime.fault_injection();
+    let released =
+        faults.wait_for_command_reconciliation_release(observer.local_node_id(), reference);
+    let finished = async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let snapshot = observer.licensing_snapshot();
+            let Some(initialized) = snapshot.initialized else {
+                break;
+            };
+            let Some(rotation) = &initialized.rotation else {
+                break;
+            };
+            if &rotation.reference != reference || applied.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    nervix_primitives::select! {
+        () = released => {},
+        () = finished => {},
+    }
 }
 
 fn report_attempt(completed: Option<Result<RequestAttempt, nervix_primitives::task::JoinError>>) {
