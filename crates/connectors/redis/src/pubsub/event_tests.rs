@@ -14,14 +14,14 @@ use super::{counting_redis::CountingRedis, test_fixture::Fixture, *};
 
 /// The lease a host takes for one emitter on a command pool it opened against the fixture peer.
 async fn lease(fixture: &Fixture, redis: &CountingRedis) -> PooledClientLease<RedisCommandPool> {
-    let pool = open_redis_command_pool(
+    let pool = RedisCommandPool::open(
         &[ClientConfigEntry {
             key: "addr".into(),
             value: redis.url(),
         }],
         ClientPoolBounds::new(1, std::num::NonZeroU32::MIN)
             .assured("both fixture pool bounds are one"),
-        fixture.dns.clone(),
+        &fixture.pooled_client_host(),
     )
     .await
     .assured("the fixture peer accepts the configured local command connection");

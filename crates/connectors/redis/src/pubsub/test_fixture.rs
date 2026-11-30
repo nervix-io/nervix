@@ -1,14 +1,24 @@
-//! A local DNS authority and resolver for the Redis connector's connection tests.
+//! The node a Redis connector test runs on: its resolver, its host handles, and its file workers.
 //!
 //! Outside the layer order: a test harness.
 //!
-//! - **Owns.** Temporary resolver files and one loopback DNS authority.
-//! - **Depends on.** The DNS engine and test environment.
+//! - **Owns.** Temporary resolver files, one loopback DNS authority, the host handles of a node
+//!   that resolves through it, and a hold on the file workers of a node's executor.
+//! - **Depends on.** The DNS engine, the bounded executor, the connector contract's handles, the
+//!   scripted ingestor host and test environment.
 //! - **Must not know.** The server's graph, Redis broker, or runtime host.
 
 use std::{fmt::Display, net::IpAddr, time::Duration};
 
-use nervix_dns::{DnsConfiguration, DnsResolver, NameServers};
+use meticulous::ResultExt as _;
+use nervix_connector::{IngestorHost, OutwardTlsPolicy, PooledClientHost};
+use nervix_connector_fake::FakeIngestorHost;
+use nervix_dns::{DnsConfiguration, DnsResolver, DnsSettingValues, DnsSettings, NameServers};
+use nervix_execution::{Executor, MemoryClass, StorageClass};
+use nervix_primitives::{
+    sync::{blocking::mpsc, oneshot},
+    task::{AbortOnDropHandle, consume_budget, spawn},
+};
 use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
 use tempfile::TempDir;
 
@@ -20,6 +30,15 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) async fn start() -> Self {
+        Self::start_with(DnsSettingValues::default()).await
+    }
+
+    /// A fixture whose resolver works under `settings`.
+    pub(crate) async fn start_with(settings: DnsSettingValues) -> Self {
+        let settings = match DnsSettings::resolve(settings) {
+            Ok(settings) => settings,
+            Err(error) => panic!("the fixture's resolver settings are valid: {error:?}"),
+        };
         let authority = required(
             DnsAuthority::start_on_loopback().await,
             "a loopback DNS port is available",
@@ -48,7 +67,7 @@ impl Fixture {
                     hosts_file,
                     name_servers: NameServers::Explicit(vec![authority.address()]),
                 },
-                nervix_dns::DnsSettings::default(),
+                settings,
             )
             .await,
             "the DNS fixture configuration loads",
@@ -60,6 +79,34 @@ impl Fixture {
         }
     }
 
+    /// The handle a pool is opened with on a node that resolves through this fixture, under the
+    /// default outward TLS policy.
+    pub(crate) fn pooled_client_host(&self) -> PooledClientHost {
+        self.pooled_client_host_on(Executor::default())
+    }
+
+    /// That handle on a node whose bounded executor is `executor`.
+    pub(crate) fn pooled_client_host_on(&self, executor: Executor) -> PooledClientHost {
+        PooledClientHost::new(
+            Some(self.dns.clone()),
+            executor,
+            OutwardTlsPolicy::default(),
+        )
+    }
+
+    /// The handle an ingestor is opened and resumed with on a node that resolves through this
+    /// fixture.
+    pub(crate) fn ingestor_host(&self) -> IngestorHost {
+        self.ingestor_host_on(Executor::default())
+    }
+
+    /// That handle on a node whose bounded executor is `executor`.
+    pub(crate) fn ingestor_host_on(&self, executor: Executor) -> IngestorHost {
+        FakeIngestorHost::on(executor)
+            .with_dns(self.dns.clone())
+            .host()
+    }
+
     pub(crate) fn answer(&self, name: &str, addresses: Vec<IpAddr>) {
         self.authority.set(
             name,
@@ -68,6 +115,49 @@ impl Fixture {
                 ttl: Duration::from_secs(1),
             },
         );
+    }
+}
+
+/// Every file worker of one executor, held until this is dropped.
+pub(crate) struct HeldFileWorkers {
+    _releases: Vec<mpsc::Sender<()>>,
+    _holding: Vec<AbortOnDropHandle<()>>,
+}
+
+impl HeldFileWorkers {
+    /// Takes every file worker of `executor`, which runs nothing else there meanwhile.
+    pub(crate) async fn take(executor: &Executor) -> Self {
+        let mut releases = Vec::new();
+        let mut holding = Vec::new();
+        for _ in 0..executor.snapshot().filesystem_storage.workers {
+            consume_budget().await;
+            let (release, held) = mpsc::channel();
+            let (started, has_started) = oneshot::channel();
+            let holder = executor.clone();
+            let job = async move {
+                let charge = holder.charge_nothing(MemoryClass::Management);
+                holder
+                    .run_storage(StorageClass::Filesystem, charge, move |_, _| {
+                        started
+                            .send(())
+                            .assured("the fixture awaits the job's start");
+                        match held.recv() {
+                            Ok(()) | Err(mpsc::RecvError) => {}
+                        }
+                    })
+                    .await
+                    .assured("the fixture's executor admits work for as long as the test runs");
+            };
+            holding.push(AbortOnDropHandle::new(spawn(job)));
+            has_started
+                .await
+                .assured("a job that holds nothing starts on a free worker");
+            releases.push(release);
+        }
+        Self {
+            _releases: releases,
+            _holding: holding,
+        }
     }
 }
 

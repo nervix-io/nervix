@@ -6,8 +6,8 @@
 //!   the node's instance of its client, and the publication of the wait an emitter sits in while
 //!   its pool has no connection for it.
 //! - **Depends on.** The vocabulary's connector kinds, client configuration entries and pool
-//!   bounds, the node's resolver and bounded executor a pool opens through, typed reports, and the
-//!   primitive boundary's monotonic clock and shared ownership.
+//!   bounds, the node's resolver, bounded executor and committed outward TLS policy a pool opens
+//!   through, typed reports, and the primitive boundary's monotonic clock and shared ownership.
 //! - **Must not know.** The registry of shared clients, which graph node waits, how a wait is
 //!   shown or measured, or any driver.
 //!
@@ -41,6 +41,7 @@ use nervix_primitives::{
     sync::{Arc, StdArc},
     time::Instant,
 };
+use nervix_tls::OutwardTlsPolicy;
 
 use crate::HostServiceError;
 
@@ -59,11 +60,16 @@ use crate::HostServiceError;
 pub struct PooledClientHost {
     dns: Option<DnsResolver>,
     executor: Executor,
+    tls_policy: OutwardTlsPolicy,
 }
 
 impl PooledClientHost {
-    pub fn new(dns: Option<DnsResolver>, executor: Executor) -> Self {
-        Self { dns, executor }
+    pub fn new(dns: Option<DnsResolver>, executor: Executor, tls_policy: OutwardTlsPolicy) -> Self {
+        Self {
+            dns,
+            executor,
+            tls_policy,
+        }
     }
 
     /// The node's resolver, through which a pool dials every host it names.
@@ -85,6 +91,20 @@ impl PooledClientHost {
     )]
     pub fn executor(&self) -> &Executor {
         &self.executor
+    }
+
+    /// The node's committed outward TLS policy, which every TLS connection a pool opens captures
+    /// for its handshake. It is the node's own publication, so a pool that keeps it follows a later
+    /// commit.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            tls_policy,
+            reason = "hands over the node's committed outward TLS policy"
+        )
+    )]
+    pub fn tls_policy(&self) -> &OutwardTlsPolicy {
+        &self.tls_policy
     }
 }
 

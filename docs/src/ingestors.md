@@ -932,9 +932,9 @@ Transport-specific schemes and keys:
 - `NATS`: use `tls://...` in `addr`. Nervix trusts the platform's native roots, or only `tls_ca_file` when it is set, and presents `tls_cert_file` with `tls_key_file` as its client certificate; a `nats://` address uses TLS only when the server requires it. See [NATS](#nats).
 - `PULSAR`: use `pulsar+ssl://...` in `addr`. Nervix honors `tls_ca_file`, presents `tls_cert_file` with `tls_key_file` as its client certificate, and honors optional `tls_allow_insecure_connection` plus `tls_hostname_verification_enabled`, all of which `CREATE PULSAR CLIENT` refuses with a plaintext `pulsar://...` address; see [Pulsar](#pulsar).
 - `RABBITMQ`: use `amqps://...` in `addr`. Nervix honors `tls_ca_file` and presents `tls_cert_file` with `tls_key_file` as its client certificate; see [RabbitMQ](#rabbitmq).
-- `REDIS`: use `rediss://...` in `addr`. Nervix trusts the host's trust store, or only
-  `tls_ca_file` when it is set, and presents `tls_cert_file` with `tls_key_file` as its client
-  certificate. A plaintext `redis://` address reads none of the three files; see
+- `REDIS`: use `rediss://...` or `valkeys://...` in `addr`. Nervix trusts the host's trust store, or
+  only `tls_ca_file` when it is set, and presents `tls_cert_file` with `tls_key_file` as its client
+  certificate. A plaintext `redis://` or `valkey://` address reads none of the three files; see
   [Redis Pub/Sub](#redis-pubsub).
 - `SQS`: use an `https://...` `endpoint`. Nervix trusts the platform's native roots, or only
   `tls_ca_file` when it is set, so a CA file written for an SQS-compatible local or test endpoint
@@ -2377,15 +2377,21 @@ asynchronous DNS resolver on initial subscribe and every resume after a disconne
 consume a pooled command connection. DNS and connection failures follow the ingestor's existing
 retry cadence; Redis Pub/Sub does not replay messages missed while disconnected.
 
-For `rediss://`, TLS verifies the original hostname. It trusts the host's trust store, or only
-the certificates in `tls_ca_file` when the client sets it, and presents `tls_cert_file` with
-`tls_key_file` as its client certificate. A plaintext `redis://` address reads none of these
-files. The subscription and an emitter's command connections build TLS separately, and they
-differ in one case: when part of the host's trust store cannot be read, such as an unreadable file
-or a malformed certificate, the subscription logs a warning and trusts the certificates it could
-read, while every command connection fails to open. `CREATE REDIS CLIENT` accepts an address with
-the driver's `#insecure` fragment, but neither the subscription nor a command connection connects
-with it; each reports the failure as its transient error and retries on its policy.
+The subscription and an emitter's command connections of one client reach the server the same way.
+For `rediss://`, or `valkeys://`, TLS verifies the original hostname and negotiates only the
+algorithms the cluster's [outward TLS policy](cryptography.md#outward-tls-policy) allows when the
+connection opens. It trusts the host's trust store, or only the certificates in `tls_ca_file` when
+the client sets it, and presents `tls_cert_file` with `tls_key_file` as its client certificate.
+These files are read once, when the ingestor or the pool opens; one that cannot be read or used keeps
+it from opening, and its transient error says what is wrong. A plaintext `redis://` or `valkey://`
+address reads none of them. Without `tls_ca_file`, an ingestor reads the host's trust store once, when
+it opens, and the pool reads it again for each command connection. A certificate added to the store or
+withdrawn from it therefore counts from the next command connection on, and for a subscription from
+the next time its ingestor starts. When part of the store cannot be read, such as an unreadable file
+or a malformed certificate, Nervix logs a warning and trusts the certificates it could read.
+`CREATE REDIS CLIENT` accepts an address with the driver's `#insecure` fragment, but no connection is
+opened with it; the ingestor and the emitter each report the refusal as their transient error and
+retry on their policy.
 
 A Redis ingestor's client must set `subscription_buffer_messages` and `idle_timeout_ms` in its
 `CONFIG`; neither key has an implicit default. The message capacity bounds read-ahead separately
@@ -2395,7 +2401,7 @@ For example, choose `'subscription_buffer_messages' = '1024'` and `'idle_timeout
 for a 1,024-message handoff and a 30-second idle interval. A full message handoff stops TCP reads;
 quiesced intake still applies its declared `BUFFER` overflow policy or counts the messages `DROP`
 discards. Malformed capacity values are refused at CREATE CLIENT, including after template
-rendering. The ingestor still requires both keys when its plan is built. This handoff applies TCP
+rendering. The ingestor still requires both keys when it opens. This handoff applies TCP
 backpressure when full; it does not discard a message to make room. Redis Pub/Sub still offers no
 replay or delivery acknowledgement, so neither buffer recovers messages missed during a disconnect.
 

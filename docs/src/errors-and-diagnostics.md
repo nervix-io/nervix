@@ -418,7 +418,7 @@ attempt, so reporting an immediate local refusal does not create an unpaced retr
 ### Foreign Interfaces
 
 A foreign trait that accepts only a standard error receives one that holds the whole report, never
-a clone of the report's current context. The DNS hooks hand Hyper, Reqwest, Smithy, MQTT and Redis
+a clone of the report's current context. The DNS hooks hand Hyper, Reqwest, Smithy and MQTT
 a `DnsLookupReport`, and the owner's own lookup, `DnsLookupError::find_in`, recovers the typed
 failure from the causes the library wraps around it. The node's command-line value parsers return a
 refusal that displays the whole chain, because clap prints only the plain `Display` of the error a
@@ -1100,26 +1100,34 @@ refusal, which keeps the transport's refusal attached for typed inspection and p
 subprotocol, since an offer can carry a credential. None is a record rejection, and a DNS result
 by itself never marks a Syslog record delivered.
 
-Redis command connections receive the node resolver through the driver's DNS hook. The command
-pool takes that resolver from the node when its host opens it, and a node that runs without one
-fails the open with `RedisClientError::MissingNodeResolver` above the host handle's
-`HostServiceError::DnsNotInstalled`. A failed
-initial or later pool connection keeps the resolver's typed failure in
-`RedisClientError::Resolve`; a later failure sits beneath `EmitterWriteError::Publish` for the
-emitter host to retry. No caller waits on the connections a pool opens to restore its
-`POOL SIZE MIN`, so the pool itself is the only witness of a restoration that fails: it reports
-`PoolMinimumError::NotRestored`, naming the minimum, above the checkout's `DeadlineElapsed` for
-`connect_timeout_ms`, at `debug`, and tries again.
-A Pub/Sub ingestor resolves before opening its dedicated stream and retains `DnsLookupError` beneath
-`RedisPubSubIngestorError::Resolve` and `IngestorError::Resume`. A refused address, failed TLS name
-check or failed Redis protocol setup is also a connection failure. None rejects an input message
-or changes Redis Pub/Sub's server-acceptance boundary for `PUBLISH`.
+A Redis subscription and a command connection of one client open through one owner, so each failure
+has one typed form in both directions. `RedisClientError` says why the client or the connection could
+not be opened, above the cause that names it: `Resolve` above the resolver's `DnsLookupError`,
+`Connect` above the `RedisAttemptError` of the last address tried, which carries the address and the
+I/O or handshake failure, `NotEstablished` above the `DeadlineElapsed` of the step that ran out of
+`connect_timeout_ms`, and `Tls` above the `TlsClientConfigError` that says what the client's TLS files
+or the host's trust store lack. `InvalidAddress` keeps the driver's own cause, and `UnverifiedTls`
+refuses an address that asks for TLS without verification when a connection is opened. A Pub/Sub
+ingestor keeps these beneath `RedisPubSubIngestorError::Client` and `IngestorError::Open` while it
+opens, and beneath `RedisPubSubIngestorError::Connect` and `IngestorError::Resume` while it connects.
+The command pool takes its resolver from the node when its host opens it, and a node that runs without
+one fails the open with `RedisClientError::MissingNodeResolver` above the host handle's
+`HostServiceError::DnsNotInstalled`. A failure of the pool's open sits beneath the client the node
+could not open (`SharedClientError::Open`) and attaches its deepest cause, so `DESCRIBE EMITTER` shows
+the reason `DESCRIBE INGESTOR` shows for the same client. `bb8` hands a waiting checkout no failure of
+a connection it opens later, so a publish that ends without one keeps the checkout's `DeadlineElapsed`
+beneath `EmitterWriteError::Publish` for the emitter host to retry. No caller waits on the connections
+a pool opens to restore its `POOL SIZE MIN`, so the pool itself is the only witness of a restoration
+that fails: it reports `PoolMinimumError::NotRestored`, naming the minimum, above the checkout's
+`DeadlineElapsed` for `connect_timeout_ms`, at `debug`, and tries again. A refused address, failed TLS
+name check or failed Redis protocol setup is a connection failure: none rejects an input message or
+changes Redis Pub/Sub's server-acceptance boundary for `PUBLISH`.
 
 A Redis ingestor client must declare `subscription_buffer_messages` and `idle_timeout_ms`.
 A missing key is `RedisPubSubIngestorError::MissingConfiguration`, naming only that key; a capacity
 outside the bounded channel's range is `InvalidBufferCapacity`, and an invalid idle deadline keeps
 `ClientConfigError::InvalidDeadline` beneath `InvalidIdleTimeout`. These are ingestor configuration
-failures before a subscription opens, not record rejections.
+failures beneath `IngestorError::Open`, before a subscription is established, not record rejections.
 
 A Redis client's command-pool lifetimes, `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, are
 refused at `CREATE CLIENT` unless they are positive, schedulable whole milliseconds. The pool reads
@@ -1161,10 +1169,10 @@ joins its reader; it owes no further read outcome after intake ends.
 A connection that runs out of the client's `connect_timeout_ms` keeps the connector contract's
 `DeadlineElapsed` as its innermost cause, naming the step that did not finish, the key and its
 bound, beneath the connector's own context: `RabbitMqConnectError::Unreachable` or `TlsHandshake`
-for a broker connection, `RedisClientError::Connect` for a new pool connection,
-`EmitterWriteError::Publish` for a pool checkout, `RedisPubSubIngestorError::NotEstablished` or
-`Subscribe` for a subscription, `EmitterOpenError::Initialize` for a Syslog sender and
-`IngestorError::Resume` for a WebSocket connection. `DESCRIBE INGESTOR` shows it as the deepest cause.
+for a broker connection, `RedisClientError::NotEstablished` for a Redis subscription and for a new
+pool connection, `EmitterWriteError::Publish` for a pool checkout, `EmitterOpenError::Initialize` for
+a Syslog sender and `IngestorError::Resume` for a WebSocket connection. `DESCRIBE INGESTOR` shows it
+as the deepest cause.
 An emitter shows the message its emitter attached last, so a Redis or Syslog emitter attaches the
 deadline's message after its other attachments, and a RabbitMQ emitter attaches its connection
 failure's whole chain. A deadline key whose value breaks the vocabulary's rule is
