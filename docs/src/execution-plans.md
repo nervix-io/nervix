@@ -617,17 +617,18 @@ node, that place, the position of its arm, the position of the action in the arm
 destination relay, so two routes to one relay never share one. The planner resolves the eligible
 original input, the optional all-nullable partial output, captured materialized-state shape, each
 condition, and each record's destination schema and exact branch, flush policy, and ordered
-assignments. Installation binds the programs against local capabilities once. A failed record is
-offered to that bound list with a structured, non-sensitive error reference, class, operation,
-fields, and timestamp. An arm that fails is reported and does not acknowledge the source record, and
-no arm is offered that failure. A change of arms replaces the bound lists with the installed
-revision. Buffered plans retain their prepared delivery queue and exact worker handle. Binding
-starts no worker and retires no active route. Successful running publication activates each prepared
-worker once, retires unselected/replaced workers and publishes the complete routing snapshot. Failed
-and passive builds cannot replace running delivery. Subsequent failed records send through the bound
-handle and wait for room in its bounded queue. Accepted deliveries drain through the worker that
-already owns them, and a record whose worker retired before it had room is published at once by the
-row that raised it. [Errors And Diagnostics](./errors-and-diagnostics.md) owns the
+assignments. Installation binds the programs against local capabilities once and keeps each node's
+bound lists beside its error counters, so one lookup of a failed record's node finds both. The
+record is offered to its bound list with a structured, non-sensitive error reference, class,
+operation, fields, and timestamp. An arm that fails is reported and does not acknowledge the source
+record, and no arm is offered that failure. A change of arms replaces the bound lists with the
+installed revision. Buffered plans retain their prepared delivery queue and exact worker handle.
+Binding starts no worker and retires no active route. Successful running publication activates each
+prepared worker once, retires unselected/replaced workers and publishes the complete routing
+snapshot. Failed and passive builds cannot replace running delivery. Subsequent failed records send
+through the bound handle and wait for room in its bounded queue. Accepted deliveries drain through
+the worker that already owns them, and a record whose worker retired before it had room is published
+at once by the row that raised it. [Errors And Diagnostics](./errors-and-diagnostics.md) owns the
 error taxonomy and public reporting contract.
 
 ## Placement, Resources, And Recovery

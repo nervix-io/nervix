@@ -53,7 +53,8 @@ pub(super) enum DomainRoutingError {
 pub(crate) struct DomainRoutingSnapshot {
     pub(super) passive_only: bool,
     pub(super) error_arms: Arc<BoundErrorArms>,
-    /// The error counters of every node of the revision, resolved when it was installed.
+    /// The error counters of every node of the revision, resolved when it was installed, which
+    /// each binding of its error arms holds beside the arms.
     pub(super) message_errors: MessageErrorCounters,
     pub(super) relay_schemas: HashMap<RelayName, Arc<CompiledSchema>>,
     pub(super) relay_services: HashMap<RelayName, Arc<RelayBoundaryServices>>,
@@ -77,7 +78,8 @@ pub(crate) struct DomainRoutingSnapshot {
 }
 
 /// The counters of every error each node of an installed revision handles, resolved once when the
-/// revision is installed so that counting an error looks up nothing but this map.
+/// revision is installed. Its error arms are bound with them, so that one lookup of a failed row's
+/// node finds both.
 #[derive(Clone, Default)]
 pub(crate) struct MessageErrorCounters {
     nodes: Arc<HashMap<NodeRef, NodeMessageErrors>>,
@@ -103,9 +105,21 @@ impl MessageErrorCounters {
         }
     }
 
-    /// The counters of `node`, when the installed revision declares it.
-    pub(super) fn node(&self, node: &NodeRef) -> Option<&NodeMessageErrors> {
-        self.nodes.get(node)
+    /// The counters of each node the installed revision declares.
+    pub(super) fn nodes(&self) -> impl Iterator<Item = (&NodeRef, &NodeMessageErrors)> {
+        self.nodes.iter()
+    }
+}
+
+#[cfg(test)]
+impl FromIterator<(NodeRef, NodeMessageErrors)> for MessageErrorCounters {
+    fn from_iter<Nodes>(nodes: Nodes) -> Self
+    where
+        Nodes: IntoIterator<Item = (NodeRef, NodeMessageErrors)>,
+    {
+        Self {
+            nodes: Arc::new(nodes.into_iter().collect()),
+        }
     }
 }
 
@@ -1019,12 +1033,14 @@ impl Runtime {
         .await
         .change_context(ExecutionBuildError::BindProcessorPlans)
         .change_context_lazy(build)?;
+        let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
         let error_arms = Arc::new(
             BoundErrorArms::bind(
                 revision.message_errors.clone(),
                 MessageErrorRouteBindingContext {
                     immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                     vm_settings: self.inner.vm_settings,
+                    counters: &message_errors,
                     relay_services: &relay_services,
                     materialized_stream_specs: &materialized_stream_specs,
                     lookups: &lookup_runtimes,
@@ -1145,7 +1161,6 @@ impl Runtime {
             Some(state) => state.start_version,
             None => 0,
         };
-        let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
         self.install_domain_execution(
             domain,
             DomainExecution {

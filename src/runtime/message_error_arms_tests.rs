@@ -120,6 +120,7 @@ impl Route {
                 immediate_minimum: nervix_models::DataPlaneSettings::default()
                     .immediate_flush_minimum(),
                 vm_settings: nervix_vm::VmSettings::default(),
+                counters: &MessageErrorCounters::default(),
                 relay_services: &services,
                 materialized_stream_specs: &HashMap::default(),
                 lookups: &HashMap::default(),

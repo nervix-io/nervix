@@ -105,15 +105,17 @@ impl Runtime {
         // The node that ran the operation names itself on the error it raised.
         let error = error.attributed_to(NodeRef::new(node_kind, node.clone()));
         // The domain's routing resolved every node's counters and arms when its revision was
-        // installed; a node without routing cannot run, so it handles no error to count.
-        if let Some(counters) = routing.and_then(|routing| routing.message_errors.node(&error.node))
+        // installed, so one lookup finds both; a node without routing cannot run, so it handles no
+        // error to count.
+        let mut offered: &[BoundErrorArm] = &[];
+        if let Some(routing) = routing
+            && let Some(errors) = routing.error_arms.node(&error.node)
         {
-            counters.count(error.class, error.operation);
+            errors.count(error.class, error.operation);
+            if let Some(site) = arms {
+                offered = errors.list(site);
+            }
         }
-        let arms = match (routing, arms) {
-            (Some(routing), Some(site)) => routing.error_arms.list(&error.node, site),
-            (None, _) | (_, None) => &[],
-        };
         let failed = FailedRow {
             domain,
             message,
@@ -123,7 +125,7 @@ impl Runtime {
             ingest_metadata,
             execution_now,
         };
-        self.offer_to_arms(failed, arms).await
+        self.offer_to_arms(failed, offered).await
     }
 
     async fn offer_to_arms(

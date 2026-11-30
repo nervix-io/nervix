@@ -2,8 +2,10 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Binding the registry's typed error arm decisions to node-local relay services,
-//!   lookup maps, UDFs and compiled VM programs before a revision is published.
-//! - **Depends on.** Typed arm specs, the VM and installed runtime capabilities.
+//!   lookup maps, UDFs and compiled VM programs before a revision is published, and keeping each
+//!   node's error counters beside its arms.
+//! - **Depends on.** Typed arm specs, the VM, resolved error counters and installed runtime
+//!   capabilities.
 //! - **Must not know.** Scheduled Models or how an error arm was declared in Plexus.
 
 #![cfg_attr(
@@ -15,20 +17,45 @@ use error_stack::ResultExt as _;
 
 use super::{message_error::MessageErrorHandlingError, vm_compile::RuntimeVmCompileContext, *};
 
-/// Every list of error arms of a domain revision, bound to what this node runs.
+/// Every list of error arms of a domain revision, bound to what this node runs, with the error
+/// counters of each node of the revision beside its lists.
 #[derive(Clone, Default)]
 pub(super) struct BoundErrorArms {
-    nodes: HashMap<NodeRef, NodeErrorArms>,
+    nodes: HashMap<NodeRef, NodeErrors>,
     routes: HashMap<MessageErrorRouteKey, Arc<BoundMessageErrorRoute>>,
 }
 
-/// The lists of one node that hold an arm.
+/// What the error of one node's row meets: the counters it is counted by, and the lists of arms it
+/// can be offered to.
 #[derive(Clone, Default)]
-struct NodeErrorArms {
-    /// The arms of each route, by the route's index.
+pub(super) struct NodeErrors {
+    /// The node's counters, which every node the installed revision declares has.
+    counters: Option<NodeMessageErrors>,
+    /// The arms of each route that writes one, by the route's index.
     routes: BTreeMap<usize, Vec<BoundErrorArm>>,
     /// The arms an emitter writes.
     emitter: Vec<BoundErrorArm>,
+}
+
+impl NodeErrors {
+    /// Counts one error of `class` that `operation` raised on the node.
+    pub(super) fn count(&self, class: MessageErrorClass, operation: MessageErrorOperation) {
+        if let Some(counters) = &self.counters {
+            counters.count(class, operation);
+        }
+    }
+
+    /// The arms of one list, in the order an error is offered to them, which are none for a list
+    /// that writes no arm.
+    pub(super) fn list(&self, site: ErrorArmsSite) -> &[BoundErrorArm] {
+        match site {
+            ErrorArmsSite::Route(route) => match self.routes.get(&route) {
+                Some(arms) => arms,
+                None => &[],
+            },
+            ErrorArmsSite::Emitter => &self.emitter,
+        }
+    }
 }
 
 /// One arm, with the programs that decide whether it handles an error and what it sends.
@@ -67,6 +94,8 @@ pub(super) struct BoundMessageErrorRoute {
 pub(super) struct MessageErrorRouteBindingContext<'a> {
     pub(super) immediate_minimum: Duration,
     pub(super) vm_settings: nervix_vm::VmSettings,
+    /// The error counters of every node of the installed revision.
+    pub(super) counters: &'a MessageErrorCounters,
     pub(super) relay_services: &'a HashMap<RelayName, Arc<RelayBoundaryServices>>,
     pub(super) materialized_stream_specs: &'a HashMap<RelayName, RuntimeMaterializedRelaySpec>,
     pub(super) lookups: &'a HashMap<LookupName, Arc<LookupRuntime>>,
@@ -142,6 +171,15 @@ impl BoundErrorArms {
         context: MessageErrorRouteBindingContext<'_>,
     ) -> error_stack::Result<Self, MessageErrorHandlingError> {
         let mut bound = Self::default();
+        for (node, counters) in context.counters.nodes() {
+            bound.nodes.insert(
+                node.clone(),
+                NodeErrors {
+                    counters: Some(counters.clone()),
+                    ..NodeErrors::default()
+                },
+            );
+        }
         for list in specs.lists {
             let ErrorArmsSpec {
                 node,
@@ -154,12 +192,12 @@ impl BoundErrorArms {
                 let position = ErrorArmPosition::of_index(index);
                 bound_arms.push(bound.bind_arm(&node, position, arm, &scopes, &context)?);
             }
-            let lists = bound.nodes.entry(node).or_default();
+            let errors = bound.nodes.entry(node).or_default();
             match site {
                 ErrorArmsSite::Route(route) => {
-                    lists.routes.insert(route, bound_arms);
+                    errors.routes.insert(route, bound_arms);
                 }
-                ErrorArmsSite::Emitter => lists.emitter = bound_arms,
+                ErrorArmsSite::Emitter => errors.emitter = bound_arms,
             }
         }
         Ok(bound)
@@ -239,19 +277,10 @@ impl BoundErrorArms {
         }
     }
 
-    /// The arms of one list of `node`, in the order an error is offered to them, which are none
-    /// for a list that writes no arm.
-    pub(super) fn list(&self, node: &NodeRef, site: ErrorArmsSite) -> &[BoundErrorArm] {
-        let Some(lists) = self.nodes.get(node) else {
-            return &[];
-        };
-        match site {
-            ErrorArmsSite::Route(route) => match lists.routes.get(&route) {
-                Some(arms) => arms,
-                None => &[],
-            },
-            ErrorArmsSite::Emitter => &lists.emitter,
-        }
+    /// What the errors of `node` meet, unless the installed revision neither declares the node
+    /// nor writes an arm for it.
+    pub(super) fn node(&self, node: &NodeRef) -> Option<&NodeErrors> {
+        self.nodes.get(node)
     }
 }
 
@@ -362,12 +391,21 @@ mod tests {
         specs: ErrorArmsSpecs,
         relay_services: &HashMap<RelayName, Arc<RelayBoundaryServices>>,
     ) -> error_stack::Result<BoundErrorArms, MessageErrorHandlingError> {
+        bind_counting(specs, &MessageErrorCounters::default(), relay_services)
+    }
+
+    fn bind_counting(
+        specs: ErrorArmsSpecs,
+        counters: &MessageErrorCounters,
+        relay_services: &HashMap<RelayName, Arc<RelayBoundaryServices>>,
+    ) -> error_stack::Result<BoundErrorArms, MessageErrorHandlingError> {
         BoundErrorArms::bind(
             specs,
             MessageErrorRouteBindingContext {
                 immediate_minimum: nervix_models::DataPlaneSettings::default()
                     .immediate_flush_minimum(),
                 vm_settings: nervix_vm::VmSettings::default(),
+                counters,
                 relay_services,
                 materialized_stream_specs: &HashMap::default(),
                 lookups: &HashMap::default(),
@@ -495,7 +533,8 @@ mod tests {
 
         let bound = bind(specs, &installed_relays()).expect("the lists are valid");
 
-        let [limits, rest] = bound.list(&node(), ErrorArmsSite::Route(1)) else {
+        let errors = bound.node(&node()).expect("the node writes arms");
+        let [limits, rest] = errors.list(ErrorArmsSite::Route(1)) else {
             panic!("both arms of the route are bound");
         };
         assert_eq!(limits.position, ErrorArmPosition::of_index(0));
@@ -519,21 +558,60 @@ mod tests {
             panic!("the arm keeps the order of its actions");
         };
         assert!(sent.delivery.is_some());
-        assert_eq!(bound.list(&emitter, ErrorArmsSite::Emitter).len(), 1);
+        let published = bound.node(&emitter).expect("the emitter writes an arm");
+        assert_eq!(published.list(ErrorArmsSite::Emitter).len(), 1);
 
-        assert!(bound.list(&node(), ErrorArmsSite::Route(0)).is_empty());
-        assert!(bound.list(&node(), ErrorArmsSite::Emitter).is_empty());
+        assert!(errors.list(ErrorArmsSite::Route(0)).is_empty());
+        assert!(errors.list(ErrorArmsSite::Emitter).is_empty());
         let other = NodeRef::new(ModelKind::Junction, named::<ModelName>("other"));
-        assert!(bound.list(&other, ErrorArmsSite::Route(1)).is_empty());
+        assert!(bound.node(&other).is_none());
 
         let immediate = bind(sending(route(None)), &installed_relays())
             .expect("a route without a cadence is valid");
-        let [arm] = immediate.list(&node(), ErrorArmsSite::Route(0)) else {
+        let sending = immediate.node(&node()).expect("the node writes an arm");
+        let [arm] = sending.list(ErrorArmsSite::Route(0)) else {
             panic!("the one arm is bound");
         };
         let [BoundErrorArmAction::SendTo(sent)] = arm.actions.as_slice() else {
             panic!("the arm sends one record");
         };
         assert!(sent.delivery.is_none());
+    }
+
+    #[test]
+    fn a_node_is_counted_where_its_arms_are_found_whether_it_writes_one_or_none() {
+        let runtime = Runtime::default();
+        let domain = domain("orders");
+        let silent = NodeRef::new(ModelKind::Junction, named::<ModelName>("silent"));
+        let counters_of = |node: &NodeRef| runtime.inner.metrics.node_message_errors(&domain, node);
+        let declared: MessageErrorCounters = [node(), silent.clone()]
+            .map(|node| {
+                let counters = counters_of(&node);
+                (node, counters)
+            })
+            .into_iter()
+            .collect();
+
+        let bound = bind_counting(
+            list(
+                ErrorArmsSite::Route(0),
+                vec![arm(vec![ErrorArmActionSpec::Drop])],
+            ),
+            &declared,
+            &HashMap::default(),
+        )
+        .expect("the list is valid");
+
+        let (class, operation) = (MessageErrorClass::EVALUATION, MessageErrorOperation::Set);
+        let writing = bound.node(&node()).expect("the revision declares the node");
+        writing.count(class, operation);
+        assert_eq!(writing.list(ErrorArmsSite::Route(0)).len(), 1);
+        assert_eq!(counters_of(&node()).total(class, operation), 1);
+
+        let without = bound.node(&silent).expect("the revision declares the node");
+        without.count(class, operation);
+        without.count(class, operation);
+        assert!(without.list(ErrorArmsSite::Route(0)).is_empty());
+        assert_eq!(counters_of(&silent).total(class, operation), 2);
     }
 }

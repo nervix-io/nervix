@@ -1370,6 +1370,7 @@ impl Runtime {
                     MessageErrorRouteBindingContext {
                         immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                         vm_settings: self.inner.vm_settings,
+                        counters: &execution.routing.message_errors,
                         relay_services: &execution.relay_services,
                         materialized_stream_specs: &execution.materialized_stream_specs,
                         lookups: &execution.lookups,
@@ -1476,6 +1477,7 @@ impl Runtime {
                     MessageErrorRouteBindingContext {
                         immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                         vm_settings: self.inner.vm_settings,
+                        counters: &execution.routing.message_errors,
                         relay_services: &execution.relay_services,
                         materialized_stream_specs: &execution.materialized_stream_specs,
                         lookups: &execution.lookups,
