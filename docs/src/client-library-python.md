@@ -176,7 +176,10 @@ known. The report outlives the outcome.
 `outcome.stop_report` holds a `StopReport` after a `STOP` whose stop ended, and is `None` otherwise.
 `ending` is a `StopEnding`, and `enforcing_request` is the execution reference of the operator's
 request that enforced the stop. Each `StopNode` has its `cuts`, or `None` when the node did not
-report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count.
+report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count. A node has at
+most one cut of an entity for each kind, and the counts of the kinds that name a state of motion
+overlap, so they do not add up to a number of records ([Drop And Stop
+Reports](client-session-protocol.md#drop-and-stop-reports)).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:stop_report}}

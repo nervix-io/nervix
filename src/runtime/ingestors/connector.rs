@@ -3,14 +3,13 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Opening broker and paced instances through the handle their connector reaches its
-//!   node by, registering a composed ingestor with its branch runtimes, readiness and tasks, the
-//!   acknowledgement policy a declared delivery mode parses into, the broker, paced and
-//!   request-scoped loops with their quiesce and readiness handling, handing every resume and read
-//!   the instance's handle, grouping policy, runtime decoding and dispatch, acknowledgement
-//!   waiting, retry cadence, and connector error reporting.
-//! - **Depends on.** The connector ingestor contract, declared delivery modes, and pre-resolved
-//!   runtime execution handles.
+//! - **Owns.** Registering a composed ingestor with its branch runtimes, readiness and tasks, the
+//!   intake policy its entity declares, the broker, paced and request-scoped loops with their
+//!   quiesce and readiness handling, handing every resume and read the instance's handle, grouping
+//!   policy, runtime decoding and dispatch, acknowledgement waiting, retry cadence, and connector
+//!   error reporting.
+//! - **Depends on.** The connector ingestor contract, the host policy an entity declares, and
+//!   pre-resolved runtime execution handles.
 //! - **Must not know.** A broker driver, connector-specific configuration, Plexus parsing, registry
 //!   validation, or placement computation.
 
@@ -29,13 +28,12 @@ use nervix_connector::{
     IngestorAcknowledgementSupport, IngestorBatch, IngestorBatchAcknowledgement,
     IngestorBatchRequest, IngestorCapabilities, IngestorConnector, IngestorError, IngestorHost,
     IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult, IngestorLoopHost,
-    IngestorLoopServices, IngestorMessage, IngestorPlan, IngestorPoll, IngestorReadBudget,
-    IngestorReadHold, IngestorReadOutcome, IngestorResult, IngestorResume, IngestorResumeOutcome,
-    IngestorSettlement, IngestorSettlementOperation, IngestorSettlementOutcome,
-    IngestorSuspendCause, PacedIngestorConnector, ParsedRetryPolicy, next_retry_delay,
-    physical_time::actual_utc_now,
+    IngestorLoopServices, IngestorMessage, IngestorPoll, IngestorReadBudget, IngestorReadHold,
+    IngestorReadOutcome, IngestorResult, IngestorResume, IngestorResumeOutcome, IngestorSettlement,
+    IngestorSettlementOperation, IngestorSettlementOutcome, IngestorSuspendCause,
+    PacedIngestorConnector, ParsedRetryPolicy, next_retry_delay, physical_time::actual_utc_now,
 };
-use nervix_models::{ConnectorOutcome, DomainClockPeriod, IngestAcknowledgement, PositionClass};
+use nervix_models::{ConnectorOutcome, IngestorEntityCapabilities, PositionClass, QuiescedIntake};
 use nervix_primitives::sync::CancellationToken;
 
 use super::{
@@ -161,94 +159,48 @@ pub(super) trait IngestorInstance: Send + 'static {
     ) -> BoxFuture<'static, ()>;
 }
 
+/// How the host takes in what one ingestor unit reads, as the entity it reads declares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct IngestorIntakePolicy {
+    /// What becomes of input the host's loop takes in while the ingestor is quiesced.
+    pub(super) quiesced: QuiescedIntake,
+    /// Whether the host flushes its ingest group after every intake nothing is acknowledged for.
+    pub(super) flushes_each: bool,
+}
+
+impl IngestorIntakePolicy {
+    /// The intake an entity declaring `declared` takes in what it reads by, in a delivery mode that
+    /// runs as `acknowledgement`.
+    pub(super) const fn declared(
+        declared: IngestorEntityCapabilities,
+        acknowledgement: IngestorAckPolicy,
+    ) -> Self {
+        let acknowledged = match acknowledgement {
+            IngestorAckPolicy::None => false,
+            IngestorAckPolicy::Sequential { .. } | IngestorAckPolicy::Parallel { .. } => true,
+        };
+        Self {
+            quiesced: declared.quiesced_intake(),
+            flushes_each: declared.host.drive.flushes_each_intake(acknowledged),
+        }
+    }
+}
+
 /// One ingestor unit composed from its plan: its opened connector and how the host runs it.
 pub(super) struct IngestorStart {
     /// The exact instance selected by this unit plan.
     pub(super) instance: Box<dyn IngestorInstance>,
-    /// Whether what the ingestor reads while quiesced passes through the quiesce control, which may
-    /// buffer or drop it.
-    pub(super) buffered_intake: bool,
-    /// Whether every accepted batch flushes its ingest group at once.
-    pub(super) flush_each_intake: bool,
+    /// How the host takes in what the instance reads.
+    pub(super) intake: IngestorIntakePolicy,
     /// The resource mounts the connector's resolved configuration reads its files from, held for
     /// as long as an instance runs.
-    pub(super) client_mounts: Vec<Arc<ClientResourceMounts>>,
-    /// The connector's name in the instance lifecycle log.
-    pub(super) connector_label: String,
+    pub(super) client_mounts: Option<Arc<ClientResourceMounts>>,
     /// The originator a domain-offset Kafka ingestor commits through, which schedule application
     /// replaces while the ingestor keeps running here; absent for every other ingestor.
     pub(super) domain_offsets: Option<StdArc<KafkaOffsetOriginatorSlot>>,
     /// The handle the instance was opened with, which its loop hands to every resume and read and
     /// whose instance ends when the loop lets it go.
     pub(super) connector_host: IngestorConnectorHost,
-}
-
-/// One broker ingestor ready to open: its connector plan and the host settings it runs under.
-pub(super) struct BrokerIngestorStart<'a, P> {
-    pub(super) connector: P,
-    /// The handle the unit's connector reaches its node through, which its composer built before
-    /// anything of the connector ran.
-    pub(super) host: IngestorConnectorHost,
-    pub(super) instances: NonZeroU64,
-    pub(super) acknowledgement: IngestAcknowledgement<'a>,
-    pub(super) buffered_intake: bool,
-    pub(super) flush_each_intake: bool,
-    pub(super) client_mounts: Vec<Arc<ClientResourceMounts>>,
-}
-
-impl<P> BrokerIngestorStart<'_, P> {
-    /// Resolves acknowledgement policy and opens this unit's selected global instance.
-    ///
-    /// Nothing is registered here, so a mode that fails to parse or an instance that fails to open
-    /// leaves no running ingestor behind.
-    pub(super) async fn open<C>(
-        self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError>
-    where
-        C: BrokerIngestorConnector<Plan = P>,
-    {
-        let Self {
-            connector,
-            host,
-            instances,
-            acknowledgement,
-            buffered_intake,
-            flush_each_intake,
-            client_mounts,
-        } = self;
-        let acknowledgement = Runtime::parse_ingest_acknowledgement(
-            &ingestor.domain,
-            &ingestor.name,
-            acknowledgement,
-        )?;
-        let plan = IngestorPlan {
-            connector,
-            capabilities: ingestor.ingestor_capabilities(instances, acknowledgement.support()),
-            acknowledgement,
-        };
-        let connector = C::open(&plan.connector, host.handle(), ingestor.instance_index())
-            .await
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        let instance = Box::new(BrokerIngestorInstance {
-            connector,
-            policy: BrokerIngestorPolicy::new(
-                plan.acknowledgement,
-                plan.capabilities.position_class(),
-                runtime.inner.data_plane,
-            ),
-        });
-        Ok(IngestorStart {
-            instance,
-            buffered_intake,
-            flush_each_intake,
-            client_mounts,
-            connector_label: C::KIND.connector().keyword().to_ascii_lowercase(),
-            domain_offsets: None,
-            connector_host: host,
-        })
-    }
 }
 
 /// One broker ingestor instance, which the host runs under the broker loop.
@@ -319,74 +271,13 @@ where
     }
 }
 
-/// One paced ingestor ready to open: its connector plan and the domain cadence the host polls it on.
-pub(super) struct PacedIngestorStart<P> {
-    pub(super) connector: P,
-    /// The handle the unit's connector reaches its node through, which its composer built before
-    /// anything of the connector ran.
-    pub(super) host: IngestorConnectorHost,
-    pub(super) every: DomainClockPeriod,
-    /// Whether the first poll is due as soon as the cadence binds or one period later.
-    pub(super) cadence_start: DomainCadenceStart,
-    /// The most messages of one poll the host takes in as one intake batch, which it executes as
-    /// an ingest group of its own, as the ingestor's entity declares.
-    pub(super) intake_batch: NonZeroUsize,
-    pub(super) client_mounts: Vec<Arc<ClientResourceMounts>>,
-}
-
-impl<P> PacedIngestorStart<P> {
-    /// Opens the ingestor's one instance and binds the domain cadence the host polls it on.
-    pub(super) async fn open<C>(
-        self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError>
-    where
-        C: PacedIngestorConnector<Plan = P>,
-    {
-        let Self {
-            connector,
-            host,
-            every,
-            cadence_start,
-            intake_batch,
-            client_mounts,
-        } = self;
-        let acknowledgement = IngestorAckPolicy::None;
-        let plan = IngestorPlan {
-            connector,
-            capabilities: ingestor
-                .ingestor_capabilities(NonZeroU64::MIN, acknowledgement.support()),
-            acknowledgement,
-        };
-        let connector = C::open(&plan.connector, host.handle(), 0)
-            .await
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        let cadence = runtime
-            .bind_domain_cadence(&ingestor.domain, every, cadence_start)
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        let instance: Box<dyn IngestorInstance> = Box::new(PacedIngestorInstance {
-            connector,
-            cadence,
-            intake_batch,
-        });
-        Ok(IngestorStart {
-            instance,
-            buffered_intake: false,
-            flush_each_intake: false,
-            client_mounts,
-            connector_label: C::KIND.connector().keyword().to_ascii_lowercase(),
-            domain_offsets: None,
-            connector_host: host,
-        })
-    }
-}
-
 /// One paced ingestor instance, which the host polls on its bound domain cadence.
-struct PacedIngestorInstance<C> {
-    connector: C,
-    cadence: DomainCadence,
-    intake_batch: NonZeroUsize,
+pub(super) struct PacedIngestorInstance<C> {
+    pub(super) connector: C,
+    pub(super) cadence: DomainCadence,
+    /// The most messages of one poll the host takes in as one intake batch, which it executes as an
+    /// ingest group of its own.
+    pub(super) intake_batch: NonZeroUsize,
 }
 
 impl<C> IngestorInstance for PacedIngestorInstance<C>
@@ -432,10 +323,8 @@ impl Runtime {
     ) {
         let IngestorStart {
             instance,
-            buffered_intake,
-            flush_each_intake,
+            intake,
             client_mounts,
-            connector_label,
             domain_offsets,
             connector_host,
         } = connector;
@@ -448,6 +337,7 @@ impl Runtime {
             metrics,
         } = dependencies;
         let domain = &ingestor.domain;
+        let kind = ingestor.declared_input.entity_kind();
         let parametrized_runtime = self.start_parametrized_entrypoint_runtimes(
             domain,
             &ModelName::from(&ingestor.name),
@@ -458,7 +348,7 @@ impl Runtime {
         let (shutdown_tx, _) = watch::channel(false);
         let mut tasks = Vec::new();
         let host = RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
-            kind: ingestor.declared_input.entity_kind(),
+            kind,
             handles: handles.clone(),
             runtime: self.clone(),
             domain: domain.clone(),
@@ -473,8 +363,7 @@ impl Runtime {
             quiesce: quiesce.clone(),
             shutdown: shutdown_tx.subscribe(),
             readiness,
-            buffered_intake,
-            flush_each_intake,
+            intake,
             general_error_policy: ingestor.general_error_policy.clone(),
             rate_limit,
             connector_host,
@@ -482,14 +371,13 @@ impl Runtime {
         let run = instance.start(host, shutdown_tx.subscribe());
         let task_domain = domain.clone();
         let task_ingestor = ingestor.name.clone();
-        let task_client_mounts = client_mounts.clone();
-        let connector_label = connector_label.clone();
+        let connector = kind.connector();
         tasks.push(nervix_primitives::task::spawn(async move {
-            let _client_mounts = task_client_mounts;
+            let _client_mounts = client_mounts;
             info!(
                 domain = task_domain.as_str(),
                 ingestor = task_ingestor.as_str(),
-                connector = connector_label,
+                connector = connector.keyword().to_ascii_lowercase(),
                 instance = instance_index,
                 "started ingestor instance"
             );
@@ -497,7 +385,7 @@ impl Runtime {
             info!(
                 domain = task_domain.as_str(),
                 ingestor = task_ingestor.as_str(),
-                connector = connector_label,
+                connector = connector.keyword().to_ascii_lowercase(),
                 instance = instance_index,
                 "stopped ingestor instance"
             );
@@ -552,8 +440,7 @@ pub(super) struct RuntimeIngestorHostSpec {
     pub(super) shutdown: watch::Receiver<bool>,
     pub(super) unit: Unit,
     pub(super) readiness: ingestor_quiesce::IngestorInstanceReadiness,
-    pub(super) buffered_intake: bool,
-    pub(super) flush_each_intake: bool,
+    pub(super) intake: IngestorIntakePolicy,
     /// The ingestor's `ON GENERAL ERROR` policy, which reports the payloads its codec refuses.
     pub(super) general_error_policy: GeneralErrorPolicy,
     /// The ingestor's `RATE LIMIT` clauses, from which this unit's allowance starts full.
@@ -585,8 +472,7 @@ pub(super) struct RuntimeIngestorHost {
     instance_index: u64,
     readiness: ingestor_quiesce::IngestorInstanceReadiness,
     collector: IngestRouteCollector,
-    buffered_intake: bool,
-    flush_each_intake: bool,
+    intake: IngestorIntakePolicy,
     /// The work counters of this ingestor's execution unit. A payload the host holds while it
     /// waits for a place on the node's extension workers counts there as work the unit admitted,
     /// so a drain, an ownership handoff and a graceful stop wait for it rather than cutting it.
@@ -724,8 +610,7 @@ impl RuntimeIngestorHost {
             },
             readiness: spec.readiness,
             collector,
-            buffered_intake: spec.buffered_intake,
-            flush_each_intake: spec.flush_each_intake,
+            intake: spec.intake,
             work,
             interactions,
             decode_rejections,
@@ -878,7 +763,7 @@ impl RuntimeIngestorHost {
         // The decision the batch is taken in under. A batch that waits for the node's extension
         // workers is decided again once a newer one arrives.
         let decided = self.quiesce.observation();
-        if self.buffered_intake && decided.is_quiesced() {
+        if self.intake.quiesced.is_decided() && decided.is_quiesced() {
             return self.retain_unacknowledged(messages, maintenance).await;
         }
         self.dispatch_unacknowledged(messages, decided, maintenance)
@@ -895,7 +780,7 @@ impl RuntimeIngestorHost {
     ) -> IngestorIntakeResult<RuntimeBatchAcknowledgement> {
         // The decision the batch is taken in under, as for an unacknowledged batch.
         let decided = self.quiesce.observation();
-        if self.buffered_intake && decided.is_quiesced() {
+        if self.intake.quiesced.is_decided() && decided.is_quiesced() {
             return self.retain_acknowledged(messages, maintenance).await;
         }
         self.dispatch_acknowledged(messages, decided, maintenance)
@@ -1205,7 +1090,7 @@ impl RuntimeIngestorHost {
                 LiveDeliveryEnd::Redecide => {
                     // An ingestor whose input bypasses the quiesce control dispatches what it
                     // already read whatever the decision, so its batch waits again.
-                    if self.buffered_intake {
+                    if self.intake.quiesced.is_decided() {
                         decided = self.quiesce.observation();
                         messages = self.admit_acknowledged(messages).await;
                     }
@@ -1337,7 +1222,7 @@ impl RuntimeIngestorHost {
                     self.collector.discard_undispatched_payloads();
                     // An ingestor whose input bypasses the quiesce control dispatches what it
                     // already read whatever the decision, so its batch waits again.
-                    if !self.buffered_intake {
+                    if !self.intake.quiesced.is_decided() {
                         continue;
                     }
                     // The quiesce control takes the batch over, and counts what it keeps itself.
@@ -1368,7 +1253,7 @@ impl RuntimeIngestorHost {
             })
             .await
             .change_context(IngestorIntakeError::Dispatch)?;
-        if self.flush_each_intake
+        if self.intake.flushes_each
             || self.collector.len()
                 >= self
                     .runtime
@@ -1501,7 +1386,7 @@ impl RuntimeIngestorHost {
             })
             .await
             .change_context(IngestorIntakeError::Dispatch)?;
-        if self.flush_each_intake
+        if self.intake.flushes_each
             || self.collector.len()
                 >= self
                     .runtime
@@ -1983,7 +1868,7 @@ impl RuntimeIngestorHost {
             })
             .await
             .change_context(IngestorIntakeError::Dispatch)?;
-        if self.flush_each_intake
+        if self.intake.flushes_each
             || self.collector.len()
                 >= self
                     .runtime

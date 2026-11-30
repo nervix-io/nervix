@@ -1496,8 +1496,8 @@ impl SessionServiceImpl {
         let report = self.inner.runtime.save_local_node().await;
         drop(installation_turn);
         for (domain, cuts) in &report.cuts {
-            for cut in cuts {
-                Self::report_shutdown_cut(domain, cut);
+            for cut in cuts.list() {
+                Self::report_shutdown_cut(domain, &cut);
             }
         }
     }
@@ -1507,16 +1507,16 @@ impl SessionServiceImpl {
         match cut.kind.reason() {
             StopCutReason::NotSavedYet => warn!(
                 domain = domain.as_str(),
-                entity_kind = %cut.entity_kind.as_ref(),
-                entity = %cut.entity,
+                entity_kind = %cut.entity.kind.as_ref(),
+                entity = %cut.entity.identifier,
                 kind = %cut.kind.as_str(),
                 items = cut.items,
                 "graceful shutdown cut held work that has no saved form yet"
             ),
             StopCutReason::SessionEnded => warn!(
                 domain = domain.as_str(),
-                entity_kind = %cut.entity_kind.as_ref(),
-                entity = %cut.entity,
+                entity_kind = %cut.entity.kind.as_ref(),
+                entity = %cut.entity.identifier,
                 kind = %cut.kind.as_str(),
                 items = cut.items,
                 "graceful shutdown ended an ingestor's session and cut the payloads its pause \
@@ -1524,8 +1524,8 @@ impl SessionServiceImpl {
             ),
             StopCutReason::Enforcement => warn!(
                 domain = domain.as_str(),
-                entity_kind = %cut.entity_kind.as_ref(),
-                entity = %cut.entity,
+                entity_kind = %cut.entity.kind.as_ref(),
+                entity = %cut.entity.identifier,
                 kind = %cut.kind.as_str(),
                 items = cut.items,
                 "graceful shutdown cut work that was still in motion as it saved"

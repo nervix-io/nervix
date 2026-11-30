@@ -458,7 +458,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       """
     And the last command output contains
       """
-      published
+      emitter 'published': steps and batches in hand (1), records still to publish (1), publishes on the wire (1)
       """
     And within "60s" the background Plexus execution reaches a successful outcome
     # The first request was plain; its answer says another request enforced the stop, and what
@@ -469,7 +469,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       """
     And the last command output contains
       """
-      published
+      emitter 'published': steps and batches in hand (1), records still to publish (1), publishes on the wire (1)
       """
     And HTTP receiver "stuck" eventually sees the client abandon at least 1 unfinished response
     # The cut record was answered "not processed", so the acknowledged source sends it again.
@@ -539,7 +539,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       """
     And the last command output contains
       """
-      published
+      emitter 'published': steps and batches in hand (1), records still to publish (1), publishes on the wire (1)
       """
     And HTTP receiver "stuck" eventually sees the client abandon at least 1 unfinished response
     When these Plexus commands are executed on the leader node

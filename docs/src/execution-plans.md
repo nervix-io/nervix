@@ -182,10 +182,10 @@ without normalization. Iceberg resolves its configured storage
 client into the S3, GCS or Azure Blob backend while constructing this plan; the runtime receives
 that resolved backend and never infers it from the statement or location.
 
-NATS ingestor composition binds the node executor into its connector plan, and its emitter uses
-the executor supplied by the emitter host. Both authenticate through the same options owner;
-mounted credentials reads take filesystem worker admission and charge their temporary bytes
-before allocation. A connector creates no independent executor at startup or reconnect.
+NATS ingestors and emitters take the node's executor from their host handle. Both authenticate
+through the same options owner; mounted credentials reads take filesystem worker admission and
+charge their temporary bytes before allocation. A connector creates no independent executor at
+startup or reconnect.
 
 The registry establishes batching legality and direct-mapping key and type contracts from each
 entity's vocabulary declaration before planning. An emitter that requires `BATCH` therefore receives
@@ -205,8 +205,10 @@ that shared binding.
 Connector plans preserve the vocabulary's connector/entity nesting. The ingestor planner emits,
 for example, `IngestorConnectorPlan::Kafka(KafkaIngestorStartPlan::Topic(...))`; the emitter planner
 emits `EmitterConnectorPlan::Otel(OtelEmitterPlan::{Logs, Traces, Metrics}(...))`. Each entity has
-its own typed leaf plan and concrete implementation. Per-connector runtime composition matches
-those leaves exhaustively and asserts the implementation's declared kind at compile time. OTEL's
+its own typed leaf plan and concrete implementation. One composition path on each side opens every
+leaf's connector, and each leaf's conversion to its connector's own plan asserts the
+implementation's declared kind at compile time; see [Implementation declarations and
+composition](./connector-contract.md#implementation-declarations-and-composition). OTEL's
 private encoder shares transport and encoding without exposing an entity selector in public
 configuration. HTTP and WebSockets endpoint plans remain distinct entities while sharing the
 host's intake lifetime mechanism. Labels are derived from declarations and retained at plan/start
@@ -214,18 +216,18 @@ time, without an allocation per published batch.
 
 An HTTP polling leaf carries the validated method, header declarations with literal values or
 client-secret keys, and effective response size limit together with its cadence and client reference.
-Runtime composition resolves the client's mount and node DNS handle once and captures the current
-HTTP header caps. When it opens, the connector reads each referenced secret from the client's
-resolved configuration and checks the complete resolved headers against those caps before opening
-a request, retaining sensitivity on secret values. Polling never reads a configuration Model to
-recover the method or the policy.
+Runtime composition renders the client and its mount once and captures the current HTTP header
+caps; the connector takes the node's resolver from its handle. When it opens, it reads each
+referenced secret from the client's resolved configuration and checks the complete resolved headers
+against those caps before opening a request, retaining sensitivity on secret values. Polling never
+reads a configuration Model to recover the method or the policy.
 
 An Iceberg plan carries the statement's validated catalog namespace with its table identity.
 Local opening uses exactly those namespace levels, independently of the Nervix domain name.
 Its commit-size value has already crossed the same positive whole-byte validation boundary as a
 batch-size value; plan construction reads its byte count without interpreting another string.
 The plan also carries the optional validated `BATCH` row and byte limits unchanged into the
-Iceberg-specific connector starter. The connector owns the Parquet measurement and staged-file
+Iceberg connector's plan. The connector owns the Parquet measurement and staged-file
 division; the host applies no second Iceberg batching policy.
 
 A Sentry event plan carries the effective platform as a required string. Planning resolves an
@@ -233,16 +235,17 @@ omitted `PLATFORM` from the entity's declared default once; composition passes t
 the connector configuration. Preparation uses it only when the codec omits `platform`. The
 runtime neither reads the Sentry Model nor selects its own default.
 
-Kafka ingestor installation also binds the node-owned executor into the connector plan. Partition
-inspectors used by scheduling and the host's partition watch use that same node executor. The
-connector interprets the effective native client deadline and admits its synchronous driver calls;
-the decision layer neither opens a consumer nor selects a worker backend.
+A Kafka ingestor also takes the node's executor from its handle. Partition inspectors used by
+scheduling and the host's partition watch use that same node executor. The connector interprets
+the effective native client deadline and admits its synchronous driver calls; the decision layer
+neither opens a consumer nor selects a worker backend.
 
 RabbitMQ's typed input keeps its complete acknowledgement policy. A parallel maximum is a
 `NonZeroU16` at the vocabulary boundary, so installation cannot truncate AMQP's prefetch field.
 Composition converts the policy once into either an automatic consumer or a manual consumer with
 its exact prefetch count; the connector receives that resolved transport choice without reading
-configuration Models. Automatic consumers use the host's refuse-and-count admission policy.
+configuration Models. A delivery either consumer reads waits for its place on the node as every
+intake does.
 
 The tables describe distinct decisions in one revision, not independently selectable runtime
 configurations. Every node, including one placed elsewhere, is planned from the same domain

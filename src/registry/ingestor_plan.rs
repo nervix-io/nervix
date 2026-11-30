@@ -134,12 +134,24 @@ impl IngestorClientSpec {
     }
 }
 
+/// The plan of an ingestor that reads through a client.
+pub(crate) trait ClientIngestorPlan {
+    /// The client it reads through, as its statement and its client declare it.
+    fn client(&self) -> &IngestorClientSpec;
+}
+
 macro_rules! client_plan {
     ($name:ident { $($field:ident: $type:ty),* $(,)? }) => {
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub(crate) struct $name {
             pub(crate) client: IngestorClientSpec,
             $(pub(crate) $field: $type,)*
+        }
+
+        impl ClientIngestorPlan for $name {
+            fn client(&self) -> &IngestorClientSpec {
+                &self.client
+            }
         }
     };
 }

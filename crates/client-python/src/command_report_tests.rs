@@ -76,7 +76,7 @@ fn expected_text(drop_report: &DropReport, stop_report: &StopReport) -> String {
             }
         };
         writeln!(text, "node {node}").assured("writing to a String cannot fail");
-        for cut in cuts {
+        for cut in cuts.list() {
             let reason = match cut.kind.reason() {
                 nervix_models::StopCutReason::Enforcement => "ENFORCEMENT",
                 nervix_models::StopCutReason::NotSavedYet => "NOT_SAVED_YET",
@@ -85,8 +85,8 @@ fn expected_text(drop_report: &DropReport, stop_report: &StopReport) -> String {
             writeln!(
                 text,
                 "cut {} {} {} {reason} {}",
-                cut.entity_kind.keyword_phrase(),
-                cut.entity,
+                cut.entity.kind.keyword_phrase(),
+                cut.entity.identifier,
                 cut.kind.as_str().to_uppercase(),
                 cut.items
             )

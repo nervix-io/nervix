@@ -64,22 +64,36 @@ pub enum StopEnding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum StopCutKind {
-    Enforced = 1,
-    WindowAcknowledgements = 2,
-    ReordererRows = 3,
-    CorrelatorRecords = 4,
-    RequiredWaitMessages = 5,
-    EmitterUndelivered = 6,
-    BranchLimitEntry = 7,
-    RelayBatches = 8,
-    NodeBatches = 9,
-    IngestorPauseBuffer = 10,
+    /// Steps a node had in hand, and batches it had queued, collected or buffered for a route.
+    NodeWorkInMotion = 1,
+    /// Batches a relay was still delivering to consumers that take them.
+    RelayBatchesInMotion = 2,
+    /// A relay that took a batch while the node looked at what the domain held.
+    RelayAdmitting = 3,
+    /// Records an emitter held to publish, the records of a publish on the wire included. A batch
+    /// published in part counts whole until the rest of it is published.
+    EmitterRecordsInMotion = 4,
+    /// Publish attempts of an emitter that were on the wire.
+    PublishOnTheWire = 5,
+    WindowAcknowledgements = 6,
+    ReordererRows = 7,
+    CorrelatorRecords = 8,
+    RequiredWaitMessages = 9,
+    EmitterUndelivered = 10,
+    BranchLimitEntry = 11,
+    RelayBatches = 12,
+    NodeBatches = 13,
+    IngestorPauseBuffer = 14,
 }
 
 impl From<nervix_models::StopCutKind> for StopCutKind {
     fn from(kind: nervix_models::StopCutKind) -> Self {
         match kind {
-            nervix_models::StopCutKind::Enforced => Self::Enforced,
+            nervix_models::StopCutKind::NodeWorkInMotion => Self::NodeWorkInMotion,
+            nervix_models::StopCutKind::RelayBatchesInMotion => Self::RelayBatchesInMotion,
+            nervix_models::StopCutKind::RelayAdmitting => Self::RelayAdmitting,
+            nervix_models::StopCutKind::EmitterRecordsInMotion => Self::EmitterRecordsInMotion,
+            nervix_models::StopCutKind::PublishOnTheWire => Self::PublishOnTheWire,
             nervix_models::StopCutKind::WindowAcknowledgements => Self::WindowAcknowledgements,
             nervix_models::StopCutKind::ReordererRows => Self::ReordererRows,
             nervix_models::StopCutKind::CorrelatorRecords => Self::CorrelatorRecords,
@@ -97,7 +111,8 @@ impl From<nervix_models::StopCutKind> for StopCutKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum StopCutReason {
-    /// An enforcement ended work that was still in motion.
+    /// The stop ended work that was still in motion: an enforcement's, or a completed stop's,
+    /// when work moved again after its drain had rested.
     Enforcement = 1,
     /// The kind has no saved form yet, so a stop cuts what it holds rather than wait for it.
     NotSavedYet = 2,
@@ -197,23 +212,23 @@ impl DropReport {
     }
 }
 
-/// One cut of one entity's work on one node. An entity can have several cuts of one kind, one for
-/// each state of motion its work was in.
+/// One cut of one entity's work on one node. A node has at most one cut of an entity for each kind,
+/// and the counts of the states of motion overlap, so counts of different kinds do not add up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StopCut {
     entity_kind: ModelKind,
     entity: ModelName,
     pub kind: StopCutKind,
     pub reason: StopCutReason,
-    /// Rows, records, messages, batches or payloads, as the kind counts them.
+    /// Rows, records, messages, batches, steps, publishes or payloads, as the kind counts them.
     pub items: u64,
 }
 
 impl From<&nervix_models::StopCut> for StopCut {
     fn from(cut: &nervix_models::StopCut) -> Self {
         Self {
-            entity_kind: cut.entity_kind,
-            entity: cut.entity.clone(),
+            entity_kind: cut.entity.kind,
+            entity: cut.entity.identifier.clone(),
             kind: cut.kind.into(),
             reason: cut.kind.reason().into(),
             items: cut.items,
@@ -244,8 +259,9 @@ impl StopNode {
         self.node.as_str()
     }
 
-    /// Every cut of the node's teardown, empty when it cut nothing. `None` when the node left or
-    /// restarted before its report was collected, so what it cut is not known.
+    /// Every cut of the node's teardown, each entity and kind at most once and in order, empty when
+    /// it cut nothing. `None` when the node left or restarted before its report was collected, so
+    /// what it cut is not known.
     pub fn cuts(&self) -> Option<&[StopCut]> {
         self.cuts.as_deref()
     }
@@ -269,7 +285,9 @@ impl StopReport {
         let mut nodes = Vec::with_capacity(report.teardown.nodes.len());
         for (node, teardown) in &report.teardown.nodes {
             let cuts = match teardown {
-                NodeStopReport::Reported { cuts } => Some(cuts.iter().map(StopCut::from).collect()),
+                NodeStopReport::Reported { cuts } => {
+                    Some(cuts.list().iter().map(StopCut::from).collect())
+                }
                 NodeStopReport::Unreported => None,
             };
             nodes.push(StopNode {

@@ -2226,11 +2226,12 @@ fn render_stop_report(report: &StopReport, lines: &mut Vec<String>) {
                 continue;
             }
         };
+        let cuts = cuts.list();
         lines.push(format!("STOP_NODE name={node} cuts={}", cuts.len()));
         for cut in cuts {
             lines.push(format!(
                 "STOP_CUT entity={:?}/{} kind={:?} items={}",
-                cut.entity_kind, cut.entity, cut.kind, cut.items
+                cut.entity.kind, cut.entity.identifier, cut.kind, cut.items
             ));
         }
     }

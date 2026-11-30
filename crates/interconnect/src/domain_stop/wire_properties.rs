@@ -36,8 +36,12 @@ const WAIT_KINDS: [StopWaitKind; 12] = [
     StopWaitKind::ProcessorHeld,
 ];
 
-const CUT_KINDS: [StopCutKind; 10] = [
-    StopCutKind::Enforced,
+const CUT_KINDS: [StopCutKind; 14] = [
+    StopCutKind::NodeWorkInMotion,
+    StopCutKind::RelayBatchesInMotion,
+    StopCutKind::RelayAdmitting,
+    StopCutKind::EmitterRecordsInMotion,
+    StopCutKind::PublishOnTheWire,
     StopCutKind::WindowAcknowledgements,
     StopCutKind::ReordererRows,
     StopCutKind::CorrelatorRecords,
@@ -64,6 +68,7 @@ struct StopWireCase {
     start_version: u64,
     counters: [u64; 3],
     items: [u64; 12],
+    cut_items: [u64; 14],
     entity: u8,
 }
 
@@ -82,7 +87,7 @@ impl StopWireCase {
     fn entity(&self, index: usize) -> NodeRef {
         let position = usize::from(self.entity)
             .checked_add(index)
-            .assured("a byte and an index below twelve fit usize");
+            .assured("a byte and the index of a kind fit usize");
         let kind = ENTITY_KINDS[position % ENTITY_KINDS.len()];
         let name = ModelName::parse(&format!("entity_{}_{index}", self.entity))
             .assured("a generated decimal suffix makes a valid model name");
@@ -107,16 +112,11 @@ impl StopWireCase {
         }
     }
 
-    fn cuts(&self) -> Vec<StopCut> {
-        let mut cuts = Vec::new();
+    /// A cut of every kind with the case's counts, two kinds of each entity.
+    fn cuts(&self) -> StopCuts {
+        let mut cuts = StopCuts::default();
         for (index, kind) in CUT_KINDS.into_iter().enumerate() {
-            let entity = self.entity(index);
-            cuts.push(StopCut {
-                entity_kind: entity.kind,
-                entity: entity.identifier,
-                kind,
-                items: self.items[index],
-            });
+            cuts.add(self.entity(index / 2), kind, self.cut_items[index]);
         }
         cuts
     }
@@ -191,7 +191,7 @@ fn bolero_domain_stop_messages_round_trip() {
                 for answer in [
                     StopReportAnswer::Pending,
                     StopReportAnswer::Unknown,
-                    StopReportAnswer::Reported(Vec::new()),
+                    StopReportAnswer::Reported(StopCuts::default()),
                     StopReportAnswer::Reported(case.cuts()),
                 ] {
                     nervix_primitives::task::consume_budget().await;

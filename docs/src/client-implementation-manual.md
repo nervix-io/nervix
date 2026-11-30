@@ -1530,8 +1530,9 @@ For a drop report, keep every entity with its kind and name, every discarded kin
 count, and the nodes that did not report. For a stop report, keep the domain, the ending with the
 request that enforced it, and every node with every one of its cuts, distinguishing a node that cut
 nothing from one that did not report. A node that did not report leaves its part unknown, never zero.
-Keep repeated cuts of one entity and kind apart: each counts another state of motion, and adding them
-up does not give a number of records.
+An entity and a kind have at most one cut on a node. Show each cut with the name of its kind: the
+first kinds of [`StopCutKind`](client-session-protocol.md#drop-and-stop-reports) are states of
+motion whose counts overlap, so a client MUST NOT add the counts of different kinds together.
 
 A retry under the same execution reference returns the report of the recorded outcome. The native
 bindings expose both as views that outlive the outcome, with the same enumeration values in every

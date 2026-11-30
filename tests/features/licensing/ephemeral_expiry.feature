@@ -448,7 +448,7 @@ Feature: Ephemeral activation expiry and the licensing stop gate
     # The cut report follows the stopped status once the nodes finish tearing down the domain.
     And within "30s" DESCRIBE DOMAIN on node "<observer>" contains
       """
-      emitter 'published': work in motion cut by enforcement
+      emitter 'published': steps and batches in hand (1), records still to publish (1), publishes on the wire (1)
       """
     And the last command output contains
       """

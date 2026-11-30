@@ -41,11 +41,12 @@ use super::{
 };
 use crate::{
     AcknowledgementConfirmation, ByteSizeUnit, ClientConfigEntry, ClientName, ConnectorKind,
-    DeclaredDelivery, DeclaredQuiesce, DomainClockPeriod, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
+    DeclaredDelivery, DeclaredIntakeBatch, DeclaredPolls, DeclaredQuiesce, DomainClockPeriod,
+    FirstPoll, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
     IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
-    PayloadSizeLimit, PositionClass,
+    IngestorReferenceKind, NodeResolverUse, OptionDeclaration, OptionForm, OptionPresence,
+    OptionValue, PayloadSizeLimit, PollIntakeBatch, PositionClass,
 };
 
 configured_client!(Prometheus: unpooled, config CLIENT_CONFIG, CreateClientPrometheus => PrometheusConfigEntry);
@@ -169,6 +170,14 @@ impl PrometheusQueryIngestor {
     }
 }
 
+/// The samples of one poll the host takes in together, which is the ingest group a node holds by
+/// default.
+const QUERY_INTAKE_BATCH: DeclaredIntakeBatch = DeclaredIntakeBatch {
+    holds: "samples the host takes in as one intake batch",
+    messages: 1024,
+    unit: "samples",
+};
+
 /// What the connector of a PROMETHEUS QUERY holds and how long it waits.
 const PROMETHEUS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
@@ -179,16 +188,7 @@ const PROMETHEUS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
                 overflow: BufferOverflow::FailPoll,
             },
         },
-        DeclaredBuffer {
-            holds: "samples the host takes in as one intake batch",
-            bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Items {
-                    count: 1024,
-                    unit: "samples",
-                },
-                overflow: BufferOverflow::Backpressure,
-            },
-        },
+        QUERY_INTAKE_BATCH.buffer(),
     ],
     waits: &[DeclaredWait {
         wait: "a query: name resolution, connection, TLS and the response",
@@ -220,7 +220,16 @@ impl IngestorDeclaration for PrometheusQueryIngestor {
         headers: None,
         metadata: PROMETHEUS_QUERY_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Polls(DeclaredPolls {
+                first: FirstPoll::AfterOnePeriod,
+                // Each intake batch fills at most one ingest group, so a vector of any size enters
+                // the graph group by group.
+                batch: PollIntakeBatch::Declared(QUERY_INTAKE_BATCH),
+            }),
+            resolver: NodeResolverUse::Required,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Prometheus),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
