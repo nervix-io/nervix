@@ -324,6 +324,8 @@ impl QuiescedIntake {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::{IngestorDeclaration as _, IngestorEntityKind, PrometheusQueryIngestor};
 
@@ -368,6 +370,68 @@ mod tests {
                 IntakeFlush::EachIntakeOfAcknowledgedMode.flushes_each_intake(acknowledged),
                 acknowledged
             );
+        }
+    }
+
+    /// A read flushes as its policy says and a request always alone, while no policy of a poll or a
+    /// session flushes the host's ingest group after an intake.
+    #[test]
+    fn a_drive_flushes_each_intake_only_where_it_reads_or_takes_requests() {
+        let polls = IngestorDrive::Polls(DeclaredPolls {
+            first: FirstPoll::Immediate,
+            batch: PollIntakeBatch::OneMessage,
+        });
+        for acknowledged in [false, true] {
+            let alone = IngestorDrive::Reads {
+                flush: IntakeFlush::EachIntake,
+            };
+            let grouped = IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            };
+            assert!(alone.flushes_each_intake(acknowledged));
+            assert!(!grouped.flushes_each_intake(acknowledged));
+            assert!(IngestorDrive::Requests.flushes_each_intake(acknowledged));
+            assert!(!polls.flushes_each_intake(acknowledged));
+            assert!(!IngestorDrive::Sessions.flushes_each_intake(acknowledged));
+        }
+    }
+
+    /// The capability matrix states each choice of a policy in words no other choice shares, so two
+    /// policies that differ never read the same.
+    #[test]
+    fn the_matrix_states_every_choice_of_a_policy_in_its_own_words() {
+        let drives = [
+            IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            IngestorDrive::Polls(DeclaredPolls {
+                first: FirstPoll::Immediate,
+                batch: PollIntakeBatch::OneMessage,
+            }),
+            IngestorDrive::Requests,
+            IngestorDrive::Sessions,
+        ];
+        let flushes = [
+            IntakeFlush::WithIngestGroup,
+            IntakeFlush::EachIntake,
+            IntakeFlush::EachIntakeOfAcknowledgedMode,
+        ];
+        let stated = [
+            drives.map(IngestorDrive::meaning).to_vec(),
+            flushes.map(IntakeFlush::meaning).to_vec(),
+            [FirstPoll::Immediate, FirstPoll::AfterOnePeriod]
+                .map(FirstPoll::meaning)
+                .to_vec(),
+            [NodeResolverUse::Required, NodeResolverUse::Unused]
+                .map(NodeResolverUse::meaning)
+                .to_vec(),
+            [QuiescedIntake::Decided, QuiescedIntake::Dispatched]
+                .map(QuiescedIntake::meaning)
+                .to_vec(),
+        ];
+        for choices in stated {
+            let distinct: BTreeSet<_> = choices.iter().collect();
+            assert_eq!(distinct.len(), choices.len(), "{choices:?}");
         }
     }
 
