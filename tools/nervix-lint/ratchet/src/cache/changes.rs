@@ -17,7 +17,6 @@ use crate::{
     configuration::Configuration,
     error::{Error, Issue, Result},
     evidence::Completion,
-    process,
     runner::Runner,
 };
 
@@ -176,12 +175,7 @@ impl<'a> Probe<'a> {
             ),
         )?;
         let runner = Runner::new(self.root, self.target, false)?;
-        process::output(
-            "just",
-            &["typed-ratchet-build".into()],
-            self.root,
-            &runner.environment,
-        )?;
+        runner.just("typed-ratchet-build")?;
         let rule_changed = self.analyze(&self.ordinary)?;
         Problem::ChangedInput.require(rule_changed.cache_namespace != moved.cache_namespace)?;
         Ok(rule_changed)

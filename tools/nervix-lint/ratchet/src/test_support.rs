@@ -72,6 +72,7 @@ impl Harness {
             compiler: "qualified compiler".into(),
             identity: "current worktree fingerprint".into(),
             inputs: identity::source_inputs(root).assured("fixture source inputs can be captured"),
+            caller_environment: environment.clone(),
             environment,
             work: root.join("target/evidence"),
         };

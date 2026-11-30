@@ -70,6 +70,7 @@ impl Fixture {
             identity: "current worktree fingerprint".into(),
             inputs: BTreeMap::new(),
             environment: BTreeMap::from([("NERVIX_LINT_MODE".into(), "gate".into())]),
+            caller_environment: BTreeMap::new(),
             work: root.join("target/evidence"),
         };
         let report = CompilerReport {
