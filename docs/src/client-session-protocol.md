@@ -1531,11 +1531,15 @@ The subscriber's node encodes Row frames directly from the Arrow batch it receiv
 batch against the announced definition once, then writes each selected cell from its typed column
 into the FlatBuffers builder; no JSON object, map of fields, or intermediate row is built. Every
 Plexus type has exactly one cell type, `DATETIME` travels as signed nanoseconds since the epoch,
-`DURATION` as a signed count of nanoseconds in a `DurationCell`, floats keep their
-exact bits, and `BYTES` travels as raw octets. A sensitive field is written as `RedactedCell` in
-every row, whether or not it held a value, so the frame reveals neither the value nor its nullness.
-A null in a nullable field is `NullCell`; a list element is never null or redacted. A null fixed
-array has no visible elements: physical child nulls masked by its Arrow validity are not encoded.
+`DURATION` as a signed count of nanoseconds in a `DurationCell`, floats keep their exact bits, and
+`BYTES` travels as raw octets. The batch a client producer submits and an emitter consumer receives
+is Arrow, where a `DURATION` field is a `Duration(Nanosecond)` column of the same signed counts; a
+duration column of another unit or an integer column is another schema and is refused. The text a
+client renders a row in writes a duration as its literal, such as `"1h 30m"`. A sensitive field is
+written as `RedactedCell` in every row, whether or not it held a value, so the frame reveals neither
+the value nor its nullness. A null in a nullable field is `NullCell`; a list element is never null
+or redacted. A null fixed array has no visible elements: physical child nulls masked by its Arrow
+validity are not encoded.
 
 A frame holds rows of one concrete branch. Its branch key is written once per frame, with sensitive
 key fields redacted, and is absent exactly when the relay is unbranched. The encoder groups the
@@ -2924,14 +2928,14 @@ single-terminal reply gate still govern that outcome. Other typed reasons are `U
 `NotReady` and `Deadline`.
 
 The JSON projection preserves cell types: integer values, float bits, datetime nanoseconds, duration
-nanoseconds, base64
-bytes, nested typed lists, null and redacted cells. Counts and origin fields remain structural
-metadata; WASM stages, phases, reasons, readiness, rejections, outcomes and render stages render as
-snake-case strings and reset scopes as `{"kind": ..., "branch": ...}`, and a guest-state
-description's fields carry their Plexus type text. See
-[Inspect Materialized State](./relay.md#inspect-materialized-state) and
-[WASM State And Recovery](./wasm-state.md#observability) for token fencing and query semantics. This operator page protocol does not change subscription batches or the
-internal dependency/generator full-snapshot protocol.
+nanoseconds, base64 bytes, nested typed lists, null and redacted cells. Counts and origin fields
+remain structural metadata; WASM stages, phases, reasons, readiness, rejections, outcomes and render
+stages render as snake-case strings and reset scopes as `{"kind": ..., "branch": ...}`, and a
+guest-state description's fields carry their Plexus type text. See [Inspect Materialized
+State](./relay.md#inspect-materialized-state) and [WASM State And
+Recovery](./wasm-state.md#observability) for token fencing and query semantics. This operator page
+protocol does not change subscription batches or the internal dependency/generator full-snapshot
+protocol.
 
 ## Listener Admission And Expiry
 
