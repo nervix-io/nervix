@@ -369,8 +369,8 @@ impl Runtime {
             capabilities: ingestor.ingestor_capabilities(instances, acknowledgement.support()),
             acknowledgement,
         };
-        let connector = P::Connector::open(
-            &plan.connector,
+        let connector = P::Connector::open_owned(
+            plan.connector,
             connector_host.handle(),
             ingestor.instance_index(),
         )

@@ -2024,6 +2024,12 @@ The host runs four ingestor loop families, with a listener using the broker loop
 | Request scoped | Bind endpoint routes to request intake, admit and dispatch each request there, replay retained quiesce work, then unbind on close. | The endpoint ingestor has no polling transport or broker position. |
 | Client batches | Keep the producers of one client ingestor, admit their batches one at a time through one admission worker per execution, give each admitted batch one ACK root, and answer each batch with its outcome. | There is no ingestor connector: producers submit Arrow IPC batches through the session protocol. |
 
+The host hands a plan prepared for one instance to `IngestorConnector::open_owned`. A connector
+can move the parts it needs for the instance's lifetime out of the plan. The host uses
+`IngestorConnector::open` when several instances share the plan. The Prometheus query plan carries the
+validated API root and the query into the paced ingestor. The HTTP client takes its resolver and
+outward TLS policy from `IngestorHost` when it opens.
+
 The broker, paced and request-scoped loops each drain what their instance's quiesce buffer
 retained once the ingestor resumes, oldest first. A retained payload stays in its buffer, counted
 with its bytes, until its messages enter their ingest group, and the buffer hands out nothing
