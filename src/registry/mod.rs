@@ -90,7 +90,7 @@ pub(crate) use execution_revision::{
 };
 pub(crate) use graph::{ActiveGraph, EdgeKind};
 pub(crate) use ingestor_plan::{
-    ClientIngestorStartPlan, EndpointIntakeStartPlan, EndpointRequestPlan,
+    ClientIngestorPlan, ClientIngestorStartPlan, EndpointIntakeStartPlan, EndpointRequestPlan,
     HttpEndpointIngestorStartPlan, HttpIngestorStartPlan, HttpRequestIngestorStartPlan,
     IngestorConnectorPlan, IngestorInputPlan, IngestorSpec, IngestorStartPlan,
     KafkaDomainOffsetPlacement, KafkaIngestorStartPlan, KafkaOffsetPlan,

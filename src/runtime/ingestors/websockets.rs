@@ -1,13 +1,13 @@
-//! WebSocket client ingestor runtime composition.
+//! WebSocket client ingestor composition from its typed start plan.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Composing a validated WebSocket connector plan, with the signaling protocol its
-//!   client names, with host-owned intake.
-//! - **Depends on.** The WebSocket connector, the connector ingestor contract, the node resolver,
-//!   and pre-resolved runtime execution handles.
-//! - **Must not know.** WebSocket transport internals, Plexus parsing, registry validation, or
-//!   placement computation.
+//! - **Owns.** Converting the decided WebSocket connection plan to its connector's plan, and
+//!   handing its connector the signaling protocol the domain compiled for it.
+//! - **Depends on.** The composition path, the WebSocket connector, the domain's compiled signaling
+//!   protocols and the decided start plan.
+//! - **Must not know.** WebSocket transport internals, how the host takes in what the connection
+//!   receives, Plexus parsing, registry validation, or placement computation.
 
 #![cfg_attr(
     nervix_lint,
@@ -15,16 +15,16 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::IngestorConnector as _;
+use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
 use nervix_connector_websockets::{
     WebsocketsConnectionIngestor, WebsocketsConnectionIngestorPlan, WebsocketsSignalingProtocol,
 };
+use nervix_models::IngestAcknowledgement;
 
 use super::{
     super::*,
     IngestorConnectorStartError, IngestorStartError,
-    connector::{BrokerIngestorStart, IngestorStart},
-    connector_host::IngestorEntityServices,
+    composition::{BrokerLoop, ComposedUnit, IngestorComposition, UnitServices},
 };
 
 const _: () = assert!(matches!(
@@ -34,53 +34,49 @@ const _: () = assert!(matches!(
     )
 ));
 
-impl WebsocketsConnectionIngestorStartPlan {
-    pub(super) async fn compose(
+impl IngestorComposition for WebsocketsConnectionIngestorStartPlan {
+    type Connector = WebsocketsConnectionIngestor;
+    type Loop = BrokerLoop;
+    type Client = ResolvedClientConfig;
+
+    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
+        self.mode.acknowledgement()
+    }
+
+    /// The protocol an ingestor names reaches its connector through its host handle, as the shared
+    /// value the domain compiled; the connector's plan says nothing of it.
+    async fn services(
+        &self,
+        unit: &ComposedUnit<'_>,
+    ) -> error_stack::Result<UnitServices, IngestorStartError> {
+        let mut services = UnitServices::default();
+        let Some(name) = &self.signaling_protocol else {
+            return Ok(services);
+        };
+        let protocol = unit
+            .runtime
+            .signaling_protocol(&unit.ingestor.domain, name)
+            .await;
+        let Some(protocol) = protocol else {
+            return Err(unit.ingestor.connector_start_failure(
+                IngestorConnectorStartError::SignalingProtocolMissing {
+                    protocol: name.clone(),
+                },
+            ));
+        };
+        // Typed as the connector asks for it: its handle answers by exactly this type.
+        let shared: WebsocketsSignalingProtocol = protocol;
+        services.entity.signaling_protocol = Some(Box::new(shared));
+        Ok(services)
+    }
+
+    async fn connector_plan(
         self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError> {
-        let WebsocketsConnectionIngestorStartPlan {
-            client,
-            headers,
-            mode,
-            signaling_protocol,
-        } = self;
-        let resolved = runtime
-            .resolve_client_config(&ingestor.domain, client.mount.as_ref(), &client.config)
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        // The protocol an ingestor names reaches its connector through its host handle, as the
-        // shared value the domain compiled; the plan says nothing of it.
-        let mut entity = IngestorEntityServices::default();
-        if let Some(name) = signaling_protocol {
-            let Some(protocol) = runtime.signaling_protocol(&ingestor.domain, &name).await else {
-                return Err(ingestor.connector_start_failure(
-                    IngestorConnectorStartError::SignalingProtocolMissing { protocol: name },
-                ));
-            };
-            // Typed as the connector asks for it: its handle answers by exactly this type.
-            let shared: WebsocketsSignalingProtocol = protocol;
-            entity.signaling_protocol = Some(Box::new(shared));
-        }
-        // The connector takes the resolver from its handle when it opens; a node without one
-        // refuses the start here, before anything of the connector runs.
-        if runtime.dns().is_none() {
-            return Err(
-                ingestor.connector_start_failure(IngestorConnectorStartError::NodeDnsUnavailable)
-            );
-        }
-        let connector = WebsocketsConnectionIngestorPlan::new(resolved.entries, headers)
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        BrokerIngestorStart {
-            connector,
-            host: runtime.ingestor_connector_host(ingestor, entity),
-            instances: NonZeroU64::MIN,
-            acknowledgement: mode.acknowledgement(),
-            buffered_intake: true,
-            flush_each_intake: true,
-            client_mounts: resolved.mounts.into_iter().collect(),
-        }
-        .open::<WebsocketsConnectionIngestor>(runtime, ingestor)
-        .await
+        unit: &ComposedUnit<'_>,
+        client: ResolvedClientConfig,
+        _host: &IngestorHost,
+    ) -> error_stack::Result<WebsocketsConnectionIngestorPlan, IngestorStartError> {
+        WebsocketsConnectionIngestorPlan::new(client.entries, self.headers)
+            .change_context_lazy(|| unit.ingestor.initialize_failure())
     }
 }

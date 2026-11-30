@@ -99,17 +99,15 @@ impl SessionServiceImpl {
                 // A client whose templates name the instance that connects, MQTT's identity
                 // template, is validated as its first instance, which an emitter also connects
                 // as, using the same renderer; each ingestor instance renders its own on its host.
-                let resolved = if connector.renders_client_instance() {
-                    execution_runtime.resolve_client_config_with_instance(
+                let resolved = execution_runtime
+                    .resolve_connector_client_config(
                         &worker_domain,
+                        connector,
                         mount.as_ref(),
                         &config,
                         0,
                     )
-                } else {
-                    execution_runtime.resolve_client_config(&worker_domain, mount.as_ref(), &config)
-                }
-                .change_context(ClientValidationError::Resolve)?;
+                    .change_context(ClientValidationError::Resolve)?;
                 let declaration = connector
                     .client()
                     .assured("a configured client has a client declaration");
