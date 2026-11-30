@@ -75,10 +75,10 @@ impl MemberRuns {
             .collect::<BTreeSet<_>>();
         let mut runs = BTreeMap::new();
         for member in topology.members() {
-            let recorded = match topology.records().get(member) {
-                Some(committed) => Some(committed.record.identity().incarnation()),
-                None => None,
-            };
+            let recorded = topology
+                .records()
+                .get(member)
+                .map(|committed| committed.record.identity().incarnation());
             let standing = evidence.standing(member, recorded);
             let newest = match (standing, recorded) {
                 (RunStanding::Unrecorded(incarnation), _) => incarnation,
@@ -166,6 +166,14 @@ impl MemberRuns {
             .filter(|run| run.is_open())
             .map(|run| run.identity.clone())
             .collect()
+    }
+
+    /// Whether a plan made from `planned` may still be published now that these runs count: the
+    /// same runs keep their work, and the same ones are open to new work. Anything else that
+    /// changed, such as a cordoned run that began to terminate, changes no plan.
+    pub(in crate::application) fn has_the_eligibility_of(&self, planned: &Self) -> bool {
+        self.voter_identities() == planned.voter_identities()
+            && self.open_identities() == planned.open_identities()
     }
 
     /// The members placement may give new work, in name order.
@@ -426,6 +434,7 @@ mod tests {
         let changed = MemberRuns::of(&planned_topology, &terminating);
         assert_ne!(changed.open_identities(), planned.open_identities());
         assert_eq!(changed.voter_identities(), planned.voter_identities());
+        assert!(!changed.has_the_eligibility_of(&planned));
         assert_eq!(
             changed.terminating_voters(),
             BTreeSet::from([node("node-3")])
@@ -434,11 +443,26 @@ mod tests {
         let restarted = evidence(&planned_topology, &[answered("node-3", 2)]);
         let changed = MemberRuns::of(&planned_topology, &restarted);
         assert_ne!(changed.voter_identities(), planned.voter_identities());
+        assert!(!changed.has_the_eligibility_of(&planned));
 
-        let learner = planned_evidence.clone().with_terminating(run("learner", 1));
+        let failing = evidence(
+            &planned_topology,
+            &[
+                answered("node-3", 1),
+                ("node-3", HealthProbeAnswer::Failed),
+            ],
+        );
+        assert!(
+            MemberRuns::of(&planned_topology, &failing).has_the_eligibility_of(&planned),
+            "a probe that fails once changes no plan"
+        );
+
+        let learner = evidence(&planned_topology, &[answered("learner", 1)])
+            .with_terminating(run("learner", 1));
         let unchanged = MemberRuns::of(&planned_topology, &learner);
         assert_eq!(unchanged.open_identities(), planned.open_identities());
         assert_eq!(unchanged.voter_identities(), planned.voter_identities());
+        assert!(unchanged.has_the_eligibility_of(&planned));
 
         // A cordoned owner that begins to terminate was no destination before it did.
         let cordoned = planned_topology.with_cordon(node("node-3"));
@@ -446,9 +470,7 @@ mod tests {
         let after = MemberRuns::of(&cordoned, &terminating);
         assert_eq!(after.open_identities(), before.open_identities());
         assert_eq!(after.voter_identities(), before.voter_identities());
-        assert_ne!(
-            MemberRuns::of(&cordoned, &restarted).voter_identities(),
-            before.voter_identities()
-        );
+        assert!(after.has_the_eligibility_of(&before));
+        assert!(!MemberRuns::of(&cordoned, &restarted).has_the_eligibility_of(&before));
     }
 }

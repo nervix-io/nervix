@@ -1691,14 +1691,10 @@ impl Application {
                 // knew for it, or the one the committed membership records.
                 let unlisted_members = UnlistedMembers::of(
                     &recorded_members,
+                    &local_node_id,
+                    &probed_nodes,
                     &known_nodes,
-                    |member| {
-                        *member == local_node_id
-                            || probed_nodes.contains_key(member)
-                            || known_nodes
-                                .get(member)
-                                .is_some_and(|node| previous_health.retains_known_node(node))
-                    },
+                    |node| previous_health.retains_known_node(node),
                 );
                 for (node_id, node) in known_nodes {
                     if !probed_nodes.contains_key(&node_id)

@@ -187,17 +187,18 @@ impl ScenarioWorld {
         let observation = PhaseDeadline::after(
             parse_duration_text(duration).assured("the scenario duration is valid"),
         );
-        let mut last = None;
         loop {
             nervix_primitives::task::consume_budget().await;
-            match self.reported_node(reader, node).await {
-                Ok(reported) if accepts(reported.loss.as_ref()) => return reported.loss,
-                answer => last = Some(answer),
+            let answer = self.reported_node(reader, node).await;
+            if let Ok(reported) = &answer
+                && accepts(reported.loss.as_ref())
+            {
+                return reported.loss.clone();
             }
             assert!(
                 !observation.has_passed(),
                 "'{reader}' did not report the expected loss of '{node}' within {duration}. last \
-                 answer: {last:?}"
+                 answer: {answer:?}"
             );
             observation.pause(POLL_INTERVAL).await;
         }
@@ -277,16 +278,17 @@ async fn node_reports_node_live(
     let observation = PhaseDeadline::after(
         parse_duration_text(&duration).assured("the scenario duration is valid"),
     );
-    let mut last = None;
     loop {
         nervix_primitives::task::consume_budget().await;
-        match world.reported_node(&reader, &node).await {
-            Ok(reported) if reported.live => return,
-            answer => last = Some(answer),
+        let answer = world.reported_node(&reader, &node).await;
+        if let Ok(reported) = &answer
+            && reported.live
+        {
+            return;
         }
         assert!(
             !observation.has_passed(),
-            "'{reader}' did not report '{node}' live within {duration}. last answer: {last:?}"
+            "'{reader}' did not report '{node}' live within {duration}. last answer: {answer:?}"
         );
         observation.pause(POLL_INTERVAL).await;
     }

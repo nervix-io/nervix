@@ -415,9 +415,9 @@ learner catch-up. It does not wait for any of them to finish. Slow health respon
 admission, and bulk progress can therefore overlap scheduling and unrelated administrative work.
 Scheduling checks the member runs it counts on again after preparing a candidate: which members keep
 their work, the current run of each, and which may take new work. A lost run that answers the
-leader again during preparation, a node whose later run answers, and one that begins to terminate
-each discard the prepared schedule before its publication. What gossip lists, and the health targets
-it establishes or retires, are no input, so neither changing discards one.
+leader again during preparation, a node whose later run answers, and a candidate that begins to
+terminate each discard the prepared schedule before its publication. What gossip lists, and the
+health targets it establishes or retires, are no input, so neither changing discards one.
 
 The leader's effective availability view also defines the required process incarnations for
 authoritative visibility, runtime preparation and readiness, and HTTPS listener installation.

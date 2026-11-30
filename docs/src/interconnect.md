@@ -2906,10 +2906,11 @@ inferred from silence.
 A preconnected pool slot that fails reconnects with exponential backoff beginning at 200
 milliseconds and capped at five seconds. Its present wait ends early only when a member whose target
 was kept through its silence is heard from or becomes live again, as [Application Health And
-Availability](#application-health-and-availability) describes. A peer removal, incarnation change, or advertised endpoint
-change retires the old target and cancels work tied to its slots. New operations use only the new
-target generation. A new DNS answer for the same advertised endpoint is not a target change: it
-leaves established connections in place and is used by the next connection attempt.
+Availability](#application-health-and-availability) describes. A peer removal, incarnation change,
+or advertised endpoint change retires the old target and cancels work tied to its slots. New
+operations use only the new target generation. A new DNS answer for the same advertised endpoint is
+not a target change: it leaves established connections in place and is used by the next connection
+attempt.
 
 Each established HTTP/2 connection sends a protocol ping every half of the committed
 `NODE_UNAVAILABILITY_TIMEOUT`, five seconds at the default ten, and waits at most a quarter of it

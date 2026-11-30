@@ -281,7 +281,7 @@ impl Run {
             let mut power = power.clone();
             let mut done = run.done.subscribe();
             async move {
-                let result = HostSupervisor::run(async move {
+                HostSupervisor::run(async move {
                     while !*done.borrow_and_update() {
                         nervix_primitives::task::consume_budget().await;
                         let running = *power.borrow_and_update();
@@ -319,8 +319,7 @@ impl Run {
                     run.host_finished();
                     Ok::<(), io::Error>(())
                 })
-                .await;
-                result
+                .await
             }
         });
     }
@@ -346,7 +345,7 @@ impl Run {
             let mut power = power.clone();
             let mut done = run.done.subscribe();
             async move {
-                let result = HostSupervisor::run(async move {
+                HostSupervisor::run(async move {
                     while !*done.borrow_and_update() {
                         nervix_primitives::task::consume_budget().await;
                         let running = *power.borrow_and_update();
@@ -383,8 +382,7 @@ impl Run {
                     run.host_finished();
                     Ok::<(), io::Error>(())
                 })
-                .await;
-                result
+                .await
             }
         });
         standings_rx

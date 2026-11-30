@@ -530,10 +530,10 @@ impl StateMachineData {
     /// Checks that every recovered verdict is about the run its node's recovered record names.
     fn check_recovered_node_losses(&self) -> io::Result<()> {
         for (node, loss) in self.node_losses.iter() {
-            let recorded = match self.node_records.get(node) {
-                Some(committed) => Some(committed.record.identity().incarnation()),
-                None => None,
-            };
+            let recorded = self
+                .node_records
+                .get(node)
+                .map(|committed| committed.record.identity().incarnation());
             if recorded != Some(loss.incarnation) {
                 return Err(io::Error::other(StorageFailure::InvalidState));
             }
