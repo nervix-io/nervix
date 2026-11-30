@@ -162,6 +162,11 @@ A crash or lost connection after durable application but before delivery of the 
 the client uncertain even though the command took effect; persistent administrative requests use
 their stable execution reference to join or retrieve that result.
 
+An activation log entry carries its admitted command reference. The state machine reads the
+signed decision and binding from that execution and stores the activation and the completed
+effect together. Consensus recovery and snapshot installation preserve that effect even when
+the license is later released and the activation's final reply is still being recorded.
+
 Transaction tombstone removal evaluates age and the current applying command records together in
 the state machine. An applying transaction request retains its finished target, and an applying
 ordinary command retains its internal transactions, including planning refresh attempts, by their

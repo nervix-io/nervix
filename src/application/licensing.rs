@@ -22,7 +22,7 @@ pub mod test_support;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_consensus::{
-    ActivationBinding, CommandExecutionEffect, ConsensusError, LeadershipObservation,
+    CommandExecutionEffect, ConsensusError, LeadershipObservation, LicenseDecisionError,
     ReceivedLicenseDecision,
 };
 use nervix_execution::{CpuClass, MemoryClass};
@@ -227,6 +227,7 @@ impl SessionServiceImpl {
                     Ok(CommandExecutionEffect::ActivateLicense {
                         binding: Box::new(binding),
                         decision: Box::new(received),
+                        outcome: None,
                     })
                 },
             )
@@ -465,22 +466,19 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn apply_license_activation(
         &self,
         reference: &CommandExecutionReference,
-        binding: ActivationBinding,
-        decision: ReceivedLicenseDecision,
+        decision_request_id: uuid::Uuid,
     ) -> super::command_result::CommandResult {
-        let state = self.inner.consensus.observer().licensing_snapshot();
-        if let Some(initialized) = state.initialized
-            && let nervix_consensus::LicensingMode::Activated(current) = &initialized.record.mode
-            && current.binding == binding
-            && current.decision.bytes == decision.bytes
-        {
-            return super::model_mutation::command_ok("License activated".to_owned());
+        if let Some(outcome) = self.licensing_command_result(reference).await {
+            return match outcome {
+                Ok(()) => super::model_mutation::command_ok("License activated".to_owned()),
+                Err(error) => self.licensing_failure_response("", &error).await,
+            };
         }
         let creation_id = match activation_request_id(reference) {
             Ok(id) => id,
             Err(error) => return super::model_mutation::command_error(format!("{error:#}")),
         };
-        let operation = if decision.request_id == creation_id {
+        let operation = if decision_request_id == creation_id {
             nervix_licensing_protocol::requests::Operation::Create
         } else {
             nervix_licensing_protocol::requests::Operation::Refresh
@@ -488,7 +486,7 @@ impl SessionServiceImpl {
         match self
             .inner
             .consensus
-            .activate_license(binding, decision)
+            .activate_license(reference.clone())
             .await
         {
             Ok(()) => {
@@ -501,6 +499,24 @@ impl SessionServiceImpl {
                 super::model_mutation::command_ok("License activated".to_owned())
             }
             Err(error) => {
+                // The applied state can have finished this reference since we read its effect.
+                if let Some(LicenseDecisionError::ActivationExecutionMissing) =
+                    error.downcast_ref::<LicenseDecisionError>()
+                    && let Some(execution) = self
+                        .inner
+                        .consensus
+                        .current_command_execution(reference)
+                        .await
+                    && !execution.is_applying()
+                {
+                    return match self
+                        .result_from_finished_execution(reference, execution)
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(result) => *result,
+                    };
+                }
                 let error = LicensingOperationError::proposal(error);
                 // After a leadership refusal the admitted command still owns the verified decision.
                 // Its recovery can apply that decision once the leader has authority to write.

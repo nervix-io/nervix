@@ -1081,8 +1081,8 @@ impl SessionServiceImpl {
             CommandExecutionEffect::ReleaseLicense { binding, .. } => {
                 self.release_license(&execution.reference, *binding).await
             }
-            CommandExecutionEffect::ActivateLicense { binding, decision } => {
-                self.apply_license_activation(&execution.reference, *binding, *decision)
+            CommandExecutionEffect::ActivateLicense { decision, .. } => {
+                self.apply_license_activation(&execution.reference, decision.request_id)
                     .await
             }
             CommandExecutionEffect::CreateUser {

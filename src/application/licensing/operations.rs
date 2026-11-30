@@ -26,7 +26,7 @@ use crate::application::{
 };
 
 impl SessionServiceImpl {
-    async fn licensing_command_result(
+    pub(super) async fn licensing_command_result(
         &self,
         reference: &CommandExecutionReference,
     ) -> Option<Result<(), Report<LicensingOperationError>>> {
@@ -39,7 +39,8 @@ impl SessionServiceImpl {
             nervix_consensus::CommandExecutionEffect::RotateLicenseClusterKey {
                 outcome, ..
             }
-            | nervix_consensus::CommandExecutionEffect::ReleaseLicense { outcome, .. } => *outcome,
+            | nervix_consensus::CommandExecutionEffect::ReleaseLicense { outcome, .. }
+            | nervix_consensus::CommandExecutionEffect::ActivateLicense { outcome, .. } => *outcome,
             _ => None,
         }?;
         Some(match outcome {
