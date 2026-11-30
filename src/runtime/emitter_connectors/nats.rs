@@ -1,8 +1,9 @@
-//! Nats emitter composition from its typed start plan.
+//! NATS subject and stream emitter composition from its typed start plan.
 //!
 //! Layer: data plane.
-//! - **Owns.** Opening the Nats connector and pairing it with its prepared host input.
-//! - **Depends on.** Its connector engine, typed plan, host context and input preparation.
+//! - **Owns.** Converting the decided NATS subject and stream plans to their connectors' plans,
+//!   under the emitter's retry policy.
+//! - **Depends on.** The composition path, the connector and the decided start plan.
 //! - **Must not know.** Models, placement, buffering, flush cadence or retry scheduling.
 
 #![cfg_attr(
@@ -10,69 +11,57 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterConnector as _;
+use nervix_connector_nats::{
+    NatsStreamEmitter, NatsStreamEmitterConfig, NatsSubjectEmitter, NatsSubjectEmitterConfig,
+};
 
-use super::*;
+use super::{
+    super::*,
+    composition::{EmitterComposition, EmitterUnit, EncodedRecords},
+};
 
 const _: () = assert!(matches!(
     NatsSubjectEmitter::KIND,
     nervix_models::EmitterEntityKind::Nats(nervix_models::NatsEmitterEntity::Subject)
 ));
+
 const _: () = assert!(matches!(
     NatsStreamEmitter::KIND,
     nervix_models::EmitterEntityKind::Nats(nervix_models::NatsEmitterEntity::Stream)
 ));
 
-impl EmitterConnectorStarter {
-    pub(super) async fn nats(
-        connector: &NatsSubjectEmitterPlan,
-        context: &EmitterConnectorContext,
-        codec: Option<&Arc<CompiledCodec>>,
-        label: &str,
-        batch: Option<EmitterBatchPolicy>,
-        plan: &EmitterStartPlan,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
-        let opened = Self::record(
-            label,
-            codec,
-            batch,
-            NatsSubjectEmitter::open(
-                NatsSubjectEmitterConfig {
-                    config: connector.client.config.entries.clone(),
-                    subject: connector.subject.clone(),
-                    retry_policy: plan.retry_policy,
-                },
-                context.emitter_host(),
-            )
-            .await,
-        )?;
-        Ok(opened)
-    }
+impl EmitterComposition for NatsSubjectEmitterPlan {
+    type Connector = NatsSubjectEmitter;
+    type Input = EncodedRecords;
 
-    pub(super) async fn nats_stream(
-        connector: &NatsStreamEmitterPlan,
-        context: &EmitterConnectorContext,
-        codec: Option<&Arc<CompiledCodec>>,
-        label: &str,
-        batch: Option<EmitterBatchPolicy>,
-        plan: &EmitterStartPlan,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
-        let opened = Self::record(
-            label,
-            codec,
-            batch,
-            NatsStreamEmitter::open(
-                NatsStreamEmitterConfig {
-                    config: connector.client.config.entries.clone(),
-                    stream: connector.stream.clone(),
-                    subject: connector.subject.clone(),
-                    confirmation: connector.confirmation,
-                    retry_policy: plan.retry_policy,
-                },
-                context.emitter_host(),
-            )
-            .await,
-        )?;
-        Ok(opened)
+    fn connector_plan(
+        &self,
+        unit: &EmitterUnit<'_>,
+        _input: &EncodedRecords,
+    ) -> NatsSubjectEmitterConfig {
+        NatsSubjectEmitterConfig {
+            config: self.client.config.entries.clone(),
+            subject: self.subject.clone(),
+            retry_policy: unit.plan.retry_policy,
+        }
+    }
+}
+
+impl EmitterComposition for NatsStreamEmitterPlan {
+    type Connector = NatsStreamEmitter;
+    type Input = EncodedRecords;
+
+    fn connector_plan(
+        &self,
+        unit: &EmitterUnit<'_>,
+        _input: &EncodedRecords,
+    ) -> NatsStreamEmitterConfig {
+        NatsStreamEmitterConfig {
+            config: self.client.config.entries.clone(),
+            stream: self.stream.clone(),
+            subject: self.subject.clone(),
+            confirmation: self.confirmation,
+            retry_policy: unit.plan.retry_policy,
+        }
     }
 }

@@ -81,6 +81,8 @@ node, a domain or data.
 
 Every statement runs without a selected domain. If the cluster's leader changes while a statement
 runs, or cannot confirm that it still leads, the statement does not fail: the client repeats it and
-it completes once. [Cluster Licensing](node-settings.md#cluster-licensing) describes each in
-detail, [Licensing Metrics](metrics-and-observability.md#licensing-metrics) the metrics, and
+it completes once. A new leader first catches up with everything its predecessor stored, so a
+repeated statement finds what it already changed.
+[Cluster Licensing](node-settings.md#cluster-licensing) describes each in detail, [Licensing
+Metrics](metrics-and-observability.md#licensing-metrics) the metrics, and
 [Shared Licensing Protocol](licensing-protocol.md) the signed documents.

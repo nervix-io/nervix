@@ -428,8 +428,9 @@ force-flush obligations of participants that still take work, and the node's cou
 admissions, which the owner compares across its confirming round. A node that has not applied the
 stopping record still runs its intake and reports its ingestors as admitting. `domain_stop_report`
 names the domain and the start version the stop ended it at; the answer is what the node's teardown
-cut, entity by entity and by kind, that the teardown has not ended the domain's tasks yet, or that
-the node holds no report for that stop because it restarted or never ran the domain.
+cut, with one count of an entity for each kind, work in motion under the state it was in, that the
+teardown has not ended the domain's tasks yet, or that the node holds no report for that stop
+because it restarted or never ran the domain.
 
 A change that drops entities collects what every node discarded with one management-pool request
 from the leader that committed it, `entity_drop_report`, carrying the coordinator's identity, which
@@ -604,7 +605,8 @@ descriptors, so checkpoint identity and inspection operations advance as one wir
 covers processor state pages whose sections name every one of their bounded bodies, the drop
 report request's revision bounds and its answers with the kinds of discarded work, the recorded
 runtime publication of each transaction drop step, and the drop report and the stop report a
-command's replicated result carries.
+command's replicated result carries, the stop report with one count of an entity for each kind a
+node's teardown cut.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
@@ -2804,11 +2806,13 @@ further grace.
 
 The leader judges again after every probe result, at the moment a standing next changes, and at
 least every `--control-plane-health-probe-interval`, and proposes each change through Raft under the
-leader tenure that judged it. The verdict records the run, the leader's clock when it recorded it and
-the leader's term. It is refused once another leader leads, when the node is no member, or when its
-committed record names another run. The first verdict about a run stands until it ends: the leader
-withdraws it when the run answers again, and a newer run that commits its record, or removing the
-node, ends it with the record of the run it judged.
+leader tenure that judged it. A new leader judges nothing before it [caught
+up](./consensus-storage-and-replication.md#a-leaders-catch-up) with what its predecessors committed,
+so the recorded runs and the verdicts it judges by are the cluster's. The verdict records the run,
+the leader's clock when it recorded it and the leader's term. It is refused once another leader
+leads, when the node is no member, or when its committed record names another run. The first verdict
+about a run stands until it ends: the leader withdraws it when the run answers again, and a newer run
+that commits its record, or removing the node, ends it with the record of the run it judged.
 
 `raft.lost_nodes` in `SHOW CLUSTER STATUS`, the `lost` state of `SHOW NODES` and the `lost` line of
 `DESCRIBE CLUSTER` show each verdict with its run, since when and the leader term, apart from the

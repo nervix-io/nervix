@@ -15,7 +15,7 @@ use nervix_interconnect::domain_stop::{
     StopDrainAction, StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest,
     StopWaitEntry, StopWaitKind,
 };
-use nervix_models::{CoordinationIdentity, NodeRef, StopCut, StopCutKind};
+use nervix_models::{CoordinationIdentity, NodeRef, StopCutKind, StopCuts};
 use nervix_primitives::time::Instant;
 
 use super::*;
@@ -92,17 +92,13 @@ fn releasing() -> StopDrainStatus {
     }
 }
 
-fn cuts(kind: ModelKind, name: &str, cut: StopCutKind, items: u64) -> Vec<StopCut> {
-    let entity = entity(kind, name);
-    vec![StopCut {
-        entity_kind: entity.kind,
-        entity: entity.identifier,
-        kind: cut,
-        items,
-    }]
+fn cuts(kind: ModelKind, name: &str, cut: StopCutKind, items: u64) -> StopCuts {
+    let mut cuts = StopCuts::default();
+    cuts.add(entity(kind, name), cut, items);
+    cuts
 }
 
-fn prompt_cuts() -> Vec<StopCut> {
+fn prompt_cuts() -> StopCuts {
     cuts(
         ModelKind::Reorderer,
         "ordered",
@@ -111,7 +107,7 @@ fn prompt_cuts() -> Vec<StopCut> {
     )
 }
 
-fn late_cuts() -> Vec<StopCut> {
+fn late_cuts() -> StopCuts {
     cuts(
         ModelKind::Emitter,
         "published",

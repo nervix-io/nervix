@@ -15526,6 +15526,80 @@ fn when_command_reconciliation_pause_is_released(
         .resume_command_reconciliation_on(&crate::common::cluster::node_name(&node_id), &reference);
 }
 
+/// The write of a command a hold's step names.
+fn held_command_write(name: &str) -> nervix_consensus::CommandWrite {
+    match name {
+        "admission" => nervix_consensus::CommandWrite::Admission,
+        "outcome" => nervix_consensus::CommandWrite::Finalization,
+        _ => panic!("undeclared command write {name}"),
+    }
+}
+
+/// The node keeps replicating while it holds the entry back, so leadership can move to it before it
+/// applied the entry and whatever its predecessor committed after it.
+#[given(
+    expr = "node {string} holds back its application of the {string} of execution reference \
+            {string}"
+)]
+fn given_node_holds_back_a_command_application(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    write: String,
+    execution_reference: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let reference = command_execution_reference(world, &execution_reference);
+    let reference = nervix_models::CommandExecutionReference::parse(reference)
+        .assured("scenario execution references are UUIDv7 values");
+    world.fault_injection.hold_command_application(
+        &crate::common::cluster::node_name(&node_id),
+        reference,
+        held_command_write(&write),
+    );
+}
+
+#[then(
+    expr = "node {string} holds back its application of the committed {string} of execution \
+            reference {string}"
+)]
+async fn then_node_holds_back_a_command_application(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    write: String,
+    execution_reference: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let reference = command_execution_reference(world, &execution_reference);
+    let reference = nervix_models::CommandExecutionReference::parse(reference)
+        .assured("scenario execution references are UUIDv7 values");
+    let node = crate::common::cluster::node_name(&node_id);
+    let held = held_command_write(&write);
+    nervix_primitives::time::timeout(common::status_request::STATUS_WAIT_BUDGET, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if world
+                .fault_injection
+                .holds_command_application(&node, &reference, held)
+            {
+                break;
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node}' was handed no committed {write} of '{reference}' to apply")
+    });
+}
+
+#[when(expr = "node {string} applies the entries it held back")]
+fn when_node_applies_the_entries_it_held_back(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .release_held_application(&crate::common::cluster::node_name(&node_id));
+}
+
 #[then(expr = "the command finalization pause on node {string} is reached")]
 async fn then_command_finalization_pause_is_reached(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
@@ -19134,6 +19208,12 @@ fn command_probe(world: &ScenarioWorld, reference: &str) -> Option<CommandProbe>
         .for_command(&reference, world.fault_injection.clone())
 }
 
+/// A scenario whose requests outlive a delayed quorum, but not a move of the leadership, arms this.
+#[given("a background command request is repeated while its leader cannot confirm its lease")]
+fn given_background_requests_are_repeated_without_a_confirmed_lease(world: &mut ScenarioWorld) {
+    world.command_probes.repeat_without_confirmed_lease();
+}
+
 /// A raw probe keeps the answer after its intended boundary. Only earlier unresolved attempts
 /// are recovered; this must not turn the interrupted outcome the scenario asserts into success.
 async fn background_command_outcome(
@@ -19251,6 +19331,22 @@ async fn when_referenced_command_request_begins_in_background(
     )));
 }
 
+/// Begins a command request beside the background one, in a session of its own, and keeps the
+/// answer of the attempt the background one would keep.
+#[when(
+    expr = "this Plexus command request with execution reference {string} begins in parallel on \
+            the leader node"
+)]
+async fn when_referenced_command_request_begins_in_parallel(
+    world: &mut ScenarioWorld,
+    execution_reference: String,
+    #[step] step: &Step,
+) {
+    let execution_reference = command_execution_reference(world, &execution_reference);
+    let probe = command_probe(world, &execution_reference);
+    begin_parallel_request(world, execution_reference, probe, step).await;
+}
+
 #[when(
     expr = "an exact retry of this Plexus command request with execution reference {string} \
             begins in parallel on the leader node"
@@ -19260,28 +19356,44 @@ async fn when_exact_command_retry_begins_in_parallel(
     execution_reference: String,
     #[step] step: &Step,
 ) {
+    let execution_reference = command_execution_reference(world, &execution_reference);
+    begin_parallel_request(world, execution_reference, None, step).await;
+}
+
+async fn begin_parallel_request(
+    world: &mut ScenarioWorld,
+    execution_reference: String,
+    probe: Option<CommandProbe>,
+    step: &Step,
+) {
     assert!(
         world.background_plexus.is_none(),
         "a background Plexus execution is already active"
     );
     let query = expand_placeholders(world, docstring(step));
-    let execution_reference = command_execution_reference(world, &execution_reference);
     let leader = current_leader_node(world).await;
-    let mut session = world
+    let session = world
         .cluster()
         .open_session(&leader, &world.domain)
         .await
-        .unwrap_or_else(|error| panic!("failed to open the exact retry session: {error}"));
+        .unwrap_or_else(|error| panic!("failed to open the parallel command session: {error}"));
+    let routes = world.cluster().leader_routes();
     world.background_plexus = Some(AbortOnDropHandle::new(nervix_primitives::task::spawn(
         async move {
-            let result = session
-                .run_command_result_with_reference(&query, &execution_reference)
-                .await
-                .map_err(|error| error.to_string())?;
-            if result.succeeded() {
-                Ok(result.message)
+            let outcome = background_command_outcome(
+                routes,
+                session,
+                query,
+                execution_reference,
+                Some(leader),
+                probe,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            if outcome.succeeded() {
+                Ok(outcome.message)
             } else {
-                Err(result.message)
+                Err(outcome.message)
             }
         },
     )));
@@ -40796,6 +40908,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.fault_injection.release_all_health_responses();
                 world.fault_injection.release_all_domain_clock_progress();
                 world.fault_injection.release_all_command_pauses();
+                world.fault_injection.release_all_held_applications();
                 let backup_gates_released = world.fault_injection.release_all_backup_cut_pauses();
                 world.fault_injection.release_all_wasm_checkpoint_pauses();
                 for node in std::mem::take(&mut world.occupied_bulk_nodes) {

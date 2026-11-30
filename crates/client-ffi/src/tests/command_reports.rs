@@ -58,25 +58,30 @@ fn stopped(ending: nervix_models::StopEnding) -> Outcome {
         (
             name::<ClusterNodeName>("node-1"),
             NodeStopReport::Reported {
-                cuts: vec![
+                cuts: [
                     StopCut {
-                        entity_kind: ModelKind::Emitter,
-                        entity: name("published"),
-                        kind: nervix_models::StopCutKind::Enforced,
+                        entity: NodeRef::new(ModelKind::Emitter, name::<ModelName>("published")),
+                        kind: nervix_models::StopCutKind::PublishOnTheWire,
                         items: 7,
                     },
                     StopCut {
-                        entity_kind: ModelKind::WindowProcessor,
-                        entity: name("counted"),
+                        entity: NodeRef::new(
+                            ModelKind::WindowProcessor,
+                            name::<ModelName>("counted"),
+                        ),
                         kind: nervix_models::StopCutKind::WindowAcknowledgements,
                         items: u64::MAX,
                     },
-                ],
+                ]
+                .into_iter()
+                .collect(),
             },
         ),
         (
             name::<ClusterNodeName>("node-2"),
-            NodeStopReport::Reported { cuts: Vec::new() },
+            NodeStopReport::Reported {
+                cuts: nervix_models::StopCuts::default(),
+            },
         ),
         (
             name::<ClusterNodeName>("node-3"),
@@ -116,16 +121,20 @@ fn every_report_enum_has_its_header_value() {
         assert_eq!(header_value(DiscardedWorkKind::from(kind)), value);
     }
     for (kind, value) in [
-        (nervix_models::StopCutKind::Enforced, 1),
-        (nervix_models::StopCutKind::WindowAcknowledgements, 2),
-        (nervix_models::StopCutKind::ReordererRows, 3),
-        (nervix_models::StopCutKind::CorrelatorRecords, 4),
-        (nervix_models::StopCutKind::RequiredWaitMessages, 5),
-        (nervix_models::StopCutKind::EmitterUndelivered, 6),
-        (nervix_models::StopCutKind::BranchLimitEntry, 7),
-        (nervix_models::StopCutKind::RelayBatches, 8),
-        (nervix_models::StopCutKind::NodeBatches, 9),
-        (nervix_models::StopCutKind::IngestorPauseBuffer, 10),
+        (nervix_models::StopCutKind::NodeWorkInMotion, 1),
+        (nervix_models::StopCutKind::RelayBatchesInMotion, 2),
+        (nervix_models::StopCutKind::RelayAdmitting, 3),
+        (nervix_models::StopCutKind::EmitterRecordsInMotion, 4),
+        (nervix_models::StopCutKind::PublishOnTheWire, 5),
+        (nervix_models::StopCutKind::WindowAcknowledgements, 6),
+        (nervix_models::StopCutKind::ReordererRows, 7),
+        (nervix_models::StopCutKind::CorrelatorRecords, 8),
+        (nervix_models::StopCutKind::RequiredWaitMessages, 9),
+        (nervix_models::StopCutKind::EmitterUndelivered, 10),
+        (nervix_models::StopCutKind::BranchLimitEntry, 11),
+        (nervix_models::StopCutKind::RelayBatches, 12),
+        (nervix_models::StopCutKind::NodeBatches, 13),
+        (nervix_models::StopCutKind::IngestorPauseBuffer, 14),
     ] {
         assert_eq!(header_value(StopCutKind::from(kind)), value);
     }
@@ -322,7 +331,7 @@ fn a_stop_report_names_its_ending_and_every_cut_after_its_outcome_is_freed() {
         assert_eq!(borrowed(text, text_len), b"published");
         assert_eq!(
             (kind, reason, items),
-            (StopCutKind::Enforced, StopCutReason::Enforcement, 7)
+            (StopCutKind::PublishOnTheWire, StopCutReason::Enforcement, 7)
         );
         assert!(nx_stop_report_cut(
             report,

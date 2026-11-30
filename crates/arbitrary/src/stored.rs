@@ -20,7 +20,7 @@ use nervix_models::{
     OwnershipTransition, PlacementGroupSchedule, RequestedResourceVersion, ResolvedBranching,
     ResourceId, ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey, ResourceUpload,
     ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState, ResourceVersion,
-    RestoreStateAuthority, ScheduledNode, SchemaFingerprint, StopCut, StopCutKind, StopEnding,
+    RestoreStateAuthority, ScheduledNode, SchemaFingerprint, StopCutKind, StopCuts, StopEnding,
     StopReport, StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection,
     WasmStateRecoveryAdmission, WasmStateRecoveryOutcome, WasmStateResetPhase,
     WasmStateResetReason, WasmStateResetScope,
@@ -954,11 +954,9 @@ impl Arbitrary<'_> {
         for _ in 0..self.entropy.count(3) {
             let node = self.cluster_node();
             let node_report = if self.entropy.flag() {
-                let mut cuts = Vec::new();
-                for _ in 0..self.entropy.count(3) {
-                    cuts.push(self.stop_cut());
+                NodeStopReport::Reported {
+                    cuts: self.stop_cuts(),
                 }
-                NodeStopReport::Reported { cuts }
             } else {
                 NodeStopReport::Unreported
             };
@@ -967,10 +965,28 @@ impl Arbitrary<'_> {
         report
     }
 
-    /// One entity's cut of any kind, of any size.
-    pub fn stop_cut(&mut self) -> StopCut {
-        let kind = self.entropy.pick([
-            StopCutKind::Enforced,
+    /// What a teardown cut of up to three entities of any kind, each in up to three kinds of any
+    /// size.
+    pub fn stop_cuts(&mut self) -> StopCuts {
+        let mut cuts = StopCuts::default();
+        for _ in 0..self.entropy.count(3) {
+            let entity = NodeRef::new(self.model_kind(), self.name::<ModelName>());
+            for _ in 0..self.entropy.count(3) {
+                let kind = self.stop_cut_kind();
+                cuts.add(entity.clone(), kind, self.entropy.any_u64());
+            }
+        }
+        cuts
+    }
+
+    /// Any kind of cut, in motion or held.
+    pub fn stop_cut_kind(&mut self) -> StopCutKind {
+        self.entropy.pick([
+            StopCutKind::NodeWorkInMotion,
+            StopCutKind::RelayBatchesInMotion,
+            StopCutKind::RelayAdmitting,
+            StopCutKind::EmitterRecordsInMotion,
+            StopCutKind::PublishOnTheWire,
             StopCutKind::WindowAcknowledgements,
             StopCutKind::ReordererRows,
             StopCutKind::CorrelatorRecords,
@@ -980,13 +996,7 @@ impl Arbitrary<'_> {
             StopCutKind::RelayBatches,
             StopCutKind::NodeBatches,
             StopCutKind::IngestorPauseBuffer,
-        ]);
-        StopCut {
-            entity_kind: self.model_kind(),
-            entity: self.name(),
-            kind,
-            items: self.entropy.any_u64(),
-        }
+        ])
     }
 
     /// What the nodes discarded for up to three dropped entities: each discarded up to three kinds

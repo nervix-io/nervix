@@ -1,8 +1,9 @@
-//! Syslog emitter composition from its typed start plan.
+//! Syslog collector emitter composition from its typed start plan.
 //!
 //! Layer: data plane.
-//! - **Owns.** Opening the Syslog connector and pairing it with its prepared host input.
-//! - **Depends on.** Its connector engine, typed plan, host context and input preparation.
+//! - **Owns.** Converting the decided Syslog collector plan to its connector's plan, and refusing a
+//!   client that could never open while the emitter is built.
+//! - **Depends on.** The composition path, the connector and the decided start plan.
 //! - **Must not know.** Models, placement, buffering, flush cadence or retry scheduling.
 
 #![cfg_attr(
@@ -10,35 +11,37 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterConnector as _;
+use error_stack::ResultExt as _;
+use nervix_connector_syslog::{SyslogCollectorEmitter, SyslogCollectorEmitterConfig};
 
-use super::*;
+use super::{
+    super::*,
+    composition::{EmitterComposition, EmitterUnit, EncodedRecords},
+};
 
 const _: () = assert!(matches!(
     SyslogCollectorEmitter::KIND,
     nervix_models::EmitterEntityKind::Syslog(nervix_models::SyslogEmitterEntity::Collector)
 ));
 
-impl EmitterConnectorStarter {
-    pub(super) async fn syslog(
-        connector: &SyslogCollectorEmitterPlan,
-        context: &EmitterConnectorContext,
-        codec: Option<&Arc<CompiledCodec>>,
-        label: &str,
-        batch: Option<EmitterBatchPolicy>,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
-        let opened = Self::record(
-            label,
-            codec,
-            batch,
-            SyslogCollectorEmitter::open(
-                SyslogCollectorEmitterConfig {
-                    config: connector.client.config.entries.clone(),
-                },
-                context.emitter_host(),
-            )
-            .await,
-        )?;
-        Ok(opened)
+impl EmitterComposition for SyslogCollectorEmitterPlan {
+    type Connector = SyslogCollectorEmitter;
+    type Input = EncodedRecords;
+
+    /// The connector reads everything it needs from its configuration alone, so it can tell before
+    /// the emitter starts that it will never open.
+    fn check(&self) -> EmitterRuntimeResult<()> {
+        SyslogCollectorEmitter::check_client_config(&self.client.config.entries)
+            .change_context(EmitterRuntimeError::InvalidConnectorConfig)
+    }
+
+    fn connector_plan(
+        &self,
+        _unit: &EmitterUnit<'_>,
+        _input: &EncodedRecords,
+    ) -> SyslogCollectorEmitterConfig {
+        SyslogCollectorEmitterConfig {
+            config: self.client.config.entries.clone(),
+        }
     }
 }

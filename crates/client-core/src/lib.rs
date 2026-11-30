@@ -89,8 +89,8 @@ pub use nervix_models::{
     NodeInspectionRow, NodeLoss, NodeStopReport, PacedDomainClock, ResourceUploadIdentity, Restore,
     RestoreArchive, RestoreMode, RestoreReport, RestoreScope, RestoreStep, RestoreStepOutcome,
     RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField, StopCut, StopCutKind,
-    StopCutReason, StopEnding, StopReport, StopRequestId, SubscriptionDeliveryBehavior, Timestamp,
-    TransactionImpactReport, TransactionInspection, TransactionLifecycle,
+    StopCutReason, StopCuts, StopEnding, StopReport, StopRequestId, SubscriptionDeliveryBehavior,
+    Timestamp, TransactionImpactReport, TransactionInspection, TransactionLifecycle,
     TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
     TransactionPreviewIdentity, TransactionStatus,
 };

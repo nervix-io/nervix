@@ -76,7 +76,7 @@ impl NodeLossJudge {
 
     /// Proposes every change to the recorded verdicts that this node's probes call for, if it leads.
     async fn judge(&self) {
-        let Some(led) = self.proposer.led_members() else {
+        let Some(led) = self.proposer.led_members().await else {
             return;
         };
         for (node, member) in led.members() {

@@ -522,8 +522,6 @@ pub trait EmitterEntityMetadata {
 
     /// The name of the pair: the connector's keyword, then the entity's.
     fn phrase(&self) -> &'static str;
-
-    fn capabilities(&self) -> EmitterEntityCapabilities;
 }
 
 emitter_destinations! {
@@ -580,11 +578,6 @@ impl EmitterEntityKind {
     /// The name of this pair: its connector's keyword, then its entity's.
     pub fn phrase(self) -> &'static str {
         self.entity().phrase()
-    }
-
-    /// What every emitter of this pair declares.
-    pub fn capabilities(self) -> EmitterEntityCapabilities {
-        self.entity().capabilities()
     }
 }
 

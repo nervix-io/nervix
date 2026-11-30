@@ -178,7 +178,9 @@ def entity_rows(row, side, notes):
             ("RATE LIMIT", rate_limit_text(row["rate_limit"])),
             ("Metadata", "\n".join(row["metadata"]) or absent(notes, row, "metadata")),
             ("Payload facts", "\n".join(row["payload"])),
-            ("Every live node", "yes" if row["every_node"] else "no; scheduled owner"),
+            ("Every live node", "yes" if row["host"]["every_node"] else "no; scheduled owner"),
+            ("How the host runs it", "\n".join(row["host"]["runs"])),
+            ("Node resolver", row["host"]["resolver"]),
             ("Position class", row["position"]), ("Acknowledgement confirmation", row["confirmation"]),
         ])
         rows.extend(bounds_rows(row["bounds"]))

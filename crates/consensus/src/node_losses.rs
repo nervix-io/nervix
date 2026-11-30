@@ -4,7 +4,8 @@
 //! - **Owns.** Recording and withdrawing the verdict about the run a member's record names, under
 //!   the leader tenure that judged it, ending a verdict with its run's record, and reading the
 //!   verdicts.
-//! - **Depends on.** Membership, committed node records and replicated records.
+//! - **Depends on.** Membership, committed node records, replicated records and a leader's
+//!   catch-up with its log.
 //! - **Must not know.** Probes, the node-unavailability interval, gossip or placement.
 
 #![cfg_attr(
@@ -172,17 +173,16 @@ impl Observer {
 }
 
 impl Proposer {
-    /// The members this node judges while it leads, or `None` while it does not.
-    pub fn led_members(&self) -> Option<LedMembers> {
-        let tenure = self.current_leader_tenure()?;
-        if tenure.leader_id != *self.local_node_id() {
+    /// The members this node judges while it leads, read once its state holds everything its
+    /// predecessors wrote, so it judges the runs and by the verdicts the cluster recorded. The wait
+    /// for that ends with the tenure, and `None` says that this node does not lead, or stopped
+    /// leading meanwhile.
+    pub async fn led_members(&self) -> Option<LedMembers> {
+        // A node that does not lead is the only one whose wait for a tenure fails.
+        let Ok(tenure) = self.caught_up_tenure().await else {
             return None;
-        }
+        };
         let members = self.inner.store.inner.state().recorded_members();
-        // The members are the tenure's only if it still leads once they are read.
-        if self.current_leader_tenure().as_ref() != Some(&tenure) {
-            return None;
-        }
         Some(LedMembers { tenure, members })
     }
 

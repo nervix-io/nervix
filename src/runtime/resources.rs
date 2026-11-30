@@ -399,7 +399,7 @@ impl Runtime {
         self.resolve_client_config_with_template_vars(domain, mount, config, BTreeMap::default())
     }
 
-    pub(crate) fn resolve_client_config_with_instance(
+    fn resolve_client_config_with_instance(
         &self,
         domain: &DomainName,
         mount: Option<&ClientResourceMount>,
@@ -412,6 +412,23 @@ impl Runtime {
             config,
             BTreeMap::from([("instance".to_string(), instance.to_string())]),
         )
+    }
+
+    /// Renders a `connector` client's configuration for the unit that connects as `instance`, which
+    /// the client's templates name where its connector renders it.
+    pub(crate) fn resolve_connector_client_config(
+        &self,
+        domain: &DomainName,
+        connector: nervix_models::ConnectorKind,
+        mount: Option<&ClientResourceMount>,
+        config: &[nervix_models::ClientConfigEntry],
+        instance: u64,
+    ) -> error_stack::Result<ResolvedClientConfig, RuntimeResourceError> {
+        if connector.renders_client_instance() {
+            self.resolve_client_config_with_instance(domain, mount, config, instance)
+        } else {
+            self.resolve_client_config(domain, mount, config)
+        }
     }
 
     pub(super) fn resolve_client_config_with_template_vars(

@@ -143,7 +143,10 @@ known. The records are copies, so they outlive the outcome, and their counts kee
 `outcome.stopReport()` returns a `StopReport` record after a `STOP` whose stop ended, and `null`
 otherwise. `ending()` is a `StopEnding`, and `enforcingRequest()` is the execution reference of the
 operator's request that enforced the stop. Each `StopNode` has its `cuts()`, or `null` when the node
-did not report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count.
+did not report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count. A node
+has at most one cut of an entity for each kind, and the counts of the kinds that name a state of motion
+overlap, so they do not add up to a number of records ([Drop And Stop
+Reports](client-session-protocol.md#drop-and-stop-reports)).
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:stop_report}}

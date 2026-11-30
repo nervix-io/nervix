@@ -153,7 +153,10 @@ known. The report outlives the outcome.
 `outcome.stop_report` holds a `StopReport` after a `STOP` whose stop ended, and is `nil` otherwise.
 `ending` is a `StopEnding` constant, and `enforcing_request` is the execution reference of the
 operator's request that enforced the stop. Each `StopNode` has its `cuts`, or `nil` when the node did
-not report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count.
+not report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count. A node
+has at most one cut of an entity for each kind, and the counts of the kinds that name a state of motion
+overlap, so they do not add up to a number of records ([Drop And Stop
+Reports](client-session-protocol.md#drop-and-stop-reports)).
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:stop_report}}

@@ -18,7 +18,7 @@ use error_stack::{Report, ResultExt as _};
 use flatbuffers::{ForwardsUOffset, Vector, WIPOffset};
 use nervix_models::{
     ClusterNodeName, CommandExecutionReference, DiscardedWorkKind, DomainStopReport, DropReport,
-    NodeRef, NodeStopReport, StopCut, StopCutKind, StopEnding, StopReport, StopRequestId,
+    NodeRef, NodeStopReport, StopCut, StopCutKind, StopCuts, StopEnding, StopReport, StopRequestId,
 };
 
 use crate::{
@@ -40,7 +40,11 @@ wire_enum!(ALL_DISCARDED_WORK_KINDS: DiscardedWorkKind => wire::DiscardedWorkKin
 });
 
 wire_enum!(ALL_STOP_CUT_KINDS: StopCutKind => wire::StopCutKind {
-    Enforced,
+    NodeWorkInMotion,
+    RelayBatchesInMotion,
+    RelayAdmitting,
+    EmitterRecordsInMotion,
+    PublishOnTheWire,
     WindowAcknowledgements,
     ReordererRows,
     CorrelatorRecords,
@@ -310,7 +314,8 @@ fn encode_node_stop_report<'fbb>(
     let node = encoder.text("NodeStopReport.node", node.as_str())?;
     let cuts = match report {
         NodeStopReport::Reported { cuts } => {
-            let cuts = encoder.table_vector("ReportedStopCuts.cuts", cuts, encode_stop_cut)?;
+            let cuts =
+                encoder.table_vector("ReportedStopCuts.cuts", &cuts.list(), encode_stop_cut)?;
             let reported = wire::ReportedStopCuts::create(
                 encoder.fbb(),
                 &wire::ReportedStopCutsArgs { cuts: Some(cuts) },
@@ -337,7 +342,7 @@ fn encode_stop_cut<'fbb>(
     cut: &StopCut,
     encoder: &mut Encoder<'fbb>,
 ) -> Result<WIPOffset<wire::StopCut<'fbb>>, Report<WireEncodeError>> {
-    let entity = encode_node_ref(encoder, &NodeRef::new(cut.entity_kind, cut.entity.clone()))?;
+    let entity = encode_node_ref(encoder, &cut.entity)?;
     Ok(wire::StopCut::create(
         encoder.fbb(),
         &wire::StopCutArgs {
@@ -425,7 +430,9 @@ fn decode_node_stop_report(
         let cuts = decoder.table_vector("ReportedStopCuts.cuts", reported.cuts(), |cut| {
             decode_stop_cut(decoder, cut)
         })?;
-        NodeStopReport::Reported { cuts }
+        NodeStopReport::Reported {
+            cuts: canonical_stop_cuts(cuts)?,
+        }
     } else if let wire::NodeStopCuts::UnreportedStopCuts = report.cuts_type() {
         NodeStopReport::Unreported
     } else {
@@ -438,13 +445,23 @@ fn decode_stop_cut(
     decoder: Decoder<'_>,
     cut: wire::StopCut<'_>,
 ) -> Result<StopCut, Report<WireDecodeError>> {
-    let entity = decode_node_ref(decoder, cut.entity())?;
     Ok(StopCut {
-        entity_kind: entity.kind,
-        entity: entity.identifier,
+        entity: decode_node_ref(decoder, cut.entity())?,
         kind: decoder.required_enumeration("StopCut.kind", cut.kind())?,
         items: cut.items(),
     })
+}
+
+/// The cuts of one node, which their table lists in strictly ascending order of entity and kind, with
+/// no entry of nothing: exactly as the cuts list themselves.
+fn canonical_stop_cuts(listed: Vec<StopCut>) -> Result<StopCuts, Report<WireDecodeError>> {
+    let cuts = listed.iter().cloned().collect::<StopCuts>();
+    if cuts.list() != listed {
+        return Err(Report::new(WireDecodeError::NonCanonicalSet {
+            field: "ReportedStopCuts.cuts",
+        }));
+    }
+    Ok(cuts)
 }
 
 fn encode_node_names<'fbb, 'a>(

@@ -19,7 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use cucumber::{gherkin::Step, then};
 use meticulous::OptionExt as _;
 use nervix_client_core::{CommandOutcome, OutcomeOrigin};
-use nervix_models::{DropReport, NodeRef, NodeStopReport, StopEnding, StopReport, StopRequestId};
+use nervix_models::{
+    DropReport, NodeRef, NodeStopReport, StopCutReason, StopEnding, StopReport, StopRequestId,
+};
 
 use crate::{ScenarioWorld, docstring, expand_placeholders};
 
@@ -141,32 +143,47 @@ fn stop_ending_lines(outcome: &CommandOutcome, report: &StopReport) -> Vec<Strin
 }
 
 /// The count of every `<kind> <name>: <cut kind>` of `report`, over its nodes. The answer of
-/// `outcome` names each cut in its text too.
+/// `outcome` names each entity once, with every kind it lost, in its text too.
 fn stop_cut_totals(outcome: &CommandOutcome, report: &StopReport) -> BTreeMap<String, u64> {
     let mut cuts = BTreeMap::<String, u64>::new();
     for node_report in report.teardown.nodes.values() {
         let NodeStopReport::Reported { cuts: node_cuts } = node_report else {
             continue;
         };
-        for cut in node_cuts {
-            let entity = NodeRef::new(cut.entity_kind, cut.entity.clone());
-            let text = format!(
-                "{} '{}': {} ({})",
-                entity.kind.as_str(),
-                entity.identifier.as_str(),
-                cut.kind.describe(),
-                cut.items
-            );
-            assert!(
-                outcome.message.contains(&text),
-                "the answer's text has no {text:?}: {}",
-                outcome.message
-            );
-            let cut_kind = format!("{}: {}", entity_name(&entity), cut.kind.as_str());
-            let total = cuts.entry(cut_kind).or_default();
-            *total = total
-                .checked_add(cut.items)
-                .assured("one scenario's cuts are fewer than u64::MAX");
+        for (entity, kinds) in node_cuts.entities() {
+            for reason in [
+                StopCutReason::Enforcement,
+                StopCutReason::NotSavedYet,
+                StopCutReason::SessionEnded,
+            ] {
+                let mut counts = Vec::new();
+                for (kind, items) in kinds {
+                    if kind.reason() == reason {
+                        counts.push(format!("{} ({items})", kind.describe()));
+                    }
+                }
+                if counts.is_empty() {
+                    continue;
+                }
+                let text = format!(
+                    "{} '{}': {}",
+                    entity.kind.as_str(),
+                    entity.identifier.as_str(),
+                    counts.join(", ")
+                );
+                assert!(
+                    outcome.message.contains(&text),
+                    "the answer's text has no {text:?}: {}",
+                    outcome.message
+                );
+            }
+            for (kind, items) in kinds {
+                let cut_kind = format!("{}: {}", entity_name(entity), kind.as_str());
+                let total = cuts.entry(cut_kind).or_default();
+                *total = total
+                    .checked_add(*items)
+                    .assured("one scenario's cuts are fewer than u64::MAX");
+            }
         }
     }
     cuts
@@ -181,23 +198,6 @@ fn then_typed_stop_report_is(world: &mut ScenarioWorld, #[step] step: &Step) {
     let mut lines = stop_ending_lines(outcome, report);
     for (cut_kind, items) in stop_cut_totals(outcome, report) {
         lines.push(format!("{cut_kind} {items}"));
-    }
-    lines.sort();
-    assert_eq!(lines, listed(world, step));
-}
-
-/// Compares the typed stop report of the last client outcome with its domain, its ending and one
-/// `<kind> <name>: <cut kind>` line per entity and kind it cut, however much. An enforcement counts
-/// an entity's work once per state of motion, so how much it counts depends on where it caught the
-/// work.
-#[then("the typed stop report without counts is")]
-fn then_typed_stop_report_without_counts_is(world: &mut ScenarioWorld, #[step] step: &Step) {
-    let outcome = last_outcome(world);
-    let report = last_stop_report(world);
-    let mut lines = stop_ending_lines(outcome, report);
-    for (cut_kind, items) in stop_cut_totals(outcome, report) {
-        assert_ne!(items, 0, "a report lists no empty cut: {cut_kind}");
-        lines.push(cut_kind);
     }
     lines.sort();
     assert_eq!(lines, listed(world, step));

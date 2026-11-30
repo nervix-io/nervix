@@ -115,8 +115,10 @@ codes!(discarded_work_kind(host::DiscardedWorkKind) {
 });
 codes!(stop_ending(host::StopEnding) {Completed=1,EnforcedByOperator=2,EnforcedByLicensing=3});
 codes!(stop_cut_kind(host::StopCutKind) {
-    Enforced=1,WindowAcknowledgements=2,ReordererRows=3,CorrelatorRecords=4,RequiredWaitMessages=5,
-    EmitterUndelivered=6,BranchLimitEntry=7,RelayBatches=8,NodeBatches=9,IngestorPauseBuffer=10,
+    NodeWorkInMotion=1,RelayBatchesInMotion=2,RelayAdmitting=3,EmitterRecordsInMotion=4,
+    PublishOnTheWire=5,WindowAcknowledgements=6,ReordererRows=7,CorrelatorRecords=8,
+    RequiredWaitMessages=9,EmitterUndelivered=10,BranchLimitEntry=11,RelayBatches=12,NodeBatches=13,
+    IngestorPauseBuffer=14,
 });
 codes!(stop_cut_reason(host::StopCutReason) {Enforcement=1,NotSavedYet=2,SessionEnded=3});
 codes!(event_kind(host::EventKind) {

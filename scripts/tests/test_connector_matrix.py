@@ -25,7 +25,12 @@ def declarations():
             "headers": {"layout": "ordered_repeats", "names": "exact",
                         "layout_meaning": "every header in the order it was written",
                         "names_meaning": "a name matches only itself", "values": None},
-            "every_node": False, "position": "replayable",
+            "host": {"every_node": False, "drive": "reads",
+                     "runs": ["the host reads one batch after another",
+                              "unacknowledged intake flushes once its ingest group is full or idle",
+                              "input taken in while paused is dispatched, because a pause reads nothing further"],
+                     "resolver": "not used"},
+            "position": "replayable",
             "confirmation": "answered",
             "bounds": {
                 "buffers": [{"holds": "messages prefetched per partition", "bound": "driver default: queued.min.messages 100000; holds the peer back when full"}],
@@ -85,6 +90,22 @@ class ConnectorMatrixTests(unittest.TestCase):
         ]
         text = matrix.render_matrix(surface, reasons())
         self.assertIn("| External outcomes | `403`: misconfigured<br>`08006`: transient |", text)
+
+    def test_the_host_policy_follows_the_declaration(self):
+        surface = declarations()
+        text = matrix.render_matrix(surface, reasons())
+        self.assertIn("| Every live node | no; scheduled owner |", text)
+        self.assertIn("| How the host runs it | the host reads one batch after another<br>"
+                      "unacknowledged intake flushes once its ingest group is full or idle<br>"
+                      "input taken in while paused is dispatched, because a pause reads nothing further |", text)
+        self.assertIn("| Node resolver | not used |", text)
+        surface["ingest"][0]["host"] = {"every_node": True, "drive": "requests",
+                                        "runs": ["this node's listeners hand the host each request as it arrives"],
+                                        "resolver": "required; the connector resolves every host it dials through it"}
+        text = matrix.render_matrix(surface, reasons())
+        self.assertIn("| Every live node | yes |", text)
+        self.assertIn("| How the host runs it | this node's listeners hand the host each request as it arrives |", text)
+        self.assertIn("| Node resolver | required; the connector resolves every host it dials through it |", text)
 
     def test_payload_facts_render_the_declared_required_counts(self):
         surface = declarations()
