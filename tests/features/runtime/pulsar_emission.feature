@@ -648,7 +648,6 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{owned_pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER restarted FROM events
@@ -657,7 +656,6 @@ Feature: Pulsar emission
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -729,7 +727,6 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC EMITTER refused FROM events
@@ -738,7 +735,6 @@ Feature: Pulsar emission
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -813,7 +809,6 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC EMITTER given_up FROM events
@@ -822,7 +817,7 @@ Feature: Pulsar emission
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -895,7 +890,6 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC EMITTER closed FROM events
@@ -904,7 +898,6 @@ Feature: Pulsar emission
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
