@@ -827,9 +827,9 @@ whose leadership ends while it catches up or waits for the licensing service, an
 service again, from the decision the cluster holds by then, and the decision it commits supersedes
 any the service issued to the interrupted refresh. `ACTIVATE LICENSE`, `RELEASE LICENSE` and
 `ROTATE LICENSE CLUSTER KEY` are answered with `LeaderRedirect` the same way when the leadership
-ends before their admission is proposed. From then on their outcome is unknown until it is learned
-under their reference. A repeated `ACTIVATE LICENSE` under the same reference keeps its creation
-request identity.
+ends while they are prepared: while the node catches up or, for an activation, waits for the
+licensing service. From then on their outcome is unknown until it is learned under their reference.
+A repeated `ACTIVATE LICENSE` under the same reference keeps its creation request identity.
 
 For a WASM state reset, loss of Raft leadership during generation publication leaves the durable
 step applying under its original reference. The request can wait for recovery or answer

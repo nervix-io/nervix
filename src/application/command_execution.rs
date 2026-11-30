@@ -263,6 +263,19 @@ pub(in crate::application) enum PersistentCommandRequestError {
 }
 
 impl PersistentCommandRequest {
+    /// Whether the command decides from the cluster's licensing state.
+    fn decides_licensing(&self) -> bool {
+        matches!(
+            &self.body,
+            PersistentCommandRequestBody::Statement {
+                statement: Statement::ActivateLicense(_)
+                    | Statement::ReleaseLicense(_)
+                    | Statement::RotateLicenseClusterKey(_),
+                ..
+            }
+        )
+    }
+
     /// Non-security BLAKE3: detects changed authenticated requests; password checks remain separate.
     pub(in crate::application) fn from_operations(
         operations: &[SessionCommandOperation],
@@ -572,6 +585,14 @@ impl SessionServiceImpl {
             let service = self.clone();
             self.inner.service_tasks.spawn(async move {
                 let _execution_guard = execution_guard;
+                let execution = if decides_licensing(&execution) {
+                    match service.caught_up_execution(&execution.reference).await {
+                        Ok(execution) if execution.is_applying() => execution,
+                        Ok(_) | Err(_) => return,
+                    }
+                } else {
+                    execution
+                };
                 let mut subscriptions = SessionSubscriptions::for_user(owner.clone());
                 let result = service
                     .execute_persistent_command(&execution, &mut subscriptions)
@@ -873,21 +894,18 @@ impl SessionServiceImpl {
             .pause_command_reference_lookup_if_armed(self.inner.consensus.local_node_id())
             .await;
 
-        let effect = match self.prepare_persistent_command(&reference, request).await {
-            Ok(effect) => effect,
-            Err(refused) => {
-                // A licensing command waits, before it is prepared, until this leader applied what
-                // its predecessors committed. Its own admission may be part of that, and then the
-                // refusal only reports what the command itself did.
-                let admitted = self
-                    .recorded_persistent_command(&reference, &owner, request)
-                    .await?;
-                return match admitted {
-                    Some(existing) => Ok(CommandAdmission::Existing(existing)),
-                    None => Err(refused),
-                };
+        if request.decides_licensing() {
+            // Its leader first applies what its predecessors committed, and this command's own
+            // admission may be part of that.
+            self.licensing_caught_up().await?;
+            if let Some(existing) = self
+                .recorded_persistent_command(&reference, &owner, request)
+                .await?
+            {
+                return Ok(CommandAdmission::Existing(existing));
             }
-        };
+        }
+        let effect = self.prepare_persistent_command(&reference, request).await?;
         let admitted_at = current_timestamp();
         let policy = self.command_execution_policy().admission_at(admitted_at);
         let execution = CommandExecution::applying_at_position(
@@ -1241,19 +1259,18 @@ impl SessionServiceImpl {
         }
     }
 
-    /// The answer of an admitted command that ended, or nothing while it applies. A command whose
-    /// record was reclaimed has ended too.
-    pub(in crate::application) fn ended_answer(
+    /// The record of an admitted licensing command, once its leader applied what its predecessors
+    /// committed. The command may have ended in an entry applied until then.
+    async fn caught_up_execution(
+        &self,
         reference: &CommandExecutionReference,
-        execution: Option<&CommandExecution>,
-    ) -> Option<CommandResult> {
-        match execution.map(|execution| &execution.state) {
-            Some(CommandExecutionState::Applying { .. }) => None,
-            Some(CommandExecutionState::Finished { result, .. }) => {
-                Some(command_result(result.as_ref().clone()))
-            }
-            Some(CommandExecutionState::Expired) | None => Some(expired_reference(reference)),
-        }
+    ) -> Result<CommandExecution, Box<CommandResult>> {
+        self.licensing_caught_up().await?;
+        self.inner
+            .consensus
+            .current_command_execution(reference)
+            .await
+            .ok_or_else(|| Box::new(expired_reference(reference)))
     }
 
     pub(in crate::application) async fn complete_persistent_command_request(
@@ -1261,6 +1278,14 @@ impl SessionServiceImpl {
         execution: CommandExecution,
         subscriptions: &mut SessionSubscriptions,
     ) -> CommandResult {
+        let execution = if decides_licensing(&execution) {
+            match self.caught_up_execution(&execution.reference).await {
+                Ok(execution) => execution,
+                Err(result) => return unknown_while_applying(&execution.reference, *result),
+            }
+        } else {
+            execution
+        };
         let mut result = match &execution.state {
             CommandExecutionState::Applying { .. } => {
                 let result =
@@ -1268,25 +1293,8 @@ impl SessionServiceImpl {
                 let result = self
                     .command_with_transaction_status(result, subscriptions)
                     .await;
-                if let CommandDisposition::NotLeader(redirect) = &result.disposition {
-                    // The command was admitted before this node stopped acting as the leader, so
-                    // it is not refused: the node that leads next resumes it, and its outcome is
-                    // not known yet. The redirect says whether leadership moved or the lease went
-                    // unconfirmed.
-                    let message = format!(
-                        "{} while command execution reference '{}' was applying; retry it with \
-                         the same reference to learn its outcome",
-                        redirect.leadership_change(),
-                        execution.reference
-                    );
-                    CommandResult {
-                        diagnostics: result.diagnostics,
-                        transaction: result.transaction,
-                        ..CommandResult::new(
-                            CommandDisposition::OutcomeUnknown(OutcomeUnknownCause::LeadershipLost),
-                            message,
-                        )
-                    }
+                if let CommandDisposition::NotLeader(_) = &result.disposition {
+                    unknown_while_applying(&execution.reference, result)
                 } else {
                     match self
                         .finish_persistent_command(
@@ -1359,6 +1367,43 @@ impl SessionServiceImpl {
         } else if subscriptions.transaction_id() == Some(target) {
             self.release_session_transaction_binding(subscriptions);
         }
+    }
+}
+
+/// Whether an admitted command that still applies decides from the cluster's licensing state.
+fn decides_licensing(execution: &CommandExecution) -> bool {
+    matches!(
+        execution.effect(),
+        Some(
+            CommandExecutionEffect::ActivateLicense { .. }
+                | CommandExecutionEffect::ReleaseLicense { .. }
+                | CommandExecutionEffect::RotateLicenseClusterKey { .. }
+        )
+    )
+}
+
+/// The answer to an admitted command whose node stopped acting as the leader before it ended. The
+/// command is not refused: the node that leads next resumes it, and its outcome is not known yet.
+/// The redirect says whether leadership moved or the lease went unconfirmed. Any other answer stays.
+fn unknown_while_applying(
+    reference: &CommandExecutionReference,
+    result: CommandResult,
+) -> CommandResult {
+    let CommandDisposition::NotLeader(redirect) = &result.disposition else {
+        return result;
+    };
+    let message = format!(
+        "{} while command execution reference '{reference}' was applying; retry it with the same \
+         reference to learn its outcome",
+        redirect.leadership_change()
+    );
+    CommandResult {
+        diagnostics: result.diagnostics,
+        transaction: result.transaction,
+        ..CommandResult::new(
+            CommandDisposition::OutcomeUnknown(OutcomeUnknownCause::LeadershipLost),
+            message,
+        )
     }
 }
 

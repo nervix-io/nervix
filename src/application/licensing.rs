@@ -471,17 +471,11 @@ impl SessionServiceImpl {
             Ok(basis) => basis,
             Err(error) => return self.licensing_failure_response("", &error).await,
         };
-        // A predecessor may have ended the command in an entry this node applied only while it
-        // caught up. The activation may have been released since, and is not installed again.
-        let execution = self
-            .inner
-            .consensus
-            .current_command_execution(reference)
-            .await;
-        if let Some(answer) = Self::ended_answer(reference, execution.as_ref()) {
-            return answer;
+        // A command that ended installs nothing: its activation may have been released since.
+        if let Some(Err(error)) = self.licensing_command_result(reference).await {
+            return self.licensing_failure_response("", &error).await;
         }
-        // A predecessor may also have installed the activation without ending the command. A refresh
+        // A predecessor may have installed the activation without ending the command. A refresh
         // since then replaced the decision, but kept the binding.
         if let nervix_consensus::LicensingMode::Activated(current) = &basis.state.record.mode
             && current.binding == binding

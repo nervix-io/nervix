@@ -290,8 +290,26 @@ Feature: Cluster licensing key rotation
     Then within "30s" background Plexus execution "second" reaches a successful outcome
     And within "30s" background Plexus execution "first" reaches a successful outcome
     And node "{{rotation_successor}}" eventually has cluster key generation 3
-    # The new leader's notification stream asks with the key its predecessor installed, not with the
-    # one it replaced.
+
+  Scenario: A new leader that has not applied its predecessor's rotation opens its notification stream with the rotated key
+    Given an HTTPS licensing test service is available
+    And a 3 node nervix cluster is started
+    When a persistent license is activated through the running quorum
+    Then the current leader node is saved as placeholder "rotation_leader"
+    And a node other than placeholder "rotation_leader" is saved as placeholder "rotation_successor"
+    Given node "{{rotation_successor}}" holds back its application of the next committed "key rotation completion"
+    When these Plexus commands begin executing in the background as "rotation"
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then node "{{rotation_successor}}" holds back its application of the committed "key rotation completion"
+    When leadership is transferred from node "{{rotation_leader}}" to node "{{rotation_successor}}"
+    # A leader that did not wait for what its predecessor did would open its stream at once, with the
+    # key the service no longer accepts.
+    And physical time passes for "2s"
+    And node "{{rotation_successor}}" applies the entries it held back
+    Then within "30s" background Plexus execution "rotation" reaches a successful outcome
+    And the licensing service holds exactly one authenticated notification stream
     And node "{{rotation_successor}}" observability metric "nervix_licensing_requests_total" with labels eventually equals 0
       """
       operation="events.subscribe"
