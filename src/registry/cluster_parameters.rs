@@ -281,10 +281,10 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::{
         AckMode, BuiltinFunctionName, ClientName, ClusterParameterChange, ClusterParameterUpdates,
-        CreateEmitter, EmitterBody, EmitterEntity, EmitterName, ErrorPolicies, Expression,
-        FieldName, FieldReference, FieldScope, FlushPolicy, HttpEmitter, HttpRequestEmitter,
-        HttpRequestPublishingMode, Invocation, Literal, ProcessorInputs, RelayName, RetryPolicy,
-        RouteConstruction,
+        CreateEmitter, EmitterBody, EmitterEntity, EmitterName, Expression, FieldName,
+        FieldReference, FieldScope, FlushPolicy, GeneralErrorPolicy, HttpEmitter,
+        HttpRequestEmitter, HttpRequestPublishingMode, Invocation, Literal, ProcessorInputs,
+        RelayName, RetryPolicy, RouteConstruction,
     };
 
     use super::*;
@@ -336,7 +336,8 @@ mod tests {
             batch: None,
             envelope: Default::default(),
             flush_policy: FlushPolicy::Immediate,
-            error_policies: ErrorPolicies::handled_by_log(),
+            error_arms: nervix_models::ErrorArms::NONE,
+            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: RouteConstruction {
                 invocations,

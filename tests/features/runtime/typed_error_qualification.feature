@@ -13,8 +13,7 @@ Feature: Typed error qualification through public streams
         UNPARAMETRIZED
         TO function_outputs
           SET result = missing_transform(input.value)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -117,7 +116,7 @@ Feature: Typed error qualification through public streams
         TO calculation_results
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO calculation_errors
+          ON ANY ERROR SEND TO calculation_errors
           SET source_id = input.id;
       """
 
@@ -139,8 +138,7 @@ Feature: Typed error qualification through public streams
         UNPARAMETRIZED
         TO accepted_orders
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'route_orders' in domain '{{domain}}' is invalid: input relay `accepted_orders` is not configured"
       """
@@ -166,8 +164,7 @@ Feature: Typed error qualification through public streams
         UNPARAMETRIZED
         TO accepted_orders
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -195,7 +192,6 @@ Feature: Typed error qualification through public streams
         TO database TABLE 'existing_events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "id" = input.id, "secret" = input.secret } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
@@ -204,7 +200,6 @@ Feature: Typed error qualification through public streams
         TO database TABLE 'existing_events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "id" = input.id, "secret" = leak_sensitive(input.secret) } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
 
@@ -260,7 +255,6 @@ Feature: Typed error qualification through public streams
           INHERIT ALL
           PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION calculate
         FROM calculations
@@ -268,7 +262,7 @@ Feature: Typed error qualification through public streams
         TO calculation_results
           SET id = input.id, result = input.numerator / input.denominator
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO calculation_errors
+          ON ANY ERROR SEND TO calculation_errors
           SET source_id = input.id,
               error_code = error.class,
               operation = error.operation,

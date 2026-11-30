@@ -52,7 +52,7 @@ pub(super) enum DomainRoutingError {
 #[cfg_attr(any(test, feature = "benchmarks"), derive(Default))]
 pub(crate) struct DomainRoutingSnapshot {
     pub(super) passive_only: bool,
-    pub(super) message_error_plans: Arc<BoundMessageErrorRoutes>,
+    pub(super) error_arms: Arc<BoundErrorArms>,
     /// The error counters of every node of the revision, resolved when it was installed.
     pub(super) message_errors: MessageErrorCounters,
     pub(super) relay_schemas: HashMap<RelayName, Arc<CompiledSchema>>,
@@ -250,7 +250,7 @@ impl DomainRouting {
 
     pub(super) fn activate(&mut self, runtime: &Runtime, domain: &DomainName) {
         if !self.current.passive_only {
-            self.current.message_error_plans.activate(runtime, domain);
+            self.current.error_arms.activate(runtime, domain);
         }
     }
 
@@ -1019,8 +1019,8 @@ impl Runtime {
         .await
         .change_context(ExecutionBuildError::BindProcessorPlans)
         .change_context_lazy(build)?;
-        let message_error_plans = Arc::new(
-            BoundMessageErrorRoutes::bind(
+        let error_arms = Arc::new(
+            BoundErrorArms::bind(
                 revision.message_errors.clone(),
                 MessageErrorRouteBindingContext {
                     immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
@@ -1158,7 +1158,7 @@ impl Runtime {
                     domain,
                     DomainRoutingSnapshot {
                         passive_only: false,
-                        message_error_plans,
+                        error_arms,
                         message_errors,
                         relay_schemas,
                         relay_services,
@@ -1214,7 +1214,7 @@ mod tests {
         CreateEndpoint, CreateGenerator, CreateLookup, CreateParametrizer, CreateReingestor,
         CreateRelay, CreateSchema, CreateSignalingProtocol, CreateVhost, CreateWireSchema,
         DomainClockState, DomainConfig, DomainPace, DomainState, DomainStatus, DomainTick,
-        DomainTimeRate, FlushPolicy, JsonType, MaterializedRelayState, MessageErrorPolicy, Model,
+        DomainTimeRate, ErrorArms, FlushPolicy, JsonType, MaterializedRelayState, Model,
         NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
         RelayParametrization, RouteParametrization, SchemaField, SchemaFingerprint,
         SignalingProtocolOnConnect, SignalingWireFormat, Timestamp, WireSchemaField,
@@ -1863,7 +1863,7 @@ mod tests {
                 )
                 .assured("the fixture route is valid Plexus"),
                 flush_policy: Some(FlushPolicy::Immediate),
-                message_error_policy: MessageErrorPolicy::Log,
+                error_arms: ErrorArms::NONE,
                 parametrization: None,
             }]),
         });

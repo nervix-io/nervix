@@ -821,7 +821,7 @@ impl Delivery {
         }
     }
 
-    /// Rejects the delivery for `reason`, which the emitter's message error policy handles.
+    /// Rejects the delivery for `reason`, which the emitter's error arms handle.
     #[pyo3(signature = (reason, *, cancel = None))]
     fn reject(
         slf: &Bound<'_, Self>,

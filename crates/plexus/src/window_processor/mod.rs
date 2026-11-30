@@ -297,8 +297,8 @@ pub fn create_window_processor_parser<'src>()
 /// declares, which decides its aggregates, and the builtin calls the position is written inside.
 ///
 /// The statement is read with its own clauses up to the `SET` of the route being written, after
-/// every route it already completed. A position in the route's `WHERE` or message-error policy, or
-/// before the routes, is not inside those assignments.
+/// every route it already completed. A position in the route's `WHERE` or error arms, or before the
+/// routes, is not inside those assignments.
 pub(crate) fn route_value(tokens: &[Token]) -> Option<WindowRouteValue> {
     /// Where the assignments of the route being written begin, with its window's bound.
     struct RouteAssignments {
@@ -370,7 +370,7 @@ mod tests {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE WINDOW PROCESSOR tested FROM incoming",
             "WIDTH 3 MESSAGES STEP 3 MESSAGES UNPARAMETRIZED TO outgoing SET value = \
-             COUNT(input.value) ON MESSAGE ERROR LOG",
+             COUNT(input.value)",
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE WINDOW PROCESSOR tested FROM incoming DETACHED ",
@@ -398,8 +398,7 @@ mod tests {
                 TO s2
                 SET latency_p99 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 99, 2048, 0, 10000, '2s'),
                     time = MAX(input.timestamp),
-                    started_at = FIRST(input.timestamp)
-                ON MESSAGE ERROR LOG;
+                    started_at = FIRST(input.timestamp);
         "#;
 
         let parsed =
@@ -441,7 +440,7 @@ mod tests {
                 WIDTH 100 MESSAGES
                 STEP 100 MESSAGES
                 PARAMETRIZED BY tenant
-                TO s2 SET count = COUNT(input.value) ON MESSAGE ERROR LOG;
+                TO s2 SET count = COUNT(input.value);
         "#;
 
         let parsed =
@@ -457,8 +456,7 @@ mod tests {
     #[test]
     fn rejects_zero_state_limit() {
         let input = "CREATE WINDOW PROCESSOR p FROM s WIDTH 2s DURATION STEP 1s DURATION MAX \
-                     STATE SIZE 0B UNPARAMETRIZED TO out SET n = COUNT(input.value) ON MESSAGE \
-                     ERROR LOG;";
+                     STATE SIZE 0B UNPARAMETRIZED TO out SET n = COUNT(input.value);";
         assert!(parse_create_window_processor_tokens(&to_tokens(input)).is_err());
     }
 
@@ -484,7 +482,7 @@ mod tests {
         ] {
             let source = format!(
                 "CREATE WINDOW PROCESSOR p FROM s {bounds} MAX STATE SIZE 1MiB UNPARAMETRIZED TO \
-                 out SET n = COUNT(input.value) ON MESSAGE ERROR LOG;"
+                 out SET n = COUNT(input.value);"
             );
             let error = crate::statement::parse_statement(&source)
                 .expect_err("the window bound names no duration");
@@ -497,7 +495,7 @@ mod tests {
         // The duration literal itself refuses the text before the window reads it.
         let source = "CREATE WINDOW PROCESSOR p FROM s WIDTH 18446744073709551615s DURATION STEP \
                       1s DURATION MAX STATE SIZE 1MiB UNPARAMETRIZED TO out SET n = \
-                      COUNT(input.value) ON MESSAGE ERROR LOG;";
+                      COUNT(input.value);";
         assert!(
             crate::statement::parse_statement(source).is_err(),
             "the window width is longer than a duration can be"
@@ -512,7 +510,7 @@ mod tests {
                 WIDTH 100 MESSAGES
                 STEP 101 MESSAGES
                 PARAMETRIZED BY tenant
-                TO s2 SET count = COUNT(input.value) ON MESSAGE ERROR LOG;
+                TO s2 SET count = COUNT(input.value);
         "#;
         assert!(parse_create_window_processor_tokens(&to_tokens(input)).is_err());
     }
@@ -525,7 +523,7 @@ mod tests {
                 WIDTH 100 MESSAGES
                 STEP 1s DURATION
                 PARAMETRIZED BY tenant
-                TO s2 SET count = COUNT(input.value) ON MESSAGE ERROR LOG;
+                TO s2 SET count = COUNT(input.value);
         "#;
         assert!(parse_create_window_processor_tokens(&to_tokens(input)).is_err());
     }

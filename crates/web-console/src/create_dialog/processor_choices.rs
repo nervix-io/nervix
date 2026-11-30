@@ -21,7 +21,7 @@ use nervix_models::{ModelKind, NodeRef, RelayName};
 
 use super::{
     ChoiceControl, ChoiceQuery, CreateSignals,
-    ingestor_route_draft::{InheritDraft, MessageErrorDraft, RouteParametrizationDraft},
+    ingestor_route_draft::{InheritDraft, RouteParametrizationDraft},
     processor_correlator_draft::{CorrelationSide, TimeoutDraft},
     processor_draft::{
         NodeParametrizationDraft, ProcessorDraft, ProcessorFamily, StatePolicyDraft,
@@ -362,7 +362,7 @@ impl CreateSignals {
                     return Err("Add a route before choosing a field");
                 };
                 let relay = if control == ChoiceControl::ProcessorErrorField {
-                    route.message_error.current_relay()
+                    route.error_arms.current_relay()
                 } else {
                     route.current_relay()
                 };
@@ -630,7 +630,7 @@ impl CreateSignals {
                 controls.push(ChoiceControl::ProcessorBranchField);
             }
             controls.push(ChoiceControl::ProcessorOutputField);
-            if matches!(route.message_error, MessageErrorDraft::SendTo { .. }) {
+            if route.error_arms.active_record().is_some() {
                 controls.push(ChoiceControl::ProcessorErrorRelay);
                 controls.push(ChoiceControl::ProcessorErrorField);
             }

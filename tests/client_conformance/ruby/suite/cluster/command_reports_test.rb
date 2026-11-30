@@ -83,10 +83,10 @@ module RubySuite
         "CREATE CLIENT PRODUCER INGESTOR readings_in_#{window} FROM SCHEMA reading_#{window} " \
         'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND ' \
         "TIMESTAMP NOW TO readings_#{window} INHERIT ALL UNPARAMETRIZED " \
-        'FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;',
+        'FLUSH IMMEDIATE ON GENERAL ERROR LOG;',
         "CREATE WINDOW PROCESSOR #{window} FROM readings_#{window} " \
         'WIDTH 100 MESSAGES STEP 100 MESSAGES UNPARAMETRIZED ' \
-        "TO #{summaries} SET samples = COUNT(input.id) ON MESSAGE ERROR LOG;"
+        "TO #{summaries} SET samples = COUNT(input.id);"
       ].each { |statement| completed(statement, owner) }
       fields = NX::Fields.new
       fields.add('id', NX::FieldType::U32)

@@ -307,8 +307,8 @@ such as `"evaluation"` or `"refused"`, `errorNodeKind()` the kind of node that p
 `"junction"`, and `errorNode()` that node's name. The three are present together; all three are `null` on every other notice, including
 a runtime failure that is not a classified error of a graph node. Select errors by these fields.
 
-The suite creates a junction whose division always fails. Its route's `ON MESSAGE ERROR LOG`
-publishes each failure as a runtime notice to every session on every node, and also negatively
+The suite creates a junction whose division always fails. Its route writes no error arm, so each
+failure is published as a runtime notice to every session on every node, and also negatively
 acknowledges the failed row, so the producer's submission fails processing as `REJECTED`:
 
 ```java
@@ -398,8 +398,8 @@ negotiated contract and policy.
 ```
 
 Settle each attempt explicitly. `ack` confirms successful application handling; `retry` requests
-another attempt with the same identity and a new reference; `reject` invokes the emitter's message
-error policy. Closing or collecting a delivery settles nothing.
+another attempt with the same identity and a new reference; `reject` offers its rows to the
+emitter's error arms. Closing or collecting a delivery settles nothing.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:retry}}

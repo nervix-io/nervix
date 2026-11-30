@@ -18,7 +18,7 @@ Feature: Cluster benchmark for one model with and without carried inference stat
       CREATE HTTP ENDPOINT intake ON benchmark PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR requests FROM intake MODE ACK MAX 16 ACK TIMEOUT 10s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING feature_codec
-        TO features INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO features INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
@@ -28,7 +28,7 @@ Feature: Cluster benchmark for one model with and without carried inference stat
         INPUTS { 'features' <tensor_type>[2] = input.vector <state_input> }
         <state_clause>
         OUTPUT SCHEMA { 'score' <tensor_type>[1] <state_output> }
-        UNPARAMETRIZED TO scores SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scores SET score = score FLUSH IMMEDIATE;
       CREATE PLACEMENT local_inference FROM features TO scores REQUIRE COLOCATION;
       START;
       RELOCATE RELAY features ONTO NODE node-1 IGNORE PREFERENCES;

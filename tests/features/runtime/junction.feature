@@ -47,7 +47,6 @@ Feature: Relay junction
           PARAMETRIZED BY by_source_one
           SET user_id = message.user_id
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR ingestor_two
         FROM ingress_two MODE NO ACK
@@ -57,7 +56,6 @@ Feature: Relay junction
           PARAMETRIZED BY by_source_one
           SET user_id = message.user_id
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION join_streams
         FROM ss1 WHERE input.source != "drop-left",
@@ -69,13 +67,11 @@ Feature: Relay junction
           SET lane = "left"
           WHERE output.source = "left"
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         TO ss20
           INHERIT ALL EXCEPT raw
           SET lane = "right"
           WHERE output.source = "right"
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss10_subscription TO ss10;
         CREATE SUBSCRIPTION ss20_subscription TO ss20;
         START;
@@ -145,7 +141,6 @@ Feature: Relay junction
         PARAMETRIZED BY by_source_one
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR ingestor_two
         FROM ingress_two MODE NO ACK
@@ -155,14 +150,12 @@ Feature: Relay junction
         PARAMETRIZED BY by_source_one
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE JUNCTION join_streams FROM ss1, ss2
         PARAMETRIZED BY by_source_one
         TO ss10
         INHERIT ALL
-        <flush_policy>
-        ON MESSAGE ERROR LOG;
+        <flush_policy>;
         CREATE SUBSCRIPTION ss10_subscription TO ss10;
         START;
       """
@@ -243,7 +236,6 @@ Feature: Relay junction
         PARAMETRIZED BY by_state_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR ingestor_one
         FROM ingress_one MODE NO ACK
@@ -253,7 +245,6 @@ Feature: Relay junction
         PARAMETRIZED BY by_state_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR ingestor_two
         FROM ingress_two MODE NO ACK
@@ -263,7 +254,6 @@ Feature: Relay junction
         PARAMETRIZED BY by_state_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE JUNCTION join_streams
         FROM ss1, ss2
@@ -272,8 +262,7 @@ Feature: Relay junction
         TO ss10
         INHERIT ALL
         SET source = relay_state.state_notifications.source
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss10_subscription TO ss10;
         START;
       """
@@ -327,8 +316,7 @@ Feature: Relay junction
         PARAMETRIZED BY by_join_streams
         TO ss10
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
 
     Examples:
@@ -383,7 +371,6 @@ Feature: Relay junction
         PARAMETRIZED BY by_default_state
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE JUNCTION apply_defaults
         FROM ss1
@@ -393,8 +380,7 @@ Feature: Relay junction
         INHERIT ALL
         SET source = relay_state.default_preferences.theme,
             note = relay_state.default_preferences.hint
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss10_subscription TO ss10;
         START;
       """
@@ -458,7 +444,6 @@ Feature: Relay junction
         PARAMETRIZED BY by_optional_default
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE JUNCTION apply_optional_defaults
         FROM ss1
@@ -467,8 +452,7 @@ Feature: Relay junction
         TO ss10
         INHERIT ALL
         SET note = relay_state.optional_preferences.hint
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss10_subscription TO ss10;
         START;
       """

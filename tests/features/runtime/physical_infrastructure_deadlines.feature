@@ -36,7 +36,6 @@ Feature: Physical infrastructure deadlines under domain pacing
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """
@@ -96,7 +95,6 @@ Feature: Physical infrastructure deadlines under domain pacing
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 100.0;
       """
@@ -146,7 +144,6 @@ Feature: Physical infrastructure deadlines under domain pacing
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """
@@ -235,7 +232,6 @@ Feature: Physical infrastructure deadlines under domain pacing
           PARAMETRIZED BY physical_wait_by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR physical_wait_input_ingestor
         FROM physical_wait_input_endpoint MODE NO ACK
@@ -246,7 +242,6 @@ Feature: Physical infrastructure deadlines under domain pacing
           PARAMETRIZED BY physical_wait_by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR physical_wait_processor FROM physical_wait_pending
         DEDUPLICATE ON input.id
@@ -256,8 +251,7 @@ Feature: Physical infrastructure deadlines under domain pacing
         TO physical_wait_output
           INHERIT ALL
           SET source = relay_state.physical_wait_preferences.theme
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION physical_wait_subscription TO physical_wait_output;
       START AT '1990-01-01T00:00:00Z' TIME RATE <rate>;
       """
@@ -334,7 +328,6 @@ Feature: Physical infrastructure deadlines under domain pacing
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER physical_ack_emitter
         FROM physical_ack_records
@@ -343,7 +336,6 @@ Feature: Physical infrastructure deadlines under domain pacing
         ENCODE USING physical_ack_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '1980-01-01T00:00:00Z' TIME RATE <rate>;
       """

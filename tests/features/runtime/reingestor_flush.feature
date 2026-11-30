@@ -41,15 +41,13 @@ Feature: Reingestor output flushing
           PARAMETRIZED BY by_ingress
           SET tenant = message.tenant, seq = message.seq
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR repartition FROM incoming
         TO repartitioned
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH EACH 500ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 500ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION repartitioned_subscription TO repartitioned;
       START;
       """

@@ -125,7 +125,7 @@ mod tests {
         format!(
             "CREATE RABBITMQ QUEUE EMITTER outgoing FROM events TO broker QUEUE '{queue}' MODE \
              {mode} RETRY POLICY BACKOFF 200ms MAX 3s ENCODE USING events_codec INHERIT ALL \
-             {batch} FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             {batch} FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
         )
     }
 
@@ -200,7 +200,7 @@ mod tests {
             "CREATE RABBITMQ EXCHANGE EMITTER outgoing FROM events TO broker EXCHANGE \
              '{exchange}' ROUTING KEY concat('orders.', input.category) MODE {mode} RETRY POLICY \
              BACKOFF 200ms MAX 3s ENCODE USING events_codec {envelope} INHERIT ALL {batch} FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             IMMEDIATE ON GENERAL ERROR LOG;"
         )
     }
 
@@ -271,14 +271,13 @@ mod tests {
     #[case::utf8_over_limit(exchange_statement(&"é".repeat(128), "NO ACK", "", ""))]
     #[case::without_routing_key(
         "CREATE RABBITMQ EXCHANGE EMITTER outgoing FROM events TO broker EXCHANGE 'events' MODE NO \
-         ACK RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING events_codec INHERIT ALL FLUSH IMMEDIATE \
-         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+         ACK RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING events_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
             .to_owned()
     )]
     #[case::mandatory_before_the_payload(
         "CREATE RABBITMQ EXCHANGE EMITTER outgoing FROM events TO broker EXCHANGE 'events' ROUTING \
          KEY input.category MANDATORY MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING \
-         events_codec INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+         events_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
             .to_owned()
     )]
     fn exchange_emitter_refuses_what_its_declaration_does_not_admit(#[case] text: String) {
@@ -336,8 +335,8 @@ mod tests {
             "CREATE RABBITMQ {entity} EMITTER outgoing FROM events TO broker {destination} MODE \
              NO ACK RETRY POLICY BACKOFF 1s MAX 3s ENCODE USING events_codec PERSISTENT MANDATORY \
              TIMESTAMP from_unix('second', 1700000000) PROPERTIES {{'content_type' = \
-             'application/json', 'priority' = 7 AS U8}} INHERIT ALL FLUSH IMMEDIATE ON MESSAGE \
-             ERROR LOG ON GENERAL ERROR LOG;"
+             'application/json', 'priority' = 7 AS U8}} INHERIT ALL FLUSH IMMEDIATE ON GENERAL \
+             ERROR LOG;"
         );
         let statement = parse_statement(&text).assured("the declared RabbitMQ envelope parses");
         let canonical = statement
@@ -392,7 +391,7 @@ mod tests {
             "CREATE RABBITMQ {entity} EMITTER outgoing FROM events TO broker {destination} MODE \
              ACK SEQUENTIAL ACK TIMEOUT 7s RETRY POLICY BACKOFF 1s MAX 3s ENCODE USING \
              events_codec MANDATORY INHERIT ALL BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             IMMEDIATE ON GENERAL ERROR LOG;"
         );
         let Statement::Create(create) = parse_statement(&text).assured("the emitter parses") else {
             panic!("CREATE is an emitter");

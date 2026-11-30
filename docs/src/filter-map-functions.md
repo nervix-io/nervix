@@ -74,7 +74,7 @@ in:
 | `DEDUPLICATE ON`, reorderer `BY`, and inferencer `INPUTS` | No | No | No | Yes |
 | Emitter `FROM ... WHERE`, route `SET`, `WHERE`, and `INVOKE`, `KEY` and other computed envelope values, HTTP `METHOD` and `PATH`, and SQS `FIFO GROUP` | No | No | Yes | Yes |
 | Emitter `VALUES` and OpenTelemetry `ATTRIBUTES` | No | No | No | Yes |
-| `ON MESSAGE ERROR SEND TO ... SET` | No | For a failure on a header-capable ingestor | No | Yes |
+| `ON ... ERROR` arm's `WHERE` and `SEND TO ... SET` | No | For a failure on a header-capable ingestor | No | Yes |
 | Materialized-state `DEFAULT` | No | No | No | No |
 | Session subscription `WHERE` | No | No | No | Yes |
 | Node selector | No | No | No | No |
@@ -181,7 +181,7 @@ Every builtin follows these rules unless its own description says otherwise:
 | Optional results | A result is optional when any argument is. `is_null`, `IS [NOT] DISTINCT FROM`, `now`, `uuid_v4`, `uuid_v7`, and `read_headers` are never optional; `coalesce`, `greatest`, and `least` are optional only when every argument is; and `TRY_CAST`, `JSON_VALUE`, `TRY_JSON_VALUE`, `nullif`, `LOOKUP_HASH_MAP`, `read_header`, `url_host`, `url_port`, `url_query`, `url_fragment`, `url_query_value`, the list functions `first`, `last`, `nth`, `sum`, `min`, `max`, and `mean`, and the [list statistics](#list-statistics) are always optional. An optional result initializes a required field only through an expression that is never null, such as `coalesce(<result>, <default>)`; assigning it directly is rejected when the statement is applied with `SET field '<field>' may be null but the output field is required`. |
 | Sensitivity | A result is sensitive when any argument is sensitive, including results such as `length(...)`, `is_null(...)`, and `count(...)` that do not contain the argument's value. A conditional is sensitive when its operand, any condition, or any result is. Literals and calls without arguments are not sensitive. Only `leak_sensitive(...)` removes sensitivity. |
 | Volatility | Every builtin is deterministic except `now()`, which returns one value for an execution, and `uuid_v4()` and `uuid_v7()`, which return a new value for every message. |
-| Errors | A function that can fail reports a per-message error and yields null for that message. Inside a conditional, only the selected arm can report one. [Errors](#errors) describes how an error reaches the message's error policy. |
+| Errors | A function that can fail reports a per-message error and yields null for that message. Inside a conditional, only the selected arm can report one. [Errors](#errors) describes how an error reaches the route's error arms. |
 
 Sensitivity is checked where a value is stored, never where it is only tested. Assigning a
 sensitive value to an output field that is not sensitive is rejected with `SET field '<field>'
@@ -207,8 +207,8 @@ the failed operation, and the message then takes its context's error handling:
 
 - A failure in route construction (`INHERIT`, `SET`, route `WHERE`, and `INVOKE`), in an ingestor's
   `FILTER WHERE` or `PARAMETRIZED BY ... SET`, in a generator route, and in an emitter's
-  `FROM ... WHERE`, route, or `VALUES` hands the message to the route's `ON MESSAGE ERROR` policy;
-  an ingestor `FILTER WHERE` failure goes to the policy of every route. `SET` runs before route
+  `FROM ... WHERE`, route, or `VALUES` offers the message to the route's error arms; an ingestor
+  `FILTER WHERE` failure is offered to the arms of every route. `SET` runs before route
   `WHERE`, so a `SET` failure is reported even for a message that `WHERE` would drop. A failed
   branch `SET` reports the `set` operation and the message `branch SET failed with`, the kind, the
   reason and the operation's range, and the error route reads the route's finalized output as
@@ -218,18 +218,18 @@ the failed operation, and the message then takes its context's error handling:
 - A failure in a session subscription's `WHERE` skips the record, and the session is told how many
   records the filter skipped.
 - Deduplication keys, reorderer `BY` expressions, `CORRELATE WHERE` conditions, inferencer `INPUTS`
-  mappings, and a reingestor's `PARAMETRIZED BY ... SET` have no message-error route. A reingestor whose
-  branch construction fails for one message fails every message of that batch: the failure is
+  mappings, and a reingestor's `PARAMETRIZED BY ... SET` are offered to no error arm. A reingestor
+  whose branch construction fails for one message fails every message of that batch: the failure is
   logged, and none of them is acknowledged. Keep expressions that can fail out of them, or guard
   them with a conditional, `TRY_CAST`, or `TRY_JSON_VALUE`.
 
-In an `ON MESSAGE ERROR SEND TO ... SET`, a function failure has the `error` scope below. Every
-failure an expression reports has the class `evaluation`; the kind appears in the message, which
-names the node, the program, the kind, and the reason, such as `junction 'enrich' FILTER-MAP side
-error division_by_zero: integer division by zero at 12..18`. The range at the end locates the
-failed operation within the route's program. When several operations fail for one message, the
-record reports the first. The scope is the one error record every error of a node has; [Runtime
-Message Errors](errors-and-diagnostics.md#runtime-message-errors) lists its eleven classes.
+In the `WHERE` and the `SEND TO ... SET` of an error arm, a function failure has the `error` scope
+below. Every failure an expression reports has the class `evaluation`; the kind appears in the
+message, which names the node, the program, the kind, and the reason, such as `junction 'enrich'
+FILTER-MAP side error division_by_zero: integer division by zero at 12..18`. The range at the end
+locates the failed operation within the route's program. When several operations fail for one
+message, the record reports the first. The scope is the one error record every error of a node has;
+[Runtime Message Errors](errors-and-diagnostics.md#runtime-message-errors) lists its eleven classes.
 
 | Field | Type | Holds |
 | --- | --- | --- |
@@ -948,7 +948,7 @@ SET amount = TRY_JSON_VALUE(input.payload, '$.amount' AS F64),
 ```
 
 To tell a malformed document from a missing value, route the message through `JSON_EXISTS` or
-`JSON_VALUE` and read the error in `ON MESSAGE ERROR`, where the error names the defect.
+`JSON_VALUE` and read the error in an `ON EVALUATION ERROR` arm, where the error names the defect.
 
 As with `TRY_CAST`, the result of `TRY_JSON_VALUE` and `JSON_VALUE` is optional, so it initializes a
 required field only through an expression that is never null, such as
@@ -1024,7 +1024,7 @@ values the earliest argument is returned, so `greatest(-0.0, 0.0)` is `-0.0` and
 `-0.0` inside a range that starts at `0.0`. A null argument produces a null result. A message whose
 low bound is above its high bound, or whose floating-point bound is NaN, reports an
 `invalid_argument` error, `clamp lower bound is above its upper bound` or `clamp bound is NaN`, and
-yields null, so give a route whose bounds can cross an `ON MESSAGE ERROR` policy. A message with a
+yields null, so give a route whose bounds can cross an `ON EVALUATION ERROR` arm. A message with a
 null argument is never failed.
 
 ## Context And Identity
@@ -2252,7 +2252,7 @@ rows themselves, so even a large value that left the window leaves no rounding b
 expression fails for it, when a floating-point argument of `SUM`, `AVG`, a variance, standard
 deviation, covariance, `CORR`, `PERCENTILE_LINEAR_HISTOGRAM`, or a sketch is NaN or infinite, or
 when it would exceed the window's [`MAX STATE SIZE`](processors.md#window-processor) or pane limit.
-A refused row is logged and not acknowledged, whatever the route's `ON MESSAGE ERROR` policy says;
+A refused row is logged and not acknowledged, and no route's error arms receive it;
 a non-finite argument is reported by the first function, in alphabetical order, of the structure
 that reads it, such as `AVG requires finite floating-point arguments`. At emission, a `SUM` that
 does not fit its type, such as `SUM of the window does not fit Float32`, or a statistic that
@@ -2592,7 +2592,6 @@ CREATE HTTP ENDPOINT INGESTOR access_intake
     INHERIT ALL
     UNPARAMETRIZED
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE JUNCTION describe_access
@@ -2616,8 +2615,7 @@ CREATE JUNCTION describe_access
         event_id = uuid_v7(),
         url_digest = hex_encode(sha256(bytes_from_utf8(lower(trim(input.url)))))
     WHERE NOT output.internal OR output.latency_band != 'fast'
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE WINDOW PROCESSOR access_latency
   FROM access_events
@@ -2629,8 +2627,7 @@ CREATE WINDOW PROCESSOR access_latency
     SET requests = COUNT(input.client),
         mean_latency = AVG(input.latency_ms),
         p90_latency = APPROX_QUANTILE(input.latency_ms, 90, 64),
-        distinct_clients = APPROX_COUNT_DISTINCT(input.client, 12)
-    ON MESSAGE ERROR LOG;
+        distinct_clients = APPROX_COUNT_DISTINCT(input.client, 12);
 
 COMMIT;
 ```

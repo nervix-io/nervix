@@ -21,16 +21,15 @@ Feature: Client emitters
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         TO invoices INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders, invoices
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -89,20 +88,18 @@ Feature: Client emitters
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER first_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER second_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And <session> is connected to the leader node
@@ -140,14 +137,13 @@ Feature: Client emitters
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START AT '2030-01-01T00:00:00Z' TIME RATE 2.0;
       """
     And client "app" is connected to the leader node
@@ -194,14 +190,13 @@ Feature: Client emitters
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And <session> is connected to the leader node
@@ -248,8 +243,7 @@ Feature: Client emitters
         INHERIT id
         SET cents = input.amount * 100
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -311,14 +305,13 @@ Feature: Client emitters
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "entry"
@@ -386,8 +379,7 @@ Feature: Client emitters
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET secret = input.secret
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """
@@ -399,8 +391,7 @@ Feature: Client emitters
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET secret = leak_sensitive(input.secret)
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
   @client_emitter
@@ -422,7 +413,6 @@ Feature: Client emitters
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
@@ -430,8 +420,7 @@ Feature: Client emitters
         INHERIT id
         SET cents = input.amount * 100
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And <session> is connected to the leader node
@@ -483,7 +472,6 @@ Feature: Client emitters
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
@@ -491,8 +479,7 @@ Feature: Client emitters
         INHERIT id
         SET cents = input.amount * 100
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -532,15 +519,14 @@ Feature: Client emitters
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         DETACHED
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -580,14 +566,13 @@ Feature: Client emitters
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 2s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -613,7 +598,7 @@ Feature: Client emitters
       | 3            |
 
   @client_emitter
-  Scenario Outline: Application rejection finishes the batch through the message error policy
+  Scenario Outline: Application rejection finishes the batch through the error arms
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -625,14 +610,13 @@ Feature: Client emitters
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -656,7 +640,7 @@ Feature: Client emitters
       | 3            |
 
   @client_emitter
-  Scenario: One Arrow row larger than the client batch byte limit follows the message error policy
+  Scenario: One Arrow row larger than the client batch byte limit follows the error arms
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a 1 node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -668,14 +652,13 @@ Feature: Client emitters
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1KiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1KiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -700,14 +683,13 @@ Feature: Client emitters
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK PARALLEL MAX 2 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START AT '2030-01-01T00:00:00Z' TIME RATE 2.0;
       """
     And client "app" is connected to the leader node
@@ -769,14 +751,13 @@ Feature: Client emitters
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And <session> is connected to the leader node
@@ -848,8 +829,7 @@ Feature: Client emitters
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And <session> is connected to the leader node
@@ -882,14 +862,13 @@ Feature: Client emitters
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "before" is connected to the server process

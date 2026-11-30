@@ -35,7 +35,6 @@ Feature: ZeroMQ emission
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
@@ -45,7 +44,6 @@ Feature: ZeroMQ emission
         CREATE ZEROMQ PUSH EMITTER zeromq_notifications FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -116,7 +114,6 @@ Feature: ZeroMQ emission
         PARAMETRIZED BY by_state_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR notifications_ingestor
         FROM notifications_ingress MODE NO ACK
@@ -126,7 +123,6 @@ Feature: ZeroMQ emission
         PARAMETRIZED BY by_state_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
@@ -139,7 +135,6 @@ Feature: ZeroMQ emission
         INHERIT ALL EXCEPT source
         SET source = relay_state.state_notifications.source
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -189,7 +184,6 @@ Feature: ZeroMQ emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
@@ -200,7 +194,6 @@ Feature: ZeroMQ emission
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 2s
         ENCODE USING notification_codec
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

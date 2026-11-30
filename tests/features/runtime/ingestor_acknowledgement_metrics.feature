@@ -26,8 +26,7 @@ Feature: Ingestor acknowledgement and lifecycle interactions
         OFFSET BY CONSUMER GROUP 'ack_outcomes_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """
@@ -128,12 +127,10 @@ Feature: Ingestor acknowledgement and lifecycle interactions
         OFFSET BY CONSUMER GROUP 'ack_timeout_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 2s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR pairing FROM events
         WIDTH 2 MESSAGES STEP 2 MESSAGES UNPARAMETRIZED
-        TO pairs SET first_user = FIRST(input.user_id), samples = COUNT(input.user_id)
-        ON MESSAGE ERROR LOG;
+        TO pairs SET first_user = FIRST(input.user_id), samples = COUNT(input.user_id);
       CREATE PLACEMENT keep_window_local FROM measured TO pairing REQUIRE COLOCATION;
       CREATE SUBSCRIPTION pairs_subscription TO pairs;
       START;
@@ -220,8 +217,7 @@ Feature: Ingestor acknowledgement and lifecycle interactions
         OFFSET BY CONSUMER GROUP 'quiesce_suspend_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """
@@ -306,8 +302,7 @@ Feature: Ingestor acknowledgement and lifecycle interactions
         FROM rabbit_main QUEUE 'lost_broker_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """
@@ -413,13 +408,11 @@ Feature: Ingestor acknowledgement and lifecycle interactions
         FROM rabbit_main QUEUE 'failed_trees_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER forwarded FROM events
         TO receiver_api METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """

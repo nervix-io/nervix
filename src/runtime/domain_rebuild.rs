@@ -855,8 +855,8 @@ impl Runtime {
         .await
         .change_context(ExecutionBuildError::BindProcessorPlans)
         .change_context_lazy(build)?;
-        let message_error_plans = Arc::new(
-            BoundMessageErrorRoutes::bind(
+        let error_arms = Arc::new(
+            BoundErrorArms::bind(
                 revision.message_errors.clone(),
                 MessageErrorRouteBindingContext {
                     immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
@@ -1004,7 +1004,7 @@ impl Runtime {
                     domain,
                     DomainRoutingSnapshot {
                         passive_only: false,
-                        message_error_plans,
+                        error_arms,
                         message_errors: MessageErrorCounters::resolve(
                             &self.inner.metrics,
                             domain,
@@ -1183,8 +1183,8 @@ impl Runtime {
                 )
             })
             .collect::<HashMap<_, _>>();
-        let message_error_plans = Arc::new(
-            BoundMessageErrorRoutes::bind(
+        let error_arms = Arc::new(
+            BoundErrorArms::bind(
                 revision.message_errors.clone(),
                 MessageErrorRouteBindingContext {
                     immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
@@ -1214,7 +1214,7 @@ impl Runtime {
                 domain,
                 DomainRoutingSnapshot {
                     passive_only: true,
-                    message_error_plans,
+                    error_arms,
                     message_errors,
                     relay_schemas,
                     relay_services,

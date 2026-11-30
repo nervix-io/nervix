@@ -399,10 +399,10 @@ output row. It also selects the original record exposed through route
 expressions such as `input.field`. A source token does not add an ACK use.
 
 If the guest drops an input row, put that row's token set in `acked`. To fail it
-directly without invoking the processor message error policy, put it in
-`nacked` with a reason.
+directly without offering it to the route's error arms, put it in `nacked` with a reason.
 
-Use `message_errors` for per-message guest errors that must be handled through `ON MESSAGE ERROR` (`IGNORE`, `LOG`, or `SEND TO`). Global errors are not part of the ACK sidecar because they are guest/node state, not message lineage.
+Use `message_errors` for per-message guest errors that the route's error arms must handle. Global
+errors are not part of the ACK sidecar because they are guest/node state, not message lineage.
 
 Guests may expose this optional global-error channel:
 
@@ -668,7 +668,7 @@ callback at a time, in this order:
 2. It validates the callback's output as a whole. Output that fails validation dispatches nothing,
    and every input the branch holds goes through `ON GLOBAL ERROR` instead.
 3. It dispatches the output rows to their relays, negatively acknowledges the `nacked` inputs, and
-   routes `message_errors` through the route's `ON MESSAGE ERROR` policy. It holds back the success
+   offers `message_errors` to the route's error arms. It holds back the success
    of every other input the callback decided: inputs carried into output rows, `acked` inputs,
    handled message errors, and inputs that `ON GLOBAL ERROR IGNORE` accepts after a failed
    callback. Output reaches downstream nodes, and can reach emitters, while its checkpoint is still on

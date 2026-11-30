@@ -25,8 +25,7 @@ Feature: Inferencer resources
         UNPARAMETRIZED
         TO scored
         SET score = score
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the background command request has not completed within "2s"
     When bulk execution on node "{{inspection_leader}}" is released
@@ -87,7 +86,6 @@ Feature: Inferencer resources
         PARAMETRIZED BY by_feature_source
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_model FROM features
         USING RESOURCE fraud_model VERSION 1
@@ -97,8 +95,7 @@ Feature: Inferencer resources
         PARAMETRIZED BY by_feature_source
         TO scored
         SET score = score
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command output contains
       """
@@ -138,8 +135,7 @@ Feature: Inferencer resources
         UNPARAMETRIZED
         TO scored
         SET score = score
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error message contains "Protobuf parsing failed" exactly once
 
@@ -190,7 +186,6 @@ Feature: Inferencer resources
         PARAMETRIZED BY by_feature_source
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_model FROM features
         USING RESOURCE fraud_model VERSION 1
@@ -200,8 +195,7 @@ Feature: Inferencer resources
         PARAMETRIZED BY by_feature_source
         TO scored
         SET score = <output_tensor>
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Examples:
       | cluster_size | replica_count | vector_type   | score_type    | model_file        | input_tensor | output_tensor | input_dimensions | output_dimensions | tensor_type       | expected_error                       |
@@ -239,8 +233,7 @@ Feature: Inferencer resources
         UNPARAMETRIZED
         TO scored
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -265,8 +258,7 @@ Feature: Inferencer resources
         UNPARAMETRIZED
         TO scored
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -298,8 +290,7 @@ Feature: Inferencer resources
         UNPARAMETRIZED
         TO scored
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -337,8 +328,7 @@ Feature: Inferencer resources
         UNPARAMETRIZED
         TO scored
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command output contains
       """
@@ -391,7 +381,6 @@ Feature: Inferencer resources
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER observe_execution_time FROM inference_values
         USING RESOURCE inference VERSION 1
@@ -406,8 +395,7 @@ Feature: Inferencer resources
         UNPARAMETRIZED
         TO inference_results
         SET result = result
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION inference_results_subscription TO inference_results;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -452,7 +440,6 @@ Feature: Inferencer resources
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER transform_matrix FROM matrices
         USING RESOURCE inference VERSION 1
@@ -462,8 +449,7 @@ Feature: Inferencer resources
         UNPARAMETRIZED
         TO transformed_matrices
         SET transformed = transformed
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -511,7 +497,6 @@ Feature: Inferencer resources
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_sequence FROM sequences
         USING RESOURCE inference VERSION 1
@@ -521,8 +506,7 @@ Feature: Inferencer resources
         UNPARAMETRIZED
         TO scored_sequences
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -573,7 +557,6 @@ Feature: Inferencer resources
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_sequence_batch FROM sequences
         COLLECT FOR 1h MAX BATCH SIZE 88B
@@ -584,8 +567,7 @@ Feature: Inferencer resources
         UNPARAMETRIZED
         TO scored_sequences
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -661,7 +643,6 @@ Feature: Inferencer resources
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_messages FROM features
         USING RESOURCE inference VERSION 1
@@ -672,11 +653,9 @@ Feature: Inferencer resources
         TO scored
         SET score = score
         FLUSH EACH 500ms MAX BATCH SIZE 16mb
-        ON MESSAGE ERROR LOG
         TO audited
         SET model_score = score
-        FLUSH EACH 500ms MAX BATCH SIZE 16mb
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 500ms MAX BATCH SIZE 16mb;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -746,7 +725,6 @@ Feature: Inferencer resources
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER batch_score_messages FROM features
         COLLECT FOR 1h MAX BATCH SIZE 48B
@@ -757,8 +735,7 @@ Feature: Inferencer resources
         UNPARAMETRIZED
         TO scored
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -849,7 +826,6 @@ Feature: Inferencer resources
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER branch_batch_score FROM features
         COLLECT FOR 1h MAX BATCH SIZE 512B
@@ -860,8 +836,7 @@ Feature: Inferencer resources
         PARAMETRIZED BY by_tenant
         TO scored
         SET scores = scores
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -935,7 +910,6 @@ Feature: Inferencer resources
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER score_defaults FROM features
         USING RESOURCE inference VERSION 1
@@ -948,8 +922,7 @@ Feature: Inferencer resources
         SET score = score,
             theme = relay_state.default_preferences.theme,
             hint = relay_state.default_preferences.hint
-        FLUSH EACH 500ms MAX BATCH SIZE 16mb
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 500ms MAX BATCH SIZE 16mb;
       """
     And these Plexus commands are executed on the leader node
       """

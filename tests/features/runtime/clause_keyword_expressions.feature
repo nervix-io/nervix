@@ -23,7 +23,7 @@ Feature: Clause keywords written inside expressions
       CREATE JUNCTION peak_readings
         FROM sensors WHERE (max(input.readings) > 10)
         UNPARAMETRIZED
-        TO peaks INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO peaks INHERIT ALL FLUSH IMMEDIATE;
       CREATE CORRELATOR suffix_matches
         LEFT FROM sensors WHERE (right(left.name, 2) = 'ab')
         RIGHT FROM labels
@@ -33,7 +33,7 @@ Feature: Clause keywords written inside expressions
         ON CORRELATION TIMEOUT DROP, DROP
         UNPARAMETRIZED
         TO matched SET id = left.id, name = right.name, readings = left.readings
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       SHOW CREATE JUNCTION peak_readings;
       """
     Then the last command output contains
@@ -44,8 +44,7 @@ Feature: Clause keywords written inside expressions
         UNPARAMETRIZED
         TO peaks
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -66,8 +65,7 @@ Feature: Clause keywords written inside expressions
           SET id = left.id,
               name = right.name,
               readings = left.readings
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -79,8 +77,7 @@ Feature: Clause keywords written inside expressions
         UNPARAMETRIZED
         TO peaks
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE CORRELATOR suffix_matches
         LEFT FROM sensors WHERE right(left.name, 2) = 'ab'
         RIGHT FROM labels
@@ -94,8 +91,7 @@ Feature: Clause keywords written inside expressions
           SET id = left.id,
               name = right.name,
               readings = left.readings
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       SHOW CREATE CORRELATOR suffix_matches;
       """
     Then the last command output contains
@@ -127,19 +123,19 @@ Feature: Clause keywords written inside expressions
         FROM sensors
         FILTER WHERE max(input.readings) > 10
         UNPARAMETRIZED
-        TO peaks INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO peaks INHERIT ALL FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR distinct_peaks
         FROM sensors
         DEDUPLICATE ON coalesce(max(input.readings), 0)
         MAX TIME 10m
         UNPARAMETRIZED
-        TO distinct_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO distinct_readings INHERIT ALL FLUSH IMMEDIATE;
       CREATE REORDERER peaks_in_order
         FROM sensors
         BY coalesce(max(input.readings), 0)
         MAX TIME 10s
         UNPARAMETRIZED
-        TO ordered_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO ordered_readings INHERIT ALL FLUSH IMMEDIATE;
       SHOW CREATE DEDUPLICATOR distinct_peaks;
       """
     Then the last command output contains
@@ -152,8 +148,7 @@ Feature: Clause keywords written inside expressions
         UNPARAMETRIZED
         TO distinct_readings
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -169,8 +164,7 @@ Feature: Clause keywords written inside expressions
         UNPARAMETRIZED
         TO ordered_readings
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -188,8 +182,7 @@ Feature: Clause keywords written inside expressions
         UNPARAMETRIZED
         TO peaks
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

@@ -36,7 +36,6 @@ Feature: SQS emission
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SQS CLIENT sqs_main
         CONFIG {
@@ -48,7 +47,6 @@ Feature: SQS emission
         CREATE SQS QUEUE EMITTER sqs_notifications FROM notifications TO sqs_main QUEUE 'notifications_out_{{test_id}}' SEND <publishing_mode> MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -118,7 +116,6 @@ Feature: SQS emission
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -135,7 +132,7 @@ Feature: SQS emission
       INHERIT ALL
       INVOKE write_header(input.header_name, "test")
       FLUSH EACH 2s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR SEND TO emitter_errors
+      ON ANY ERROR SEND TO emitter_errors
       SET error_code = error.class,
           source_user_id = input.user_id
       ON GENERAL ERROR LOG;
@@ -205,7 +202,6 @@ Feature: SQS emission
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -221,7 +217,7 @@ Feature: SQS emission
       ENCODE USING note_codec
       INHERIT ALL
       FLUSH EACH 2s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR SEND TO emitter_errors
+      ON ANY ERROR SEND TO emitter_errors
       SET error_code = error.class,
           source_user_id = input.user_id
       ON GENERAL ERROR LOG;
@@ -291,7 +287,6 @@ Feature: SQS emission
       PARAMETRIZED BY by_tenant
       SET tenant = message.tenant
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -311,7 +306,6 @@ Feature: SQS emission
       ENCODE USING order_codec
       INHERIT ALL
       FLUSH EACH 1s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -380,7 +374,6 @@ Feature: SQS emission
       PARAMETRIZED BY by_tenant
       SET tenant = message.tenant
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -398,7 +391,6 @@ Feature: SQS emission
       INHERIT ALL
       WHERE input.sequence != (2 AS I64)
       FLUSH EACH 1s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -470,7 +462,6 @@ Feature: SQS emission
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -491,7 +482,7 @@ Feature: SQS emission
       INHERIT ALL
       WHERE input.sequence != (3 AS I64)
       FLUSH EACH 1s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR SEND TO rejected_orders
+      ON ANY ERROR SEND TO rejected_orders
         SET tenant = input.tenant,
             sequence = input.sequence,
             error_code = error.class,
@@ -568,7 +559,6 @@ Feature: SQS emission
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -588,7 +578,6 @@ Feature: SQS emission
         write_header('user', input.user_id),
         write_header('digest', hex_decode('00ff10'))
       FLUSH EACH 100ms MAX BATCH SIZE 2MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -650,7 +639,6 @@ Feature: SQS emission
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -668,7 +656,6 @@ Feature: SQS emission
       DEDUPLICATION ID input.order_id
       INHERIT ALL
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -725,7 +712,6 @@ Feature: SQS emission
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -742,7 +728,6 @@ Feature: SQS emission
       DELAY 5s
       INHERIT ALL
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -794,7 +779,6 @@ Feature: SQS emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
@@ -806,7 +790,7 @@ Feature: SQS emission
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,

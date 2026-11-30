@@ -35,7 +35,6 @@ Feature: Relay metrics
         PARAMETRIZED BY by_relay_metrics_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -166,7 +165,6 @@ Feature: Relay metrics
         PARAMETRIZED BY by_relay_buffer_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR relay_buffer_forwarder FROM notifications
@@ -175,8 +173,7 @@ Feature: Relay metrics
         PARAMETRIZED BY by_relay_buffer_source
         TO forwarded_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications WHERE user_id = 42;
       START;
@@ -238,7 +235,6 @@ Feature: Relay metrics
         PARAMETRIZED BY by_relay_metrics_drain_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -312,7 +308,6 @@ Feature: Relay metrics
         PARAMETRIZED BY by_relay_metrics_restart_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """

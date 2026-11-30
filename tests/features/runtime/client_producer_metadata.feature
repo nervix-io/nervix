@@ -19,14 +19,14 @@ Feature: Authenticated client producer metadata
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO observations INHERIT ALL SET who = metadata.user, path = 'all'
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT PRODUCER INGESTOR alice_only FROM SCHEMA event
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
         FILTER WHERE metadata.user = 'metadata_alice'
         TO observations INHERIT ALL SET who = 'metadata_alice', path = 'filtered'
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observed TO observations;
       START;
@@ -97,7 +97,7 @@ Feature: Authenticated client producer metadata
       CREATE HTTP ENDPOINT INGESTOR transport_user FROM intake
         MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO observations INHERIT ALL SET who = metadata.user
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
 

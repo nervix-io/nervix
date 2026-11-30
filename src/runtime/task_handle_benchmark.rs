@@ -296,7 +296,7 @@ impl TaskHandleBenchmark {
                 .increment_ingestor_quiesce_dropped(&self.quiesce_metrics, 1),
             TaskHandlePath::SubscriptionDrop => self.dropped.inc(),
             TaskHandlePath::ErrorRoutePublication => {
-                std::hint::black_box(&self.routing.load().message_error_plans);
+                std::hint::black_box(&self.routing.load().error_arms);
             }
         }
     }

@@ -218,8 +218,7 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
     let location = locator_template(&declared_locators);
     let template = format!(
         "CREATE {} INGESTOR <name>\n  FROM {from}{location}{}\n  MODE <mode>\n  ON QUIESCE \
-         <quiesce>{decode}\n  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG\n  \
-         ON GENERAL ERROR LOG;",
+         <quiesce>{decode}\n  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE\n  ON GENERAL ERROR LOG;",
         kind.phrase(),
         option_template(declared_options),
     );
@@ -579,8 +578,7 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
     };
     format!(
         "CREATE {} EMITTER <name>\n  FROM <relay>\n  TO {destination}\n    MODE \
-         <mode>{body_clause}\n  <construction>{batch}\n  FLUSH IMMEDIATE\n  ON MESSAGE ERROR \
-         LOG\n  ON GENERAL ERROR LOG;",
+         <mode>{body_clause}\n  <construction>{batch}\n  FLUSH IMMEDIATE\n  ON GENERAL ERROR LOG;",
         kind.phrase()
     )
 }

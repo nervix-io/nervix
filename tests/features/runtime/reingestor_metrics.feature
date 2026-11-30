@@ -38,22 +38,19 @@ Feature: Reingestor metrics
         PARAMETRIZED BY by_reingestor_metrics_source
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REINGESTOR reingestor_metrics_node FROM notifications
         TO tenant_notifications
         INHERIT ALL
         PARAMETRIZED BY by_reingestor_metrics_node
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REINGESTOR audit_reingestor_metrics_node FROM notifications
         TO audit_notifications
         INHERIT ALL
         PARAMETRIZED BY by_audit_reingestor_metrics_node
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION tenant_notifications_subscription TO tenant_notifications;
         CREATE SUBSCRIPTION audit_notifications_subscription TO audit_notifications;
         START;

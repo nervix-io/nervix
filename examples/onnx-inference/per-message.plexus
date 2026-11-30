@@ -30,4 +30,4 @@ CREATE INFERENCER score_message
   TO output
     SET scores = scores
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR IGNORE;
+    ON ANY ERROR DROP;

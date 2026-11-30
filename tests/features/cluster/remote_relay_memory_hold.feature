@@ -28,13 +28,13 @@ Feature: Remote relay delivery held back while the relay memory budget is full
           MODE NO ACK
           ON QUIESCE SUSPEND DECODE USING remote_hold_codec
         TO remote_hold_records INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 1s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+          FLUSH EACH 1s MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER remote_hold_emitter
         FROM remote_hold_records
         TO remote_hold_kafka TOPIC 'remote_hold_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING remote_hold_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed on the leader node
@@ -122,7 +122,7 @@ Feature: Remote relay delivery held back while the relay memory budget is full
           MODE NO ACK
           ON QUIESCE SUSPEND DECODE USING full_hold_codec
         TO full_hold_first INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 1s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+          FLUSH EACH 1s MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR full_hold_second_ingestor
         FROM full_hold_kafka TOPIC 'full_hold_second_in_{{test_id}}'
@@ -131,18 +131,18 @@ Feature: Remote relay delivery held back while the relay memory budget is full
           MODE NO ACK
           ON QUIESCE SUSPEND DECODE USING full_hold_codec
         TO full_hold_second INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 1s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+          FLUSH EACH 1s MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER full_hold_first_emitter
         FROM full_hold_first
         TO full_hold_kafka TOPIC 'full_hold_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING full_hold_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER full_hold_second_emitter
         FROM full_hold_second
         TO full_hold_kafka TOPIC 'full_hold_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING full_hold_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed on the leader node

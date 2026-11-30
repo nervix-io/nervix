@@ -1782,7 +1782,7 @@ pub(super) fn run(
     drop(retained_batch);
     emit(&format!("OUTCOME {}", producer.outcome(first)?))?;
 
-    // An application rejection finishes the batch through the emitter's message error policy.
+    // An application rejection finishes the batch through the emitter's error arms.
     let second_batch = BatchReference::build(&input_schema, &[Row::plain(10, "beta")])?;
     let second = producer.submit(&second_batch, None).map_err(failed)?;
     emit("SUBMITTED second")?;

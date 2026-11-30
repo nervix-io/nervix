@@ -20,8 +20,7 @@ Feature: Typed bytes and native encoding functions
       CREATE HTTP ENDPOINT INGESTOR binary_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING binary_event_codec
-        TO binary_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO binary_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT binary_api CONFIG {
         'endpoint' = '{{http_receiver.binary_api}}', 'timeout_ms' = 5000
       };
@@ -30,8 +29,7 @@ Feature: Typed bytes and native encoding functions
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING binary_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed on the leader node
@@ -100,7 +98,6 @@ Feature: Typed bytes and native encoding functions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION binary_transform
         FROM text_inputs
@@ -113,8 +110,7 @@ Feature: Typed bytes and native encoding functions
               restored = bytes_to_utf8(base64_decode(base64_encode(bytes_from_utf8(input.raw)))),
               sha_hex = hex_encode(sha256(output.binary)),
               fast_hash = xxh3_64(output.binary)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION binary_outputs_subscription TO binary_outputs;
       START;
       """
@@ -158,7 +154,6 @@ Feature: Typed bytes and native encoding functions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION binary_transform
         FROM encoded_inputs
@@ -168,7 +163,7 @@ Feature: Typed bytes and native encoding functions
               prefix = hex_decode('00ff'),
               payload = hex_decode(input.encoded)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO binary_errors
+          ON ANY ERROR SEND TO binary_errors
             SET id = input.id,
                 error_code = error.class,
                 operation = error.operation,
@@ -214,7 +209,6 @@ Feature: Typed bytes and native encoding functions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION binary_transform
         FROM binary_inputs
@@ -222,8 +216,7 @@ Feature: Typed bytes and native encoding functions
         TO binary_texts
           INHERIT id
           SET hexadecimal = hex_encode(input.payload)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION binary_texts_subscription TO binary_texts;
       START;
       """
@@ -265,7 +258,6 @@ Feature: Typed bytes and native encoding functions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION binary_transform
         FROM binary_inputs
@@ -275,8 +267,7 @@ Feature: Typed bytes and native encoding functions
           SET encoded = base64_encode(input.secret),
               digest = sha256(input.secret),
               fast_hash = xxh3_64(input.secret)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION binary_outputs_subscription TO binary_outputs;
       START;
       """

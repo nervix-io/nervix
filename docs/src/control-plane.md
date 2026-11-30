@@ -518,7 +518,7 @@ an entity or domain pause is active. Memory-pressure shedding consults the same 
 operator `PAUSE` or `RESUME` statement.
 
 - `DYNAMIC` changes do not pause ingestion. Relay capacity; processor filters, source predicates,
-  collection, route construction, route flush, and same-target message-error policies;
+  collection, route construction, route flush, and error arms that keep the same error relays;
   deduplicator/reorderer `MAX TIME`; emitter flush policy; placement definitions; and a VHOST
   moving to another version of the TLS resource it already binds are hot-applied while retaining
   buffered and branch-local state when ownership stays fixed. A placement definition is a dynamic
@@ -537,15 +537,15 @@ operator `PAUSE` or `RESUME` statement.
   old ordering buffers before swapping. Relay materialized-state changes update membership in
   place. Emitter source-predicate, emitter, publishing-mode (including any confirmation window,
   timeout, or retry-policy variable), client, codec, envelope, construction, input-collection,
-  attachment and general error policy changes drain and replace only the affected emitter task,
-  whether `SET TO` restates the destination or an operation changes one part of it in place. Every ingestor alteration quiesces and drains
-  only the affected ingestor instances under their declared ingestor mode, then starts their desired
-  ingestor configuration from the published schedule. A `SET QUIESCE` operation still uses this
-  level; the mode active when the hold began governs that hold. A client ingestor suspends
-  admission for the hold, and its producers stay attached across the swap unless the alteration
-  changed their endpoint contract; see [Client Ingestors](./ingestors.md#client-ingestors).
-  Reingestor alterations replace their relay consumers and
-  branch-entrypoint wiring; generator alterations quiesce and replace their timed task after
+  attachment, error arm and general error policy changes drain and replace only the affected emitter
+  task, whether `SET TO` restates the destination or an operation changes one part of it in place.
+  Every ingestor alteration quiesces and drains only the affected ingestor instances under their
+  declared ingestor mode, then starts their desired ingestor configuration from the published
+  schedule. A `SET QUIESCE` operation still uses this level; the mode active when the hold began
+  governs that hold. A client ingestor suspends admission for the hold, and its producers stay
+  attached across the swap unless the alteration changed their endpoint contract; see [Client
+  Ingestors](./ingestors.md#client-ingestors). Reingestor alterations replace their relay consumers
+  and branch-entrypoint wiring; generator alterations quiesce and replace their timed task after
   flushing pending route output.
   Correlator, window-processor, inferencer, and WASM-processor structural changes use this level
   as well. A WASM processor participates like every other stateful node: the host gates its input

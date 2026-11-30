@@ -37,8 +37,7 @@ Feature: Explicit branches
         PARAMETRIZED BY by_output_tenant
         TO output_notifications
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -95,7 +94,6 @@ Feature: Explicit branches
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;

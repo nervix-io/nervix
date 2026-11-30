@@ -11,7 +11,7 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::num::NonZeroUsize;
+use std::{collections::BTreeSet, num::NonZeroUsize};
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,8 @@ use strum::{AsRefStr, IntoStaticStr};
 use crate::{
     CreateDeduplicator, CreateEmitter, CreateGenerator, CreateIngestor, CreateJunction,
     CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateWireSchema, EmitterName,
-    IngestorInput, MessageErrorPolicy, Model, ModelKind, ModelName, NodeRef, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, RelayName, VhostName, WasmStateReset,
+    IngestorInput, Model, ModelKind, ModelName, NodeRef, ProcessorInputs, ProcessorOutput,
+    ProcessorOutputs, RelayName, VhostName, WasmStateReset,
 };
 
 mod commit;
@@ -219,7 +219,7 @@ declare_model_change_aspects! {
     ProcessorRouteConstruction => Dynamic, None, false;
     ProcessorRouteFlushPolicy => Dynamic, None, false;
     ProcessorCollectPolicy => Dynamic, None, false;
-    ProcessorMessageErrorPolicy => Dynamic, None, false;
+    ProcessorErrorArms => Dynamic, None, false;
     ProcessorErrorRouteTargets => EntityPause, None, false;
     ProcessorInputs => EntityPause, None, false;
     ProcessorRoutes => EntityPause, None, false;
@@ -241,7 +241,8 @@ declare_model_change_aspects! {
     EmitterFlushPolicy => Dynamic, None, false;
     EmitterBatchPolicy => EntityPause, None, false;
     EmitterConstruction => EntityPause, None, false;
-    EmitterErrorPolicies => EntityPause, None, false;
+    EmitterErrorArms => EntityPause, None, false;
+    EmitterGeneralError => EntityPause, None, false;
     EmitterMaterializedState => EntityPause, None, false;
     EmitterInstances => EntityPause, None, false;
     IngestorSource => EntityPause, None, false;
@@ -1271,7 +1272,7 @@ fn compare_processor_outputs(
         return;
     }
 
-    if message_error_targets(base_routes) != message_error_targets(candidate_routes) {
+    if error_route_targets(base_routes) != error_route_targets(candidate_routes) {
         changes.push(ModelChangeAspect::ProcessorErrorRouteTargets);
     }
 
@@ -1280,14 +1281,14 @@ fn compare_processor_outputs(
             relay: base_relay,
             construction: base_construction,
             flush_policy: base_flush,
-            message_error_policy: base_message_error,
+            error_arms: base_error_arms,
             parametrization: base_branch,
         } = base;
         let ProcessorOutput {
             relay: candidate_relay,
             construction: candidate_construction,
             flush_policy: candidate_flush,
-            message_error_policy: candidate_message_error,
+            error_arms: candidate_error_arms,
             parametrization: candidate_branch,
         } = candidate;
         debug_assert_eq!(base_relay, candidate_relay);
@@ -1302,12 +1303,12 @@ fn compare_processor_outputs(
             changes.push(ModelChangeAspect::ProcessorRouteFlushPolicy);
             *has_dynamic_change = true;
         }
-        if base_message_error != candidate_message_error
+        if base_error_arms != candidate_error_arms
             && !changes
                 .aspects
                 .contains(&ModelChangeAspect::ProcessorErrorRouteTargets)
         {
-            changes.push(ModelChangeAspect::ProcessorMessageErrorPolicy);
+            changes.push(ModelChangeAspect::ProcessorErrorArms);
             *has_dynamic_change = true;
         }
     }
@@ -1331,16 +1332,12 @@ fn routes_are_permutation(base: &[ProcessorOutput], candidate: &[ProcessorOutput
     true
 }
 
-fn message_error_targets(routes: &[ProcessorOutput]) -> Vec<&RelayName> {
-    let mut targets = routes
-        .iter()
-        .filter_map(|route| match &route.message_error_policy {
-            MessageErrorPolicy::Dlq { relay, .. } => Some(relay),
-            MessageErrorPolicy::Ignore | MessageErrorPolicy::Log => None,
-        })
-        .collect::<Vec<_>>();
-    targets.sort_by(|left, right| left.as_str().cmp(right.as_str()));
-    targets.dedup();
+/// Every relay an error arm of a route sends to, once each.
+fn error_route_targets(routes: &[ProcessorOutput]) -> BTreeSet<&RelayName> {
+    let mut targets = BTreeSet::new();
+    for route in routes {
+        targets.extend(route.error_arms.send_relays());
+    }
     targets
 }
 
@@ -1355,7 +1352,8 @@ fn emitter_change_aspects(base: &CreateEmitter, candidate: &CreateEmitter) -> Mo
         connector: base_emitter,
         batch: base_batch,
         flush_policy: base_flush_policy,
-        error_policies: base_error_policies,
+        error_arms: base_error_arms,
+        general_error_policy: base_general_error_policy,
         mode: base_mode,
         construction: base_construction,
         materialized_state: base_materialized_state,
@@ -1370,7 +1368,8 @@ fn emitter_change_aspects(base: &CreateEmitter, candidate: &CreateEmitter) -> Mo
         connector: candidate_emitter,
         batch: candidate_batch,
         flush_policy: candidate_flush_policy,
-        error_policies: candidate_error_policies,
+        error_arms: candidate_error_arms,
+        general_error_policy: candidate_general_error_policy,
         mode: candidate_mode,
         construction: candidate_construction,
         materialized_state: candidate_materialized_state,
@@ -1410,8 +1409,11 @@ fn emitter_change_aspects(base: &CreateEmitter, candidate: &CreateEmitter) -> Mo
     if base_construction != candidate_construction {
         changes.push(ModelChangeAspect::EmitterConstruction);
     }
-    if base_error_policies != candidate_error_policies {
-        changes.push(ModelChangeAspect::EmitterErrorPolicies);
+    if base_error_arms != candidate_error_arms {
+        changes.push(ModelChangeAspect::EmitterErrorArms);
+    }
+    if base_general_error_policy != candidate_general_error_policy {
+        changes.push(ModelChangeAspect::EmitterGeneralError);
     }
     if base_materialized_state != candidate_materialized_state {
         changes.push(ModelChangeAspect::EmitterMaterializedState);
@@ -1456,13 +1458,14 @@ mod tests {
     use crate::{
         AckMode, CreateDeduplicator, CreateEmitter, CreateGenerator, CreateIngestor,
         CreateJunction, CreateReingestor, CreateRelay, CreateReorderer, EmitterBody, EmitterEntity,
-        EndpointIngestMode, ErrorPolicies, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor,
-        HttpIngestor, IngestTimestampSource, IngestorEntity, InputCollectPolicy, Literal,
-        MaterializedRelayState, MaterializedStateDependency, MaterializedStatePolicy,
-        MessageErrorPolicy, Model, ModelChangeAspect, ModelKind, NatsEmitter, NatsSubjectEmitter,
-        NodeParametrization, ProcessorInputWhere, ProcessorInputs, ProcessorOutput,
-        ProcessorOutputs, QuiesceLevel, RelayParametrization, RetryPolicy, ZeroMqEmitter,
-        ZeroMqPushEmitter,
+        EndpointIngestMode, ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArmPosition, ErrorArms,
+        ErrorArmsAlteration, ErrorClassSelector, FlushPolicy, GeneralErrorPolicy,
+        HttpEndpointIngestor, HttpIngestor, IngestTimestampSource, IngestorEntity,
+        InputCollectPolicy, Literal, MaterializedRelayState, MaterializedStateDependency,
+        MaterializedStatePolicy, MessageErrorClassGroup, Model, ModelChangeAspect, ModelKind,
+        NatsEmitter, NatsSubjectEmitter, NodeParametrization, ProcessorInputWhere, ProcessorInputs,
+        ProcessorOutput, ProcessorOutputs, QuiesceLevel, RelayParametrization, RetryPolicy,
+        ZeroMqEmitter, ZeroMqPushEmitter,
     };
 
     fn named<N>(raw: &str) -> N
@@ -1574,7 +1577,8 @@ mod tests {
                 interval: "1s".to_string(),
                 max_batch_size: "1MiB".to_string(),
             },
-            error_policies: ErrorPolicies::handled_by_log(),
+            error_arms: ErrorArms::NONE,
+            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: crate::RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -1766,12 +1770,16 @@ mod tests {
             QuiesceLevel::Dynamic,
         );
 
-        let mut error_policy = base.clone();
-        error_policy.output_routes.routes[0].message_error_policy = MessageErrorPolicy::Ignore;
+        let mut error_arms = base.clone();
+        error_arms.output_routes.routes[0].error_arms = ErrorArms::new(vec![ErrorArm {
+            class: ErrorClassSelector::Any,
+            where_clause: None,
+            body: ErrorArmBody::Handle(ErrorArmAction::Drop.into()),
+        }]);
         assert_single_aspect(
             Model::Junction(base),
-            Model::Junction(error_policy),
-            ModelChangeAspect::ProcessorMessageErrorPolicy,
+            Model::Junction(error_arms),
+            ModelChangeAspect::ProcessorErrorArms,
             QuiesceLevel::Dynamic,
         );
     }
@@ -1847,16 +1855,43 @@ mod tests {
             QuiesceLevel::EntityPause,
         );
 
-        let mut dlq = base;
-        dlq.output_routes.routes[0].message_error_policy = MessageErrorPolicy::Dlq {
-            relay: named("errors"),
-            assignments: Vec::new(),
-        };
+        let mut error_route = base;
+        error_route.output_routes.routes[0].error_arms = ErrorArms::new(vec![ErrorArm {
+            class: ErrorClassSelector::Any,
+            where_clause: None,
+            body: ErrorArmBody::Handle(
+                ErrorArmAction::SendTo {
+                    relay: named("errors"),
+                    assignments: Vec::new(),
+                }
+                .into(),
+            ),
+        }]);
         assert_single_aspect(
             Model::Junction(junction()),
-            Model::Junction(dlq),
+            Model::Junction(error_route.clone()),
             ModelChangeAspect::ProcessorErrorRouteTargets,
             QuiesceLevel::EntityPause,
+        );
+
+        // The relays are the same, so what changed is only which errors reach them.
+        let mut narrower = error_route.clone();
+        narrower.output_routes.routes[0]
+            .error_arms
+            .apply_alteration(&ErrorArmsAlteration::Add {
+                arm: ErrorArm {
+                    class: ErrorClassSelector::Group(MessageErrorClassGroup::Failed),
+                    where_clause: None,
+                    body: ErrorArmBody::Rethrow(Vec::new()),
+                },
+                position: Some(ErrorArmPosition::new(nonzero!(1u64))),
+            })
+            .expect("an arm is added above the first");
+        assert_single_aspect(
+            Model::Junction(error_route),
+            Model::Junction(narrower),
+            ModelChangeAspect::ProcessorErrorArms,
+            QuiesceLevel::Dynamic,
         );
     }
 

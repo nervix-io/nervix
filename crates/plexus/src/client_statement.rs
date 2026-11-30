@@ -1017,10 +1017,8 @@ mod tests {
             );
         }
 
-        let later_route = format!(
-            "{count}cpu_values = COLLECT_ARRAY(input.cpu) ON MESSAGE ERROR LOG TO others SET \
-             total = "
-        );
+        let later_route =
+            format!("{count}cpu_values = COLLECT_ARRAY(input.cpu) TO others SET total = ");
         assert_eq!(
             builtin_scopes(&later_route),
             [window_route(WindowBound::of_messages(3), unbounded, &[])]
@@ -1061,7 +1059,7 @@ mod tests {
                  output.device = "
             ),
             format!(
-                "{window} TO histories SET cpu_values = COLLECT_ARRAY(input.cpu) ON MESSAGE ERROR \
+                "{window} TO histories SET cpu_values = COLLECT_ARRAY(input.cpu) ON ANY ERROR \
                  SEND TO failures SET reason = "
             ),
             "CREATE WINDOW PROCESSOR history FROM readings WHERE ".to_string(),

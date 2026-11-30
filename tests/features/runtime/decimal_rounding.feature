@@ -34,7 +34,6 @@ Feature: Exact decimal rounding in Plexus
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rounding_codec
         TO rounding_inputs
           INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION round_values
         FROM rounding_inputs UNPARAMETRIZED
@@ -43,8 +42,7 @@ Feature: Exact decimal rounding in Plexus
               wide_matches = round(input.wide AS F64, input.wide_digits) = (input.wide_expected AS F64),
               narrow_matches = round(input.narrow AS F32, input.narrow_digits) = (input.narrow_expected AS F32),
               constant_matches = round('5.0321474762477604e-234' AS F64, 249) = ('5.03214747624776e-234' AS F64)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION rounded_values TO rounding_results;
       START;
       """

@@ -62,12 +62,10 @@ CREATE JUNCTION route_orders
         END
     WHERE output.amount >= 1000
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   TO routine_orders
     INHERIT ALL
     WHERE output.amount < 1000
-    FLUSH EACH 1s MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 1s MAX BATCH SIZE 1MiB;
 ```
 
 - `SET` initializes the one field `INHERIT ALL` cannot supply. Assignments run in order, and
@@ -88,7 +86,6 @@ CREATE REDIS PUBSUB EMITTER redis_high_value
     ENCODE USING order_tiered_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

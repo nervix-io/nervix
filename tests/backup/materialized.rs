@@ -37,7 +37,7 @@ async fn when_materialized_workload_is_created(world: &mut ScenarioWorld, relays
                TO summaries SET tenant = branch.tenant, relay = \"state_{index}\", length = \
              octet_length(relay_state.state_{index}.value), round = \
              relay_state.state_{index}.round
-                 FLUSH IMMEDIATE ON MESSAGE ERROR LOG;"
+                 FLUSH IMMEDIATE;"
         ));
     }
     commands.push_str(
@@ -47,7 +47,7 @@ async fn when_materialized_workload_is_created(world: &mut ScenarioWorld, relays
     for index in 0..relays {
         commands.push_str(&format!(
             "TO state_{index} INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant \
-             FLUSH IMMEDIATE ON MESSAGE ERROR LOG "
+             FLUSH IMMEDIATE "
         ));
     }
     commands.push_str("ON GENERAL ERROR LOG; START;");

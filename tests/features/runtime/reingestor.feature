@@ -18,7 +18,7 @@ Feature: Reingestor repartitioning
       CREATE REINGESTOR route_orders FROM <inputs>
         TO routed_web_orders INHERIT ALL
         PARAMETRIZED BY web_by_tenant SET tenant = input.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -45,7 +45,7 @@ Feature: Reingestor repartitioning
       CREATE REINGESTOR route_orders FROM store_orders
         TO routed_web_orders INHERIT ALL
         PARAMETRIZED BY web_by_tenant SET tenant = input.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "reingestor 'route_orders' cannot use parametrization 'web_by_tenant' for both input relay 'web_orders' and output relay 'routed_web_orders'"
       """
@@ -56,7 +56,7 @@ Feature: Reingestor repartitioning
       ALTER REINGESTOR route_orders
         ADD ROUTE TO routed_store_orders INHERIT ALL
           PARAMETRIZED BY store_by_tenant SET tenant = input.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG,
+          FLUSH IMMEDIATE,
         DROP ROUTE TO routed_web_orders;
       """
     And these Plexus commands are executed on the leader node
@@ -71,8 +71,7 @@ Feature: Reingestor repartitioning
         TO routed_web_orders
           INHERIT ALL
           PARAMETRIZED BY web_by_tenant SET tenant = input.tenant
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -103,16 +102,16 @@ Feature: Reingestor repartitioning
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
         TO web_orders INHERIT ALL
         PARAMETRIZED BY web_by_tenant SET tenant = input.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR store_ingest FROM store_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
         TO store_orders INHERIT ALL
         PARAMETRIZED BY store_by_tenant SET tenant = input.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REINGESTOR combine_orders FROM web_orders, store_orders
         TO combined_orders INHERIT ALL
         PARAMETRIZED BY combined_by_tenant SET tenant = LOWER(input.tenant)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION combined_subscription TO combined_orders;
       START;
       """
@@ -196,7 +195,6 @@ Feature: Reingestor repartitioning
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REINGESTOR tenant_partition FROM notifications
         TO tenant_notifications
@@ -206,8 +204,7 @@ Feature: Reingestor repartitioning
           WHEN message.user_id = 42 THEN message.tenant
           ELSE 'fallback'
         END)
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION tenant_notifications_subscription TO tenant_notifications;
         START;
       """
@@ -270,14 +267,12 @@ Feature: Reingestor repartitioning
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG; CREATE REINGESTOR tenant_partition FROM notifications
         TO tenant_notifications
         INHERIT ALL
         PARAMETRIZED BY by_tenant_partition
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
@@ -288,7 +283,6 @@ Feature: Reingestor repartitioning
       CREATE ZEROMQ PUSH EMITTER ingestor_notifications_out FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications WHERE user_id = 1;
@@ -361,15 +355,13 @@ Feature: Reingestor repartitioning
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE REINGESTOR copy_notifications FROM notifications
         TO copied_notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
@@ -380,7 +372,6 @@ Feature: Reingestor repartitioning
       CREATE ZEROMQ PUSH EMITTER ingestor_notifications_out FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE SUBSCRIPTION copied_notifications_subscription TO copied_notifications;
@@ -443,19 +434,16 @@ Feature: Reingestor repartitioning
         PARAMETRIZED BY by_kafka_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REINGESTOR tenant_partition FROM notifications
         TO tenant_notifications
         INHERIT ALL
         PARAMETRIZED BY by_tenant_partition
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM tenant_notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -519,7 +507,6 @@ Feature: Reingestor repartitioning
         PARAMETRIZED BY by_kafka_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REINGESTOR tenant_partition FROM notifications
         DETACHED
@@ -527,12 +514,10 @@ Feature: Reingestor repartitioning
         INHERIT ALL
         PARAMETRIZED BY by_tenant_partition
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM tenant_notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -603,7 +588,6 @@ Feature: Reingestor repartitioning
         PARAMETRIZED BY by_reingest_default
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REINGESTOR tenant_partition FROM notifications
         USING MATERIALIZED STATE default_preferences DEFAULT { tenant = "unknown", user_id = 0, theme = "system", hint = "unset" }
@@ -611,8 +595,7 @@ Feature: Reingestor repartitioning
         INHERIT ALL
         PARAMETRIZED BY by_reingest_default_out
         SET tenant = relay_state.default_preferences.theme
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION tenant_notifications_subscription TO tenant_notifications;
         START;
       """
@@ -660,7 +643,6 @@ Feature: Reingestor repartitioning
         PARAMETRIZED BY by_reading_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR sensor_partition
         FROM readings WHERE input.sensor != 'ignored'
@@ -669,8 +651,7 @@ Feature: Reingestor repartitioning
         INHERIT ALL
         PARAMETRIZED BY by_reading_sensor
         SET sensor = message.sensor
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION sensor_readings_subscription TO sensor_readings;
       START;
       """
