@@ -384,6 +384,7 @@ mod task_status;
 
 mod scheduled_node;
 mod shared_clients;
+mod signaling_protocols;
 mod state_assignment;
 mod state_checkpoint_transfer;
 mod state_replication;

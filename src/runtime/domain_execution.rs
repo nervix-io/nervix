@@ -23,11 +23,10 @@
 #[cfg(test)]
 use error_stack::ResultExt as _;
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
-use nervix_connector_websockets::CompiledSignalingProtocol;
 
 #[cfg(test)]
 use super::domain_rebuild::ActivatedDomainSurfaces;
-use super::*;
+use super::{signaling_protocols::DomainSignalingProtocols, *};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum DomainRoutingError {
@@ -72,7 +71,7 @@ pub(crate) struct DomainRoutingSnapshot {
     /// not claimed yet.
     pub(super) relay_transitions: HashMap<RelayName, RelayPartitioning>,
     pub(super) codecs: HashMap<CodecName, Arc<CompiledCodec>>,
-    pub(super) signaling_protocols: HashMap<SignalingProtocolName, Arc<CompiledSignalingProtocol>>,
+    pub(super) signaling_protocols: DomainSignalingProtocols,
     pub(super) processor_plans: HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
 }
 
@@ -1704,7 +1703,12 @@ mod tests {
         assert!(execution.relay_schemas.contains_key("events"));
         assert!(execution.materialized_stream_specs.contains_key("events"));
         assert!(execution.materialized_stream_reads.contains_key("events"));
-        assert!(execution.signaling_protocols.contains_key("handshake"));
+        assert!(
+            execution
+                .signaling_protocols
+                .compiled(&named("handshake"))
+                .is_some()
+        );
         assert_eq!(
             execution.endpoint_routes["receive"].hostnames,
             vec!["events.example.com".to_string()]

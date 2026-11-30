@@ -4000,6 +4000,11 @@ their listeners execute on every live cluster node.
 A `WEBSOCKETS CLIENT` can declare `WITH SIGNALING PROTOCOL <name>` after its name. A server-side `WEBSOCKETS ENDPOINT` can declare the same clause
 after its `PATH`.
 
+A `WEBSOCKETS CONNECTION` ingestor opens with the declaration its client names when the ingestor
+starts. A protocol created, or dropped and created again, in a running domain is therefore the one a
+connection opens with once `ALTER WEBSOCKETS CONNECTION INGESTOR … SET CLIENT` gives it a client
+that names that protocol.
+
 A signaling protocol declares a wire format and expresses the whole handshake as
 [JAQ](./schemas-and-codecs.md#jaq-transformations) programs:
 
@@ -4128,7 +4133,9 @@ CREATE SIGNALING PROTOCOL protobuf_subscribe
 ```
 
 `VERSION` is mandatory. `VERSION LATEST` binds the highest completed version when the statement is
-applied, and the protocol stores that number. `SHOW CREATE SIGNALING PROTOCOL` renders it.
+applied, and the protocol stores that number. `SHOW CREATE SIGNALING PROTOCOL` renders it. A version
+whose sources do not compile, or do not declare both messages, is refused before anything is stored,
+also by `REBIND RESOURCE`.
 
 Protobuf decoding is permissive: unknown fields are kept and missing fields take
 their proto3 defaults, so nearly any binary frame decodes as the `WAIT MESSAGE`

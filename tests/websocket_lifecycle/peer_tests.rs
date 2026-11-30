@@ -2,10 +2,10 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Cancelled openings, replacement payload delivery, established-reset assertions,
-//!   scripted subprotocol answers, ping reports ordered around a held signaling handshake, how a
-//!   silent, oversized-message or failed-handshake peer reads the ending of the connection it never
-//!   read and of its replacement, and what a peer that never reads reports the client wrote on each
-//!   connection.
+//!   scripted subprotocol answers, a signaling handshake answered on every connection, ping reports
+//!   ordered around a held signaling handshake, how a silent, oversized-message or failed-handshake
+//!   peer reads the ending of the connection it never read and of its replacement, and what a peer
+//!   that never reads reports the client wrote on each connection.
 //! - **Depends on.** The shared WebSocket peer, execution primitives and the public protocol.
 //! - **Must not know.** Scenario state, connector internals or runtime ownership handles.
 
@@ -225,6 +225,51 @@ async fn a_subprotocol_peer_reports_each_offer_and_answers_every_connection_as_s
             panic!("the peer reports the refused upgrade too");
         };
         assert_eq!(offer.as_deref(), Some("v2.events"));
+        peer.stop().await;
+    })
+    .await
+    .assured("the fixture qualifies within its existing budget");
+}
+
+#[nervix_primitives::test]
+async fn a_signaling_peer_answers_the_subscription_of_every_connection() {
+    timeout(PEER_WAIT, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .assured("the fixture binds");
+        let address = listener.local_addr().assured("the listener has an address");
+        let peer = WebsocketPeer::signaling(listener);
+
+        // A client that cancels its opening, and one that cancels before it subscribes.
+        drop(
+            TcpStream::connect(address)
+                .await
+                .assured("the client reaches the listening fixture"),
+        );
+        drop(open_silent(address).await);
+
+        for _ in 0..2 {
+            nervix_primitives::task::consume_budget().await;
+            let mut socket = open_silent(address).await;
+            // A peer that answered an unsubscribed connection would be read before the pong.
+            socket
+                .send(Message::Ping(b"unsubscribed".to_vec()))
+                .await
+                .assured("the client pings before it subscribes");
+            let before = socket
+                .next()
+                .await
+                .assured("the peer answers the ping")
+                .assured("the pong is a valid frame");
+            assert!(matches!(before, Message::Pong(ref payload) if payload == b"unsubscribed"));
+            socket
+                .send(Message::Text("{\"op\":\"subscribe\"}".into()))
+                .await
+                .assured("the client subscribes");
+            assert_eq!(receive_text(&mut socket).await, "{\"ready\":true}");
+            assert_eq!(receive_text(&mut socket).await, "{\"user_id\":42}");
+            socket.close(None).await.assured("the client sends Close");
+        }
         peer.stop().await;
     })
     .await

@@ -91,8 +91,6 @@ pub(crate) enum IngestorConnectorStartError {
     ClientConfiguration,
     #[error("the node DNS resolver is not installed")]
     NodeDnsUnavailable,
-    #[error("missing signaling protocol '{protocol}'")]
-    SignalingProtocolMissing { protocol: SignalingProtocolName },
     #[error("endpoint '{endpoint}' is not instantiated")]
     EndpointNotInstantiated { endpoint: EndpointName },
     #[error("endpoint '{endpoint}' requires a signaling protocol for MODE ACK")]
@@ -1165,14 +1163,6 @@ mod tests {
                     domain: domain.clone(),
                 }),
                 "failed to bind an ingestor or reingestor of domain 'sales'",
-            ),
-            (
-                Report::new(IngestorConnectorStartError::SignalingProtocolMissing {
-                    protocol: named("handshake"),
-                })
-                .change_context(initialize()),
-                "failed to initialize ingestor 'orders_ingestor' in domain 'sales': missing \
-                 signaling protocol 'handshake'",
             ),
             (
                 Report::new(IngestorConnectorStartError::EndpointNotInstantiated {
