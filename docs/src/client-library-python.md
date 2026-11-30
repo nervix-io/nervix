@@ -246,9 +246,9 @@ and the branch key's fields.
 `Session.next_event` waits for the next event of any subscription the session holds. A `ROWS` event
 reads each column as Python values: an `int`, `float`, `bool`, `str` or `bytes`, the nanoseconds
 since the Unix epoch for a `DATETIME`, the signed nanoseconds of a `DURATION` as an `int`, a `list`
-for a list, `None` for a null, and `REDACTED` for a
-value the server withheld because its field is sensitive. `states` tells the three apart, and the
-branch key is read from its own `Part`.
+for a list, `None` for a null, and `REDACTED` for a value the server withheld because its field is
+sensitive. `states` tells the three apart, and the branch key is read from its own `Part`. Keep a
+duration as its `int`: a `datetime.timedelta` holds whole microseconds and would lose the rest.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_subscriptions.py:read_rows}}
@@ -450,9 +450,10 @@ An open the cluster cannot serve raises `RejectedError`, and its `open_refusal` 
 ```
 
 Build a batch with a `BatchBuilder` for the producer's `schema`, one level of a column at a time:
-`states` for a nullable column, `offsets` for each list level, and `fixed` or `varlen` for the values.
-Every call copies what it is given. `Producer.submit` waits for credit and returns the submission's
-id, and `pending` lists what the producer holds.
+`states` for a nullable column, `offsets` for each list level, and `fixed` or `varlen` for the
+values. A `DURATION` field is `FieldType.DURATION`, and `fixed` takes its signed nanoseconds as
+64-bit integers in native byte order. Every call copies what it is given. `Producer.submit` waits
+for credit and returns the submission's id, and `pending` lists what the producer holds.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:submit_built}}
@@ -665,8 +666,8 @@ a copy.
 `Producer.submit` also takes Arrow data that exports itself through the interface, such as a pyarrow
 record batch or table, and `Batch.from_arrow` imports it for a schema. Arrow data must
 have the producer's field names in order, exactly its types, `timestamp[ns, tz=+00:00]` for a
-`DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or a list element; anything else raises
-`InvalidArgumentError` before a batch is sent (N-5).
+`DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or a list element;
+anything else raises `InvalidArgumentError` before a batch is sent (N-5).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_arrow.py:from_arrow}}

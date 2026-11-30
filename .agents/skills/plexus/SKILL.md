@@ -604,6 +604,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   consequence of changing the module, and it cannot select a branch.
 - Declare exact schema types and nullability. Use explicit conversions; never invent implicit
   casts between wire, internal, branch, processor, lookup, state, and emitter values.
+- Declare a length of time as a `DURATION`, never as a number whose unit only its name says. Read
+  `Schemas And Codecs` → `Durations` for what one holds and calculates, the form it takes in each
+  codec, client, guest and UDF, and the edges that refuse it: database, Iceberg and OTEL `VALUES`,
+  header writes, envelope expressions and properties, and inferencer tensors. A clause duration such
+  as `FLUSH EACH 100ms` is not a `DURATION` value and reads more spellings.
 - For every expression, read `Expression Functions`: `Where Expressions Run` for the functions each
   context allows, `Function Properties` and `Errors` for optional results, sensitivity, and where a
   failure goes, then the section of each operator and function the expression uses. Check that:
