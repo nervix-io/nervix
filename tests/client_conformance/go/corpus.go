@@ -1963,6 +1963,13 @@ func nodeInspectionLines(value *session.NodeInspection) ([]string, error) {
 		}
 		lines = append(lines, fmt.Sprintf("NODE name=%s live=%t voter=%t cordoned=%t terminating=%t",
 			row.Name(), *live, *voter, *cordoned, *terminating))
+		if lost := row.Lost(nil); lost != nil {
+			incarnation, since, term := lost.Incarnation(), lost.Since(), lost.Term()
+			if incarnation == nil || since == nil || term == nil {
+				return nil, errors.New("node loss lacks its run, time or term")
+			}
+			lines = append(lines, fmt.Sprintf("NODE_LOSS incarnation=%d since=%d term=%d", *incarnation, *since, *term))
+		}
 		record := row.Record(nil)
 		if record == nil {
 			lines = append(lines, "NODE_RECORD none")

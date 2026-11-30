@@ -22,11 +22,15 @@ and reads its committed declaration without leader or persistent-command admissi
 
 Execution graph configuration is part of this control-plane state. Plexus models, domain schedules, and lifecycle transitions are persisted with strong consistency guarantees before runtime nodes execute them. The committed schedule becomes an in-memory typed execution revision at the application boundary; [Execution Plans](./execution-plans.md) describes its installation and recovery.
 
-Schedule planning captures live voter incarnations separately from destination candidates, which
-exclude both terminating incarnations and the captured consensus cordons. Revalidation uses the
-same composed candidate set. A cordoned former owner beginning to terminate leaves that set
-unchanged, while its loss or replacement incarnation still invalidates the plan. The consensus
-publication fence independently checks the captured membership and cordons.
+Schedule planning counts on the members whose recorded run is not lost, and captures the voters among
+them, each under its current run, separately from destination candidates. A run's loss is the
+committed verdict [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes; gossip
+liveness is no input. A node's current run is the one its committed record names, or a later one
+that answered this node's probe. Candidates exclude lost, silent and terminating runs and the
+captured consensus cordons. Revalidation uses the same composed candidate set. A cordoned former
+owner beginning to terminate leaves that set unchanged, while its loss or replacement incarnation
+still invalidates the plan. The consensus publication fence independently checks the captured
+membership, cordons, node records and loss verdicts.
 
 In practice, the control plane covers:
 
@@ -409,11 +413,11 @@ unavailable.
 Automatic scheduling runs independently of the health-probe sweep, resource downloads, and Raft
 learner catch-up. It does not wait for any of them to finish. Slow health responses, learner
 admission, and bulk progress can therefore overlap scheduling and unrelated administrative work.
-Scheduling checks the live and placement-eligible voter incarnations again after preparing a
-candidate. It also checks the peer-health generation, which catches a peer briefly changing
-availability during preparation. Retiring an already unavailable peer's probe target updates the
-health diagnostics. When gossip also has the peer absent and the other targets are unchanged, that
-retirement leaves the scheduling generation unchanged and the first preparation can be published.
+Scheduling checks the member runs it counts on again after preparing a candidate: which members keep
+their work, the current run of each, and which may take new work. A lost run that answers the
+leader again during preparation, a node whose later run answers, and one that begins to terminate
+each discard the prepared schedule before its publication. What gossip lists, and the health targets
+it establishes or retires, are no input, so neither changing discards one.
 
 The leader's effective availability view also defines the required process incarnations for
 authoritative visibility, runtime preparation and readiness, and HTTPS listener installation.
@@ -1003,25 +1007,29 @@ new route, and forward it to the lost owner. Such a batch never reached the lost
 neither refused nor redelivered: once the survivor has installed the route, the batch goes to the
 unit's new owner exactly once, without a negative acknowledgement. This holds as well when the
 survivor learns from membership that the lost owner left before it installs the route: the batch
-waits for that route, holding back nothing the installation needs. A lost owner that returns within
-the grace keeps its work and receives the batch itself. A batch the lost owner may have
+waits for that route, holding back nothing the installation needs. A lost owner that returns before
+its work moved keeps it and receives the batch itself. A batch the lost owner may have
 received before it stopped is still failed for redelivery; see
 [Cancellation And Branch Changes](./interconnect.md#cancellation-and-branch-changes).
 
-Failover acts on a voter that gossip no longer reports live. A leader whose reconciliation has just
-started, as the first node to lead after a whole cluster restarts does, can reach a quorum before
-gossip has observed the other voters live. Each process's reconciliation task retains its live
-observations, including those made while following. For its first ten seconds, it makes no automatic
-scheduling decision while any current voter has never been observed live by that task. Chitchat can
-classify a voter's first relayed heartbeat as dead because it has too few heartbeat intervals to
-estimate liveness; that initial verdict does not satisfy the live-observation requirement.
+Failover acts on a voter whose run is recorded lost, and on nothing else: the leader records that
+verdict through Raft once its own health probes of the run have failed for the whole
+node-unavailability timeout, as [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes.
+A voter that answers the leader's probes keeps its work whatever gossip says of it. The leader also
+requires its own latest probe of the run to have failed. A new leader therefore moves nothing on a
+verdict it finds until its own probes bear that verdict out, and withdraws one they refute.
 
-A voter that returns within the grace keeps its work and the state that node holds. A voter already
-observed live can undergo ordinary failover if it subsequently becomes unavailable once every
-current voter has been observed. The grace expires after ten seconds even if a voter never returns,
-so genuine owner loss still makes progress. Leadership changes retain the process's observations
-and its original deadline. A process restart starts a fresh observation history; after the grace the
-task discards that history.
+A run recorded lost takes no new work from that moment, and its work moves to nodes that may take it.
+A run that answers again before its work moved keeps that work: the leader withdraws the verdict, and
+a schedule it was preparing meanwhile is discarded before publication, or refused by the publication
+fence, which compares the verdicts the schedule was planned under. A newer run of the node ends the
+verdict when it commits its record, and its work is the node's as the committed schedule assigns it.
+
+A leader that has just started, as the first node to lead after a whole cluster restarts has, has
+probed nobody yet. No voter is lost until that leader's own probes of it have failed for the whole
+timeout, so a voter that returns within it keeps its work and the state that node holds, and there is
+no other grace. A voter that never returns is recorded lost when the timeout ends, so genuine owner
+loss still makes progress.
 
 Forced recovery stages the destination's checkpoint inventory under the destination process
 incarnation and the complete target-schedule fingerprint. Applying staged checkpoints accepts only

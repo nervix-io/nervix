@@ -62,6 +62,8 @@ mod capabilities;
 mod entity_drop;
 #[path = "materialized.rs"]
 mod materialized;
+#[path = "node_loss.rs"]
+mod node_loss;
 #[path = "parameters.rs"]
 mod parameters;
 #[path = "partition_claims.rs"]

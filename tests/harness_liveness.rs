@@ -1476,6 +1476,7 @@ mod tests {
             "raft.current_term: 3".to_string(),
             format!("raft.state: {role}"),
             "raft.cordoned_nodes: (none)".to_string(),
+            "raft.lost_nodes: (none)".to_string(),
             "raft.last_log_index: 40".to_string(),
             "raft.last_applied: 40".to_string(),
             "raft.membership_joint: false".to_string(),

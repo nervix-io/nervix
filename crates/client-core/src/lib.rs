@@ -86,7 +86,7 @@ pub use nervix_models::{
     DomainAdmissionWindow, DomainClockObservation, DomainClockObservedState,
     DomainClockTickObservation, DomainName, DomainStopReport, DropReport, EmitterName,
     ExistingUserPolicy, ImpactPlanningBasis, IngestorName, NodeInspection, NodeInspectionRecord,
-    NodeInspectionRow, NodeStopReport, PacedDomainClock, ResourceUploadIdentity, Restore,
+    NodeInspectionRow, NodeLoss, NodeStopReport, PacedDomainClock, ResourceUploadIdentity, Restore,
     RestoreArchive, RestoreMode, RestoreReport, RestoreScope, RestoreStep, RestoreStepOutcome,
     RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField, StopCut, StopCutKind,
     StopCutReason, StopEnding, StopReport, StopRequestId, SubscriptionDeliveryBehavior, Timestamp,

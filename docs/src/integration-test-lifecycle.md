@@ -2078,9 +2078,10 @@ The harness keeps these boundaries explicit.
   run again. A killed voter restarts from its own database and ports. Its killed process never left
   the voter configuration, so the nodes agree on their leader and voters again as soon as the new
   process follows the leader, while each peer still judges the voter by what it learned of the
-  killed process. The leader's effective availability, which placement, failover and `RELOCATE`
-  read, lists the new process only once the leader's gossip has seen it live and its application
-  health no longer holds the killed process's target, as
+  killed process. Placement, failover and `RELOCATE` count the run the voter's committed record
+  names, as [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes. A node's effective
+  availability lists the new process only once that node's gossip has seen it live and its
+  application health no longer holds the killed process's target, as
   [Application Health And Availability](./interconnect.md#application-health-and-availability)
   describes. Before the relaunch the step therefore reads the generation of the target each running
   node observes the killed process through, and afterwards it waits for the same leader and voters
@@ -2097,22 +2098,22 @@ The harness keeps these boundaries explicit.
   installation the stopping node began from taking it.
   The restarted-voter observation fixture stops every in-process node before arming its fault.
   It blocks direct gossip between the first leader and one voter, then holds that voter's first
-  relayed heartbeat while allowing the other voters' heartbeats to advance. The leader's
-  reconciliation starts after that sample arrives and the fixture establishes its leadership, so
-  slow harness startup or a leadership transfer cannot consume the product's observation grace.
-  A one-shot barrier captures a scheduling pass inside that grace
-  with the voter marked unavailable; its elapsed-time decision is captured before the barrier
-  waits. The scenario checks the failure-detector verdict and final ownership through public
-  cluster status. Releasing the barrier waits for that pass to finish before restoring heartbeats
-  and application health. While the heartbeat is held, peer startup waits for listeners; Raft
+  relayed heartbeat while allowing the other voters' heartbeats to advance. The voter answers the
+  leader's health probes throughout. The leader's reconciliation starts after that sample arrives
+  and the fixture establishes its leadership. A one-shot barrier holds the first scheduling pass
+  that runs while the leader's gossip marks the voter dead, before the pass decides anything. The
+  scenario checks the failure-detector verdict and final ownership through public cluster status.
+  Releasing the barrier waits for that pass to finish before restoring heartbeats. While the
+  heartbeat is held, peer startup waits for listeners; Raft
   catch-up is checked after release, so the fixture never waits for progress its own fault prevents.
   The slow-readiness restart fixture also stops every in-process node first. It then arms a testing
   hook in the leader's reconciliation and restarts the whole cluster, counting one named node ready
-  only once a leader of the restarted cluster has passed its startup voter observation: it observed
-  every voter live, or its grace expired. The node runs and gossips from its start, so only the
-  harness's own readiness waits on the hook, never the product. Its scenario requires a voter
-  restarted beside that node to keep its work. A restart that started each node only once the one
-  before it was ready would start that voter after the grace expired, and its work would fail over.
+  only once the probes of a leader of the restarted cluster decided about every voter: each answered,
+  or stayed silent for the whole node unavailability timeout. The node runs and gossips from its
+  start, so only the harness's own readiness waits on the hook, never the product. Its scenario
+  requires a voter restarted beside that node to keep its work. A restart that started each node only
+  once the one before it was ready would start that voter after it was recorded lost, and its work
+  would fail over.
   This is an in-process scheduling regression; immutable-image external
   Chaos runs retain the real-process crash and restart evidence.
   The durable follower catch-up fixture creates client writes while the restarted follower applies
@@ -2737,8 +2738,9 @@ nodes and then starts every one of them at once under a fresh construction deadl
 own nested startup budget, as an operator's restart of the whole cluster does. Once every node is
 ready, it waits for each to catch up with the leader and then for the same convergence checks.
 Starting the nodes one after another would hold the last voter back by every earlier node's startup.
-On a loaded host that can outlast the ten-second grace a newly started leader gives voters it has
-not yet observed before it fails their work over, as [Control Plane](./control-plane.md) describes.
+On a loaded host that can outlast the node unavailability timeout, after which the leader's probes of
+a voter that has not started record it lost and its work fails over, as [Judging A Run
+Lost](./interconnect.md#judging-a-run-lost) describes.
 The restarted-voter observation fixture also starts all nodes together, then uses the shared
 leadership move to establish the bootstrap node as leader within the original cluster-state
 deadline. It releases its reconciliation gate only after that move completes, and waits for the

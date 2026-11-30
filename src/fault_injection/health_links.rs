@@ -67,16 +67,39 @@ impl FaultInjection {
 
     pub fn restore_gossip_for_node(&self, node: &ClusterNodeName) {
         self.inner.blocked_gossip_nodes.remove(node);
+        self.inner.gossip_links.send_replace(());
     }
 
-    pub(crate) fn gossip_exchange_is_blocked(
+    /// Holds one gossip exchange that reached `receiving_node` for as long as its link from
+    /// `sending_node` is blocked, so the exchange is late rather than answered.
+    pub(crate) async fn hold_blocked_gossip_exchange(
+        &self,
+        sending_node: &ClusterNodeName,
+        receiving_node: &ClusterNodeName,
+    ) {
+        let mut links = self.inner.gossip_links.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Marked seen before the links are read, so a link opened meanwhile ends the wait.
+            drop(links.borrow_and_update());
+            if !self.gossip_exchange_is_blocked(sending_node, receiving_node) {
+                return;
+            }
+            links
+                .changed()
+                .await
+                .assured("the fault state holds the link sender for as long as a handler does");
+        }
+    }
+
+    fn gossip_exchange_is_blocked(
         &self,
         sending_node: &ClusterNodeName,
         receiving_node: &ClusterNodeName,
     ) -> bool {
         self.inner.blocked_gossip_nodes.contains_key(sending_node)
             || self.inner.blocked_gossip_nodes.contains_key(receiving_node)
-            || self.startup_voter_gossip_exchange_is_blocked(sending_node, receiving_node)
+            || self.relayed_voter_gossip_exchange_is_blocked(sending_node, receiving_node)
     }
 
     pub(crate) fn gossip_send_delay(&self, destination: &ClusterNodeName) -> Option<Duration> {

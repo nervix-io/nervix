@@ -108,7 +108,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "efcdbe8044305698", "_", $role)
+        concat!("raft_", "803a5385aa486d36", "_", $role)
     };
 }
 
@@ -284,7 +284,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 64,
+    ClusterState = 65,
 }
 
 #[derive(Debug)]
@@ -461,6 +461,7 @@ impl StateMachineData {
             cordoned_node_ids: Records::load(b'n', sm)?,
             node_admission_fences: Records::load(b'f', sm)?,
             node_records: Records::load(b'C', sm)?,
+            node_losses: Records::load(b'g', sm)?,
             domain_mutations: Records::load(b'x', sm)?,
             domain_restore_installations: Records::load(b'I', sm)?,
             transactions: Records::load(b't', sm)?,
@@ -475,6 +476,7 @@ impl StateMachineData {
         };
         state.resources.check_recovered()?;
         state.check_recovered_entity_labels()?;
+        state.check_recovered_node_losses()?;
         if let Some(parameters) = state.parameters {
             let required =
                 nervix_models::PasswordCost::try_from(parameters.values.password_iterations())
@@ -525,6 +527,20 @@ impl StateMachineData {
         Ok(())
     }
 
+    /// Checks that every recovered verdict is about the run its node's recovered record names.
+    fn check_recovered_node_losses(&self) -> io::Result<()> {
+        for (node, loss) in self.node_losses.iter() {
+            let recorded = match self.node_records.get(node) {
+                Some(committed) => Some(committed.record.identity().incarnation()),
+                None => None,
+            };
+            if recorded != Some(loss.incarnation) {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+        }
+        Ok(())
+    }
+
     /// How many keyed records this revision stores, besides its metadata.
     fn stored_records(&self) -> Option<usize> {
         let families = [
@@ -538,6 +554,7 @@ impl StateMachineData {
             self.cordoned_node_ids.len(),
             self.node_admission_fences.len(),
             self.node_records.len(),
+            self.node_losses.len(),
             self.domain_mutations.len(),
             self.domain_restore_installations.len(),
             self.transactions.len(),
@@ -658,6 +675,8 @@ impl StateMachineData {
             .write_changes(&preceding.domain_mutations, b'x', batch, sm)?;
         self.node_records
             .write_changes(&preceding.node_records, b'C', batch, sm)?;
+        self.node_losses
+            .write_changes(&preceding.node_losses, b'g', batch, sm)?;
         self.domain_restore_installations.write_changes(
             &preceding.domain_restore_installations,
             b'I',

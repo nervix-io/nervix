@@ -1835,12 +1835,23 @@ table NodeInspectionRecord {
   properties: NodeDetectedProperties (required);
   tags: [NodeTagEntry] (required);
 }
+/// The verdict that a node's recorded run is lost.
+table NodeLoss {
+  /// The lost run.
+  incarnation: ulong = null;
+  /// When the leader recorded the verdict, in nanoseconds since the Unix epoch.
+  since: long = null;
+  /// The term of the leader that recorded it.
+  term: ulong = null;
+}
 table NodeInspectionRow {
   name: string (required);
   live: bool = null;
   voter: bool = null;
   cordoned: bool = null;
   terminating: bool = null;
+  /// Present while the node's recorded run is recorded lost.
+  lost: NodeLoss;
   record: NodeInspectionRecord;
 }
 table NodeInspection { nodes: [NodeInspectionRow] (required); }

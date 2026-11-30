@@ -24,6 +24,7 @@ public final class InspectionTests {
             try (nodes) {
                 assertEquals(List.of("node-1"), nodes.names());
                 assertTrue(nodes.json().contains("\"architecture\":"));
+                assertTrue(nodes.json().contains("\"lost\":null"));
             }
             // ANCHOR_END: node_inspection
             try (var outcome = session.command("DESCRIBE LICENSE;", cancel)) {

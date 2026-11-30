@@ -2818,10 +2818,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 108
+domain_version = 109
 features = []
 id = "consensus-state-records"
-invariant = "A generated replicated state holding records of every family, including unit-keyed schedules with their branch partition epochs and completed transaction drop publications, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field."
+invariant = "A generated replicated state holding records of every family, including unit-keyed schedules with their branch partition epochs, completed transaction drop publications and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field."
 manifest = "Cargo.toml"
 max_input_bytes = 65536
 package = "nervix-consensus"
@@ -2833,7 +2833,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 108
+domain_version = 109
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged."
@@ -2848,7 +2848,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 108
+domain_version = 109
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for."
@@ -2863,7 +2863,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 90
+domain_version = 91
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record."
@@ -5429,6 +5429,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/consensus/src/__fuzz__/node_losses__tests__bolero_node_losses_preserve_every_verdict_command_and_refusal/corpus"
+domain_version = 1
+features = []
+id = "node-losses"
+invariant = "Every bounded verdict that a recorded run is lost, each command that records or withdraws one under its leader tenure, and every typed refusal of one preserve every value through the production canonical storage codec."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-consensus"
+random_iterations = 256
+source = "crates/consensus/src/node_losses.rs"
+test = "node_losses::tests::bolero_node_losses_preserve_every_verdict_command_and_refusal"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/__fuzz__/inferencer_state_snapshot__tests__bolero_inferencer_snapshots_preserve_shapes_float_bits_and_lifetimes/corpus"
 domain_version = 9
 features = []
@@ -5659,10 +5674,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/node_inspection/__fuzz__/node_inspection__tests__bolero_node_inspection_preserves_every_committed_and_observed_fact/corpus"
-domain_version = 10
+domain_version = 11
 features = []
 id = "client-wire-node-inspection"
-invariant = "A typed command outcome preserves every membership flag, the presence or absence of each committed record, all revision and capacity bits, every typed detection and the exact ordered tags."
+invariant = "A typed command outcome preserves every membership flag, the presence or absence of each verdict and committed record, the lost run, time and term of a verdict, all revision and capacity bits, every typed detection and the exact ordered tags."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-client-wire"

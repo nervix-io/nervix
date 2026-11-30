@@ -386,8 +386,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_efcdbe8044305698_` keyspaces and `ClusterState`
-metadata encoding 64 identify its stored shapes, including the publication revision and targets
+Consensus's `raft_803a5385aa486d36_` keyspaces and `ClusterState`
+metadata encoding 65 identify its stored shapes, including the verdicts that a recorded run is lost, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
@@ -752,13 +752,14 @@ uniform target is complete only when its effective membership entry is committed
 These are observation and planning values, not a second persisted membership encoding. See
 [Consensus Storage And Replication](consensus-storage-and-replication.md#follower-catch-up-and-learner-promotion).
 
-**Startup voter evidence.** The reconciliation task owns a process-local set of typed node names
-actually observed live, including observations made while following. An absent voter in that set
-means no live observation; Chitchat's current dead verdict does not supply one. A first relayed
-heartbeat can therefore leave a voter unobserved even though gossip knows its identity. Expiring the
-ten-second startup grace ends the observation requirement without declaring that voter live, and a
-leadership change retains the original deadline. The set is discarded after expiry. See
-[Whole-Cluster Restart Keeps Ownership](./shutdown.md#whole-cluster-restart-keeps-ownership).
+**Run standing and loss verdicts.** What a node's probes say about a member's recorded run is a typed
+standing: answering, replaced in its answers by a later unrecorded run, failing, silent for the whole
+node-unavailability interval, or unknown. An absent observation, one older than the interval and one
+refused for local capacity are all unknown, never a failure. The committed verdict that a run is lost
+is a record of its own under the node's name, holding the run, when the leader recorded it and the
+leader's term; a node that is not lost has no record rather than a false flag. A verdict exists only
+beside the node record of the run it judges and ends with it, and recovery refuses a state that holds
+one without the other. See [Judging A Run Lost](./interconnect.md#judging-a-run-lost).
 
 ## Identity Across Scheduling And Recovery
 
@@ -924,10 +925,10 @@ keeps its hold alive through that observation and publication. Request cancellat
 receiver-owned engagement and its original lease intact; retries await the same operation and
 renew no lease. The preparation deadline separately bounds engagement, drain and capture.
 
-A domain schedule's planning snapshot keeps its captured consensus cordons with two distinct
-identity sets: all live voters and eligible placement destinations. Termination of an already
-cordoned voter leaves both sets unchanged; losing or restarting that voter changes its live
-identity and invalidates the plan. Schedule and transaction publication validate the composed
+A domain schedule's planning snapshot keeps its captured committed topology, its cordons and loss
+verdicts included, with two distinct identity sets: the current runs of the voters that are not lost,
+and eligible placement destinations. Termination of an already cordoned voter leaves both sets
+unchanged; losing or restarting that voter changes the first set and invalidates the plan. Schedule and transaction publication validate the composed
 destination set and retain the independent consensus topology fence.
 The snapshot also retains the terminating live voters independently for destination diagnostics.
 After membership and liveness, relocation reports that process state before a committed cordon.

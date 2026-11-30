@@ -912,8 +912,8 @@ Nervix does not provide, and these limits apply:
   recreates the processor's state. One that runs past its budget is prepared again by the next
   scheduling pass instead.
 - **A failed storage synchronization is permanent** until the node restarts.
-- **A whole-cluster restart keeps ownership** only for owners that rejoin within the ten-second
-  voter observation grace.
+- **A whole-cluster restart keeps ownership** only for owners that answer the new leader's health
+  probes before those have failed for the whole node-unavailability timeout, ten seconds by default.
 - **Evicted branches keep their state.** A branch key that returns after eviction restores its last
   committed checkpoint.
 - **A schema that returns to an earlier fingerprint** can make a checkpoint kept by a node that

@@ -360,7 +360,7 @@ impl SessionServiceImpl {
         let domain = scope.domain;
         let base_schedule_fingerprint = scope.base_schedule_fingerprint;
         Self::verify_ownership_handoff_node_incarnation(
-            &self.live_node_incarnations().await,
+            &self.available_node_incarnations().await,
             &moved.former_owner,
             source_incarnation,
             "source",

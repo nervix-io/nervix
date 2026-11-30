@@ -2783,9 +2783,15 @@ A single-statement `SHOW NODES` command returns `CommandOutcome.node_inspection`
 `TEXT` and `JSON`. A successful read carries one `NodeInspection`, with a vector of unique node
 names in ascending order. Each
 row includes the answering node's observations of the node's live, voter, cordoned and
-terminating flags. A row's optional committed record contains the applied revision, optional CPU
-count and memory limit, the detected properties and the exact ordered tag map. Counts, byte sizes
-and revisions use unsigned 64-bit integers.
+terminating flags. A row whose node's recorded run is recorded lost holds a `NodeLoss`: the lost run's
+incarnation, when the leader recorded the verdict in nanoseconds since the Unix epoch, and that
+leader's term, each required. A row without one is not lost, and the verdict is a state of its own
+beside the cordoned and terminating flags. A row's optional committed record contains the applied
+revision, optional CPU count and memory limit, the detected properties and the exact ordered tag map.
+Counts, byte sizes, revisions, incarnations and terms use unsigned 64-bit integers.
+
+The JSON projection names the verdict `lost`: `null`, or an object with `incarnation`, `since` as RFC
+3339 text in UTC with the fractional digits the instant needs, and `term`.
 
 Typed property choices preserve the differences between a detected value, no GPU device and an
 undetected value with its recorded reason. The GPU inventory retains its per-device model and

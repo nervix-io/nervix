@@ -20,7 +20,7 @@ Feature: Restarted voter observation before automatic failover
       kind=relay name=restart_events owner=node-3
       """
     When the cluster restarts with voter "node-3"'s first heartbeat relayed to node-1
-    Then node-1 reaches automatic scheduling with the relayed voter marked unavailable
+    Then node-1 reaches automatic scheduling while its gossip does not list the relayed voter live
     When node-1 completes that scheduling pass and receives further voter heartbeats
     Then node "node-1" sees node "node-3" live
     When these Plexus commands are executed on node "node-1"

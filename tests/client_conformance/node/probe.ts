@@ -1918,6 +1918,10 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
   for (let index = 0; index < value.nodesLength(); index += 1) {
     const row = member(value.nodes(index));
     lines.push(`NODE name=${row.name()} live=${member(row.live())} voter=${member(row.voter())} cordoned=${member(row.cordoned())} terminating=${member(row.terminating())}`);
+    const lost = row.lost();
+    if (lost !== null) {
+      lines.push(`NODE_LOSS incarnation=${member(lost.incarnation())} since=${member(lost.since())} term=${member(lost.term())}`);
+    }
     const record = row.record();
     if (record === null) {
       lines.push('NODE_RECORD none');

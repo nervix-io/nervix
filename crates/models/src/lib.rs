@@ -61,6 +61,7 @@ mod names;
 mod node_capabilities;
 pub use database_settings::*;
 mod node_endpoint;
+mod node_loss;
 mod node_operations;
 mod node_record;
 mod node_selector;
@@ -349,6 +350,7 @@ pub use node_capabilities::{
 pub use node_endpoint::{
     NodeEndpoint, NodeEndpointParseError, NodeServiceUrl, NodeServiceUrlParseError,
 };
+pub use node_loss::NodeLoss;
 pub use node_record::{
     CommittedNodeRecord, CudaProviderRegistration, Detected, ExecutionProviders, GpuDevice,
     GpuDevices, GpuInventory, MAX_NODE_TAGS, MAX_PROPERTY_LIST_ITEMS, MAX_PROPERTY_TEXT_BYTES,

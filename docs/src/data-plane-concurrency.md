@@ -4170,6 +4170,15 @@ schedules twice for each search. Paused-clock unit tests separately check elapse
 and unchanged publication. This check establishes notification liveness for the explored schedules;
 it makes no memory-ordering claim about the governed `ArcSwap` implementation.
 
+Retained waits on runtime availability also end when another set of recorded runs answers this node's
+health probes ([Application Health And
+Availability](./interconnect.md#application-health-and-availability)). The production-owner
+`cluster::run_probes::shuttle_tests::shuttle_a_first_answer_racing_a_retained_wait_is_never_missed`
+check races a run's first answer against wait registration. The member has no observation and so no
+deadline, and a lost wake leaves the check deadlocked. It runs 1,000 random schedules and 1,000 PCT
+schedules at depth three. Paused-clock unit tests separately check that a run whose probes keep
+failing leaves the set by time alone.
+
 The application's `NodeInitialization` uses the primitive once-publication owner to open public
 policy-dependent work after live-policy catch-up and handler registration. Session and configured
 HTTP intake read that same publication before admission; it changes once per process and carries

@@ -265,6 +265,7 @@ mod nats_authentication;
 mod nats_delivery;
 mod nats_stream_consumers;
 mod node_capabilities;
+mod node_loss;
 mod node_record;
 mod outward_tls_policy;
 mod paced_replication;
@@ -718,6 +719,8 @@ struct ScenarioWorld {
     placeholders: BTreeMap<String, String>,
     saved_healthy_placements: Vec<SavedHealthyPlacement>,
     health_fault_started_at: Option<Instant>,
+    /// The verdict a step first saw about each node reported lost, by node name.
+    reported_losses: BTreeMap<String, node_loss::ReportedLoss>,
     /// When the scenario last released a held application progress path: progress reports or
     /// revision replies.
     progress_hold_released_at: Option<Instant>,
@@ -13823,6 +13826,7 @@ async fn when_directed_health_probes_fail(
 ) {
     let probing_node_id = expand_placeholders(world, &probing_node_id);
     let responding_node_id = expand_placeholders(world, &responding_node_id);
+    world.health_fault_started_at = Some(Instant::now());
     world
         .cluster()
         .fail_health_responses_between(&probing_node_id, &responding_node_id);
