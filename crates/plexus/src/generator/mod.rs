@@ -18,10 +18,11 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, RelayRole, alter_generator_route_body,
-        alter_op_separator, completion_context, completion_tokens, domain_clock_period_lit,
-        flushed_explicit_processor_outputs, generator_name, generator_ref, if_not_exists_clause,
-        into_parse_error, kw, kw_phrase3, lex_input, node_parametrization, relay_in_role,
-        relay_ref, suggest_from, suggestions_from_errors, tok,
+        alter_op_separator, altered_route, completion_context, completion_tokens,
+        domain_clock_period_lit, error_arms_alteration, flushed_explicit_processor_outputs,
+        generator_name, generator_ref, if_not_exists_clause, into_parse_error, kw, kw_phrase3,
+        lex_input, node_parametrization, relay_in_role, relay_ref, suggest_from,
+        suggestions_from_errors, tok,
     },
 };
 
@@ -91,6 +92,15 @@ pub fn alter_generator_parser<'src>()
         .ignore_then(kw(Identifier::Route))
         .ignore_then(alter_generator_route_body())
         .map(|route| AlterGeneratorOperation::ReplaceRoute { route });
+    let alter_route_error_arms =
+        altered_route()
+            .then(error_arms_alteration())
+            .map(
+                |(relay, alteration)| AlterGeneratorOperation::AlterRouteErrorArms {
+                    relay,
+                    alteration,
+                },
+            );
     let operation = choice((
         set_materialized_state,
         set_each,
@@ -98,6 +108,7 @@ pub fn alter_generator_parser<'src>()
         add_route,
         drop_route,
         replace_route,
+        alter_route_error_arms,
     ))
     .boxed();
 
@@ -211,8 +222,7 @@ mod tests {
                 TO alerts
                 SET user_id = relay_state.notifications.user_id,
                     topic = relay_state.notifications.topic
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG;
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -242,8 +252,7 @@ mod tests {
                 PARAMETRIZED BY tenant
                 TO alerts
                 SET user_id = relay_state.notifications.user_id
-                FLUSH EACH 1s MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG;
+                FLUSH EACH 1s MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -267,8 +276,7 @@ mod tests {
                 PARAMETRIZED BY tenant
                 TO alerts
                 SET user_id = relay_state.notifications.user_id
-                FLUSH IMMEDIATE
-                ON MESSAGE ERROR LOG;
+                FLUSH IMMEDIATE;
         "#;
 
         let tokens = to_tokens(input);
@@ -289,8 +297,7 @@ mod tests {
                 UNPARAMETRIZED
                 TO alerts
                 SET user_id = relay_state.notifications.user_id
-                FLUSH IMMEDIATE
-                ON MESSAGE ERROR LOG;
+                FLUSH IMMEDIATE;
         "#;
 
         let tokens = to_tokens(input);
@@ -306,7 +313,7 @@ mod tests {
     fn rejects_generator_route_without_set() {
         let tokens = to_tokens(
             "CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms \
-             PARAMETRIZED BY tenant TO alerts FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             PARAMETRIZED BY tenant TO alerts FLUSH IMMEDIATE;",
         );
         assert!(parse_create_generator_tokens(&tokens).is_err());
     }
@@ -316,7 +323,7 @@ mod tests {
         let tokens = to_tokens(
             "CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms \
              PARAMETRIZED BY tenant TO alerts SET keep = relay_state.notifications.keep WHERE \
-             output.keep FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             output.keep FLUSH IMMEDIATE;",
         );
         let parsed = parse_create_generator_tokens(&tokens).expect("parse should succeed");
         assert!(
@@ -366,7 +373,7 @@ mod tests {
         let parsed = parse_alter_generator_tokens(&to_tokens(
             "ALTER GENERATOR synth SET MATERIALIZED STATE state_v2, SET EACH 250ms, SET \
              UNPARAMETRIZED, REPLACE ROUTE TO alerts SET user_id = relay_state.state_v2.user_id \
-             FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             FLUSH IMMEDIATE;",
         ))
         .expect("ALTER GENERATOR should parse");
 
@@ -381,10 +388,8 @@ mod tests {
 
     #[test]
     fn rejects_alter_generator_inherit_route() {
-        let tokens = to_tokens(
-            "ALTER GENERATOR synth REPLACE ROUTE TO alerts INHERIT ALL FLUSH IMMEDIATE ON MESSAGE \
-             ERROR LOG;",
-        );
+        let tokens =
+            to_tokens("ALTER GENERATOR synth REPLACE ROUTE TO alerts INHERIT ALL FLUSH IMMEDIATE;");
         let errors =
             parse_alter_generator_tokens(&tokens).expect_err("generator routes remain set-only");
         assert!(!errors.is_empty());

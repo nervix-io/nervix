@@ -78,7 +78,6 @@ Feature: Emitter batch containers
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER record_json FROM events
@@ -86,77 +85,77 @@ Feature: Emitter batch containers
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING json_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER batch_json_wire FROM events
         TO kafka_main TOPIC 'containers_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING json_wire_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER batch_cbor_wire FROM events
         TO kafka_main TOPIC 'containers_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING cbor_wire_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER batch_avro_wire FROM events
         TO kafka_main TOPIC 'containers_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING avro_wire_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER batch_json FROM events
         TO kafka_main TOPIC 'containers_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING json_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER batch_yaml FROM events
         TO kafka_main TOPIC 'containers_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING yaml_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER batch_toml FROM events
         TO kafka_main TOPIC 'containers_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING toml_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER batch_cbor FROM events
         TO kafka_main TOPIC 'containers_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING cbor_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER batch_xml FROM events
         TO kafka_main TOPIC 'containers_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING xml_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER batch_proto FROM events
         TO kafka_main TOPIC 'containers_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING proto_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER batch_proto_envelope FROM events
         TO kafka_main TOPIC 'containers_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING proto_envelope_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-{{test_id}}.example.com" path "/events"
@@ -228,7 +227,6 @@ Feature: Emitter batch containers
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER identity_batches FROM events
@@ -237,28 +235,28 @@ Feature: Emitter batch containers
           ENCODE USING identity_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER mapped_batches FROM events
         TO kafka_main TOPIC 'transformed_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING map_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER enveloped_batches FROM events
         TO kafka_main TOPIC 'transformed_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING envelope_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER expanded_batches FROM events
         TO kafka_main TOPIC 'transformed_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING expansion_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-{{test_id}}.example.com" path "/events"
@@ -330,7 +328,6 @@ Feature: Emitter batch containers
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
@@ -341,14 +338,14 @@ Feature: Emitter batch containers
           ENCODE USING json_batch_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER proto_batches FROM events
         TO kafka_main TOPIC 'proto_batches_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING proto_batch_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR json_batch_ingestor
         FROM kafka_main TOPIC 'json_batches_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'nervix_cucumber_json_batches_{{test_id}}' START AT EARLIEST
@@ -359,7 +356,6 @@ Feature: Emitter batch containers
         SET path = 'json'
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR proto_batch_ingestor
         FROM kafka_main TOPIC 'proto_batches_{{test_id}}'
@@ -371,7 +367,6 @@ Feature: Emitter batch containers
         SET path = 'protobuf'
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION echoed_subscription TO echoed;
       START;
@@ -432,7 +427,6 @@ Feature: Emitter batch containers
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER subdivided FROM events
@@ -442,7 +436,7 @@ Feature: Emitter batch containers
         INHERIT ALL
         BATCH MAX MESSAGES 3 MAX SIZE 80B
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               error_message = error.message,
@@ -511,7 +505,6 @@ Feature: Emitter batch containers
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER failing_batches FROM events
@@ -521,7 +514,7 @@ Feature: Emitter batch containers
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_reference = error.reference,
               error_code = error.class,
@@ -586,7 +579,6 @@ Feature: Emitter batch containers
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER syslog_frames FROM syslog_events
@@ -595,7 +587,7 @@ Feature: Emitter batch containers
           ENCODE USING syslog_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-{{test_id}}.example.com" path "/events"

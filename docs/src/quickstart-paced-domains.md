@@ -64,7 +64,6 @@ CREATE HTTP ENDPOINT INGESTOR replay_source
     INHERIT ALL
     UNPARAMETRIZED
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -90,8 +89,7 @@ CREATE GENERATOR replay_ticker
   TO replay_heartbeats
     SET order_id = relay_state.replay_orders.order_id,
         amount = relay_state.replay_orders.amount
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 COMMIT;
 ```

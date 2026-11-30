@@ -137,7 +137,6 @@ CREATE NATS SUBJECT INGESTOR nats_machine_signals
         unit = lower(trim(message.unit))
     PARAMETRIZED BY by_site SET site = message.site
     FLUSH EACH 250ms MAX BATCH SIZE 32kb
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE DEDUPLICATOR intake_quality_gate
@@ -150,16 +149,13 @@ CREATE DEDUPLICATOR intake_quality_gate
     INHERIT ALL
     WHERE asset_id = '' OR sensor = '' OR status = 'offline'
     FLUSH EACH 250ms MAX BATCH SIZE 32kb
-    ON MESSAGE ERROR LOG
   TO battery_alerts
     INHERIT ALL
     WHERE battery_pct < 15.0
     FLUSH EACH 250ms MAX BATCH SIZE 32kb
-    ON MESSAGE ERROR LOG
   TO clean_signals
     INHERIT ALL
-    FLUSH EACH 250ms MAX BATCH SIZE 32kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 32kb;
 
 CREATE REINGESTOR asset_signal_repartition
   FROM clean_signals
@@ -167,8 +163,7 @@ CREATE REINGESTOR asset_signal_repartition
   TO signals_by_asset
     INHERIT ALL
     PARAMETRIZED BY by_asset_signal SET site = message.site, line = message.line, asset_id = message.asset_id, sensor = message.sensor
-    FLUSH EACH 250ms MAX BATCH SIZE 32kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 32kb;
 
 CREATE REORDERER asset_signal_reorderer
   FROM signals_by_asset
@@ -178,8 +173,7 @@ CREATE REORDERER asset_signal_reorderer
   PARAMETRIZED BY by_asset_signal
   TO signals_ordered
     INHERIT ALL
-    FLUSH EACH 500ms MAX BATCH SIZE 32kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 500ms MAX BATCH SIZE 32kb;
 
 CREATE DEDUPLICATOR process_alert_splitter
   FROM signals_ordered
@@ -191,16 +185,13 @@ CREATE DEDUPLICATOR process_alert_splitter
     INHERIT ALL
     WHERE status = 'fault' OR value >= critical_high
     FLUSH EACH 250ms MAX BATCH SIZE 32kb
-    ON MESSAGE ERROR LOG
   TO drift_signals
     INHERIT ALL
     WHERE value < target_min OR value > target_max
     FLUSH EACH 250ms MAX BATCH SIZE 32kb
-    ON MESSAGE ERROR LOG
   TO normal_signals
     INHERIT ALL
-    FLUSH EACH 250ms MAX BATCH SIZE 32kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 32kb;
 
 CREATE WINDOW PROCESSOR asset_signal_window
   FROM signals_ordered
@@ -224,8 +215,7 @@ CREATE WINDOW PROCESSOR asset_signal_window
         value_p50 = percentile_linear_histogram(input.value, 50, 512, 0, 200, '2s'),
         value_p90 = percentile_linear_histogram(input.value, 90, 512, 0, 200, '2s'),
         value_p99 = percentile_linear_histogram(input.value, 99, 512, 0, 200, '2s'),
-        value_percentiles = [percentile_linear_histogram(input.value, 50, 512, 0, 200, '2s'), percentile_linear_histogram(input.value, 90, 512, 0, 200, '2s'), percentile_linear_histogram(input.value, 99, 512, 0, 200, '2s')]
-    ON MESSAGE ERROR LOG;
+        value_percentiles = [percentile_linear_histogram(input.value, 50, 512, 0, 200, '2s'), percentile_linear_histogram(input.value, 90, 512, 0, 200, '2s'), percentile_linear_histogram(input.value, 99, 512, 0, 200, '2s')];
 
 CREATE REINGESTOR site_critical_repartition
   FROM critical_signals
@@ -233,8 +223,7 @@ CREATE REINGESTOR site_critical_repartition
   TO site_critical_signals
     INHERIT ALL
     PARAMETRIZED BY by_site_critical SET site = message.site
-    FLUSH EACH 250ms MAX BATCH SIZE 32kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 32kb;
 
 CREATE NATS SUBJECT EMITTER nats_signal_windows
   FROM signal_windows
@@ -244,7 +233,6 @@ CREATE NATS SUBJECT EMITTER nats_signal_windows
     ENCODE USING signal_window_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE NATS SUBJECT EMITTER nats_site_critical_signals
@@ -255,7 +243,6 @@ CREATE NATS SUBJECT EMITTER nats_site_critical_signals
     ENCODE USING machine_signal_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE NATS SUBJECT EMITTER nats_battery_alerts
@@ -266,7 +253,6 @@ CREATE NATS SUBJECT EMITTER nats_battery_alerts
     ENCODE USING machine_signal_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

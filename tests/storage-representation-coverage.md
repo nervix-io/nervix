@@ -70,14 +70,15 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`.
-The `NERVIX PARAM CFG` registry signature and `raft_b9a978021af8bf22_`
+The `NERVIX ERROR ARM` registry signature and `raft_c005a812851a880c_`
 consensus namespace identify the current Model layout before decoding, including the `parametrizer` kind text of the
 declared entity that defines a parametrization, the ordered `RATE LIMIT` clauses an
 ingestor body writes, the `SET RATE LIMIT` and `DROP RATE LIMIT` alterations, the required
 response timing of each endpoint pause buffer, the `DURATION` type with the duration literals
 expressions, subscription bindings and branch selections hold, a WASM processor's
-`MAX TABLE ELEMENTS`, an emitter's optional `GIVE UP AFTER`, and a codec's `ISO8601`, `NANOS`,
-`MICROS`, `MILLIS` and `SECONDS` duration rules with their rounding words.
+`MAX TABLE ELEMENTS`, an emitter's optional `GIVE UP AFTER`, the error arms of each route and
+emitter, and a codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` duration rules with
+their rounding words.
 
 Placement generators draw colocation rules, domain-wide or over corridors, and node rules for
 `FOR` members or `DOMAIN WIDE` with `REQUIRE NODES WHERE`, `PREFER NODES WHERE` and `ANY NODE`,
@@ -91,7 +92,7 @@ Kafka's and Pulsar's `SET START AT`, a declared quiesce mode and `SET CLIENT` wh
 or writes through a client. They mix them with the shared operations, the in-place construction
 changes of a route or an emitter, and an emitter's envelope clauses and properties. The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_b9a978021af8bf22_` consensus namespace identifies the
+and the `raft_c005a812851a880c_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -99,7 +100,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_b9a978021af8bf22_` namespace and `ClusterState` encoding 69
+`raft_c005a812851a880c_` namespace and `ClusterState` encoding 70
 identify the current layout, which includes the verdicts that a recorded run is lost, the
 publication revision and effective targets of
 each completed drop step, the drop report and the stop report a command's stored result keeps,
@@ -298,6 +299,16 @@ SYSLOG's `addr`, written with a name, a literal IPv4 host or a bracketed IPv6 ho
 back through the entries that declare it and refuses a key only the other side reads.
 `models-archived-models` includes the typed `DESCRIBE CLIENT` statement and its client identity;
 the Plexus statement targets check its canonical text through both composed statement readers.
+
+## Error Arm Coverage
+
+The route and emitter Model generators draw lists of error arms of every class selector, with and
+without conditions, with every action in every order, and ending normally or with `RETHROW`; the
+statement generators draw every change an `ALTER` makes to a list. `models-archived-models`,
+`registry-archived-models`, `registry-stored-models`, `registry-stored-models-corruption` and the
+consensus Model targets carry them through their Model storage boundaries with the complete Model.
+`models-error-arms` compares a list and a change to one alone through JSON and the archive, and
+`plexus-error-arms` reads their canonical text back through the shared arm grammar.
 
 ## Emitter Envelope Coverage
 

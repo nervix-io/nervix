@@ -17,14 +17,14 @@ use std::fs;
 use nervix_models::{
     AckMode, AckWindow, ClientConfigEntry, ClientConfigSchemaError, ClientName, CodecName,
     CodecWireFormat, CreateClientHttp, CreateClientPrometheus, CreateClientS3, CreateClientSqs,
-    CreateWireSchema, EmitterEntityKind, ErrorPolicies, FlushPolicy, GeneralErrorPolicy,
+    CreateWireSchema, EmitterEntityKind, ErrorArms, FlushPolicy, GeneralErrorPolicy,
     HttpEmitterEntity, HttpEndpointIngestor, HttpIngestor, HttpRequestFieldError,
     HttpRequestIngestMode, HttpRequestIngestor, IcebergCatalog, IcebergTableEmitter,
     IngestorEntity, IngestorName, JsonType, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode,
     KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, MaterializedRelayState,
-    MessageErrorPolicy, MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor,
-    NatsEmitter, NatsSubjectEmitter, OtelAggregationTemporality, OtelLogsEmitter, OtelMetric,
-    OtelValueMapping, PostgresEmitter, PostgresTableEmitter, ProcessorInputs, ProcessorOutputs,
+    MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, NatsEmitter,
+    NatsSubjectEmitter, OtelAggregationTemporality, OtelLogsEmitter, OtelMetric, OtelValueMapping,
+    PostgresEmitter, PostgresTableEmitter, ProcessorInputs, ProcessorOutputs,
     PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity, PulsarTopicEmitter,
     RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
     RouteParametrization, SentryEmitter, SentryEventEmitter, SignalingProtobufConfig,
@@ -974,7 +974,8 @@ fn emitter_header_invocations_are_rejected_for_unsupported_emitters() {
             max_batch_size: "1MiB".to_string(),
         },
         mode: AckMode::Attached,
-        error_policies: ErrorPolicies::handled_by_log(),
+        error_arms: nervix_models::ErrorArms::NONE,
+        general_error_policy: GeneralErrorPolicy::Log,
         construction: nervix_plexus::parse_route_construction(
             "INHERIT ALL INVOKE write_header(\"tenant\", input.tenant)",
         )
@@ -1079,7 +1080,8 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
             max_batch_size: "1MiB".to_string(),
         },
         mode: AckMode::Attached,
-        error_policies: ErrorPolicies::handled_by_log(),
+        error_arms: nervix_models::ErrorArms::NONE,
+        general_error_policy: GeneralErrorPolicy::Log,
         construction: nervix_plexus::parse_route_construction(
             "INHERIT ALL INVOKE write_header('route', 'a'), write_header('tenant', input.tenant), \
              write_header('route', 'b')",
@@ -1855,7 +1857,7 @@ fn ingestor_route_validation_accepts_explicit_projection() {
                         )
                         .expect("route construction must parse"),
                         flush_policy: None,
-                        message_error_policy: MessageErrorPolicy::Log,
+                        error_arms: ErrorArms::NONE,
                         parametrization: Some(parametrized_by("notifications", &["tenant"])),
                     }]))
                     .with_flush_policy(FlushPolicy::Each {
@@ -1948,7 +1950,7 @@ fn ingestor_filter_map_compile_errors_are_reported_on_leader() {
                     )
                     .expect("route construction must parse"),
                     flush_policy: None,
-                    message_error_policy: MessageErrorPolicy::Log,
+                    error_arms: ErrorArms::NONE,
                     parametrization: Some(RouteParametrization::Unparametrized),
                 }]))
                 .with_flush_policy(FlushPolicy::Each {
@@ -2048,7 +2050,7 @@ fn ingestor_inherit_all_except_rejects_required_uninitialized_field() {
                     )
                     .expect("route construction must parse"),
                     flush_policy: None,
-                    message_error_policy: MessageErrorPolicy::Log,
+                    error_arms: ErrorArms::NONE,
                     parametrization: Some(RouteParametrization::Unparametrized),
                 }]))
                 .with_flush_policy(FlushPolicy::Each {

@@ -28,8 +28,7 @@ Feature: Fixed-format emitter batch envelopes
       CREATE HTTP ENDPOINT INGESTOR http_errors
         FROM errors_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = '{{sentry_dns_dsn}}', 'timeout_ms' = 5000
       };
@@ -38,7 +37,7 @@ Feature: Fixed-format emitter batch envelopes
           ENCODE USING sentry_batch_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And emitter client for emitter "batched_sentry" enters unavailable fault mode
@@ -92,8 +91,7 @@ Feature: Fixed-format emitter batch envelopes
         FROM errors_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO errors INHERIT ALL SET message = repeat(input.message, 1000000)
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = '{{sentry_dns_dsn}}', 'timeout_ms' = 5000
       };
@@ -103,7 +101,7 @@ Feature: Fixed-format emitter batch envelopes
         INHERIT ALL
         BATCH MAX MESSAGES 2 MAX SIZE 2MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET error_class = error.class, error_message = error.message
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
@@ -146,8 +144,7 @@ Feature: Fixed-format emitter batch envelopes
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
         'protocol' = 'udp', 'addr' = '{{syslog_emit_addr}}'
       };
@@ -156,7 +153,7 @@ Feature: Fixed-format emitter batch envelopes
           ENCODE USING syslog_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "syslog-{{test_id}}.example.com" path "/events"
@@ -211,8 +208,7 @@ Feature: Fixed-format emitter batch envelopes
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL SET message = repeat(input.message, 65500)
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
         'protocol' = 'udp', 'addr' = '{{syslog_emit_addr}}'
       };
@@ -222,7 +218,7 @@ Feature: Fixed-format emitter batch envelopes
         INHERIT ALL
         BATCH MAX MESSAGES 2 MAX SIZE 128KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET error_class = error.class, error_message = error.message
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
@@ -265,8 +261,7 @@ Feature: Fixed-format emitter batch envelopes
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}',
         'max_message_size' = '4096'
@@ -274,8 +269,7 @@ Feature: Fixed-format emitter batch envelopes
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
-        TO received_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}',
         'framing' = '<framing>'
@@ -285,7 +279,7 @@ Feature: Fixed-format emitter batch envelopes
           ENCODE USING syslog_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_events_subscription TO received_events;
       START;
       """
@@ -341,8 +335,7 @@ Feature: Fixed-format emitter batch envelopes
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_listener
         MOUNT syslog_tls VERSION 1
         CONFIG {
@@ -354,8 +347,7 @@ Feature: Fixed-format emitter batch envelopes
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
-        TO received_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_main
         MOUNT syslog_tls VERSION 1
         CONFIG {
@@ -369,7 +361,7 @@ Feature: Fixed-format emitter batch envelopes
           ENCODE USING syslog_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_events_subscription TO received_events;
       START;
       """
@@ -413,8 +405,7 @@ Feature: Fixed-format emitter batch envelopes
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_main CONFIG {
         'endpoint' = '<endpoint>',
         'protocol' = '<protocol>',
@@ -426,8 +417,7 @@ Feature: Fixed-format emitter batch envelopes
           ATTRIBUTES { 'event.seq' = input.seq }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'batch-test' VERSION '1.0' BATCH MAX MESSAGES 2 MAX SIZE 1KiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE OTEL TRACES EMITTER accepted_otel_traces FROM events
         TO otel_main
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
@@ -442,8 +432,7 @@ Feature: Fixed-format emitter batch envelopes
           ATTRIBUTES { 'event.marker' = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'batch-test' VERSION '1.0' BATCH MAX MESSAGES 2 MAX SIZE 1KiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE OTEL METRICS EMITTER accepted_otel_metrics FROM events
         TO otel_main
           METRIC 'nervix.test.batch.count' UNIT '1' DESCRIPTION 'Cucumber batch count'
@@ -452,8 +441,7 @@ Feature: Fixed-format emitter batch envelopes
           ATTRIBUTES { 'event.marker' = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'batch-test' VERSION '1.0' BATCH MAX MESSAGES 2 MAX SIZE 1KiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE OTEL LOGS EMITTER limited_otel FROM events
         TO otel_main
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'time' = now(), 'body' = input.body }
@@ -461,7 +449,7 @@ Feature: Fixed-format emitter batch envelopes
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'batch-test' VERSION '1.0' BATCH MAX MESSAGES 2 MAX SIZE 1B
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq, error_message = error.message
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;

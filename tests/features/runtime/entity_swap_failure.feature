@@ -44,7 +44,6 @@ Feature: A failed entity swap keeps the running domain
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR swap_unacked
         FROM swap_kafka TOPIC 'swap_unacked_{{test_id}}'
@@ -56,13 +55,12 @@ Feature: A failed entity swap keeps the running domain
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
         PARAMETRIZED BY by_swap_tenant
-        TO swap_unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO swap_unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER swap_output
         FROM swap_unique_events
         ATTACHED
@@ -72,7 +70,6 @@ Feature: A failed entity swap keeps the running domain
           ENCODE USING swap_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -263,7 +260,6 @@ Feature: A failed entity swap keeps the running domain
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR swap_unacked
         FROM swap_kafka TOPIC 'swap_unacked_{{test_id}}'
@@ -275,13 +271,12 @@ Feature: A failed entity swap keeps the running domain
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
         PARAMETRIZED BY by_swap_tenant
-        TO swap_unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO swap_unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER swap_output
         FROM swap_unique_events
         ATTACHED
@@ -291,7 +286,6 @@ Feature: A failed entity swap keeps the running domain
           ENCODE USING swap_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

@@ -46,7 +46,6 @@ Feature: DURATION values in user code
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR total_waits FROM timed_metrics
         USING RESOURCE wasm_wait_totals VERSION 1
@@ -57,7 +56,6 @@ Feature: DURATION values in user code
         PARAMETRIZED BY by_tenant
         TO wait_totals
         SET value = value, tenant = tenant, wait = wait, total_wait = total_wait
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION wait_totals_subscription TO wait_totals;
       START;
@@ -188,8 +186,7 @@ Feature: DURATION values in user code
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
         TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION time_jobs FROM jobs PARAMETRIZED BY by_tenant
         TO job_waits
           SET tenant = input.tenant,
@@ -200,8 +197,7 @@ Feature: DURATION values in user code
               is_long = udf::is_long(output.wait),
               nanos = udf::wait_nanos(output.wait),
               steps = udf::kept_steps(vec(output.wait, 2m))
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION job_waits_subscription TO job_waits;
       START;
       """

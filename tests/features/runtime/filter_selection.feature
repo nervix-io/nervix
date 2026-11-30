@@ -38,7 +38,7 @@ Feature: Filter selections
           INHERIT ALL
           PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR SEND TO filter_failures
+          ON ANY ERROR SEND TO filter_failures
           SET failed_id = input.id,
               tenant = input.tenant,
               error_message = error.message
@@ -49,8 +49,7 @@ Feature: Filter selections
         PARAMETRIZED BY by_tenant
         TO selected_readings
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION selected_readings_subscription TO selected_readings;
       CREATE SUBSCRIPTION filter_failures_subscription TO filter_failures;
       START;

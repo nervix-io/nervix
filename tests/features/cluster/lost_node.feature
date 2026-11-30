@@ -70,11 +70,11 @@ Feature: A node is lost only by the leader's recorded verdict
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       UNCORDON NODE node-3;
@@ -214,11 +214,11 @@ Feature: A node is lost only by the leader's recorded verdict
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       UNCORDON NODE node-3;
@@ -296,11 +296,11 @@ Feature: A node is lost only by the leader's recorded verdict
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-3;
       RELOCATE DEDUPLICATOR dedup_txns ONTO NODE node-3 IGNORE PREFERENCES;

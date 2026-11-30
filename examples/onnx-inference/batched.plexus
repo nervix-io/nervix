@@ -32,4 +32,4 @@ CREATE INFERENCER batch_score_messages
   TO output
     SET scores = scores
     FLUSH EACH 10ms MAX BATCH SIZE 16mb
-    ON MESSAGE ERROR IGNORE;
+    ON ANY ERROR DROP;

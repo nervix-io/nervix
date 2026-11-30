@@ -96,7 +96,7 @@ const EXECUTION_FAMILIES: [ModelVariant; 13] = [
 
 /// Every aspect of a Model change, in declaration order. The vocabulary declares no iterator over
 /// the aspects, so the tests below read every archived aspect back to keep this list complete.
-const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
+const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
     ModelChangeAspect::EntityLabels,
     ModelChangeAspect::RelayCapacity,
     ModelChangeAspect::RelaySchema,
@@ -107,7 +107,7 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
     ModelChangeAspect::ProcessorRouteConstruction,
     ModelChangeAspect::ProcessorRouteFlushPolicy,
     ModelChangeAspect::ProcessorCollectPolicy,
-    ModelChangeAspect::ProcessorMessageErrorPolicy,
+    ModelChangeAspect::ProcessorErrorArms,
     ModelChangeAspect::ProcessorErrorRouteTargets,
     ModelChangeAspect::ProcessorInputs,
     ModelChangeAspect::ProcessorRoutes,
@@ -129,7 +129,8 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
     ModelChangeAspect::EmitterFlushPolicy,
     ModelChangeAspect::EmitterBatchPolicy,
     ModelChangeAspect::EmitterConstruction,
-    ModelChangeAspect::EmitterErrorPolicies,
+    ModelChangeAspect::EmitterErrorArms,
+    ModelChangeAspect::EmitterGeneralError,
     ModelChangeAspect::EmitterMaterializedState,
     ModelChangeAspect::EmitterInstances,
     ModelChangeAspect::IngestorSource,

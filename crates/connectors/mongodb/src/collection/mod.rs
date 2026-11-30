@@ -1206,7 +1206,7 @@ impl UnencodableMappedValue {
     ///
     /// The rejection names the field and what MongoDB has no representation for, never the value
     /// itself, so a rejected payload reaches neither an error route nor a log. It is definitive,
-    /// so the record follows `ON MESSAGE ERROR` instead of entering the host's retry loop.
+    /// so the record reaches the emitter's error arms instead of entering the host's retry loop.
     fn rejected(
         &self,
         position: EmitterRecordPosition,

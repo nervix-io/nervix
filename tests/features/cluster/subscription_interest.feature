@@ -29,7 +29,6 @@ Feature: Gossip subscription interest
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       SHOW CLUSTER STATUS;
@@ -124,7 +123,6 @@ Feature: Gossip subscription interest
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       SHOW CLUSTER STATUS;

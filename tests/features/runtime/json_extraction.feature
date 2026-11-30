@@ -46,7 +46,6 @@ Feature: Typed JSON extraction
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION extract_events
         FROM raw_events
@@ -70,7 +69,7 @@ Feature: Typed JSON extraction
                 ELSE 'present'
               END
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO extraction_errors
+          ON ANY ERROR SEND TO extraction_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION extracted_events_subscription TO extracted_events;
@@ -142,7 +141,6 @@ Feature: Typed JSON extraction
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION read_documents
         FROM raw_documents
@@ -154,7 +152,7 @@ Feature: Typed JSON extraction
               tags = JSON_VALUE(input.doc, '$.tags' AS <integer_vec>),
               point = JSON_VALUE(input.doc, '$.point' AS <point_type>)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO reading_errors
+          ON ANY ERROR SEND TO reading_errors
           SET input_id = input.id,
               error_message = error.message
         TO tolerant_readings
@@ -165,7 +163,7 @@ Feature: Typed JSON extraction
               tags_read = NOT is_null(TRY_JSON_VALUE(input.doc, '$.tags' AS <integer_vec>)),
               point_read = NOT is_null(TRY_JSON_VALUE(input.doc, '$.point' AS <point_type>))
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO reading_errors
+          ON ANY ERROR SEND TO reading_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION strict_readings_subscription TO strict_readings;
@@ -243,7 +241,6 @@ Feature: Typed JSON extraction
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_documents
         FROM routed_documents
@@ -257,7 +254,7 @@ Feature: Typed JSON extraction
               END,
               tolerant_number = TRY_JSON_VALUE(input.doc, '$.n' AS I64)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO routed_errors
+          ON ANY ERROR SEND TO routed_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION routed_numbers_subscription TO routed_numbers;
@@ -305,8 +302,7 @@ Feature: Typed JSON extraction
         TO parsed_documents
           SET id = input.id,
               amount = <extraction>
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

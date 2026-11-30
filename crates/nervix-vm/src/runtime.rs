@@ -6962,6 +6962,59 @@ mod tests {
         );
     }
 
+    /// A program whose output schema is empty constructs nothing, so only its rows and their errors
+    /// say which rows its filter kept.
+    #[test]
+    fn a_program_that_only_filters_keeps_its_rows_without_output_columns() {
+        let parsed = parse_program("WHERE input.left / input.right > 0").expect("must parse");
+        let input = schema(vec![
+            Field::new("left", DataType::Int64, false),
+            Field::new("right", DataType::Int64, false),
+        ]);
+        let compiled = crate::compile_program_with_options_for_bindings_with_sensitivity(
+            &parsed,
+            StdArc::new(Schema::empty()),
+            crate::SchemaSensitivity::default(),
+            [
+                CompileBinding::writable("output", StdArc::new(Schema::empty())),
+                CompileBinding::readonly("input", input),
+            ],
+            crate::CompileOptions {
+                output_mode: crate::OutputMode::ExplicitOnly,
+                ..crate::CompileOptions::default()
+            },
+        )
+        .expect("a program that only filters must compile");
+        let evaluate = |left: i64, right: i64| {
+            let batch = TypedBatch::try_new(
+                compiled.input_schema.clone(),
+                vec![
+                    TypedArray::Int64(Int64Array::from(vec![left])),
+                    TypedArray::Int64(Int64Array::from(vec![right])),
+                ],
+            )
+            .expect("batch must build");
+            execute_program_with_selection_sync(&compiled, &batch).expect("must execute")
+        };
+
+        let held = evaluate(8, 2);
+        assert!(held.batch.columns().is_empty());
+        assert_eq!(held.batch.row_count(), 1);
+        assert!(held.batch.errors().row(0).is_empty());
+        assert!(held.selected_rows.is_single(0));
+
+        let rejected = evaluate(-8, 2);
+        assert_eq!(rejected.batch.row_count(), 0);
+        assert!(!rejected.selected_rows.is_single(0));
+
+        let failed = evaluate(8, 0);
+        assert_eq!(failed.batch.row_count(), 1);
+        assert_eq!(
+            failed.batch.errors().row(0)[0].code(),
+            ErrorCode::DivisionByZero
+        );
+    }
+
     #[test]
     fn filter_keeps_holding_rows_and_every_error_row_across_bitmap_words() {
         let parsed = parse_program("WHERE input.left / input.right > 0").expect("must parse");

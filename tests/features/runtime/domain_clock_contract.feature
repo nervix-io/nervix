@@ -36,7 +36,6 @@ Feature: Domain clock contract regressions
               observed_at = now()
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION http2_clock_subscription TO http2_clock_observations;
       """
@@ -130,7 +129,6 @@ Feature: Domain clock contract regressions
               observed_at = now()
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION authority_clock_subscription TO authority_clock_observations;
       """
@@ -379,7 +377,6 @@ Feature: Domain clock contract regressions
               observed_at = now()
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION joined_clock_subscription TO joined_clock_observations;
       """
@@ -428,7 +425,6 @@ Feature: Domain clock contract regressions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION clock_source_subscription TO clock_source_records;
       START;
@@ -479,7 +475,6 @@ Feature: Domain clock contract regressions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 4.0;
       """
@@ -532,7 +527,6 @@ Feature: Domain clock contract regressions
               executed_at = now()
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION cadence_subscription TO cadence_observations;
       START AT '2000-01-01T00:00:00Z' TIME RATE 10.0;
@@ -584,7 +578,6 @@ Feature: Domain clock contract regressions
               executed_at = now()
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION rebound_subscription TO rebound_observations;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
@@ -641,7 +634,6 @@ Feature: Domain clock contract regressions
               observed_at = now()
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION clock_observations_subscription TO clock_observations;
       """
@@ -756,7 +748,6 @@ Feature: Domain clock contract regressions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION historical_events_subscription TO historical_events;
       """
@@ -820,7 +811,6 @@ Feature: Domain clock contract regressions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION stamp
         FROM stamp_requests
@@ -829,7 +819,7 @@ Feature: Domain clock contract regressions
           SET sequence = input.sequence,
               id = uuid_v7()
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO stamp_errors
+          ON ANY ERROR SEND TO stamp_errors
             SET sequence = input.sequence,
                 error_message = error.message;
       CREATE SUBSCRIPTION stamped_requests_subscription TO stamped_requests;

@@ -1,15 +1,15 @@
 //! What processors share: their inputs, routes, route construction, materialized state, branch
-//! declarations, flush cadences and error policies.
+//! declarations, flush cadences and general error policies.
 
 use std::num::NonZeroUsize;
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, ErrorPolicies, Expression,
-    FieldName, FlushPolicy, GeneralErrorPolicy, Inheritance, InheritedField, InputCollectPolicy,
-    Invocation, MaterializedStateDependency, MaterializedStatePolicy, MessageErrorPolicy,
-    NodeParametrization, ProcessorInputWhere, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
-    RelayName, RouteConstruction, RouteParametrization,
+    AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, Expression, FieldName,
+    FlushPolicy, GeneralErrorPolicy, Inheritance, InheritedField, InputCollectPolicy, Invocation,
+    MaterializedStateDependency, MaterializedStatePolicy, NodeParametrization, ProcessorInputWhere,
+    ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayName, RouteConstruction,
+    RouteParametrization,
 };
 
 use crate::Arbitrary;
@@ -88,7 +88,7 @@ impl Arbitrary<'_> {
             relay,
             construction,
             flush_policy,
-            message_error_policy: self.message_error_policy(),
+            error_arms: self.error_arms(),
             parametrization: branch,
         }
     }
@@ -244,30 +244,10 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// What a route does with a message whose processing failed.
-    pub fn message_error_policy(&mut self) -> MessageErrorPolicy {
-        match self.entropy.byte() % 3 {
-            0 => MessageErrorPolicy::Ignore,
-            1 => MessageErrorPolicy::Log,
-            _ => MessageErrorPolicy::Dlq {
-                relay: self.name(),
-                assignments: self.assignments(1, false),
-            },
-        }
-    }
-
     /// What a node does with a failure outside any one message.
     pub fn general_error_policy(&mut self) -> GeneralErrorPolicy {
         self.entropy
             .pick([GeneralErrorPolicy::Ignore, GeneralErrorPolicy::Log])
-    }
-
-    /// The message and general error policies of an emitter.
-    pub fn error_policies(&mut self) -> ErrorPolicies {
-        ErrorPolicies {
-            message: self.message_error_policy(),
-            general: self.general_error_policy(),
-        }
     }
 
     /// A node-wide parametrization: a named parametrizer, or none.

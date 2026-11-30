@@ -62,7 +62,6 @@ Feature: Branch activity sampling
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR right_ingestor
@@ -74,7 +73,6 @@ Feature: Branch activity sampling
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE CORRELATOR match_users
@@ -89,8 +87,7 @@ Feature: Branch activity sampling
         SET user_id = left.user_id,
           left_seq = left.event_seq,
           right_seq = right.event_seq
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION correlated_events_subscription TO correlated_events;
       """

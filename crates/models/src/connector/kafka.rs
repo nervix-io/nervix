@@ -441,7 +441,7 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
          under NO ACK and ACK PARALLEL.",
         "message.max.bytes 1000000",
         "A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through \
-         ON MESSAGE ERROR.",
+         the emitter's error arms.",
         "A producer whose last handle is gone is destroyed by one connector control job, which \
          waits for a place rather than being refused; no Nervix key changes rust-rdkafka's 100 ms \
          poll or 500 ms flush, and librdkafka then joins its threads, a broker thread still \

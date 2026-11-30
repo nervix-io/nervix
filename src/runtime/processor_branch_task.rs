@@ -729,7 +729,7 @@ pub(super) async fn run_processor_node_runtime(
                     &domain,
                     template.owner.node.kind,
                     &processor,
-                    &template.error_policies,
+                    &template.general_error_policy,
                     [&failure.acks],
                     &failure.error,
                 );
@@ -773,7 +773,7 @@ pub(super) async fn run_processor_node_runtime(
                         &domain,
                         template.owner.node.kind,
                         &processor,
-                        &template.error_policies,
+                        &template.general_error_policy,
                         batch.acks.iter(),
                         &Report::new(ProcessorBranchTaskError::RestorePending),
                     );
@@ -1320,7 +1320,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                 domain,
                 template.owner.node.kind,
                 &template.owner.node.identifier,
-                &template.error_policies,
+                &template.general_error_policy,
                 batch.acks.iter(),
                 &error.change_context(ProcessorBranchTaskError::AcceptedInputClock {
                     branch: BranchScope::from(&key),
@@ -1533,7 +1533,7 @@ impl FirstBatch {
                     domain,
                     template.owner.node.kind,
                     &template.owner.node.identifier,
-                    &template.error_policies,
+                    &template.general_error_policy,
                     batch.acks.iter(),
                     &error,
                 );
@@ -1632,7 +1632,7 @@ async fn deliver_processor_node_input(
             domain,
             template.owner.node.kind,
             &template.owner.node.identifier,
-            &template.error_policies,
+            &template.general_error_policy,
             input.batch.acks.iter(),
             &Report::new(ProcessorBranchTaskError::Unavailable {
                 branch: BranchScope::from(&key),

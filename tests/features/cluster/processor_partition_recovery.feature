@@ -26,10 +26,10 @@ Feature: Partitioned processor recovery and handoff
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR distinct_events FROM events
         DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"

@@ -113,7 +113,7 @@ Each admitted batch runs as follows on the branch task:
 1. `FILTER WHERE` rows are removed and materialized dependencies are resolved before the batch is
    admitted, so a filtered row never reaches the model.
 2. `INPUTS` are evaluated over the batch. A message whose evaluation fails, or whose mapped values
-   do not form the declared tensors, fails alone through each route's `ON MESSAGE ERROR`.
+   do not form the declared tensors, fails alone through each route's error arms.
 3. The model runs one message at a time, in arrival order. Each message's call reads the carried
    tensors as its state inputs. A call is accepted only when every public output and every state
    successor is valid; then all successors advance together and become the state the next message

@@ -103,10 +103,9 @@ pub(crate) use ingestor_plan::{
     TransportInputPlan, WebsocketsConnectionIngestorStartPlan, WebsocketsEndpointIngestorStartPlan,
     WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan, ZeroMqPullIngestorStartPlan,
 };
-#[cfg(test)]
-pub(crate) use message_error_plan::MessageErrorRouteSpec;
 pub(crate) use message_error_plan::{
-    MessageErrorCompileSchemas, MessageErrorRouteKey, MessageErrorRouteSpecs,
+    ErrorArmActionSpec, ErrorArmSpec, ErrorArmsSite, ErrorArmsSpec, ErrorArmsSpecs,
+    MessageErrorCompileSchemas, MessageErrorRouteKey, MessageErrorRouteSpec,
 };
 pub(crate) use mutation::{PlannedMutations, RegistryMutation};
 pub(crate) use node_rules::{

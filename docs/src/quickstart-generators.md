@@ -45,8 +45,7 @@ CREATE GENERATOR order_heartbeat_source
     SET customer = relay_state.orders_by_customer.customer,
         last_order_id = relay_state.orders_by_customer.order_id,
         last_amount = relay_state.orders_by_customer.amount
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 COMMIT;
 ```
@@ -96,21 +95,20 @@ CREATE GENERATOR sample_orders
   PARAMETRIZED BY by_customer TO order_samples
     SET amount = relay_state.orders_by_customer.amount AS F32,
         sampled_at = now()
-    FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE WINDOW PROCESSOR collect_samples FROM order_samples
   WIDTH 2 MESSAGES STEP 2 MESSAGES PARAMETRIZED BY by_customer
   TO order_sequences
     SET series = COLLECT_ARRAY(input.amount),
-        sampled_at = COLLECT_ARRAY(input.sampled_at)
-    ON MESSAGE ERROR LOG;
+        sampled_at = COLLECT_ARRAY(input.sampled_at);
 
 CREATE INFERENCER score_sequence FROM order_sequences
   USING RESOURCE sequence_model VERSION 1 FILE 'score.onnx' WORKING MEMORY RELEASED
   INPUTS { 'features' DENSE TENSOR<F32>[2] = input.series }
   OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
   PARAMETRIZED BY by_customer TO order_scores SET score = score
-  FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Each customer has its own two-sample array and score. `COLLECT_ARRAY` gets its fixed length from
@@ -178,11 +176,11 @@ CREATE GENERATOR sample_readings USING MATERIALIZED STATE readings EACH 100ms
     SET tenant = relay_state.readings.tenant,
         sample_id = relay_state.readings.sample_id,
         value = relay_state.readings.value
-    FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 CREATE DEDUPLICATOR sample_once FROM samples
   DEDUPLICATE ON input.sample_id MAX TIME 5m
   PARAMETRIZED BY by_tenant TO unique_samples INHERIT ALL
-    FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 The count window emits one history record when that branch has two distinct samples. It collects
@@ -197,13 +195,12 @@ CREATE WINDOW PROCESSOR collect_samples FROM unique_samples
         sample_count = COUNT(input.value),
         total = SUM(input.value),
         average = AVG(input.value),
-        deviation = STDDEV_POP(input.value)
-    ON MESSAGE ERROR LOG;
+        deviation = STDDEV_POP(input.value);
 ```
 
 The junction flattens the neighborhoods, subtracts the average and divides by the list's
 deviation. It converts the normalized values to `F32` and reshapes the six cells. The junction's
-message-error policy handles per-message failures in this preparation. The inferencer receives
+error arms handle per-message failures in this preparation. The inferencer receives
 the required field already shaped to its declared input.
 
 ```plexus
@@ -213,13 +210,13 @@ CREATE JUNCTION normalize_samples FROM histories PARAMETRIZED BY by_tenant
         normalized = list_div_scalar(list_sub_scalar(list_flatten(input.neighborhoods), input.average),
                                      coalesce(output.list_deviation, 1.0)),
         matrix = list_reshape(output.normalized AS ARRAY<F32, 6>, 2, 3)
-    FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 CREATE INFERENCER read_matrix FROM matrices
   USING RESOURCE inference VERSION 1 FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED
   INPUTS { 'matrix' DENSE TENSOR<F32>[2, 3] = input.matrix }
   OUTPUT SCHEMA { 'transformed' DENSE TENSOR<F32>[2, 3] }
   PARAMETRIZED BY by_tenant TO scores SET transformed = transformed
-  FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Subscribe to `unique_samples`, `matrices` and `scores`, and start the domain. Send sample ID 1

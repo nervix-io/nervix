@@ -33,7 +33,7 @@ Feature: SQS message metadata
             sent_time_present = NOT is_null(metadata.sent_at),
             first_receive_present = NOT is_null(metadata.first_received_at),
             sender_present = NOT is_null(metadata.sender_id), group_absent = is_null(metadata.group_id)
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observed TO events;
       START;
       """
@@ -97,12 +97,11 @@ Feature: SQS message metadata
         ON QUIESCE SUSPEND DECODE USING event_codec TIMESTAMP AT metadata.sent_at
         TO events INHERIT ALL SET sent_at = metadata.sent_at
           PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR totals FROM events WIDTH 1s DURATION STEP 1s DURATION
         PARAMETRIZED BY tenants
         TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value),
-          total = SUM(input.value), sent_at = FIRST(input.sent_at)
-        ON MESSAGE ERROR LOG;
+          total = SUM(input.value), sent_at = FIRST(input.sent_at);
       CREATE SUBSCRIPTION observed TO summaries;
       """
     When a redelivered SQS FIFO message with group "windows" and deduplication id "window-{{test_id}}" is ready in queue "windows_{{test_id}}.fifo"
@@ -151,14 +150,14 @@ Feature: SQS message metadata
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO ordinary INHERIT ALL WHERE metadata.receive_count = (1 AS U32)
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         TO retries INHERIT ALL
           SET message_id = metadata.message_id, sent_at = metadata.sent_at,
             receive_count = metadata.receive_count, first_received_at = metadata.first_received_at,
             group_id = metadata.group_id, deduplication_id = metadata.deduplication_id,
             sequence_number = metadata.sequence_number, sender_id = metadata.sender_id
           WHERE metadata.receive_count >= (2 AS U32)
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION retried TO retries;
       """

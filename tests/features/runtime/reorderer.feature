@@ -33,7 +33,6 @@ Feature: Reorderer
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REORDERER order_notifications
         FROM incoming_notifications
@@ -43,12 +42,10 @@ Feature: Reorderer
         TO ordered_notifications
         INHERIT ALL
         FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         TO filtered_notifications
         INHERIT ALL
         WHERE sequence < 0
-        FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ordered_notifications_subscription TO ordered_notifications WHERE tenant = 'acme';
         CREATE SUBSCRIPTION filtered_notifications_subscription TO filtered_notifications WHERE tenant = 'acme';
         START;
@@ -119,7 +116,6 @@ Feature: Reorderer
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REORDERER order_notifications
         FROM incoming_notifications
@@ -128,8 +124,7 @@ Feature: Reorderer
         PARAMETRIZED BY by_http_notifications
         TO ordered_notifications
         INHERIT ALL
-        FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ordered_notifications_subscription TO ordered_notifications WHERE tenant = 'acme';
         START;
       """
@@ -175,7 +170,7 @@ Feature: Reorderer
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus commands fail with "expected TO | LABELS | ; | end of input, found ON"
+    When these Plexus commands fail with "found GENERAL"
       """
       CREATE SCHEMA notification (
         tenant STRING,
@@ -193,8 +188,6 @@ Feature: Reorderer
         TO ordered_notifications
         INHERIT ALL
         FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
-
         ON GENERAL ERROR LOG;
       """
 
@@ -246,7 +239,6 @@ Feature: Reorderer
         PARAMETRIZED BY by_reorder_default
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REORDERER order_notifications
         FROM incoming_notifications
@@ -258,8 +250,7 @@ Feature: Reorderer
         INHERIT ALL
         SET payload = relay_state.default_preferences.theme,
             note = relay_state.default_preferences.hint
-        FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ordered_notifications_subscription TO ordered_notifications;
         START;
       """

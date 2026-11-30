@@ -35,7 +35,6 @@ Feature: Memory pressure
         PARAMETRIZED BY by_memory_pressure_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """

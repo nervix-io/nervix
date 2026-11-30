@@ -35,8 +35,7 @@ CREATE INFERENCER chaos_running
   TO chaos_inferred
     SET branch_name = branch.branch_name,
         score = score
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC EMITTER chaos_inferred_emitter
   FROM chaos_inferred
@@ -46,7 +45,6 @@ CREATE KAFKA TOPIC EMITTER chaos_inferred_emitter
     ENCODE USING chaos_inferred_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

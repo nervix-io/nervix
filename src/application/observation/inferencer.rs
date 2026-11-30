@@ -24,7 +24,9 @@ use super::{
     inspection_pages::inspection_refusal,
 };
 use crate::{
-    application::describe_output::{placement_owner, placement_replicas},
+    application::describe_output::{
+        format_route_error_arm_lines, placement_owner, placement_replicas,
+    },
     registry::{InferencerStatePlan, inferencer_model_fingerprint},
 };
 
@@ -245,6 +247,9 @@ impl InferencerDescription {
                 .lines()
                 .map(|line| format!("  {line}")),
         );
+        lines.extend(format_route_error_arm_lines(
+            &self.definition.output_routes,
+        )?);
         for unit in &self.units {
             lines.extend(unit.lines());
         }

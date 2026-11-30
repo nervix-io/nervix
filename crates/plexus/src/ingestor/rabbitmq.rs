@@ -140,7 +140,7 @@ mod tests {
         format!(
             "CREATE RABBITMQ QUEUE INGESTOR events FROM broker QUEUE 'orders' MODE {mode} ON \
              QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE ON \
-             MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             GENERAL ERROR LOG;"
         )
     }
 
@@ -225,7 +225,7 @@ mod tests {
             "CREATE RABBITMQ QUEUE INGESTOR incoming FROM broker QUEUE '{queue}' {instances} MODE \
              ACK SEQUENTIAL ACK TIMEOUT 7s RETRY POLICY BACKOFF 200ms MAX 3s ON QUIESCE SUSPEND \
              DECODE USING events_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON \
-             MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             GENERAL ERROR LOG;"
         )
     }
 

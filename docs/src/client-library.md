@@ -654,8 +654,8 @@ Both methods return the same decoder report directly; the caller decides whether
 received data or local application input.
 
 `delivery.retry().await` keeps the same bytes and asks the server to reassign after physical
-backoff. `delivery.reject(reason).await` sends one bounded, non-sensitive reason through the
-emitter's message error policy for all members. Each reassignment carries a new reference; a
+backoff. `delivery.reject(reason).await` sends one bounded, non-sensitive reason to the emitter's
+error arms for all members. Each reassignment carries a new reference; a
 stale reference reports `StaleReference`. Reading, receiving, or decoding the batch is never an
 ACK. A server attachment ends with its session or endpoint. Applications using the sample loop
 should handle `ClientError::ConsumerInterrupted` explicitly: the first read after a session loss

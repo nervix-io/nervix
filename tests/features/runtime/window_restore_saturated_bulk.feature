@@ -26,11 +26,10 @@ Feature: A window processor reopens its windows while the bulk workers are full
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sliding_readings FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
-        TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value)
-        ON MESSAGE ERROR LOG;
+        TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value);
       CREATE SUBSCRIPTION reading_summaries_subscription TO reading_summaries;
       START;
       """

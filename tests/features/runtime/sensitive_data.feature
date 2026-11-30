@@ -39,7 +39,6 @@ Feature: Sensitive data
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
@@ -113,7 +112,6 @@ Feature: Sensitive data
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR reveal_notifications FROM notifications
@@ -123,8 +121,7 @@ Feature: Sensitive data
         TO public_notifications
         INHERIT user_id, action
         SET secret = leak_sensitive(input.secret)
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION public_notifications_subscription TO public_notifications;
       START;
@@ -173,8 +170,7 @@ Feature: Sensitive data
         UNPARAMETRIZED
         TO public_notifications
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -234,7 +230,6 @@ Feature: Sensitive data
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ CLIENT zeromq_main
@@ -252,7 +247,6 @@ Feature: Sensitive data
         SET secret = input.secret
         <batch_clause>
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And these Plexus commands are executed
@@ -264,7 +258,6 @@ Feature: Sensitive data
         SET secret = leak_sensitive(input.secret)
         <batch_clause>
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

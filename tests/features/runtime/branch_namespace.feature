@@ -55,7 +55,6 @@ Feature: Branch namespace
           PARAMETRIZED BY by_mqtt_notifications
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR project_notifications
@@ -69,8 +68,7 @@ Feature: Branch namespace
               amount = input.amount + 1
           WHERE output.branch_tenant = input.tenant
             AND branch.tenant = input.tenant
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION projected_notifications_subscription TO projected_notifications WHERE tenant = 'acme';
       START;
@@ -128,8 +126,7 @@ Feature: Branch namespace
           SET id = left.id,
               total = left.score + right.score
           WHERE output.total > 0
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "bare field reads are unavailable in this expression context"
       """
@@ -144,8 +141,7 @@ Feature: Branch namespace
         TO correlated_records
           SET id = left.id,
               total = left.score + right.score
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
   Scenario Outline: Reingestor branch mapping reads the current branch key
@@ -191,14 +187,12 @@ Feature: Branch namespace
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG; CREATE REINGESTOR copy_notifications FROM notifications
         TO copied_notifications
         INHERIT ALL
         PARAMETRIZED BY by_copy_notifications
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION copied_notifications_subscription TO copied_notifications;
       START;

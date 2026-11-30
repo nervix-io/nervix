@@ -26,14 +26,13 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
         TO window_inputs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR moving_window FROM window_inputs
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO window_outputs
           SET tenant = FIRST(input.tenant),
               first_value = FIRST(input.value),
-              samples = COUNT(input.value), collected = COLLECT_VEC(input.value)
-          ON MESSAGE ERROR LOG;
+              samples = COUNT(input.value), collected = COLLECT_VEC(input.value);
       START;
       SHOW CLUSTER STATUS;
       """
@@ -103,14 +102,13 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
         TO window_inputs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR moving_window FROM window_inputs
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO window_outputs
           SET tenant = FIRST(input.tenant),
               first_value = FIRST(input.value),
-              samples = COUNT(input.value), collected = COLLECT_VEC(input.value)
-          ON MESSAGE ERROR LOG;
+              samples = COUNT(input.value), collected = COLLECT_VEC(input.value);
       CREATE SUBSCRIPTION window_subscription TO window_outputs;
       START;
       SHOW CLUSTER STATUS;
@@ -195,7 +193,6 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR tumbling_latency FROM metrics
         WIDTH 2 MESSAGES
@@ -203,10 +200,8 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), adjusted_sample_count = COUNT(input.latency) + 2, first_latency = FIRST(input.latency), last_latency = LAST(input.latency), total_latency = SUM(input.latency)
-        ON MESSAGE ERROR LOG
         TO metric_summaries_copy
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), adjusted_sample_count = COUNT(input.latency) + 2, first_latency = FIRST(input.latency), last_latency = LAST(input.latency), total_latency = SUM(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), adjusted_sample_count = COUNT(input.latency) + 2, first_latency = FIRST(input.latency), last_latency = LAST(input.latency), total_latency = SUM(input.latency);
         CREATE SUBSCRIPTION metric_summaries_subscription TO metric_summaries_copy WHERE tenant = 'acme';
         START;
       """
@@ -301,15 +296,13 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR sliding_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 1 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), first_latency = FIRST(input.latency), last_latency = LAST(input.latency), min_latency = MIN(input.latency), max_latency = MAX(input.latency), total_latency = SUM(input.latency), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '0ms')
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), first_latency = FIRST(input.latency), last_latency = LAST(input.latency), min_latency = MIN(input.latency), max_latency = MAX(input.latency), total_latency = SUM(input.latency), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '0ms');
         CREATE SUBSCRIPTION metric_summaries_subscription TO metric_summaries WHERE tenant = 'acme';
         START;
       """
@@ -403,15 +396,13 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR restart_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency), collected = COLLECT_VEC(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency), collected = COLLECT_VEC(input.latency);
         START;
       """
     Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/metrics"
@@ -497,15 +488,13 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR histogram_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '2s'), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '2s')
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '2s'), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '2s');
         CREATE SUBSCRIPTION metric_summaries_subscription TO metric_summaries WHERE tenant = 'acme';
         START;
       """
@@ -568,8 +557,7 @@ Feature: Window processor runtime behavior
         STEP 3 MESSAGES
         PARAMETRIZED BY by_invalid_histogram_latency
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, 'not-a-duration')
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, 'not-a-duration');
       """
     And these Plexus commands fail with "invalid PERCENTILE_LINEAR_HISTOGRAM delay duration '18446744073709551615s 1000000000ns': it is longer than a duration can be"
       """
@@ -578,8 +566,7 @@ Feature: Window processor runtime behavior
         STEP 3 MESSAGES
         PARAMETRIZED BY by_invalid_histogram_latency
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '18446744073709551615s 1000000000ns')
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '18446744073709551615s 1000000000ns');
       """
 
     Examples:
@@ -632,15 +619,13 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR described_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), first_latency = FIRST(input.latency), last_latency = LAST(input.latency), min_latency = MIN(input.latency), max_latency = MAX(input.latency), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '2s'), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '2s'), sample_count = COUNT(input.latency), total_latency = SUM(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), first_latency = FIRST(input.latency), last_latency = LAST(input.latency), min_latency = MIN(input.latency), max_latency = MAX(input.latency), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '2s'), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '2s'), sample_count = COUNT(input.latency), total_latency = SUM(input.latency);
         DESCRIBE WINDOW PROCESSOR described_latency;
       """
     Then the last command output contains
@@ -745,15 +730,13 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR delayed_histogram_latency FROM metrics
         WIDTH 2 MESSAGES
         STEP 1 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), latency_p0 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 0, 10, 0, 100, '2s')
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), latency_p0 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 0, 10, 0, 100, '2s');
         CREATE SUBSCRIPTION metric_summaries_subscription TO metric_summaries WHERE tenant = 'acme';
         START;
       """
@@ -822,15 +805,13 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR delayed_histogram_timeout FROM metrics
         WIDTH 2 MESSAGES 5s DURATION
         STEP 1 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), latency_p0 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 0, 10, 0, 100, '1s')
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), latency_p0 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 0, 10, 0, 100, '1s');
         CREATE SUBSCRIPTION metric_summaries_subscription TO metric_summaries WHERE tenant = 'acme';
         START;
       """
@@ -899,15 +880,13 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR duration_latency FROM metrics
         WIDTH 2s DURATION
         STEP 2s DURATION
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency);
         CREATE SUBSCRIPTION metric_summaries_subscription TO metric_summaries WHERE tenant = 'acme';
         START;
       """
@@ -967,15 +946,13 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR combined_latency FROM metrics
         WIDTH 3 MESSAGES 3s DURATION
         STEP 3 MESSAGES 3s DURATION
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency);
         CREATE SUBSCRIPTION metric_summaries_subscription TO metric_summaries;
         START;
       """
@@ -1058,7 +1035,6 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR first_window FROM metrics
         WIDTH 2 MESSAGES
@@ -1067,17 +1043,14 @@ Feature: Window processor runtime behavior
         TO high_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency)
         WHERE total_latency >= 100
-        ON MESSAGE ERROR LOG
         TO low_summaries
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency);
         CREATE WINDOW PROCESSOR second_window FROM high_summaries
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO chain_summaries
-        SET tenant = FIRST(input.tenant), high_window_count = COUNT(input.total_latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), high_window_count = COUNT(input.total_latency);
         START;
         CREATE SUBSCRIPTION chain_summaries_subscription TO chain_summaries WHERE tenant = 'acme';
       """
@@ -1166,7 +1139,6 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR route_scoped_latency FROM metrics
         WIDTH 3 MESSAGES
@@ -1174,10 +1146,8 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_metric_ingestor
         TO metric_totals
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), first_latency = FIRST(input.latency), total_latency = SUM(input.latency)
-        ON MESSAGE ERROR LOG
         TO metric_extremes
-        SET tenant = LAST(input.tenant), max_latency = MAX(input.latency), min_latency = MIN(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = LAST(input.tenant), max_latency = MAX(input.latency), min_latency = MIN(input.latency);
         DESCRIBE WINDOW PROCESSOR route_scoped_latency;
       """
     Then the last command output contains
@@ -1321,19 +1291,16 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_kafka_metrics
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR attached_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
         PARAMETRIZED BY by_kafka_metrics
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency);
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM metric_summaries TO kafka_main TOPIC 'metric_summaries_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING metric_summary_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION metrics_subscription TO metrics;
         START;
@@ -1412,7 +1379,6 @@ Feature: Window processor runtime behavior
         PARAMETRIZED BY by_kafka_metrics
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR detached_window FROM metrics
         DETACHED
@@ -1420,12 +1386,10 @@ Feature: Window processor runtime behavior
         STEP 2 MESSAGES
         PARAMETRIZED BY by_kafka_metrics
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency);
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM metric_summaries TO kafka_main TOPIC 'metric_summaries_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING metric_summary_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION metrics_subscription TO metrics;
         START;

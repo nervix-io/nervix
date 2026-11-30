@@ -41,7 +41,6 @@ Feature: Batching across broker and message emitters
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       <client>
       CREATE <emitter_kind> EMITTER unbatched FROM events
@@ -49,7 +48,6 @@ Feature: Batching across broker and message emitters
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE <emitter_kind> EMITTER batched FROM events
         TO <connector_body>
@@ -57,7 +55,7 @@ Feature: Batching across broker and message emitters
         INHERIT ALL
         BATCH MAX MESSAGES 3 MAX SIZE 80B
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -148,7 +146,7 @@ Feature: Batching across broker and message emitters
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
           INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       <client>
       CREATE <emitter_kind> EMITTER keyed FROM events
@@ -158,7 +156,6 @@ Feature: Batching across broker and message emitters
         INVOKE write_header('source', output.source)
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -226,7 +223,6 @@ Feature: Batching across broker and message emitters
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SQS CLIENT emitter CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -242,7 +238,7 @@ Feature: Batching across broker and message emitters
         INVOKE write_header('tenant', output.tenant)
         BATCH MAX MESSAGES 2 MAX SIZE 1KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_reference = error.reference,
               error_code = error.class,
@@ -317,7 +313,6 @@ Feature: Batching across broker and message emitters
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       <client>
       CREATE <emitter_kind> EMITTER limited FROM events
@@ -327,7 +322,7 @@ Feature: Batching across broker and message emitters
         SET note = repeat(input.note, 200000)
         BATCH MAX MESSAGES 3 MAX SIZE 2MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_reference = error.reference,
               error_code = error.class,
@@ -414,7 +409,6 @@ Feature: Batching across broker and message emitters
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT emitter CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER policed FROM events
@@ -425,7 +419,7 @@ Feature: Batching across broker and message emitters
         SET note = repeat(input.note, 200)
         BATCH MAX MESSAGES 3 MAX SIZE 64KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_reference = error.reference,
               error_code = error.class,
@@ -496,7 +490,6 @@ Feature: Batching across broker and message emitters
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SQS CLIENT emitter CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -513,7 +506,7 @@ Feature: Batching across broker and message emitters
         INVOKE write_header('source', 'web')
         BATCH MAX MESSAGES 3 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,

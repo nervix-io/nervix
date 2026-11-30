@@ -40,7 +40,6 @@ Feature: Domain-paced branch buffering
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 1m MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR fast_buffering_reingestor
         FROM fast_ingested
@@ -49,8 +48,7 @@ Feature: Domain-paced branch buffering
           INHERIT ALL
           PARAMETRIZED BY observed_by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed_subscription TO observed;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1200.0;
       """
@@ -129,7 +127,6 @@ Feature: Domain-paced branch buffering
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 1m MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR fast_buffering_reingestor
         FROM fast_ingested
@@ -138,8 +135,7 @@ Feature: Domain-paced branch buffering
           INHERIT ALL
           PARAMETRIZED BY observed_by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed_subscription TO observed;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1200.0;
       """
@@ -215,15 +211,13 @@ Feature: Domain-paced branch buffering
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION immediate_buffering_junction
         FROM immediate_ingested
         PARAMETRIZED BY by_tenant
         TO observed
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed_subscription TO observed;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.000001;
       """
@@ -292,7 +286,6 @@ Feature: Domain-paced branch buffering
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR slow_collection_reingestor
         FROM collect_ingested
@@ -301,8 +294,7 @@ Feature: Domain-paced branch buffering
           INHERIT ALL
           PARAMETRIZED BY observed_by_tenant
           SET tenant = message.tenant
-          FLUSH EACH 1h MAX BATCH SIZE 1B
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1B;
       CREATE SUBSCRIPTION observed_subscription TO observed;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """
@@ -371,7 +363,6 @@ Feature: Domain-paced branch buffering
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 1h MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR gate_buffering_ingestor
         FROM gate_buffering_endpoint MODE NO ACK
@@ -382,7 +373,6 @@ Feature: Domain-paced branch buffering
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION held_subscription TO held_ingested WHERE sequence > 0;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;

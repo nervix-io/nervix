@@ -513,7 +513,7 @@ Feature: Committed cluster parameters
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO input_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO input_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
       """
@@ -552,7 +552,7 @@ Feature: Committed cluster parameters
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         INVOKE write_header('x-first', input.id), write_header('x-second', input.id)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -587,7 +587,7 @@ Feature: Committed cluster parameters
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -609,7 +609,7 @@ Feature: Committed cluster parameters
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -652,7 +652,7 @@ Feature: Committed cluster parameters
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
         MODE NO ACK ON QUIESCE DROP
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -674,7 +674,7 @@ Feature: Committed cluster parameters
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
         MODE NO ACK ON QUIESCE DROP
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -702,7 +702,7 @@ Feature: Committed cluster parameters
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "parameter-capture.nvxb" reporting JSON

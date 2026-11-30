@@ -40,8 +40,7 @@ Feature: Generator node
         TO generated_notifications
           SET tenant = relay_state.notifications.tenant,
               amount = relay_state.notifications.amount
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -110,7 +109,6 @@ Feature: Generator node
           PARAMETRIZED BY tenant_branch
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE GENERATOR synth_notifications
@@ -120,8 +118,7 @@ Feature: Generator node
         TO generated_notifications
           SET tenant = relay_state.left_notifications.tenant,
               total = relay_state.left_notifications.amount
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION generated_notifications_subscription TO generated_notifications;
       START;
@@ -171,13 +168,13 @@ Feature: Generator node
       CREATE HTTP ENDPOINT INGESTOR notification_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TIMESTAMP NOW
         TO notifications INHERIT ALL PARAMETRIZED BY tenant_branch
-          SET tenant = message.tenant FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          SET tenant = message.tenant FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms
         PARAMETRIZED BY tenant_branch
         TO generated_notifications
           SET tenant = branch.tenant, total = relay_state.notifications.amount
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION generated_subscription TO generated_notifications;
       START;
       """
@@ -279,7 +276,6 @@ Feature: Generator node
           PARAMETRIZED BY generator_tenant_branch
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE GENERATOR project_generator_metrics
@@ -290,8 +286,7 @@ Feature: Generator node
           SET tenant = branch.tenant,
               samples = relay_state.generator_metrics.samples,
               labels = relay_state.generator_metrics.labels
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION projected_generator_metrics_subscription TO projected_generator_metrics;
       START;
@@ -359,7 +354,6 @@ Feature: Generator node
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE GENERATOR synth_notifications
@@ -369,8 +363,7 @@ Feature: Generator node
         TO generated_notifications
           SET user_id = relay_state.notifications.user_id,
               amount = relay_state.notifications.amount
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION generated_notifications_subscription TO generated_notifications;
       START;
@@ -434,7 +427,6 @@ Feature: Generator node
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE GENERATOR synth_notifications
@@ -444,8 +436,7 @@ Feature: Generator node
         TO generated_notifications
           SET user_id = relay_state.notifications.user_id,
               amount = relay_state.notifications.amount
-          FLUSH EACH 3s MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 3s MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION generated_notifications_subscription TO generated_notifications;
       START;
@@ -530,7 +521,6 @@ Feature: Generator node
           PARAMETRIZED BY tenant_branch
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE GENERATOR synth_notifications
@@ -542,8 +532,7 @@ Feature: Generator node
               user_id = relay_state.notifications.user_id,
               amount = relay_state.notifications.amount,
               generated_at = now()
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION generated_notifications_subscription TO generated_notifications;
       START AT NOW TIME RATE <time_rate>;
@@ -615,7 +604,6 @@ Feature: Generator node
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE GENERATOR project_generator_state
         USING MATERIALIZED STATE generator_source_values
@@ -627,14 +615,12 @@ Feature: Generator node
               value = relay_state.generator_source_values.value,
               tick = now()
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO generated_values
           SET id = relay_state.generator_source_values.id,
               route = 'doubled',
               value = relay_state.generator_source_values.value * 2,
               tick = now()
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION generated_values_subscription TO generated_values;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -696,7 +682,6 @@ Feature: Generator node
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE GENERATOR failing_generator
         USING MATERIALIZED STATE generator_error_sources
@@ -706,7 +691,7 @@ Feature: Generator node
           SET id = relay_state.generator_error_sources.id,
               result = 10 / relay_state.generator_error_sources.divisor
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO generator_error_records
+          ON ANY ERROR SEND TO generator_error_records
           SET id = relay_state.generator_error_sources.id,
               code = upper(error.class),
               attempted_id = partial_output.id;

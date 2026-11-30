@@ -1146,11 +1146,11 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::{
         AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeName,
-        CreateGenerator, CreateIngestor, CreateReingestor, CreateWireSchema, Expression,
+        CreateGenerator, CreateIngestor, CreateReingestor, CreateWireSchema, ErrorArms, Expression,
         FieldReference, FieldScope, FlushPolicy, GeneralErrorPolicy, IngestorEntity, JsonType,
         KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor,
-        MaterializedRelayState, MessageErrorPolicy, ParseAsType, ProcessorInputs, SchemaField,
-        WireSchemaField, WireSchemaName,
+        MaterializedRelayState, ParseAsType, ProcessorInputs, SchemaField, WireSchemaField,
+        WireSchemaName,
     };
     use nervix_primitives::sync::Arc;
     use nonzero_ext::nonzero;
@@ -1741,7 +1741,7 @@ mod tests {
                             )
                             .expect("generator route must parse"),
                             flush_policy: Some(FlushPolicy::Immediate),
-                            message_error_policy: MessageErrorPolicy::Log,
+                            error_arms: ErrorArms::NONE,
                             parametrization: None,
                         }]),
                     }),
@@ -1967,7 +1967,7 @@ mod tests {
                                     )
                                     .expect("route construction must parse"),
                                     flush_policy: None,
-                                    message_error_policy: MessageErrorPolicy::Log,
+                                    error_arms: ErrorArms::NONE,
                                     parametrization: None,
                                 },
                                 ProcessorOutput {
@@ -1977,7 +1977,7 @@ mod tests {
                                     )
                                     .expect("route construction must parse"),
                                     flush_policy: None,
-                                    message_error_policy: MessageErrorPolicy::Log,
+                                    error_arms: ErrorArms::NONE,
                                     parametrization: None,
                                 },
                                 ProcessorOutput::new(named("info")),

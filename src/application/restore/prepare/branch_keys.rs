@@ -571,8 +571,7 @@ mod tests {
     const JUNCTION: &str = "CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY \
                             by_tenant_shard;\nCREATE RELAY routed SCHEMA order_event PARAMETRIZED \
                             BY by_tenant_shard;\nCREATE JUNCTION router FROM orders PARAMETRIZED \
-                            BY by_tenant_shard TO routed INHERIT ALL FLUSH IMMEDIATE ON MESSAGE \
-                            ERROR LOG;\n";
+                            BY by_tenant_shard TO routed INHERIT ALL FLUSH IMMEDIATE;\n";
 
     /// A processor runs every branch under its one declaration, so an archived key must hold
     /// exactly that branch's fields, each with its declared type, and cannot be absent.
@@ -644,7 +643,7 @@ mod tests {
     fn an_unparametrized_processor_admits_only_an_absent_key() {
         let text = "CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;\nCREATE RELAY routed \
                     SCHEMA order_event UNPARAMETRIZED;\nCREATE JUNCTION router FROM orders \
-                    UNPARAMETRIZED TO routed INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;\n";
+                    UNPARAMETRIZED TO routed INHERIT ALL FLUSH IMMEDIATE;\n";
         let schedule = schedule(
             text,
             &[
@@ -680,10 +679,9 @@ mod tests {
                     HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX \
                     SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec TO orders INHERIT ALL \
                     PARAMETRIZED BY by_tenant_shard SET tenant = message.tenant, shard = \
-                    message.shard FLUSH IMMEDIATE ON MESSAGE ERROR LOG TO regions INHERIT ALL \
-                    PARAMETRIZED BY by_region SET region = message.tenant FLUSH IMMEDIATE ON \
-                    MESSAGE ERROR LOG TO audit INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON \
-                    MESSAGE ERROR LOG ON GENERAL ERROR LOG;\n";
+                    message.shard FLUSH IMMEDIATE TO regions INHERIT ALL PARAMETRIZED BY \
+                    by_region SET region = message.tenant FLUSH IMMEDIATE TO audit INHERIT ALL \
+                    UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;\n";
         let schedule = schedule(
             text,
             &[

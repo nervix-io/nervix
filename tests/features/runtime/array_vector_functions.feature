@@ -22,7 +22,6 @@ Feature: Typed array and vector expressions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION make_arrays
         FROM numbers
@@ -33,8 +32,7 @@ Feature: Typed array and vector expressions
               vec_items = vec(input.first, input.second),
               empty_items = vec(),
               item_count = count([input.first, input.second])
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION results_subscription TO results;
       START;
       """
@@ -88,7 +86,6 @@ Feature: Typed array and vector expressions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION vector_functions
         FROM sources
@@ -105,7 +102,7 @@ Feature: Typed array and vector expressions
               product = dot(input.items, input.other),
               separation = distance(input.items, input.other)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO vector_errors
+          ON ANY ERROR SEND TO vector_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION results_subscription TO results;
@@ -166,7 +163,6 @@ Feature: Typed array and vector expressions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And these Plexus commands fail with "SET field 'exposed' would store sensitive data in a non-sensitive output field"
@@ -174,14 +170,14 @@ Feature: Typed array and vector expressions
       CREATE JUNCTION unsafe_arrays FROM sources UNPARAMETRIZED
         TO unsafe_results
           SET id = input.id, exposed = [input.secret, input.first]
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "requires exact matching element types"
       """
       CREATE JUNCTION mixed_arrays FROM sources UNPARAMETRIZED
         TO unsafe_results
           SET id = input.id, exposed = [input.first, input.second AS I32]
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -198,7 +194,7 @@ Feature: Typed array and vector expressions
               product = dot([input.first, input.second], [input.second, input.first]),
               distance_value = distance([input.first, input.second], [input.second, input.first]),
               protected = [input.secret, input.first]
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION results_subscription TO results;
       START;
       """

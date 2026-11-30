@@ -534,22 +534,21 @@ fn calls_and_scopes_named_like_clause_keywords_round_trip_in_every_region() {
     for source in [
         "CREATE REORDERER peaks_in_order FROM sensors WHERE max(input.readings) > 0 BY \
          (input.first + input.second) * 2 MAX TIME 10s UNPARAMETRIZED TO ordered_readings INHERIT \
-         ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+         ALL FLUSH IMMEDIATE;",
         "CREATE HTTP REQUEST EMITTER send FROM source WHERE output.total > 0 TO api METHOD \
          input.method PATH (input.prefix + input.tenant) * 2 MODE ACK RETRY POLICY BACKOFF 250ms \
-         MAX 30s WITHOUT BODY FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
+         MAX 30s WITHOUT BODY FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
         "CREATE JUNCTION peaks FROM sensors WHERE (max(input.readings) > 10) FILTER WHERE \
-         (output.total > 0) UNPARAMETRIZED TO alerts INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR \
-         LOG;",
+         (output.total > 0) UNPARAMETRIZED TO alerts INHERIT ALL FLUSH IMMEDIATE;",
         "CREATE DEDUPLICATOR distinct_peaks FROM sensors FILTER WHERE max(input.readings) > 0 \
          DEDUPLICATE ON max(input.readings), input.id MAX TIME 10m UNPARAMETRIZED TO \
-         distinct_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+         distinct_readings INHERIT ALL FLUSH IMMEDIATE;",
         "CREATE REORDERER peaks_in_order FROM sensors BY (max(input.readings)) MAX TIME 10s \
-         UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+         UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH IMMEDIATE;",
         "CREATE CORRELATOR suffix_matches LEFT FROM sensors WHERE (right(left.name, 2) = \
          right.suffix) RIGHT FROM labels WHERE max(right.readings) > output.id CORRELATE WHERE \
          left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
-         UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+         UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
         "ALTER JUNCTION peaks SET FILTER WHERE concat(input.name, replace(input.name, 'a', 'b')) \
          != '', ADD FROM labels WHERE max(input.readings) > output.total, SET DETACHED;",
         "ALTER DEDUPLICATOR distinct_peaks SET DEDUPLICATE ON input.id, replace(input.name, 'a', \

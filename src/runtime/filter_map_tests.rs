@@ -1,8 +1,8 @@
 use ahash::HashMap;
 use nervix_models::{
-    AckMode, CreateEmitter, CreateSchema, EmitterEntity, ErrorPolicies, FieldPath, KafkaEmitter,
-    KafkaTopicEmitter, MessageErrorOperation, ModelName, ParseAsType, ProcessorInputs, RetryPolicy,
-    Timestamp, ZeroMqEmitter, ZeroMqPushEmitter,
+    AckMode, CreateEmitter, CreateSchema, EmitterEntity, FieldPath, GeneralErrorPolicy,
+    KafkaEmitter, KafkaTopicEmitter, MessageErrorOperation, ModelName, ParseAsType,
+    ProcessorInputs, RetryPolicy, Timestamp, ZeroMqEmitter, ZeroMqPushEmitter,
 };
 use nervix_primitives::sync::Arc;
 use nonzero_ext::nonzero;
@@ -883,7 +883,8 @@ async fn emitter_invocations_run_after_set_for_selected_rows_and_append_headers(
             max_batch_size: "1MiB".to_string(),
         },
         mode: AckMode::Attached,
-        error_policies: ErrorPolicies::handled_by_log(),
+        error_arms: nervix_models::ErrorArms::NONE,
+        general_error_policy: GeneralErrorPolicy::Log,
         construction: construction(
             "INHERIT tenant SET normalized = lower(input.raw) WHERE input.active INVOKE \
              write_header(lower(\"TENANT\"),
