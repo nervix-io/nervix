@@ -4032,6 +4032,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/redis/src/pubsub/ingestor/__fuzz__/pubsub__ingestor__plan_tests__bolero_a_client_and_its_subscription_convert_to_exactly_what_they_declare/corpus"
+domain_version = 1
+features = []
+id = "redis-client-plan"
+invariant = "Every generated redis, valkey, rediss or valkeys client, with a name, IPv4 or IPv6 host, optional port, credentials, database, protocol and CA file, its deadlines, bounds and pool lifetimes, and a channel or pattern subscription, passes the network-free check, becomes an ingestor plan holding exactly its entries and subscription, and converts to exactly the declared address, settings, connect deadline, subscription bounds and pool lifetimes, each omitted key taking its declared default."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-connector-redis"
+random_iterations = 256
+source = "crates/connectors/redis/src/pubsub/ingestor/plan_tests.rs"
+test = "pubsub::ingestor::plan_tests::bolero_a_client_and_its_subscription_convert_to_exactly_what_they_declare"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/pulsar/src/topic/__fuzz__/topic__receipt_tests__bolero_receipts_keep_exact_unanswered_counts_and_the_first_failure/corpus"
 domain_version = 1
 features = []

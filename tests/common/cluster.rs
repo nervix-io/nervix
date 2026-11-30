@@ -2878,14 +2878,6 @@ impl Cluster {
         Ok(state.messages)
     }
 
-    pub(crate) async fn wait_for_redis_channel_subscribers(
-        &self,
-        channel: &str,
-        expected: usize,
-    ) -> io::Result<()> {
-        wait_for_redis_channel_subscribers(&self.dependencies, channel, expected).await
-    }
-
     pub(crate) async fn open_session(
         &self,
         node_id: &str,
@@ -7025,7 +7017,9 @@ async fn redis_channel_subscriber_count(
         .unwrap_or(0))
 }
 
-async fn wait_for_redis_channel_subscribers(
+/// Waits until the Redis of `dependencies` counts `expected` subscribers of `channel`, whichever
+/// nodes hold them.
+pub(crate) async fn wait_for_redis_channel_subscribers(
     dependencies: &DependencyEndpoints,
     channel: &str,
     expected: usize,

@@ -28,11 +28,11 @@ futures-util = { workspace = true }
 meticulous = { workspace = true }
 nervix-connector = { workspace = true }
 nervix-dns = { workspace = true }
+nervix-execution = { workspace = true }
 nervix-models = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-recovery = { workspace = true }
 redis = { workspace = true }
-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 shuttle = { workspace = true, optional = true }
 thiserror = { workspace = true }
@@ -42,8 +42,11 @@ tokio-rustls = { workspace = true }
 [dev-dependencies]
 bolero = { workspace = true }
 nervix-connector-fake = { workspace = true }
-nervix-execution = { workspace = true }
+nervix-crypto-policy = { workspace = true }
 nervix-model-harness = { workspace = true }
 nervix-primitives = { workspace = true, features = ["test-util"] }
 nervix-test-environment = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
 tempfile = { workspace = true }
+url = { workspace = true }
