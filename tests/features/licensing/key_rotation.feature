@@ -231,6 +231,72 @@ Feature: Cluster licensing key rotation
     And the rotation preserves identity and every signed deadline from placeholder "before_rotation"
     And the licensing service received one rotation request identity
 
+  Scenario: A rotation resumed on a new leader that has not applied its predecessor's start completes once
+    Given an HTTPS licensing test service is available
+    And the licensing notification stream is "blocked"
+    And a 3 node nervix cluster is started
+    When a persistent license is activated through the running quorum
+    Then the committed license decision is saved as placeholder "before_rotation"
+    And the current leader node is saved as placeholder "rotation_leader"
+    And a node other than placeholder "rotation_leader" is saved as placeholder "rotation_successor"
+    # A leader also resumes a pending command on its own. Held on every node, that resumption leaves
+    # the command's outcome to this scenario's requests.
+    Given command reconciliation of execution reference "resumed-rotation-{{test_id}}" pauses on node "node-1"
+    And command reconciliation of execution reference "resumed-rotation-{{test_id}}" pauses on node "node-2"
+    And command reconciliation of execution reference "resumed-rotation-{{test_id}}" pauses on node "node-3"
+    And node "{{rotation_successor}}" holds back its application of the next committed "key rotation start"
+    And the next licensing response is held at the service
+    When this Plexus command request with execution reference "resumed-rotation-{{test_id}}" begins executing in the background on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then the licensing rotation request has reached the service
+    And node "{{rotation_successor}}" holds back its application of the committed "key rotation start"
+    When leadership is transferred from node "{{rotation_leader}}" to node "{{rotation_successor}}"
+    Then the background command request reports an unknown outcome because leadership moved
+    When the held licensing response is released
+    And this Plexus command request with execution reference "resumed-rotation-{{test_id}}" begins executing in the background on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then the background command request has not completed within "2s"
+    When node "{{rotation_successor}}" applies the licensing entries it held back
+    Then the background command request succeeds
+    And the rotation preserves identity and every signed deadline from placeholder "before_rotation"
+    And the licensing service received one rotation request identity
+
+  Scenario: A rotation asked of a new leader that has not applied its predecessor's rotation replaces the current key
+    Given an HTTPS licensing test service is available
+    And the licensing notification stream is "blocked"
+    And a 3 node nervix cluster is started
+    When a persistent license is activated through the running quorum
+    Then the committed license decision is saved as placeholder "before_rotation"
+    And the current leader node is saved as placeholder "rotation_leader"
+    And a node other than placeholder "rotation_leader" is saved as placeholder "rotation_successor"
+    Given node "{{rotation_successor}}" holds back its application of the next committed "key rotation completion"
+    When these Plexus commands begin executing in the background as "first"
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then node "{{rotation_successor}}" holds back its application of the committed "key rotation completion"
+    When leadership is transferred from node "{{rotation_leader}}" to node "{{rotation_successor}}"
+    And this Plexus command request begins executing in the background on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then the background command request has not completed within "2s"
+    When node "{{rotation_successor}}" applies the licensing entries it held back
+    Then the background command request succeeds
+    And within "30s" background Plexus execution "first" reaches a successful outcome
+    And node "{{rotation_successor}}" eventually has cluster key generation 3
+    # The new leader's notification stream asks with the key its predecessor installed, not with the
+    # one it replaced.
+    And node "{{rotation_successor}}" observability metric "nervix_licensing_requests_total" with labels eventually equals 0
+      """
+      operation="events.subscribe"
+      outcome="refused_by_service"
+      """
+
   Scenario Outline: Root succession permits a later working key on <cluster_size> nodes
     Given an HTTPS licensing test service is available
     And a <cluster_size> node nervix cluster is started

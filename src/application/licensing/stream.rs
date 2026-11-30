@@ -146,23 +146,20 @@ async fn connect(
     cursor: &mut NotificationCursor,
     backoff: &mut Duration,
 ) -> error_stack::Result<(), StreamError> {
-    let Some(initialized) = service
-        .inner
-        .consensus
-        .observer()
-        .licensing_snapshot()
-        .initialized
-    else {
-        return Err(Report::new(StreamError::Ended));
-    };
-    let LicensingMode::Activated(activation) = &initialized.record.mode else {
+    // A leader that has not caught up would ask with an activation or a key its predecessor already
+    // replaced, and the service would refuse it.
+    let basis = service
+        .operation_basis()
+        .await
+        .change_context(StreamError::Ended)?;
+    let LicensingMode::Activated(activation) = &basis.state.record.mode else {
         return Err(Report::new(StreamError::Ended));
     };
     let activation_id = activation.binding.activation_id;
     let client = LicensingClient::new(service)
         .await
         .change_context(StreamError::Read)?;
-    let response = match client.subscribe(&initialized, cursor.last).await {
+    let response = match client.subscribe(&basis.state, cursor.last).await {
         Ok(response) => response,
         Err(error) => {
             let outcome = match error.current_context() {

@@ -118,6 +118,49 @@ async fn observe_licensing_lease_refusal(
     });
 }
 
+/// The node keeps replicating while it holds the entry back, so leadership can move to it before it
+/// applied what its predecessor committed.
+#[given(expr = "node {string} holds back its application of the next committed {string}")]
+fn hold_back_licensing_application(world: &mut ScenarioWorld, node: String, write: String) {
+    let node = expand_placeholders(world, &node);
+    let node = super::common::cluster::node_name(&node);
+    world
+        .fault_injection
+        .hold_next_licensing_application(&node, licensing_write(&write));
+}
+
+#[then(expr = "node {string} holds back its application of the committed {string}")]
+async fn observe_held_licensing_application(
+    world: &mut ScenarioWorld,
+    node: String,
+    write: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let node = super::common::cluster::node_name(&node);
+    let held = licensing_write(&write);
+    timeout(STATUS_WAIT_BUDGET, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if world
+                .fault_injection
+                .holds_licensing_application(&node, held)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("node '{node}' was handed no committed {write} to apply"));
+}
+
+#[when(expr = "node {string} applies the licensing entries it held back")]
+fn release_held_licensing_application(world: &mut ScenarioWorld, node: String) {
+    let node = expand_placeholders(world, &node);
+    let node = super::common::cluster::node_name(&node);
+    world.fault_injection.release_licensing_application(&node);
+}
+
 /// The answer of the background request, which sent one command and kept what it was answered, as
 /// an operator's client reads it before it decides what to do next.
 async fn refused_background_request(
@@ -1462,6 +1505,46 @@ async fn refresh_asked_again(world: &mut ScenarioWorld) {
         2,
         "the refused refresh and its repeat are two requests of their own; {ledger}"
     );
+}
+
+/// The decision revision a refresh names is the one its leader read before it asked the service.
+#[then(expr = "the last license refresh asked the licensing service from placeholder {string}")]
+async fn last_refresh_asked_from(world: &mut ScenarioWorld, name: String) {
+    use nervix_licensing_protocol::requests::{RefreshState, Request};
+    let saved = saved_license(world, &name);
+    let requests = world
+        .licensing_service
+        .as_ref()
+        .verified("fixture started")
+        .requests()
+        .await;
+    let ledger = service_ledger(world).await;
+    let applied = requests.iter().rev().find_map(|request| match request {
+        Request::Refresh {
+            state: RefreshState::Committed(applied),
+            ..
+        } => Some(applied),
+        _ => None,
+    });
+    let Some(applied) = applied else {
+        panic!("the service received no refresh of the committed activation; {ledger}");
+    };
+    assert_eq!(
+        applied.applied_decision_revision,
+        described_revision(&saved),
+        "the last refresh was not asked from the saved decision; {ledger}"
+    );
+}
+
+#[then(expr = "the licensing service received {int} refresh request identities")]
+async fn refresh_request_identities(world: &mut ScenarioWorld, expected: usize) {
+    let identities = request_identities(
+        world,
+        nervix_licensing_protocol::requests::Operation::Refresh,
+    )
+    .await;
+    let ledger = service_ledger(world).await;
+    assert_eq!(identities.len(), expected, "{ledger}");
 }
 
 #[when("the licensing service revokes its working key")]

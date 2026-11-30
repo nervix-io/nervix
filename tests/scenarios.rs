@@ -19198,11 +19198,17 @@ async fn when_referenced_command_request_begins_in_background(
     )));
 }
 
+/// Begins a command request beside the background one, in a session of its own. It is sent once,
+/// so its answer is the one its node gave it.
+#[when(
+    expr = "this Plexus command request with execution reference {string} begins in parallel on \
+            the leader node"
+)]
 #[when(
     expr = "an exact retry of this Plexus command request with execution reference {string} \
             begins in parallel on the leader node"
 )]
-async fn when_exact_command_retry_begins_in_parallel(
+async fn when_referenced_command_request_begins_in_parallel(
     world: &mut ScenarioWorld,
     execution_reference: String,
     #[step] step: &Step,
@@ -40743,6 +40749,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.fault_injection.release_all_health_responses();
                 world.fault_injection.release_all_domain_clock_progress();
                 world.fault_injection.release_all_command_pauses();
+                world.fault_injection.release_all_licensing_applications();
                 let backup_gates_released = world.fault_injection.release_all_backup_cut_pauses();
                 world.fault_injection.release_all_wasm_checkpoint_pauses();
                 for node in std::mem::take(&mut world.occupied_bulk_nodes) {

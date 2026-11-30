@@ -6,7 +6,9 @@
 //! - **Must not know.** Private keys, policy arithmetic or storage representations.
 
 use error_stack::{Report, ResultExt as _};
-use nervix_consensus::{ClusterLicensingState, LicensingMode, ReceivedLicenseDecision};
+use nervix_consensus::{
+    ActivationBinding, CommandExecutionEffect, LeaderTenure, LicensingMode, ReceivedLicenseDecision,
+};
 use nervix_execution::{CpuClass, MemoryClass};
 use nervix_licensing_protocol::{
     documents::DecisionResponse, problems::ProblemKind, requests::Operation,
@@ -20,7 +22,7 @@ struct CommittedLicensingRefusal {
     code: nervix_licensing_protocol::problems::ProblemCode,
 }
 
-use super::{LicensingOperationError, activation_request_id, client, clock};
+use super::{LicensingOperationError, activation_request_id, basis::OperationBasis, client, clock};
 use crate::application::{
     command_result::CommandResult, model_mutation::command_ok, session_service::SessionServiceImpl,
 };
@@ -36,10 +38,8 @@ impl SessionServiceImpl {
             .current_command_execution(reference)
             .await?;
         let outcome = match execution.effect()? {
-            nervix_consensus::CommandExecutionEffect::RotateLicenseClusterKey {
-                outcome, ..
-            }
-            | nervix_consensus::CommandExecutionEffect::ReleaseLicense { outcome, .. } => *outcome,
+            CommandExecutionEffect::RotateLicenseClusterKey { outcome, .. }
+            | CommandExecutionEffect::ReleaseLicense { outcome, .. } => *outcome,
             _ => None,
         }?;
         Some(match outcome {
@@ -50,39 +50,46 @@ impl SessionServiceImpl {
             }
         })
     }
-    pub(in crate::application) fn prepare_cluster_key_rotation(
+
+    /// The effect a `ROTATE LICENSE CLUSTER KEY` is admitted with, or the answer of one that is not
+    /// admitted.
+    pub(in crate::application) async fn prepare_cluster_key_rotation(
         &self,
-    ) -> Result<nervix_consensus::CommandExecutionEffect, Report<LicensingOperationError>> {
-        Ok(
-            nervix_consensus::CommandExecutionEffect::RotateLicenseClusterKey {
+    ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
+        match self.operation_basis().await {
+            Ok(basis) => Ok(CommandExecutionEffect::RotateLicenseClusterKey {
                 outcome: None,
-                identity: Box::new(self.licensing_state()?.identity),
-            },
-        )
+                identity: Box::new(basis.state.identity),
+            }),
+            Err(error) => Err(Box::new(self.licensing_failure_response("", &error).await)),
+        }
     }
 
-    pub(in crate::application) fn prepare_license_release(
+    /// The effect a `RELEASE LICENSE` is admitted with, or the answer of one that is not admitted.
+    pub(in crate::application) async fn prepare_license_release(
         &self,
-    ) -> Result<nervix_consensus::CommandExecutionEffect, Report<LicensingOperationError>> {
-        let state = self.licensing_state()?;
-        let LicensingMode::Activated(activation) = &state.record.mode else {
+    ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
+        match self.released_activation().await {
+            Ok(binding) => Ok(CommandExecutionEffect::ReleaseLicense {
+                outcome: None,
+                binding: Box::new(binding),
+            }),
+            Err(error) => Err(Box::new(self.licensing_failure_response("", &error).await)),
+        }
+    }
+
+    /// The activation a release asked for now gives back.
+    async fn released_activation(
+        &self,
+    ) -> Result<ActivationBinding, Report<LicensingOperationError>> {
+        let basis = self.operation_basis().await?;
+        let LicensingMode::Activated(activation) = &basis.state.record.mode else {
             return Err(
                 Report::new(nervix_consensus::LicenseDecisionError::NotActivated)
                     .change_context(LicensingOperationError::Rejected),
             );
         };
-        Ok(nervix_consensus::CommandExecutionEffect::ReleaseLicense {
-            outcome: None,
-            binding: Box::new(activation.binding.clone()),
-        })
-    }
-    fn licensing_state(&self) -> Result<ClusterLicensingState, Report<LicensingOperationError>> {
-        self.inner
-            .consensus
-            .observer()
-            .licensing_snapshot()
-            .initialized
-            .ok_or_else(|| Report::new(LicensingOperationError::Uninitialized))
+        Ok(activation.binding.clone())
     }
 
     pub(in crate::application) async fn rotate_license_cluster_key(
@@ -92,11 +99,12 @@ impl SessionServiceImpl {
     ) -> CommandResult {
         let result = async {
             let _turn = self.inner.licensing_requests.foreground().await;
+            let basis = self.operation_basis().await?;
             if let Some(result) = self.licensing_command_result(reference).await {
                 return result;
             }
             let request_id = activation_request_id(reference)?;
-            if let Some(rotation) = self.licensing_state()?.rotation
+            if let Some(rotation) = &basis.state.rotation
                 && rotation.request_id != request_id
             {
                 self.finish_cluster_key_rotation().await?;
@@ -116,7 +124,7 @@ impl SessionServiceImpl {
                 )
                 .await;
             drop(order);
-            begun.map_err(LicensingOperationError::proposal)?;
+            begun.map_err(|error| self.unwritten(&basis.tenure, error))?;
             if let Some(result) = self.licensing_command_result(reference).await {
                 return result;
             }
@@ -135,7 +143,7 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn release_license(
         &self,
         reference: &CommandExecutionReference,
-        binding: nervix_consensus::ActivationBinding,
+        binding: ActivationBinding,
     ) -> CommandResult {
         match self.commit_license_release(reference, binding).await {
             Ok(()) => command_ok("License released; awaiting service confirmation".to_owned()),
@@ -149,33 +157,39 @@ impl SessionServiceImpl {
     async fn commit_license_release(
         &self,
         reference: &CommandExecutionReference,
-        binding: nervix_consensus::ActivationBinding,
+        binding: ActivationBinding,
     ) -> Result<(), Report<LicensingOperationError>> {
+        // A node that has not caught up yet waits here, before it takes the order.
+        self.operation_basis().await?;
         if let Some(result) = self.licensing_command_result(reference).await {
             return result;
         }
         let request_id = activation_request_id(reference)?;
         let order = self.inner.licensing_requests.activation_commit().await;
-        if self.licensing_state()?.rotation.is_none() {
+        let basis = self.operation_basis().await?;
+        if basis.state.rotation.is_none() {
             return self
-                .commit_released_activation(binding, reference, request_id)
+                .commit_released_activation(&basis.tenure, binding, reference, request_id)
                 .await;
         }
         // The order is never held while waiting for the turn, which its holders take first.
         drop(order);
         let _turn = self.inner.licensing_requests.foreground().await;
+        let basis = self.operation_basis().await?;
         if let Some(result) = self.licensing_command_result(reference).await {
             return result;
         }
         self.finish_cluster_key_rotation().await?;
         let _order = self.inner.licensing_requests.activation_commit().await;
-        self.commit_released_activation(binding, reference, request_id)
+        self.commit_released_activation(&basis.tenure, binding, reference, request_id)
             .await
     }
 
+    /// Commits the release of an operation that read its state in `tenure`.
     async fn commit_released_activation(
         &self,
-        binding: nervix_consensus::ActivationBinding,
+        tenure: &LeaderTenure,
+        binding: ActivationBinding,
         reference: &CommandExecutionReference,
         request_id: Uuid,
     ) -> Result<(), Report<LicensingOperationError>> {
@@ -188,7 +202,7 @@ impl SessionServiceImpl {
                 clock::observe(self.inner.runtime.fault_injection()),
             )
             .await
-            .map_err(LicensingOperationError::proposal)
+            .map_err(|error| self.unwritten(tenure, error))
     }
 
     /// The request turn serializes resumption with foreground activation/refresh commands.
@@ -203,18 +217,18 @@ impl SessionServiceImpl {
     pub(super) async fn finish_cluster_key_rotation(
         &self,
     ) -> Result<(), Report<LicensingOperationError>> {
-        let state = self.licensing_state()?;
-        let Some(rotation) = &state.rotation else {
+        let basis = self.operation_basis().await?;
+        let Some(rotation) = &basis.state.rotation else {
             return Ok(());
         };
         let request_id = rotation.request_id;
-        let Some(operation) = client::rotation(&state) else {
+        let Some(operation) = client::rotation(&basis.state) else {
             return Ok(());
         };
         let client = client::LicensingClient::new(self)
             .await
             .change_context(LicensingOperationError::Request)?;
-        let response = match client.perform(&state, operation, request_id).await {
+        let response = match client.perform(&basis, operation, request_id).await {
             Ok(response) => response,
             Err(error) => {
                 if let client::LicensingRequestError::Refused { kind } = error.current_context()
@@ -228,7 +242,7 @@ impl SessionServiceImpl {
                             kind.code(),
                         )
                         .await
-                        .map_err(LicensingOperationError::proposal)?;
+                        .map_err(|error| self.unwritten(&basis.tenure, error))?;
                 }
                 return Err(LicensingOperationError::request(error));
             }
@@ -237,7 +251,7 @@ impl SessionServiceImpl {
             .receive_licensing_response(
                 Operation::RotateKey,
                 response,
-                &state,
+                &basis,
                 request_id,
                 client.environment,
             )
@@ -246,7 +260,7 @@ impl SessionServiceImpl {
             .consensus
             .complete_cluster_key_rotation(request_id, received)
             .await
-            .map_err(|error| self.unapplied_answer(Operation::RotateKey, error))?;
+            .map_err(|error| self.unapplied_answer(Operation::RotateKey, &basis.tenure, error))?;
         self.inner.licensing.record_request(
             Operation::RotateKey,
             crate::licensing::RequestEvent::Committed,
@@ -258,24 +272,24 @@ impl SessionServiceImpl {
     pub(super) async fn confirm_license_release(
         &self,
     ) -> Result<(), Report<LicensingOperationError>> {
-        let state = self.licensing_state()?;
-        let LicensingMode::Released(release) = &state.record.mode else {
+        let basis = self.operation_basis().await?;
+        let LicensingMode::Released(release) = &basis.state.record.mode else {
             return Ok(());
         };
-        let Some(operation) = client::release(&state) else {
+        let Some(operation) = client::release(&basis.state) else {
             return Ok(());
         };
         let request_id = release.request_id;
         let client = client::LicensingClient::new(self)
             .await
             .change_context(LicensingOperationError::Request)?;
-        let response = client.perform(&state, operation, request_id).await;
+        let response = client.perform(&basis, operation, request_id).await;
         let decision = match response {
             Ok(response) => Some(
                 self.receive_licensing_response(
                     Operation::Release,
                     response,
-                    &state,
+                    &basis,
                     request_id,
                     client.environment,
                 )
@@ -297,7 +311,7 @@ impl SessionServiceImpl {
             .consensus
             .confirm_license_release(request_id, decision)
             .await
-            .map_err(|error| self.unapplied_answer(Operation::Release, error))?;
+            .map_err(|error| self.unapplied_answer(Operation::Release, &basis.tenure, error))?;
         self.inner.licensing.record_request(
             Operation::Release,
             crate::licensing::RequestEvent::Committed,
@@ -310,11 +324,11 @@ impl SessionServiceImpl {
         &self,
         operation: Operation,
         response: DecisionResponse,
-        state: &ClusterLicensingState,
+        basis: &OperationBasis,
         request_id: Uuid,
         environment: nervix_consensus::LicensingEnvironment,
     ) -> Result<ReceivedLicenseDecision, Report<LicensingOperationError>> {
-        let held = state.record.trust.clone();
+        let held = basis.state.record.trust.clone();
         let received_at = clock::observe(self.inner.runtime.fault_injection());
         let executor = self.inner.runtime.executor();
         let reservation = executor
@@ -348,22 +362,29 @@ impl SessionServiceImpl {
             )
             .await
             .change_context(LicensingOperationError::Execution)??;
-        self.commit_licensing_trust(operation, &received).await?;
+        self.commit_licensing_trust(operation, &basis.tenure, &received)
+            .await?;
         Ok(received)
     }
 
-    /// Commits the trust documents that came with the service's answer to `operation`.
+    /// Commits the trust documents that came with the service's answer to `operation`, which read
+    /// its state in `tenure`.
     pub(super) async fn commit_licensing_trust(
         &self,
         operation: Operation,
+        tenure: &LeaderTenure,
         received: &ReceivedLicenseDecision,
     ) -> Result<(), Report<LicensingOperationError>> {
-        if self.licensing_state()?.record.trust != received.trust {
+        let committed = self.inner.consensus.observer().licensing_snapshot();
+        let Some(committed) = committed.initialized else {
+            return Err(Report::new(LicensingOperationError::Uninitialized));
+        };
+        if committed.record.trust != received.trust {
             self.inner
                 .consensus
                 .install_license_trust(received.trust.clone())
                 .await
-                .map_err(|error| self.unapplied_answer(operation, error))?;
+                .map_err(|error| self.unapplied_answer(operation, tenure, error))?;
         }
         Ok(())
     }

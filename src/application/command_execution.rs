@@ -719,15 +719,11 @@ impl SessionServiceImpl {
             PersistentCommandRequestBody::Statement {
                 statement: Statement::RotateLicenseClusterKey(_),
                 ..
-            } => self
-                .prepare_cluster_key_rotation()
-                .map_err(|error| Box::new(command_error(format!("{error:#}"))))?,
+            } => self.prepare_cluster_key_rotation().await?,
             PersistentCommandRequestBody::Statement {
                 statement: Statement::ReleaseLicense(_),
                 ..
-            } => self
-                .prepare_license_release()
-                .map_err(|error| Box::new(command_error(format!("{error:#}"))))?,
+            } => self.prepare_license_release().await?,
             PersistentCommandRequestBody::Statement {
                 statement: Statement::ActivateLicense(activate),
                 ..

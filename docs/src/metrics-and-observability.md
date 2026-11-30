@@ -290,7 +290,8 @@ An invalid or unverifiable response increments `rejected_by_cluster`; typed serv
 `committed` after its verified decision applies. When an operator's release supersedes a refresh,
 before or after its answer arrives, that ending counts no outcome; its earlier failed attempts
 keep theirs. An answer the leader could not write, because leadership moved or it could not confirm
-its lease, counts no outcome either: the cluster decided nothing about it. The connectivity
+its lease, counts no outcome either, and neither does one the cluster refused after the tenure its
+request was decided in had ended: the cluster decided nothing about it. The connectivity
 observation still records that the service answered, and the repeated or resumed operation counts
 the outcome it reaches. Counters describe attempts on this process and supply no licensing authority.
 

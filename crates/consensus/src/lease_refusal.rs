@@ -46,7 +46,8 @@ mod enabled {
         PauseRecovery,
     }
 
-    /// The licensing proposal that a refusal is armed for.
+    /// A licensing write a test harness names: the proposal a refusal is armed for, or the committed
+    /// entry whose application is held back.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum LicensingWrite {
         /// The proposal that installs an activation.
@@ -68,7 +69,7 @@ mod enabled {
     }
 
     impl LicensingWrite {
-        fn for_proposal(command: &ConsensusCommand) -> Option<Self> {
+        pub(crate) fn for_proposal(command: &ConsensusCommand) -> Option<Self> {
             match command {
                 ConsensusCommand::ActivateLicense { .. } => Some(Self::Activation),
                 ConsensusCommand::ApplyLicenseDecision { .. } => Some(Self::RefreshedDecision),

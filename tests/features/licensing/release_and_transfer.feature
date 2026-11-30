@@ -297,6 +297,69 @@ Feature: Cluster licensing release and transfer
       """
     And the licensing service received one release request identity
 
+  Scenario: A release resumed on a new leader that has not applied its predecessor's completed rotation commits once
+    Given an HTTPS licensing test service is available
+    And the licensing notification stream is "blocked"
+    And a 3 node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET LICENSING_RETRY_BACKOFF_MAX = 2s, LICENSING_REQUEST_TIMEOUT = 5s;
+      """
+    And a persistent license is activated through the running quorum
+    Then the current leader node is saved as placeholder "release_leader"
+    And a node other than placeholder "release_leader" is saved as placeholder "release_successor"
+    # A leader also resumes a pending command on its own. Held on every node, that resumption leaves
+    # both commands to this scenario's requests.
+    Given command reconciliation of execution reference "finished-rotation-{{test_id}}" pauses on node "node-1"
+    And command reconciliation of execution reference "finished-rotation-{{test_id}}" pauses on node "node-2"
+    And command reconciliation of execution reference "finished-rotation-{{test_id}}" pauses on node "node-3"
+    And command reconciliation of execution reference "resumed-release-{{test_id}}" pauses on node "node-1"
+    And command reconciliation of execution reference "resumed-release-{{test_id}}" pauses on node "node-2"
+    And command reconciliation of execution reference "resumed-release-{{test_id}}" pauses on node "node-3"
+    And node "{{release_successor}}" holds back its application of the next committed "key rotation completion"
+    And the next licensing response is held at the service
+    When this Plexus command request with execution reference "finished-rotation-{{test_id}}" begins in parallel on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then the licensing rotation request has reached the service
+    # The leader admits a release while the rotation is pending, and stops leading once it finished
+    # the rotation, before it ran the release.
+    Given command execution on node "{{release_leader}}" pauses after durable admission
+    When this Plexus command request with execution reference "resumed-release-{{test_id}}" begins executing in the background on the leader node
+      """
+      RELEASE LICENSE;
+      """
+    Then the durable command admission pause on node "{{release_leader}}" is reached
+    When the held licensing response is released
+    Then node "{{release_successor}}" holds back its application of the committed "key rotation completion"
+    # A leader that still sees the rotation pending resumes it on its own. It cannot write that
+    # attempt, so the operator's release is what meets the rotation next.
+    Given node "{{release_successor}}" refuses its next "trust installation" proposal because it cannot confirm its lease
+    When leadership is transferred from node "{{release_leader}}" to node "{{release_successor}}"
+    And the durable command admission pause on node "{{release_leader}}" is released
+    Then the background command request reports an unknown outcome because leadership moved
+    When this Plexus command request with execution reference "resumed-release-{{test_id}}" begins executing in the background on the leader node
+      """
+      RELEASE LICENSE;
+      """
+    Then the background command request has not completed within "2s"
+    When node "{{release_successor}}" applies the licensing entries it held back
+    Then the background command request succeeds
+    When this Plexus command request with execution reference "finished-rotation-{{test_id}}" is executed on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then the last command request succeeded
+    And node "node-1" eventually has cluster key generation 2
+    And node "node-1" eventually describes this license without a selected domain
+      """
+      mode: free
+      policy: free
+      """
+    And the licensing service received one rotation request identity
+    And the licensing service received one release request identity
+
   Scenario Outline: The former cluster observes transfer and a rebuilt cluster activates anew on <cluster_size> nodes
     Given an HTTPS licensing test service is available
     And the licensing service allows one persistent activation

@@ -707,6 +707,14 @@ repeat asks the licensing service again. The service may have issued a decision 
 stored; the repeat reports the decision the cluster holds, and the next one the service issues
 supersedes both.
 
+A node that has just become the leader may not have applied yet what its predecessors committed.
+Before a licensing operation reads the state it decides from, the leader applies all of it. A
+statement its client repeats there, or a pending one the leader resumes, therefore finds what it
+already changed and completes once, and an automatic refresh asks for nothing its predecessor
+already stored. The wait is normally a few milliseconds and has no limit of its own. It ends once
+the leader caught up, once it no longer leads, when the node stops, or when the statement's client
+stops waiting. A node that stops leading, or stops, first answers that it cannot act as the leader.
+
 ```plexus
 ROTATE LICENSE CLUSTER KEY;
 RELEASE LICENSE;
