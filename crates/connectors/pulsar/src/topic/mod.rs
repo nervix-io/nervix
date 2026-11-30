@@ -63,9 +63,10 @@ pub use connection::{PulsarClientError, PulsarRefusal};
 use error_stack::{Report, ResultExt as _};
 use futures_util::{FutureExt, StreamExt as _, stream::FuturesUnordered};
 pub use ingestor::{
-    PulsarAckReceipts, PulsarMessageProperties, PulsarTopicIngestor, PulsarTopicIngestorError,
-    PulsarTopicIngestorMessage, PulsarTopicIngestorPlan, PulsarTopicIngestorPosition,
-    PulsarTopicIngestorSettings, PulsarUnresolvedRequest,
+    PulsarAckReceipts, PulsarMessageProperties, PulsarOwnedSubscription, PulsarSubscriptionRemoval,
+    PulsarTopicIngestor, PulsarTopicIngestorError, PulsarTopicIngestorMessage,
+    PulsarTopicIngestorPlan, PulsarTopicIngestorPosition, PulsarTopicIngestorSettings,
+    PulsarUnresolvedRequest,
 };
 use message_times::{PulsarMessageTimeError, PulsarMessageTimes};
 use meticulous::OptionExt as _;

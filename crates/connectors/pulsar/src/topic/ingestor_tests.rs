@@ -23,7 +23,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     time::{Instant, sleep, timeout},
 };
 use pulsar::{
@@ -136,7 +136,7 @@ impl SubscriptionAnswers {
 }
 
 /// A subscription command the broker received, in the order consumers sent them.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SubscriptionCommand {
     Subscribe {
         durable: bool,
@@ -154,7 +154,29 @@ struct Observed {
     subscriptions: mpsc::UnboundedSender<SubscriptionCommand>,
 }
 
+/// Which of the connections a client opens the broker serves, and how long it takes to answer the
+/// unsubscribes it serves.
+#[derive(Clone, Copy, Debug)]
+enum ServedConnections {
+    /// The first one only: a later one, such as a reconnection, is accepted and never answered.
+    First,
+    /// Every one, such as the one each of several removals opens. An unsubscribe is answered
+    /// `unsubscribe_delay` after it arrived, so a removal that does not wait for its turn joins the
+    /// subscription in the meantime.
+    Every { unsubscribe_delay: Duration },
+}
+
+impl ServedConnections {
+    fn unsubscribe_delay(self) -> Duration {
+        match self {
+            Self::First => Duration::ZERO,
+            Self::Every { unsubscribe_delay } => unsubscribe_delay,
+        }
+    }
+}
+
 /// The message a loopback delivery carries before a real consumer id is selected.
+#[derive(Clone)]
 struct Delivery {
     entry_id: u64,
     redelivery_count: Option<u32>,
@@ -223,6 +245,27 @@ impl LoopbackBroker {
         answer: AckAnswer,
         subscriptions: SubscriptionAnswers,
     ) -> Self {
+        Self::start_serving(deliveries, answer, subscriptions, ServedConnections::First).await
+    }
+
+    /// Serves the connection of every removal, with unsubscribes answered after
+    /// `unsubscribe_delay`.
+    async fn start_removals(unsubscribe_delay: Duration) -> Self {
+        Self::start_serving(
+            Vec::new(),
+            AckAnswer::Confirm,
+            SubscriptionAnswers::ABSENT,
+            ServedConnections::Every { unsubscribe_delay },
+        )
+        .await
+    }
+
+    async fn start_serving(
+        deliveries: Vec<Delivery>,
+        answer: AckAnswer,
+        subscriptions: SubscriptionAnswers,
+        served: ServedConnections,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a loopback port is available");
@@ -234,30 +277,37 @@ impl LoopbackBroker {
         let (subscriptions_tx, subscriptions_rx) = mpsc::unbounded_channel();
         let lookup_url = service_url.clone();
         nervix_primitives::task::spawn(async move {
-            let Ok((first, _)) = listener.accept().await else {
-                return;
-            };
-            let observed = Observed {
-                received: received_tx.clone(),
-                subscriptions: subscriptions_tx,
-            };
-            nervix_primitives::task::spawn(Self::serve(
-                Framed::new(first, PulsarCodec),
-                lookup_url,
-                deliveries,
-                answer,
-                subscriptions,
-                observed,
-            ));
+            let mut first = true;
             loop {
                 nervix_primitives::task::consume_budget().await;
-                let Ok((later, _)) = listener.accept().await else {
+                let Ok((connection, _)) = listener.accept().await else {
                     return;
                 };
+                let serves = match served {
+                    ServedConnections::First => first,
+                    ServedConnections::Every { .. } => true,
+                };
+                first = false;
+                if serves {
+                    let observed = Observed {
+                        received: received_tx.clone(),
+                        subscriptions: subscriptions_tx.clone(),
+                    };
+                    nervix_primitives::task::spawn(Self::serve(
+                        Framed::new(connection, PulsarCodec),
+                        lookup_url.clone(),
+                        deliveries.clone(),
+                        answer,
+                        subscriptions,
+                        served.unsubscribe_delay(),
+                        observed,
+                    ));
+                    continue;
+                }
                 if received_tx.send(Received::Reconnection).is_err() {
                     return;
                 }
-                nervix_primitives::task::spawn(Self::hold_unanswered(later));
+                nervix_primitives::task::spawn(Self::hold_unanswered(connection));
             }
         });
         Self {
@@ -273,6 +323,7 @@ impl LoopbackBroker {
         deliveries: Vec<Delivery>,
         answer: AckAnswer,
         subscriptions: SubscriptionAnswers,
+        unsubscribe_delay: Duration,
         observed: Observed,
     ) {
         let mut delivered = false;
@@ -321,6 +372,7 @@ impl LoopbackBroker {
                 {
                     return;
                 }
+                sleep(unsubscribe_delay).await;
                 replies.push(Self::answer(request.request_id, subscriptions.unsubscribe));
             } else if let Some(flow) = command.flow {
                 if !delivered && durable_consumers.contains(&flow.consumer_id) {
@@ -625,6 +677,18 @@ fn removal_settings<'a>(
         consumer_name: "orders".to_string(),
         ack_receipts: PulsarAckReceipts::Awaited,
     }
+}
+
+/// Removes the subscription `settings` declare within `budget`, alone, as one retired ingestor's
+/// removal is.
+async fn remove_within(
+    settings: PulsarTopicIngestorSettings<'_>,
+    budget: Duration,
+) -> Result<(), error_stack::Report<PulsarTopicIngestorError>> {
+    let removal =
+        PulsarTopicIngestorPlan::connect_removal_within(settings, budget, &Default::default())
+            .await?;
+    removal.remove(&Mutex::new(())).await
 }
 
 /// The positions of the first `count` messages the ingestor reads.
@@ -1577,13 +1641,9 @@ async fn removing_an_owned_subscription_joins_it_and_unsubscribes() {
     let config = broker.config();
     let topic = topic();
 
-    PulsarTopicIngestorPlan::remove_subscription_within(
-        removal_settings(&config, &topic),
-        DEADLINE,
-        &Default::default(),
-    )
-    .await
-    .expect("the broker removes the subscription");
+    remove_within(removal_settings(&config, &topic), DEADLINE)
+        .await
+        .expect("the broker removes the subscription");
 
     assert_eq!(
         broker.next_subscription_command().await,
@@ -1613,13 +1673,9 @@ async fn an_unsubscribe_the_broker_refuses_is_reported_and_closes_the_joined_con
     let config = broker.config();
     let topic = topic();
 
-    let error = PulsarTopicIngestorPlan::remove_subscription_within(
-        removal_settings(&config, &topic),
-        DEADLINE,
-        &Default::default(),
-    )
-    .await
-    .expect_err("the broker refuses the unsubscribe");
+    let error = remove_within(removal_settings(&config, &topic), DEADLINE)
+        .await
+        .expect_err("the broker refuses the unsubscribe");
 
     let PulsarTopicIngestorError::RemoveSubscription {
         subscription,
@@ -1684,13 +1740,9 @@ async fn a_removal_the_broker_never_answers_ends_at_its_budget() {
     let budget = Duration::from_millis(200);
     let started = Instant::now();
 
-    let error = PulsarTopicIngestorPlan::remove_subscription_within(
-        removal_settings(&config, &topic),
-        budget,
-        &Default::default(),
-    )
-    .await
-    .expect_err("a broker that never answers removes nothing");
+    let error = remove_within(removal_settings(&config, &topic), budget)
+        .await
+        .expect_err("a broker that never answers removes nothing");
 
     assert!(started.elapsed() >= budget);
     assert!(matches!(
@@ -1703,6 +1755,100 @@ async fn a_removal_the_broker_never_answers_ends_at_its_budget() {
             PulsarTopicIngestorError::RemovalDeadline { budget: actual } if *actual == budget
         )),
         "the removal ends at its budget, got {error:?}"
+    );
+}
+
+#[nervix_primitives::test]
+async fn removals_of_one_subscription_take_turns() {
+    // The broker answers an unsubscribe only after a while, and it refuses one while another
+    // consumer is connected to the subscription. A removal that did not wait for its turn would
+    // join the subscription in that time.
+    let mut broker = LoopbackBroker::start_removals(Duration::from_millis(200)).await;
+    let config = broker.config();
+    let topic = topic();
+    let turn = Mutex::new(());
+
+    let first = PulsarTopicIngestorPlan::connect_removal_within(
+        removal_settings(&config, &topic),
+        DEADLINE,
+        &Default::default(),
+    )
+    .await
+    .expect("the broker serves the first removal's connection");
+    let second = PulsarTopicIngestorPlan::connect_removal_within(
+        removal_settings(&config, &topic),
+        DEADLINE,
+        &Default::default(),
+    )
+    .await
+    .expect("the broker serves the second removal's connection");
+    let (first, second) =
+        futures_util::future::join(first.remove(&turn), second.remove(&turn)).await;
+    first.expect("the first removal unsubscribes");
+    second.expect("the second removal unsubscribes");
+
+    let joined = SubscriptionCommand::Subscribe {
+        durable: true,
+        consumer_name: Some("orders-removal".to_string()),
+        subscription_type: PulsarSubType::Shared,
+    };
+    // The driver also closes the consumer whose unsubscribe the broker answered, which says
+    // nothing about the order of the removals.
+    let mut commands = Vec::new();
+    while commands.len() < 4 {
+        let command = broker.next_subscription_command().await;
+        if command != SubscriptionCommand::CloseConsumer {
+            commands.push(command);
+        }
+    }
+    assert_eq!(
+        commands,
+        [
+            joined.clone(),
+            SubscriptionCommand::Unsubscribe,
+            joined,
+            SubscriptionCommand::Unsubscribe,
+        ],
+        "a removal joins the subscription only once the one before it has unsubscribed"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_removal_that_waits_out_its_budget_for_its_turn_reports_its_deadline() {
+    let mut broker = LoopbackBroker::start_removals(Duration::ZERO).await;
+    let config = broker.config();
+    let topic = topic();
+    let budget = Duration::from_millis(200);
+    let turn = Mutex::new(());
+    let held = turn.lock().await;
+
+    let removal = PulsarTopicIngestorPlan::connect_removal_within(
+        removal_settings(&config, &topic),
+        budget,
+        &Default::default(),
+    )
+    .await
+    .expect("the broker serves the removal's connection");
+    let error = removal
+        .remove(&turn)
+        .await
+        .expect_err("the turn never comes");
+    drop(held);
+
+    assert!(matches!(
+        error.current_context(),
+        PulsarTopicIngestorError::RemoveSubscription { .. }
+    ));
+    assert!(
+        holds_pulsar_failure(&error, |failure| matches!(
+            failure,
+            PulsarTopicIngestorError::RemovalDeadline { budget: actual } if *actual == budget
+        )),
+        "the removal ends at its budget, got {error:?}"
+    );
+    assert!(
+        broker.subscriptions.try_recv().is_err(),
+        "a removal that never took its turn joined no subscription"
     );
 }
 

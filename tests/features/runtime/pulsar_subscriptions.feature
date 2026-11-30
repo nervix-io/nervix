@@ -144,6 +144,170 @@ Feature: Pulsar subscriptions belong to their declared owner
       | 1            | STOP;            |
       | 3            | STOP;            |
 
+  # Every ingestor reads through a scenario-owned stallable endpoint in front of the shared broker and
+  # owns its subscription. Pausing the endpoint makes that broker silent to the node that runs the
+  # ingestors: it can neither close their consumers nor remove their subscriptions, so each removal
+  # waits out its whole budget. The transaction moves every ingestor to the broker's own address, and
+  # it also creates a junction that no relay of the domain feeds, so every node rebuilds the whole
+  # domain. The cluster waits only so long for the other nodes to apply a change, and then it resumes
+  # the domain, even on a node that still runs its previous execution. Removing the subscriptions one
+  # after another would outlast that wait. They are removed at once, so the change applies within one
+  # removal's time, everywhere, and the domain's other source delivers right after it.
+  @pulsar_subscription_replacement
+  Scenario Outline: A rebuild that moves ingestors away from a silent broker waits for one removal, not for all of them
+    Given Pulsar is running
+    And a stallable Pulsar endpoint is configured
+    And a <cluster_size> node nervix cluster is started
+    And the node that runs the Pulsar ingestors is saved as placeholder "runner"
+    When these Plexus statements are executed
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA item (user_id I64);
+      CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
+      CREATE RELAY output SCHEMA item UNPARAMETRIZED;
+      CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
+      CREATE PULSAR CLIENT direct CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PLACEMENT runner_only DOMAIN WIDE REQUIRE NODES WHERE node.name = '{{runner}}';
+      START;
+      """
+    And Pulsar ingestor "moved_1" reads subscription "moved_1_{{test_id}}" of topic "moved_1_{{test_id}}" declared "OWNED BY INGESTOR START AT EARLIEST TYPE SHARED"
+    And Pulsar ingestor "moved_2" reads subscription "moved_2_{{test_id}}" of topic "moved_2_{{test_id}}" declared "OWNED BY INGESTOR START AT EARLIEST TYPE SHARED"
+    And Pulsar ingestor "moved_3" reads subscription "moved_3_{{test_id}}" of topic "moved_3_{{test_id}}" declared "OWNED BY INGESTOR START AT EARLIEST TYPE SHARED"
+    And Pulsar ingestor "moved_4" reads subscription "moved_4_{{test_id}}" of topic "moved_4_{{test_id}}" declared "OWNED BY INGESTOR START AT EARLIEST TYPE SHARED"
+    And Pulsar ingestor "moved_5" reads subscription "moved_5_{{test_id}}" of topic "moved_5_{{test_id}}" declared "OWNED BY INGESTOR START AT EARLIEST TYPE SHARED"
+    And Pulsar ingestor "moved_6" reads subscription "moved_6_{{test_id}}" of topic "moved_6_{{test_id}}" declared "OWNED BY INGESTOR START AT EARLIEST TYPE SHARED"
+    Then within "30s" Pulsar subscription "moved_6_{{test_id}}" of topic "moved_6_{{test_id}}" has 1 consumer
+    When these Plexus statements are executed
+      """
+      CREATE VHOST edge moved-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/items';
+      CREATE HTTP ENDPOINT INGESTOR posted FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING item_codec
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION moved_output TO output;
+      """
+    And http payload is accepted within "30s" by node "node-1" with host "moved-{{test_id}}.example.com" path "/items"
+      """
+      {"user_id":201}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":201
+      """
+    When the stallable endpoint "pulsar" is paused
+    And these Plexus statements begin executing in the background
+      """
+      BEGIN;
+      ALTER PULSAR TOPIC INGESTOR moved_1
+        SET FROM direct TOPIC 'replaced_1_{{test_id}}' SUBSCRIPTION 'replaced_1_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s ON QUIESCE SUSPEND;
+      ALTER PULSAR TOPIC INGESTOR moved_2
+        SET FROM direct TOPIC 'replaced_2_{{test_id}}' SUBSCRIPTION 'replaced_2_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s ON QUIESCE SUSPEND;
+      ALTER PULSAR TOPIC INGESTOR moved_3
+        SET FROM direct TOPIC 'replaced_3_{{test_id}}' SUBSCRIPTION 'replaced_3_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s ON QUIESCE SUSPEND;
+      ALTER PULSAR TOPIC INGESTOR moved_4
+        SET FROM direct TOPIC 'replaced_4_{{test_id}}' SUBSCRIPTION 'replaced_4_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s ON QUIESCE SUSPEND;
+      ALTER PULSAR TOPIC INGESTOR moved_5
+        SET FROM direct TOPIC 'replaced_5_{{test_id}}' SUBSCRIPTION 'replaced_5_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s ON QUIESCE SUSPEND;
+      ALTER PULSAR TOPIC INGESTOR moved_6
+        SET FROM direct TOPIC 'replaced_6_{{test_id}}' SUBSCRIPTION 'replaced_6_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s ON QUIESCE SUSPEND;
+      CREATE RELAY spare SCHEMA item UNPARAMETRIZED;
+      CREATE RELAY spare_copy SCHEMA item UNPARAMETRIZED;
+      CREATE JUNCTION copier FROM spare UNPARAMETRIZED
+        TO spare_copy SET user_id = input.user_id
+        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      COMMIT;
+      """
+    And http payload is accepted within "30s" by node "node-1" with host "moved-{{test_id}}.example.com" path "/items"
+      """
+      {"user_id":202}
+      """
+    # Removing the subscriptions one after another takes more than a minute. On one node nothing else
+    # waits for it, and on three the leader stops waiting after 40 seconds and fails the change.
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    When http payload is accepted within "30s" by node "node-1" with host "moved-{{test_id}}.example.com" path "/items"
+      """
+      {"user_id":203}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "user_id":202
+      "user_id":203
+      """
+    # Every subscription the paused broker could not remove is reported, as one that fails to be
+    # removed alone is, and the replacements read from the broker's own address.
+    And within "30s" the active session observes a server error containing each line
+      """
+      failed to remove PULSAR subscription 'moved_1_{{test_id}}' of topic 'persistent://public/default/moved_1_{{test_id}}'
+      failed to remove PULSAR subscription 'moved_2_{{test_id}}' of topic 'persistent://public/default/moved_2_{{test_id}}'
+      failed to remove PULSAR subscription 'moved_3_{{test_id}}' of topic 'persistent://public/default/moved_3_{{test_id}}'
+      failed to remove PULSAR subscription 'moved_4_{{test_id}}' of topic 'persistent://public/default/moved_4_{{test_id}}'
+      failed to remove PULSAR subscription 'moved_5_{{test_id}}' of topic 'persistent://public/default/moved_5_{{test_id}}'
+      failed to remove PULSAR subscription 'moved_6_{{test_id}}' of topic 'persistent://public/default/moved_6_{{test_id}}'
+      """
+    And within "60s" Pulsar subscription "replaced_1_{{test_id}}" of topic "replaced_1_{{test_id}}" has 1 consumer
+    And within "60s" Pulsar subscription "replaced_6_{{test_id}}" of topic "replaced_6_{{test_id}}" has 1 consumer
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # Two ingestors own one subscription, so the node that retires them runs a removal for each. The
+  # broker refuses an unsubscribe while another consumer is connected to the subscription, so the
+  # removals of one subscription take turns: neither refuses the other, and the subscription goes
+  # with neither reported. The junction the transaction creates makes the change a rebuild.
+  @pulsar_subscription_replacement
+  Scenario Outline: A rebuild that retires two ingestors owning one subscription removes it without a refusal
+    Given Pulsar is running
+    And a <cluster_size> node nervix cluster is started
+    And the node that runs the Pulsar ingestors is saved as placeholder "runner"
+    When these Plexus statements are executed
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA item (user_id I64);
+      CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
+      CREATE RELAY output SCHEMA item UNPARAMETRIZED;
+      CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PLACEMENT runner_only DOMAIN WIDE REQUIRE NODES WHERE node.name = '{{runner}}';
+      START;
+      CREATE SUBSCRIPTION shared_output TO output;
+      """
+    And Pulsar ingestor "first" reads subscription "shared_{{test_id}}" of topic "shared_{{test_id}}" declared "OWNED BY INGESTOR START AT EARLIEST TYPE SHARED"
+    And Pulsar ingestor "second" reads subscription "shared_{{test_id}}" of topic "shared_{{test_id}}" declared "OWNED BY INGESTOR START AT EARLIEST TYPE SHARED"
+    Then within "30s" Pulsar subscription "shared_{{test_id}}" of topic "shared_{{test_id}}" has 2 consumers
+    When these Plexus statements are executed
+      """
+      BEGIN;
+      ALTER PULSAR TOPIC INGESTOR first
+        SET FROM broker TOPIC 'moved_first_{{test_id}}' SUBSCRIPTION 'moved_first_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s ON QUIESCE SUSPEND;
+      ALTER PULSAR TOPIC INGESTOR second
+        SET FROM broker TOPIC 'moved_second_{{test_id}}' SUBSCRIPTION 'moved_second_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s ON QUIESCE SUSPEND;
+      CREATE RELAY spare SCHEMA item UNPARAMETRIZED;
+      CREATE RELAY spare_copy SCHEMA item UNPARAMETRIZED;
+      CREATE JUNCTION copier FROM spare UNPARAMETRIZED
+        TO spare_copy SET user_id = input.user_id
+        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      COMMIT;
+      """
+    Then within "60s" Pulsar topic "shared_{{test_id}}" has no durable subscription "shared_{{test_id}}"
+    And the active session observes no server error containing "failed to remove PULSAR subscription" within "2s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @pulsar_subscription_ownership
   Scenario Outline: A provisioned Pulsar subscription outlives its dropped ingestor and keeps what arrives meanwhile
     Given Pulsar is running

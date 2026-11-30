@@ -48,7 +48,10 @@ use nervix_models::{
     ClientConfigEntry, ConnectorKind, PulsarSubscription, PulsarSubscriptionName,
     PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicName, Timestamp,
 };
-use nervix_primitives::time::{Instant, sleep_until, timeout};
+use nervix_primitives::{
+    sync::Mutex,
+    time::{Instant, sleep_until, timeout_at},
+};
 use nervix_recovery::Reported as _;
 use pulsar::{
     ConnectionRetryOptions as PulsarConnectionRetryOptions, Consumer as PulsarConsumer,
@@ -215,7 +218,8 @@ pub enum PulsarTopicIngestorError {
     /// to it; the client's error is the cause beneath.
     #[error("the {connector} broker did not unsubscribe the subscription", connector = ConnectorKind::Pulsar)]
     Unsubscribe,
-    /// The removal did not finish within its budget, such as while the broker cannot be reached.
+    /// The removal did not finish within its budget, such as while the broker cannot be reached, or
+    /// its turn behind another removal of the same subscription did not come in that time.
     #[error(
         "{connector} subscription removal exceeded its connection budget of {budget:?}",
         connector = ConnectorKind::Pulsar
@@ -317,6 +321,14 @@ impl PulsarTopicIngestorSettings<'_> {
         Ok(same_broker
             && previous_topic == next_topic
             && self.subscription.name == replacement.subscription.name)
+    }
+
+    /// The subscription these settings declare, as removals of one topic's subscription share it.
+    pub fn owned_subscription(&self) -> PulsarOwnedSubscription {
+        PulsarOwnedSubscription {
+            topic: super::qualified_topic(self.config, self.topic),
+            name: self.subscription.name.clone(),
+        }
     }
 
     fn service_url(&self) -> PulsarTopicIngestorResult<Url> {
@@ -593,47 +605,40 @@ impl PulsarTopicIngestorPlan {
         reason.starts_with(DURABLE_SUBSCRIPTION_EXISTS)
     }
 
-    /// Removes the subscription an ingestor owned, once every consumer of that ingestor
-    /// has closed.
+    /// Connects the client that removes the subscription an ingestor owned, once every consumer of
+    /// that ingestor has closed.
     ///
-    /// A durable consumer joins the subscription and unsubscribes it, and the broker removes the
-    /// subscription with its backlog. The broker refuses while another consumer is still connected
-    /// to the subscription, and an absent subscription is created by the join and removed again.
-    /// The driver's connection timeout bounds the whole removal: connecting the client, joining
-    /// and unsubscribing. The removal's client connects under the outward TLS policy `host` hands
-    /// over, the handle of the ingestor whose subscription the host retires.
-    pub async fn remove_subscription(
+    /// The driver's connection timeout bounds the whole removal and starts here: connecting the
+    /// client, waiting for the removal's turn, joining and unsubscribing. The client connects under
+    /// the outward TLS policy `host` hands over, the handle of the ingestor whose subscription the
+    /// host retires.
+    pub async fn connect_removal(
         settings: PulsarTopicIngestorSettings<'_>,
-        host: &nervix_connector::IngestorHost,
-    ) -> PulsarTopicIngestorResult<()> {
+        host: &IngestorHost,
+    ) -> PulsarTopicIngestorResult<PulsarSubscriptionRemoval> {
         let budget = PulsarConnectionRetryOptions::default().connection_timeout;
-        Self::remove_subscription_within(settings, budget, &host.tls_policy()).await
+        Self::connect_removal_within(settings, budget, &host.tls_policy()).await
     }
 
-    async fn remove_subscription_within(
-        settings: PulsarTopicIngestorSettings<'_>,
+    async fn connect_removal_within(
+        mut settings: PulsarTopicIngestorSettings<'_>,
         budget: Duration,
         tls_policy: &nervix_connector::OutwardTlsPolicy,
-    ) -> PulsarTopicIngestorResult<()> {
-        let removal = PulsarTopicIngestorError::RemoveSubscription {
-            subscription: settings.subscription.name.clone(),
-            topic: super::qualified_topic(settings.config, settings.topic),
+    ) -> PulsarTopicIngestorResult<PulsarSubscriptionRemoval> {
+        // Retirement removes the complete owned subscription after all its intake units end.
+        settings.assignment = None;
+        let removal = PulsarRemovalBudget {
+            subscription: settings.owned_subscription(),
+            budget,
+            deadline: Instant::now() + budget,
         };
-        let removed = timeout(budget, async {
-            let mut settings = settings;
-            // Retirement removes the complete owned subscription after all its intake units end.
-            settings.assignment = None;
-            let plan = Self::connect_under(settings, tls_policy).await?;
-            plan.unsubscribe().await
-        })
-        .await;
-        let Ok(removed) = removed else {
-            return Err(
-                Report::new(PulsarTopicIngestorError::RemovalDeadline { budget })
-                    .change_context(removal),
-            );
+        let connected =
+            timeout_at(removal.deadline, Self::connect_under(settings, tls_policy)).await;
+        let Ok(connected) = connected else {
+            return Err(removal.deadline_passed());
         };
-        removed.change_context(removal)
+        let plan = connected.map_err(|report| report.change_context(removal.failure()))?;
+        Ok(PulsarSubscriptionRemoval { plan, removal })
     }
 
     /// Joins the subscription with a durable consumer and unsubscribes it.
@@ -659,6 +664,70 @@ impl PulsarTopicIngestorPlan {
             .await
             .reported("closing the consumer of a refused Pulsar unsubscribe");
         Err(Report::new(error).change_context(PulsarTopicIngestorError::Unsubscribe))
+    }
+}
+
+/// One subscription of one topic, which removals of it take turns on.
+///
+/// The broker address is not part of it. One broker cluster answers at several addresses, and a
+/// node cannot tell which of them name the same one, so removals of one topic's subscription take
+/// turns whichever addresses they connect to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PulsarOwnedSubscription {
+    topic: String,
+    name: PulsarSubscriptionName,
+}
+
+/// The time one removal has, from the moment its client starts to connect, and the subscription it
+/// removes.
+#[derive(Debug)]
+struct PulsarRemovalBudget {
+    subscription: PulsarOwnedSubscription,
+    budget: Duration,
+    deadline: Instant,
+}
+
+impl PulsarRemovalBudget {
+    /// The context a failed removal reports.
+    fn failure(&self) -> PulsarTopicIngestorError {
+        PulsarTopicIngestorError::RemoveSubscription {
+            subscription: self.subscription.name.clone(),
+            topic: self.subscription.topic.clone(),
+        }
+    }
+
+    /// The failure of a removal that did not finish within its time.
+    fn deadline_passed(&self) -> Report<PulsarTopicIngestorError> {
+        Report::new(PulsarTopicIngestorError::RemovalDeadline {
+            budget: self.budget,
+        })
+        .change_context(self.failure())
+    }
+}
+
+/// The removal of a subscription its ingestor owned, whose client is connected.
+pub struct PulsarSubscriptionRemoval {
+    plan: PulsarTopicIngestorPlan,
+    removal: PulsarRemovalBudget,
+}
+
+impl PulsarSubscriptionRemoval {
+    /// Joins the subscription with a durable consumer and unsubscribes it, when `turn` is this
+    /// removal's.
+    ///
+    /// The broker removes the subscription with its backlog. It refuses while another consumer is
+    /// connected to the subscription, and an absent subscription is created by the join and removed
+    /// again. So removals of one subscription that run at once share a turn, and each takes it
+    /// before it joins; the host hands every removal of one subscription the same `turn`.
+    pub async fn remove(self, turn: &Mutex<()>) -> PulsarTopicIngestorResult<()> {
+        let Self { plan, removal } = self;
+        let Ok(_turn) = timeout_at(removal.deadline, turn.lock()).await else {
+            return Err(removal.deadline_passed());
+        };
+        let Ok(removed) = timeout_at(removal.deadline, plan.unsubscribe()).await else {
+            return Err(removal.deadline_passed());
+        };
+        removed.map_err(|report| report.change_context(removal.failure()))
     }
 }
 
