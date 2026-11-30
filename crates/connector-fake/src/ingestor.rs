@@ -18,6 +18,8 @@ use nervix_connector::*;
 use nervix_models::Timestamp;
 use nervix_primitives::sync::{Arc, Notify, blocking::Mutex, mpsc, watch};
 
+use crate::ProvisionedTopic;
+
 /// Which intake the loop asked the host for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordedIntake {
@@ -196,6 +198,7 @@ pub struct FakeIngestor {
     /// Replays each resume leaves pending, as a quiesce released during it would.
     pub replays_pending_after_resume: usize,
     pub resume_gate: Option<Arc<Notify>>,
+    topic: Option<ProvisionedTopic>,
     /// When set, the instance publishes its failed resumes and reads as its transient status
     /// through its host handle, announcing this retry, and withdraws the status once a resume
     /// succeeds, as a connector that reports its own connection does.
@@ -272,6 +275,11 @@ impl IngestorConnector for FakeIngestor {
             }
         }
         resumed
+    }
+
+    fn verify_entity<'a>(&'a mut self, _host: &'a IngestorHost) -> Option<EntityVerification<'a>> {
+        let topic = self.topic.as_ref()?;
+        Some(Box::pin(async move { topic.verify() }))
     }
 
     #[cfg_attr(
@@ -477,10 +485,16 @@ impl FakeIngestor {
             replay_rejected: false,
             replays_pending_after_resume: 0,
             resume_gate: None,
+            topic: None,
             status_retry: None,
             host: None,
             observations,
         }
+    }
+
+    pub fn with_provisioned_topic(mut self, topic: ProvisionedTopic) -> Self {
+        self.topic = Some(topic);
+        self
     }
 
     /// The handle this instance was opened with.

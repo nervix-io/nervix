@@ -11,8 +11,10 @@
 )]
 
 use nervix_connector::{
-    EmitterFinishResult, EmitterLifecycle, EmitterLifecycleResult, EmitterReadiness, EmitterResume,
+    EmitterFinishResult, EmitterLifecycle, EmitterLifecycleError, EmitterLifecycleResult,
+    EmitterReadiness, EmitterResume,
 };
+use nervix_models::ConnectorOutcome;
 use nervix_primitives::time::Instant;
 
 /// A completed suspension is retained when cancellation interrupts its following resume.
@@ -73,6 +75,20 @@ impl EmitterLifecycleState {
         }
         let resumed = connector.resume().await?;
         if resumed == EmitterResume::Ready {
+            let verified = match connector.verify_entity() {
+                Some(verification) => verification.await,
+                None => Ok(()),
+            };
+            if let Err(error) = verified {
+                let connector = connector.kind().connector().keyword();
+                let context =
+                    if let ConnectorOutcome::Misconfiguration = error.current_context().outcome() {
+                        EmitterLifecycleError::ResumeMisconfigured { connector }
+                    } else {
+                        EmitterLifecycleError::Resume { connector }
+                    };
+                return Err(error.change_context(context));
+            }
             self.ready = true;
             host.mark_ready();
         }
@@ -123,7 +139,8 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_connector::{EmitterConnector as _, EmitterLifecycleError, EmitterResume};
     use nervix_connector_fake::{
-        EmitterLifecycleOperation as Op, FakeEmitter, FakeEmitterHost, PublishAnswer, Records,
+        EmitterLifecycleOperation as Op, FakeEmitter, FakeEmitterHost, ProvisionedTopic,
+        ProvisionedTopicState, PublishAnswer, Records,
     };
     use nervix_primitives::sync::{Arc, Notify};
 
@@ -149,6 +166,16 @@ mod tests {
         nervix_deadlock::DiagnosticRun::start(directory)
             .assured("the retained cancellation diagnostic process starts its detector once");
         cancellation_during_resume_keeps_the_suspension_completed_and_owner_retained();
+    }
+
+    #[cfg(feature = "deloxide")]
+    #[test]
+    fn diagnostic_verification_holds_readiness_until_the_entity_exists() {
+        let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE")
+            .map(nervix_deadlock::EvidenceDirectory::new);
+        nervix_deadlock::DiagnosticRun::start(directory)
+            .assured("the retained verification diagnostic process starts its detector once");
+        an_emitter_checks_its_topic_before_marking_the_transport_ready();
     }
 
     #[nervix_primitives::test]
@@ -223,6 +250,56 @@ mod tests {
         assert_eq!(
             fixture.observations().readiness,
             [false, true, false, false, false, false, true, false]
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_checks_its_topic_before_marking_the_transport_ready() {
+        let fixture = FakeEmitterHost::default();
+        let topic = ProvisionedTopic::new("orders".to_owned(), ProvisionedTopicState::Missing);
+        let plan = FakeEmitter::<Records>::new([]).with_provisioned_topic(topic.clone());
+        let mut connector = FakeEmitter::open(plan, fixture.host())
+            .await
+            .assured("the fixture opens");
+        connector
+            .resume_results
+            .push_back(Ok(EmitterResume::Waiting {
+                retry_after: Duration::from_secs(1),
+            }));
+        let mut state = EmitterLifecycleState::new(false);
+
+        let waiting = state
+            .resume(&mut connector, &fixture)
+            .await
+            .assured("the scripted transport is still connecting");
+        assert!(matches!(waiting, EmitterResume::Waiting { .. }));
+        assert_eq!(topic.attempts().checks, 0);
+
+        let Err(missing) = state.resume(&mut connector, &fixture).await else {
+            panic!("the probe should report that the topic is missing");
+        };
+        assert!(matches!(
+            missing.current_context(),
+            EmitterLifecycleError::ResumeMisconfigured { .. }
+        ));
+        assert_eq!(
+            missing.downcast_ref::<nervix_connector::EntityVerificationError>(),
+            Some(&nervix_connector::EntityVerificationError::Missing(
+                nervix_connector::MissingExternalEntity {
+                    kind: "topic",
+                    name: "orders".to_owned(),
+                },
+            )),
+        );
+        assert_eq!(fixture.observations().readiness, [false, false]);
+
+        topic.set_state(ProvisionedTopicState::Available);
+        let ready = state.resume(&mut connector, &fixture).await;
+        assert!(matches!(ready, Ok(EmitterResume::Ready)));
+        assert_eq!(topic.attempts().checks, 2);
+        assert_eq!(
+            fixture.observations().readiness,
+            [false, false, false, true]
         );
     }
 

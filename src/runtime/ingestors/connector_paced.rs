@@ -132,10 +132,10 @@ where
                 C::KIND,
             ))
         } else {
-            connector.resume(connector_host).await
+            resume_ingestor(connector, connector_host).await
         };
         #[cfg(not(feature = "testing"))]
-        let resumed = connector.resume(connector_host).await;
+        let resumed = resume_ingestor(connector, connector_host).await;
         host.record_resume(IngestorResumeOutcome::from(&resumed));
         match resumed {
             Ok(IngestorResume::Ready) => {
@@ -159,7 +159,7 @@ where
                     error.current_context().outcome() == ConnectorOutcome::Misconfiguration;
                 let delay =
                     connector_retry_delay(misconfigured, error_retry, host.maximum_retry_delay());
-                if misconfigured {
+                if misconfigured || error.contains::<EntityVerificationError>() {
                     host.record_transport_failure(&error, delay);
                     host.report_error(format!("{error:#}"));
                 } else {
