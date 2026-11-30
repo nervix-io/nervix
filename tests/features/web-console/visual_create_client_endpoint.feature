@@ -10,7 +10,7 @@ Feature: Web console visual client, vhost and endpoint creation
       CREATE SCHEMA visual_payload (message STRING);
       CREATE WIRE JSON SCHEMA visual_payload_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC visual_payload_codec FROM WIRE SCHEMA visual_payload_wire TO SCHEMA visual_payload;
-      CREATE RELAY visual_inbox SCHEMA visual_payload UNBRANCHED;
+      CREATE RELAY visual_inbox SCHEMA visual_payload UNPARAMETRIZED;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -40,7 +40,7 @@ Feature: Web console visual client, vhost and endpoint creation
     Then selector ".terminal" contains "CREATE HTTP ENDPOINT visual_ingest ON visual_edge PATH '/ingest'"
     When these Plexus commands are executed on the leader node
       """
-      CREATE HTTP ENDPOINT INGESTOR visual_ingestor FROM visual_ingest MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_payload_codec TO visual_inbox INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR visual_ingestor FROM visual_ingest MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_payload_codec TO visual_inbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "visual-{{test_id}}.example.com" path "/ingest"

@@ -367,7 +367,7 @@ mod tests {
         Model::Ingestor(CreateIngestor {
             labels: Default::default(),
             name: IngestorName::parse("polling").assured("the fixture name is valid"),
-            output_routes: crate::registry::test_fixtures::unbranched_transforming_outputs(
+            output_routes: crate::registry::test_fixtures::unparametrized_transforming_outputs(
                 "events",
             ),
             input: IngestorInput::Transport(TransportIngestorInput {

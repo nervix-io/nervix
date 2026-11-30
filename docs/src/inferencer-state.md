@@ -67,8 +67,8 @@ admitted job on the node's extension workers, and the job hands it back with the
 no lock guards it. See [Execution](./processors.md#execution) and [Executor Admission And
 Draining](./execution-primitives.md#executor-admission-and-draining).
 
-An unbranched inferencer carries one state sequence, the explicit unbranched instance. A branched
-inferencer carries one per concrete key and has no unbranched instance. The branch belongs to one
+An unparametrized inferencer carries one state sequence, the explicit unparametrized instance. A parametrized
+inferencer carries one per concrete key and has no unparametrized instance. The branch belongs to one
 partition of its parametrization, and the inferencer's unit for that partition owns its tensors.
 When the partition count changes, the partition the new count places a key in claims the key with
 its tensors, as it claims the key's other state, before the key's next record runs; see [Changing
@@ -168,7 +168,7 @@ its stored snapshots.
 ## Identity
 
 Every snapshot is stored, served, replicated, transferred, archived and restored under a
-placement: the domain, the inferencer, its scheduled unit, the branch or the unbranched
+placement: the domain, the inferencer, its scheduled unit, the branch or the unparametrized
 instance, and the runtime state `Inferencer { schema, model }`.
 
 - `schema` is the fingerprint of the schemas the inferencer's records are laid out by, as for every
@@ -413,7 +413,7 @@ nodes with interleaved records of two branches, and through checks over the prod
 | Guarantee | Evidence |
 | --- | --- |
 | One implementation, arrival order and branch isolation | `inferencer_admission.feature` "Routes with different FLUSH policies receive the result of one model run"; `inferencer_state.feature` "Stateful inference carries one ordered sum per branch across independent routes" |
-| A failed message changes nothing | `inferencer_state.feature` "A model refusal preserves the preceding state and routes the original input" and "Unbranched inference skips filtered and failed inputs without advancing its constant initial state"; `inferencer_admission.feature` "A row the model refuses fails alone while the rows around it are delivered"; the owner test `messages_that_fail_because_their_jobs_outputs_cannot_be_joined_leave_the_carried_state`, for a batch that runs as several jobs whose outputs cannot be joined |
+| A failed message changes nothing | `inferencer_state.feature` "A model refusal preserves the preceding state and routes the original input" and "Unparametrized inference skips filtered and failed inputs without advancing its constant initial state"; `inferencer_admission.feature` "A row the model refuses fails alone while the rows around it are delivered"; the owner test `messages_that_fail_because_their_jobs_outputs_cannot_be_joined_leave_the_carried_state`, for a batch that runs as several jobs whose outputs cannot be joined |
 | Restart and graceful stop | `inferencer_state.feature` "Stateful inferencer snapshots preserve interleaved branch sums across a cluster restart"; `inferencer_state_lifecycle.feature` "Stateful inference resumes both interleaved branch sums after STOP and START"; `inferencer_state_handoff.feature` "A graceful cluster stop writes the final inference generation of both branches" |
 | No state across identities | `inferencer_state_lifecycle.feature` "Recreating an inferencer starts both branch sums from INITIAL", "TTL eviction starts returning inferencer branches from INITIAL" and "Capacity eviction cannot restore a previous inferencer lifetime after restart"; `inferencer_state_rebinding.feature` "Rebinding resets both branches while uploads, unchanged versions and refused models preserve them" |
 | Planned handoff | `inferencer_state_handoff.feature` "Relocating a stateful inferencer moves both branch sums exactly", "A drained owner hands both inferencer branch sums to its successor" and "An entity-paused alteration upstream of a stateful inferencer keeps both branch sums"; the Shuttle check `shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_freeze`; the owner tests `a_handoff_carries_an_inferencer_publication_newer_than_its_stored_snapshot` and `a_handoff_without_a_routed_inferencer_state_carries_the_stored_snapshot` |

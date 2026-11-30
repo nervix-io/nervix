@@ -45,7 +45,7 @@ async fn given_pulsar_domain_graph(world: &mut ScenarioWorld, addr: String) {
             CREATE SCHEMA item (user_id I64);
             CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
             CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
-            CREATE RELAY output SCHEMA item UNBRANCHED;
+            CREATE RELAY output SCHEMA item UNPARAMETRIZED;
             CREATE PULSAR CLIENT broker CONFIG {{ 'addr' = '{addr}' }};
             START;
             "#
@@ -80,7 +80,7 @@ async fn pulsar_ingestor_reads_subscription(
               FROM broker TOPIC '{topic}' SUBSCRIPTION '{subscription}' {ownership}
               {SCENARIO_MODE}
               ON QUIESCE SUSPEND DECODE USING item_codec
-              TO output INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+              TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
               ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
             "#
         ),

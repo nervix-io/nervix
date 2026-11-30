@@ -20,7 +20,7 @@ use nervix_interconnect::{EntityGatePurpose, RelayPayload, RelayPayloadKind};
 use nervix_models::{
     AckMode, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CreateRelay,
     CreateSchema, DomainName, DomainSchedule, ModelKind, ModelName, NodeRef, ParseAsType,
-    RelayBranching, RelayName, RemoteAckRegistration, SchemaName, Timestamp,
+    RelayName, RelayParametrization, RemoteAckRegistration, SchemaName, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc, watch},
@@ -803,7 +803,7 @@ async fn concrete_relay_reuses_branch_collapse_for_runtime_consumers() {
 }
 
 #[nervix_primitives::test]
-async fn unbranched_relay_uses_direct_fanout_without_branch_collapse() {
+async fn unparametrized_relay_uses_direct_fanout_without_branch_collapse() {
     let runtime = Runtime::default();
     let domain = domain("default");
     let relay = named("notifications");
@@ -813,7 +813,7 @@ async fn unbranched_relay_uses_direct_fanout_without_branch_collapse() {
             &domain,
             &relay,
             STUPID_CHANNEL_CAPACITY_REMOVE_ME,
-            unbranched_subscription_definition(&[]),
+            unparametrized_subscription_definition(&[]),
         )
         .await;
 
@@ -821,7 +821,7 @@ async fn unbranched_relay_uses_direct_fanout_without_branch_collapse() {
 }
 
 #[nervix_primitives::test]
-async fn execution_builder_uses_direct_fanout_for_unbranched_relay() {
+async fn execution_builder_uses_direct_fanout_for_unparametrized_relay() {
     let runtime = Runtime::default();
     let domain = domain("default");
     runtime.sync_domains(&BTreeMap::from([(
@@ -853,7 +853,7 @@ async fn execution_builder_uses_direct_fanout_for_unbranched_relay() {
                         name: relay.clone(),
                         schema,
                         buffer: STUPID_CHANNEL_CAPACITY_REMOVE_ME,
-                        branching: RelayBranching::unbranched(),
+                        parametrization: RelayParametrization::unparametrized(),
                         materialized_state: None,
                     })),
                 ],
@@ -862,7 +862,7 @@ async fn execution_builder_uses_direct_fanout_for_unbranched_relay() {
             true,
         )
         .await
-        .expect("unbranched relay execution should build");
+        .expect("unparametrized relay execution should build");
 
     let execution = runtime
         .inner
@@ -909,7 +909,7 @@ async fn inbound_subscription_wait_does_not_hold_domain_execution() {
                         name: relay.clone(),
                         schema: schema_name,
                         buffer: nonzero!(2usize),
-                        branching: RelayBranching::unbranched(),
+                        parametrization: RelayParametrization::unparametrized(),
                         materialized_state: None,
                     })),
                 ],
@@ -918,7 +918,7 @@ async fn inbound_subscription_wait_does_not_hold_domain_execution() {
             true,
         )
         .await
-        .expect("unbranched relay execution should build");
+        .expect("unparametrized relay execution should build");
 
     let (schema, services) = {
         let execution = runtime
@@ -939,7 +939,7 @@ async fn inbound_subscription_wait_does_not_hold_domain_execution() {
         (schema, services)
     };
     let RelayBoundaryFanout::Direct(subscription_fanout) = &services.fanout else {
-        panic!("an unbranched relay must use direct fanout");
+        panic!("an unparametrized relay must use direct fanout");
     };
     let mut subscription = services.subscription_receiver();
     let row = test_runtime_row([("user_id".to_string(), RuntimeValue::I64(42))]);
@@ -977,7 +977,7 @@ async fn inbound_subscription_wait_does_not_hold_domain_execution() {
                 domain: inbound_domain,
                 relay,
                 unit: Unit::SINGLE,
-                key: nervix_models::RemoteBranchKey::Unbranched,
+                key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc,
                 metadata: vec![metadata],
                 acks: vec![None],
@@ -1146,7 +1146,7 @@ async fn owner_ingress_publishes_branch_presence_to_the_relay_state_placement() 
                 },
             ),
 
-            branched_entrypoints: HashMap::default(),
+            parametrized_entrypoints: HashMap::default(),
             endpoint_routes: HashMap::default(),
             node_tasks: HashMap::default(),
             emitter_tasks: HashMap::default(),
@@ -1549,7 +1549,7 @@ async fn a_remote_payload_that_does_not_decode_names_its_defect() {
             "failed to decode the remote branch key: a branch key names at least one field",
         ),
         (
-            nervix_models::RemoteBranchKey::Unbranched,
+            nervix_models::RemoteBranchKey::Unparametrized,
             Vec::new(),
             vec![None],
             RemoteRelayDecodeError::MetadataCount {
@@ -1559,7 +1559,7 @@ async fn a_remote_payload_that_does_not_decode_names_its_defect() {
             "remote metadata count 0 does not match batch row count 1",
         ),
         (
-            nervix_models::RemoteBranchKey::Unbranched,
+            nervix_models::RemoteBranchKey::Unparametrized,
             one_row(),
             vec![None, None],
             RemoteRelayDecodeError::AckCount { acks: 2, rows: 1 },
@@ -1670,7 +1670,7 @@ async fn a_subscription_fanout_that_does_not_decode_is_refused() {
                 domain: domain.clone(),
                 relay: relay.clone(),
                 unit: Unit::SINGLE,
-                key: nervix_models::RemoteBranchKey::Unbranched,
+                key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc: batch_ipc.clone(),
                 metadata,
                 acks,
@@ -2279,7 +2279,7 @@ async fn stop_domain_execution_leaves_relay_branch_presence_to_its_owner() {
                 shutdown,
                 routing: DomainRouting::new(DomainRoutingSnapshot::default()),
 
-                branched_entrypoints: HashMap::default(),
+                parametrized_entrypoints: HashMap::default(),
                 endpoint_routes: HashMap::default(),
                 node_tasks: HashMap::default(),
                 emitter_tasks: HashMap::default(),
@@ -2599,7 +2599,7 @@ async fn direct_fanout_owner_buffer_uses_configured_capacity() {
             &domain,
             &relay,
             nonzero_capacity(1),
-            unbranched_subscription_definition(&[]),
+            unparametrized_subscription_definition(&[]),
         )
         .await;
     let (mut receiver, _owner_buffer) =
@@ -2675,7 +2675,7 @@ async fn relay_boundary_fanout_resize_preserves_existing_owner_receiver() {
             &domain,
             &relay,
             nonzero_capacity(1),
-            unbranched_subscription_definition(&[]),
+            unparametrized_subscription_definition(&[]),
         )
         .await;
     let (mut receiver, _owner_buffer) =
@@ -2685,7 +2685,7 @@ async fn relay_boundary_fanout_resize_preserves_existing_owner_receiver() {
             &domain,
             &relay,
             nonzero_capacity(5),
-            unbranched_subscription_definition(&[]),
+            unparametrized_subscription_definition(&[]),
         )
         .await;
 
@@ -2700,7 +2700,7 @@ async fn relay_boundary_fanout_resize_preserves_existing_owner_receiver() {
                 .owner_buffer(Unit::SINGLE)
                 .expect("owner buffer must remain active")
         }
-        _ => panic!("unbranched relay must use direct fanout"),
+        _ => panic!("unparametrized relay must use direct fanout"),
     };
 
     broadcast

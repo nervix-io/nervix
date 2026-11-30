@@ -24,7 +24,7 @@ pub(crate) enum RuntimeStopStep {
     NotStopping,
     /// The client ingestor endpoints end.
     ClientIngestorEndpoints,
-    /// The ingestors of `domain` stop, and the branched routes of their units with them.
+    /// The ingestors of `domain` stop, and the parametrized routes of their units with them.
     Ingestors { domain: DomainName },
     /// The execution of `domain` stops, and its branches and placements write their last
     /// snapshots.

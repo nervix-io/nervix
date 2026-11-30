@@ -15,7 +15,7 @@ Feature: WebSocket client name resolution
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE SIGNALING PROTOCOL initial_frame
         FORMAT JSON
         ON CONNECT
@@ -30,7 +30,7 @@ Feature: WebSocket client name resolution
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

@@ -6,14 +6,14 @@ module RubySuite
       assert_instance_of NX::Session, session
       prefix = unique('notice')
       scorer = "#{prefix}_scorer"
-      completed("CREATE RELAY #{prefix}_readings SCHEMA suite_row UNBRANCHED;")
-      completed("CREATE RELAY #{prefix}_ratios SCHEMA suite_row UNBRANCHED;")
+      completed("CREATE RELAY #{prefix}_readings SCHEMA suite_row UNPARAMETRIZED;")
+      completed("CREATE RELAY #{prefix}_ratios SCHEMA suite_row UNPARAMETRIZED;")
       completed("CREATE CLIENT PRODUCER INGESTOR #{prefix}_in FROM SCHEMA suite_row " \
                 'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ' \
-                "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{prefix}_readings INHERIT ALL UNBRANCHED " \
+                "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{prefix}_readings INHERIT ALL UNPARAMETRIZED " \
                 'FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;')
       # The divisor is always zero, so the junction's route fails every row it receives.
-      completed("CREATE JUNCTION #{scorer} FROM #{prefix}_readings UNBRANCHED TO #{prefix}_ratios " \
+      completed("CREATE JUNCTION #{scorer} FROM #{prefix}_readings UNPARAMETRIZED TO #{prefix}_ratios " \
                 'INHERIT ALL SET amount = input.amount / (input.amount - input.amount) ' \
                 'FLUSH IMMEDIATE ON MESSAGE ERROR LOG;')
       # A notice reaches only the sessions open when it is published, so this session was opened

@@ -138,7 +138,7 @@ callbacks onto the trait:
 
 | Trait method | When the host calls it |
 | --- | --- |
-| `create` | Branch initialization, with the decoded `BranchInit` payload as a `BranchContext`: domain, the branch key, which is absent for the unbranched instance of an unbranched processor, and the exact input and output schemas. |
+| `create` | Branch initialization, with the decoded `BranchInit` payload as a `BranchContext`: domain, the branch key, which is absent for the unparametrized instance of an unparametrized processor, and the exact input and output schemas. |
 | `process_batch` | One input envelope, decoded into an `InputBatch`: Arrow record batches and the ACK sidecar. |
 | `on_timeout` | A previously requested domain-clock timeout fired. |
 | `flush` | The runtime is quiescing this branch: for an entity or domain pause, an ownership move, a coordinated reset, or a shutdown. Emit everything the processor still buffers; whatever it keeps stays unacknowledged until the branch resumes. |
@@ -378,7 +378,7 @@ CREATE WASM PROCESSOR normalize_events
   MAX FUEL 1000000000
   MAX MEMORY 64MiB
   MAX TABLE ELEMENTS 4096
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO normalized_events
     SET tenant = tenant,
         normalized = normalized

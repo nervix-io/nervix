@@ -11,7 +11,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
   the part's own output relay, so it sees every row the part delivered and any it repeated.
 
   @graceful_swap_stops_ingestor
-  Scenario Outline: A retried change that replaces a branched ingestor route with its reader delivers what the route held
+  Scenario Outline: A retried change that replaces a parametrized ingestor route with its reader delivers what the route held
     Given a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     And the leader node is configured with these Plexus commands
@@ -26,8 +26,8 @@ Feature: A change stops the parts it replaces without cutting what they hold
       CREATE WIRE JSON CODEC swap_event_codec FROM WIRE SCHEMA swap_event_wire TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
       CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
-      CREATE RELAY swap_incoming SCHEMA swap_event BRANCHED BY by_swap_tenant;
-      CREATE RELAY swap_delivered SCHEMA swap_event BRANCHED BY by_swap_tenant;
+      CREATE RELAY swap_incoming SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
+      CREATE RELAY swap_delivered SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE VHOST edge http-{{test_id}}-swap-stops.example.com;
       CREATE HTTP ENDPOINT swap_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR swap_in
@@ -35,13 +35,13 @@ Feature: A change stops the parts it replaces without cutting what they hold
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING swap_event_codec
         TO swap_incoming
           INHERIT ALL
-          BRANCHED BY by_swap_tenant
+          PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH EACH 1h MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION swap_reader FROM swap_incoming
-        BRANCHED BY by_swap_tenant
+        PARAMETRIZED BY by_swap_tenant
         TO swap_delivered INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """
@@ -119,27 +119,27 @@ Feature: A change stops the parts it replaces without cutting what they hold
       CREATE WIRE JSON CODEC swap_event_codec FROM WIRE SCHEMA swap_event_wire TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
       CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
-      CREATE RELAY swap_incoming SCHEMA swap_event UNBRANCHED;
-      CREATE RELAY swap_regrouped SCHEMA swap_event BRANCHED BY by_swap_tenant;
-      CREATE RELAY swap_delivered SCHEMA swap_event BRANCHED BY by_swap_tenant;
+      CREATE RELAY swap_incoming SCHEMA swap_event UNPARAMETRIZED;
+      CREATE RELAY swap_regrouped SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
+      CREATE RELAY swap_delivered SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE VHOST edge http-{{test_id}}-swap-stops.example.com;
       CREATE HTTP ENDPOINT swap_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR swap_in
         FROM swap_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING swap_event_codec
-        TO swap_incoming INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO swap_incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR swap_regroup FROM swap_incoming
         TO swap_regrouped
           INHERIT ALL
-          BRANCHED BY by_swap_tenant
+          PARAMETRIZED BY by_swap_tenant
           SET tenant = input.tenant
           FLUSH EACH 1h MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG;
       CREATE DEDUPLICATOR swap_dedup FROM swap_regrouped
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
-        BRANCHED BY by_swap_tenant
+        PARAMETRIZED BY by_swap_tenant
         TO swap_delivered INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """
@@ -209,10 +209,10 @@ Feature: A change stops the parts it replaces without cutting what they hold
       CREATE WIRE JSON CODEC swap_event_codec FROM WIRE SCHEMA swap_event_wire TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
       CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
-      CREATE RELAY swap_state SCHEMA swap_event BRANCHED BY by_swap_tenant
+      CREATE RELAY swap_state SCHEMA swap_event PARAMETRIZED BY by_swap_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY swap_generated SCHEMA swap_event BRANCHED BY by_swap_tenant;
-      CREATE RELAY swap_delivered SCHEMA swap_event BRANCHED BY by_swap_tenant;
+      CREATE RELAY swap_generated SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
+      CREATE RELAY swap_delivered SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE VHOST edge http-{{test_id}}-swap-stops.example.com;
       CREATE HTTP ENDPOINT swap_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR swap_in
@@ -220,7 +220,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING swap_event_codec
         TO swap_state
           INHERIT ALL
-          BRANCHED BY by_swap_tenant
+          PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -228,7 +228,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
       CREATE GENERATOR swap_synth
         USING MATERIALIZED STATE swap_state
         EACH 1h
-        BRANCHED BY by_swap_tenant
+        PARAMETRIZED BY by_swap_tenant
         TO swap_generated
           SET event_id = relay_state.swap_state.event_id,
               tenant = relay_state.swap_state.tenant,
@@ -238,7 +238,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
       CREATE DEDUPLICATOR swap_dedup FROM swap_generated
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
-        BRANCHED BY by_swap_tenant
+        PARAMETRIZED BY by_swap_tenant
         TO swap_delivered INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """

@@ -83,7 +83,7 @@ pub struct WasmStateResetRuntimeResponse {
 /// The typed target of the shared leader-side WASM guest-state reset coordinator.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum WasmStateResetTarget {
-    Unbranched,
+    Unparametrized,
     Branch(nervix_models::RemoteBranchKey),
     AllBranches,
     /// An inherited or retained branch's actual execution, including keys with no external

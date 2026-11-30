@@ -22,13 +22,13 @@ Feature: Fixed-format emitter batch envelopes
         WITH JAQ TRANSFORMATIONS
           ON EMITTING '{message: .message, environment: .environment}'
           ON EMITTING BATCH '{message: "batched errors", environment: .[0].environment, extra: {records: .}}';
-      CREATE RELAY errors SCHEMA error_event UNBRANCHED;
+      CREATE RELAY errors SCHEMA error_event UNPARAMETRIZED;
       CREATE VHOST edge sentry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT errors_endpoint ON edge PATH '/errors';
       CREATE HTTP ENDPOINT INGESTOR http_errors
         FROM errors_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO errors INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = '{{sentry_dns_dsn}}', 'timeout_ms' = 5000
@@ -84,15 +84,15 @@ Feature: Fixed-format emitter batch envelopes
         WITH JAQ TRANSFORMATIONS
           ON EMITTING '{message: .message}'
           ON EMITTING BATCH '{message: "batched errors", extra: {records: .}}';
-      CREATE RELAY errors SCHEMA error_event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY errors SCHEMA error_event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge sentry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT errors_endpoint ON edge PATH '/errors';
       CREATE HTTP ENDPOINT INGESTOR http_errors
         FROM errors_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO errors INHERIT ALL SET message = repeat(input.message, 1000000)
-          UNBRANCHED FLUSH IMMEDIATE
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = '{{sentry_dns_dsn}}', 'timeout_ms' = 5000
@@ -140,13 +140,13 @@ Feature: Fixed-format emitter batch envelopes
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA syslog_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY events SCHEMA syslog_event UNBRANCHED;
+      CREATE RELAY events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE VHOST edge syslog-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
         'protocol' = 'udp', 'addr' = '{{syslog_emit_addr}}'
@@ -203,15 +203,15 @@ Feature: Fixed-format emitter batch envelopes
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA syslog_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY events SCHEMA syslog_event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA syslog_event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge syslog-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL SET message = repeat(input.message, 65500)
-          UNBRANCHED FLUSH IMMEDIATE
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
         'protocol' = 'udp', 'addr' = '{{syslog_emit_addr}}'
@@ -258,14 +258,14 @@ Feature: Fixed-format emitter batch envelopes
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA syslog_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY events SCHEMA syslog_event UNBRANCHED;
-      CREATE RELAY received_events SCHEMA syslog_event UNBRANCHED;
+      CREATE RELAY events SCHEMA syslog_event UNPARAMETRIZED;
+      CREATE RELAY received_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE VHOST edge syslog-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}',
@@ -274,7 +274,7 @@ Feature: Fixed-format emitter batch envelopes
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
-        TO received_events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO received_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}',
@@ -334,14 +334,14 @@ Feature: Fixed-format emitter batch envelopes
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA syslog_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY events SCHEMA syslog_event UNBRANCHED;
-      CREATE RELAY received_events SCHEMA syslog_event UNBRANCHED;
+      CREATE RELAY events SCHEMA syslog_event UNPARAMETRIZED;
+      CREATE RELAY received_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE VHOST edge syslog-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_listener
         MOUNT syslog_tls VERSION 1
@@ -354,7 +354,7 @@ Feature: Fixed-format emitter batch envelopes
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
-        TO received_events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO received_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_main
         MOUNT syslog_tls VERSION 1
@@ -406,14 +406,14 @@ Feature: Fixed-format emitter batch envelopes
       CREATE SCHEMA rejected_event ( seq I64, error_message STRING );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge otel-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_main CONFIG {
         'endpoint' = '<endpoint>',

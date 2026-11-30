@@ -61,9 +61,9 @@ impl CompiledOrderingGroup {
         } = declared;
         if !sources.is_empty() {
             let mut programs = BTreeMap::new();
-            for (relay, branching) in sources {
+            for (relay, parametrization) in sources {
                 let context = RuntimeVmCompileContext {
-                    current_branching: branching,
+                    current_parametrization: parametrization,
                     ..context
                 };
                 let program = Self::compile_program(
@@ -458,14 +458,14 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &HashMap::default(),
                 available_lookups: &HashMap::default(),
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         )
         .expect("the ordering group expression must compile")
     }
 
-    fn unbranched_batch(
+    fn unparametrized_batch(
         input_schema: Arc<CompiledSchema>,
         rows: Vec<Vec<(&str, RuntimeValue)>>,
     ) -> RelayRecordBatch {
@@ -531,7 +531,7 @@ mod tests {
         ] {
             sources.insert(
                 named(source),
-                ResolvedBranching::branched(
+                ResolvedParametrization::parametrized(
                     named(source),
                     nervix_models::CreateSchema {
                         labels: Default::default(),
@@ -561,7 +561,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &HashMap::default(),
                 available_lookups: &HashMap::default(),
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         )
@@ -621,7 +621,7 @@ mod tests {
             ("region", ParseAsType::String),
         ]);
         let group = compile_expression("concat(input.tenant, '-', input.region)", &input_schema);
-        let batch = unbranched_batch(
+        let batch = unparametrized_batch(
             input_schema,
             [("acme", "us"), ("globex", "eu"), ("acme", "ap")]
                 .into_iter()
@@ -650,7 +650,7 @@ mod tests {
         let input_schema =
             test_schema(&[("left", ParseAsType::I64), ("divisor", ParseAsType::I64)]);
         let group = compile_expression("(input.left / input.divisor) AS STRING", &input_schema);
-        let batch = unbranched_batch(
+        let batch = unparametrized_batch(
             input_schema,
             [(7, 2), (7, 0), (9, 3)]
                 .into_iter()
@@ -702,7 +702,7 @@ mod tests {
     #[test]
     fn rows_the_program_gave_no_value_have_no_group() {
         let input_schema = test_schema(&[("tenant", ParseAsType::String)]);
-        let batch = unbranched_batch(
+        let batch = unparametrized_batch(
             input_schema,
             ["acme", "globex", "initech"]
                 .into_iter()

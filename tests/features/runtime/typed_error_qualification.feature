@@ -6,11 +6,11 @@ Feature: Typed error qualification through public streams
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA function_input (value STRING);
       CREATE SCHEMA function_output (result STRING);
-      CREATE RELAY function_inputs SCHEMA function_input UNBRANCHED;
-      CREATE RELAY function_outputs SCHEMA function_output UNBRANCHED;
+      CREATE RELAY function_inputs SCHEMA function_input UNPARAMETRIZED;
+      CREATE RELAY function_outputs SCHEMA function_output UNPARAMETRIZED;
       CREATE JUNCTION transform
         FROM function_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO function_outputs
           SET result = missing_transform(input.value)
           FLUSH IMMEDIATE
@@ -108,12 +108,12 @@ Feature: Typed error qualification through public streams
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
       CREATE PARAMETRIZER by_other_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY calculations SCHEMA calculation BRANCHED BY by_tenant;
-      CREATE RELAY calculation_results SCHEMA calculation BRANCHED BY by_tenant;
-      CREATE RELAY calculation_errors SCHEMA calculation_error BRANCHED BY by_other_tenant;
+      CREATE RELAY calculations SCHEMA calculation PARAMETRIZED BY by_tenant;
+      CREATE RELAY calculation_results SCHEMA calculation PARAMETRIZED BY by_tenant;
+      CREATE RELAY calculation_errors SCHEMA calculation_error PARAMETRIZED BY by_other_tenant;
       CREATE JUNCTION calculate
         FROM calculations
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO calculation_results
           INHERIT ALL
           FLUSH IMMEDIATE
@@ -132,11 +132,11 @@ Feature: Typed error qualification through public streams
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_event (id STRING);
-      CREATE RELAY orders SCHEMA order_event UNBRANCHED;
-      CREATE RELAY accepted_orders SCHEMA order_event UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
+      CREATE RELAY accepted_orders SCHEMA order_event UNPARAMETRIZED;
       CREATE JUNCTION route_orders
         FROM orders
-        UNBRANCHED
+        UNPARAMETRIZED
         TO accepted_orders
           INHERIT ALL
           FLUSH IMMEDIATE
@@ -163,7 +163,7 @@ Feature: Typed error qualification through public streams
       CREATE JUNCTION route_orders
         FROM orders
         ATTACHED
-        UNBRANCHED
+        UNPARAMETRIZED
         TO accepted_orders
           INHERIT ALL
           FLUSH IMMEDIATE
@@ -184,7 +184,7 @@ Feature: Typed error qualification through public streams
     And the leader node is configured with these Plexus commands
       """
       CREATE SCHEMA secret_event (id STRING, secret STRING SENSITIVE);
-      CREATE RELAY secret_events SCHEMA secret_event UNBRANCHED;
+      CREATE RELAY secret_events SCHEMA secret_event UNPARAMETRIZED;
       CREATE POSTGRES CLIENT database
         POOL SIZE MIN 1 MAX 4
         CONFIG { 'addr' = 'postgres://127.0.0.1:5432/events?sslmode=disable' };
@@ -248,9 +248,9 @@ Feature: Typed error qualification through public streams
         TO SCHEMA calculation;
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY calculations SCHEMA calculation BRANCHED BY by_tenant;
-      CREATE RELAY calculation_results SCHEMA calculation_result BRANCHED BY by_tenant;
-      CREATE RELAY calculation_errors SCHEMA calculation_error BRANCHED BY by_tenant;
+      CREATE RELAY calculations SCHEMA calculation PARAMETRIZED BY by_tenant;
+      CREATE RELAY calculation_results SCHEMA calculation_result PARAMETRIZED BY by_tenant;
+      CREATE RELAY calculation_errors SCHEMA calculation_error PARAMETRIZED BY by_tenant;
       CREATE VHOST edge typed-errors-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT calculation_ingress ON edge PATH '/calculations';
       CREATE HTTP ENDPOINT INGESTOR calculation_ingestor
@@ -258,13 +258,13 @@ Feature: Typed error qualification through public streams
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING calculation_codec
         TO calculations
           INHERIT ALL
-          BRANCHED BY by_tenant SET tenant = message.tenant
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION calculate
         FROM calculations
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO calculation_results
           SET id = input.id, result = input.numerator / input.denominator
           FLUSH IMMEDIATE

@@ -19,7 +19,7 @@ Feature: JAQ emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -30,7 +30,7 @@ Feature: JAQ emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -81,7 +81,7 @@ Feature: JAQ emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -92,7 +92,7 @@ Feature: JAQ emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -143,7 +143,7 @@ Feature: JAQ emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -154,7 +154,7 @@ Feature: JAQ emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -205,7 +205,7 @@ Feature: JAQ emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -216,7 +216,7 @@ Feature: JAQ emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -268,7 +268,7 @@ Feature: JAQ emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -279,7 +279,7 @@ Feature: JAQ emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -329,7 +329,7 @@ Feature: JAQ emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -340,7 +340,7 @@ Feature: JAQ emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -392,7 +392,7 @@ Feature: JAQ emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -403,7 +403,7 @@ Feature: JAQ emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG

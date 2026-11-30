@@ -46,7 +46,7 @@ CREATE WIRE JSON CODEC notification_codec
 
 CREATE RELAY notifications
   SCHEMA notification
-  BRANCHED BY by_user;
+  PARAMETRIZED BY by_user;
 
 CREATE KAFKA CLIENT kafka_main
   CONFIG {
@@ -61,7 +61,7 @@ CREATE KAFKA TOPIC INGESTOR kafka_notifications
   ON QUIESCE SUSPEND DECODE USING notification_codec
   TO notifications
     INHERIT ALL
-    BRANCHED BY by_user SET user_id = message.user_id
+    PARAMETRIZED BY by_user SET user_id = message.user_id
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -77,7 +77,7 @@ CREATE DEDUPLICATOR project_notifications
   FROM notifications WHERE input.active
   DEDUPLICATE ON input.tenant, input.event_id
   MAX TIME 10m
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO projected_notifications
     INHERIT ALL EXCEPT raw, active
     SET amount = amount + 1,
@@ -111,7 +111,7 @@ CREATE INFERENCER score_message
   OUTPUT SCHEMA {
     "scores" DENSE TENSOR<F32>[10]
   }
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO scored_output
     SET tenant = branch.tenant,
         scores = scores
@@ -134,7 +134,7 @@ CREATE WINDOW PROCESSOR device_summary
   FILTER WHERE input.value >= 0.0
   WIDTH 5m DURATION
   STEP 1m DURATION
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO device_windows
     SET device_id = branch.device_id,
         samples = COUNT(input.value),
@@ -154,7 +154,7 @@ though aggregate calls may participate in larger scalar expressions.
 CREATE GENERATOR synth_notifications
   USING MATERIALIZED STATE notification_templates
   EACH 100ms
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO generated_notifications
     SET tenant = branch.tenant,
         user_id = relay_state.notification_templates.user_id,

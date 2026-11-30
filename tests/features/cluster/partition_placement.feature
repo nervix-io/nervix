@@ -12,15 +12,15 @@ Feature: Placement policies apply to corresponding execution units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY outgoing SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge placement-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR reader FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO incoming INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION forward FROM incoming BRANCHED BY tenants
+      CREATE JUNCTION forward FROM incoming PARAMETRIZED BY tenants
         TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE PLACEMENT partition_corridor FROM incoming TO outgoing
         REQUIRE COLOCATION;
@@ -140,9 +140,9 @@ Feature: Placement policies apply to corresponding execution units
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
-      CREATE JUNCTION forward FROM incoming UNBRANCHED
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE JUNCTION forward FROM incoming UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE PLACEMENT domain_policy DOMAIN WIDE REQUIRE COLOCATION RANK 2;
       CREATE PLACEMENT corridor_policy FROM incoming TO outgoing NEUTRAL RANK 1;
@@ -199,12 +199,12 @@ Feature: Placement policies apply to corresponding execution units
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY tenants;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC INGESTOR reader FROM broker TOPIC 'events'
         OFFSET BY CONSUMER GROUP 'readers' START AT LATEST INSTANCES 2
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO incoming INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail
@@ -264,10 +264,10 @@ Feature: Placement policies apply to corresponding execution units
       CREATE SCHEMA event (tenant STRING, id I64);
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY collapsed SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY collapsed SCHEMA event UNPARAMETRIZED;
       CREATE REINGESTOR collapse FROM incoming
-        TO collapsed INHERIT ALL UNBRANCHED
+        TO collapsed INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     When these Plexus commands fail
@@ -316,12 +316,12 @@ Feature: Placement policies apply to corresponding execution units
       CREATE SCHEMA event (id I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC INGESTOR reader FROM broker TOPIC 'events'
         OFFSET BY CONSUMER GROUP 'readers' START AT LATEST INSTANCES 1
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO incoming INHERIT ALL UNBRANCHED
+        TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE PLACEMENT intake_local FROM reader TO incoming REQUIRE COLOCATION;
       """

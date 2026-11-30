@@ -22,7 +22,7 @@ Feature: Domain-paced emitter cadence
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge emitter-cadence-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT emitter_cadence_endpoint
         ON edge
@@ -33,7 +33,7 @@ Feature: Domain-paced emitter cadence
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -100,7 +100,7 @@ Feature: Domain-paced emitter cadence
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge emitter-hold-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT emitter_hold_endpoint
         ON edge
@@ -111,7 +111,7 @@ Feature: Domain-paced emitter cadence
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -168,7 +168,7 @@ Feature: Domain-paced emitter cadence
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge emitter-immediate-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT emitter_immediate_endpoint
         ON edge
@@ -179,7 +179,7 @@ Feature: Domain-paced emitter cadence
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -235,7 +235,7 @@ Feature: Domain-paced emitter cadence
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-cadence-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT iceberg_cadence_endpoint
         ON edge
@@ -246,7 +246,7 @@ Feature: Domain-paced emitter cadence
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -315,7 +315,7 @@ Feature: Domain-paced emitter cadence
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -326,7 +326,7 @@ Feature: Domain-paced emitter cadence
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

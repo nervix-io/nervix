@@ -187,8 +187,8 @@ fn assert_archived_count_records(count: usize) {
 
     use meticulous::ResultExt as _;
     use nervix_models::{
-        AlterRelay, AlterRelayOperation, CreateRelay, ImpactPlanningBasis, RelayBranching,
-        RelayName, SchemaName, TransactionCommitPlanHeader, TransactionOperationNumber,
+        AlterRelay, AlterRelayOperation, CreateRelay, ImpactPlanningBasis, RelayName,
+        RelayParametrization, SchemaName, TransactionCommitPlanHeader, TransactionOperationNumber,
         TransactionPosition, TransactionPreviewIdentity, WasmCheckpointCounts, WasmRecoveryCounts,
         WasmStateGeneration, WasmUnitStateInspection, WasmUnitStatePage,
     };
@@ -202,7 +202,7 @@ fn assert_archived_count_records(count: usize) {
         name: RelayName::parse("notifications").assured("the literal follows the name rule"),
         schema: SchemaName::parse("notification").assured("the literal follows the name rule"),
         buffer: capacity,
-        branching: RelayBranching::Unbranched,
+        parametrization: RelayParametrization::Unparametrized,
         materialized_state: None,
     };
     assert_eq!(crate::archive_round_trip!(&relay, CreateRelay), relay);

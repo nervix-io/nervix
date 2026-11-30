@@ -270,9 +270,9 @@ pub(super) mod tests {
         ClusterNodeName, ClusterSchedule, CodecJaqFormat, CodecJaqTransformations, CodecName,
         CodecWireFormat, CreateCodec, CreateEndpoint, CreateJsonWireSchema, CreateRelay,
         CreateSchema, CreateVhost, DomainConfig, DomainPace, DomainState, DomainStatus,
-        EndpointIngestMode, EndpointName, HttpEndpointIngestor, JsonType, OutputBranch,
-        ParseAsType, ProcessorOutputs, RelayBranching, RelayName, SchemaField, SchemaName,
-        VhostName, WireSchemaField, WireSchemaName,
+        EndpointIngestMode, EndpointName, HttpEndpointIngestor, JsonType, ParseAsType,
+        ProcessorOutputs, RelayName, RelayParametrization, RouteParametrization, SchemaField,
+        SchemaName, VhostName, WireSchemaField, WireSchemaName,
     };
     use nervix_primitives::sync::atomic::{AtomicUsize, Ordering};
     use nonzero_ext::nonzero;
@@ -449,7 +449,7 @@ pub(super) mod tests {
                 name: relay.clone(),
                 schema,
                 buffer: nonzero!(2usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             })),
             scheduled_model(Model::Vhost(CreateVhost {
@@ -472,7 +472,7 @@ pub(super) mod tests {
                 name: fixture.name.clone(),
                 output_routes: with_inherit_all(ProcessorOutputs::single(relay.clone()))
                     .with_flush_policy(FlushPolicy::Immediate)
-                    .with_branch(OutputBranch::Unbranched),
+                    .with_parametrization(RouteParametrization::Unparametrized),
                 input: nervix_models::IngestorInput::Transport(
                     nervix_models::TransportIngestorInput {
                         source: IngestorEntity::from(HttpEndpointIngestor {
@@ -1356,7 +1356,7 @@ pub(super) mod tests {
                     sensitive: false,
                 }],
             })),
-            ResolvedBranching::unbranched(),
+            ResolvedParametrization::unparametrized(),
         );
         let mut delivered = runtime
             .subscribe_stream(&domain, &named("events"), &subscriber)

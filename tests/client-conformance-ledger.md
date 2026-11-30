@@ -368,7 +368,7 @@ diagnostics, a drop report and stop reports of every ending, a leader redirect w
 known leader, an unknown outcome, a rejection, a
 subscription refused with its typed refusal and diagnostic, a subscription ending, and client
 requests with a present-zero and an absent optional position, a preview fingerprint, a subscribe
-that restores a subscription under the branched schema it expects, and the largest request identity.
+that restores a subscription under the parametrized schema it expects, and the largest request identity.
 It also covers the domain clock attachment: the attach and detach requests, a paced clock attached
 at the largest generation with the extreme signed timestamps and a time rate read by its bits, clock
 frames in the stopped, uninstalled and unpaced states, every refusal of an attach with its typed

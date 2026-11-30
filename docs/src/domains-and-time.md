@@ -401,7 +401,7 @@ the helper that performs this arithmetic, which the shared C binding exposes to 
 
 Each accepted unit of domain work reads its domain clock once and uses that execution-time snapshot
 for every expression in the unit. This applies to ingestion, processor input and output programs,
-branching, deduplication, ordering, correlation and window expressions, inferencer mappings,
+parametrization, deduplication, ordering, correlation and window expressions, inferencer mappings,
 emitter filters, construction, `VALUES` and SQS FIFO-group expressions, and subscription filters.
 Buffered emitter batches and retries retain the snapshot assigned when the batch was accepted.
 Processor flushes, scheduled callbacks, and other later executions receive a new snapshot when that
@@ -423,7 +423,7 @@ physical monotonic wait.
 ## Automatic Model-Alteration Quiescing
 
 Nervix derives a quiesce level from the complete validated model diff. `ALTER SCHEMA`,
-`ALTER WIRE ... SCHEMA`, relay schema changes, and relay branching changes use an internal paused
+`ALTER WIRE ... SCHEMA`, relay schema changes, and relay parametrization changes use an internal paused
 lifecycle state when their domain is running. Dynamic changes such as relay capacity do not pause
 the domain. There is no Plexus `PAUSE` or `RESUME` statement.
 

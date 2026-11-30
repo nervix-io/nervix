@@ -16,7 +16,7 @@ Feature: NATS emission
       CREATE SCHEMA notification ( id STRING, user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( id string, user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -25,7 +25,7 @@ Feature: NATS emission
           OFFSET BY CONSUMER GROUP 'stream_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
@@ -94,8 +94,8 @@ Feature: NATS emission
       );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( id string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY rejections SCHEMA rejection UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY rejections SCHEMA rejection UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -104,7 +104,7 @@ Feature: NATS emission
           OFFSET BY CONSUMER GROUP 'outside_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
@@ -158,14 +158,14 @@ Feature: NATS emission
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY rejections SCHEMA rejection UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY rejections SCHEMA rejection UNPARAMETRIZED;
       CREATE VHOST edge nats-mismatch-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
@@ -216,7 +216,7 @@ Feature: NATS emission
       CREATE SCHEMA notification ( id STRING, user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( id string, user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -225,7 +225,7 @@ Feature: NATS emission
           OFFSET BY CONSUMER GROUP 'lost_ack_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_controlled_addr}}' };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
@@ -277,7 +277,7 @@ Feature: NATS emission
       CREATE JAQ JSON CODEC core_loss_input_codec TO SCHEMA core_loss_input
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC core_loss_codec FROM WIRE SCHEMA core_loss_wire TO SCHEMA core_loss_event;
-      CREATE RELAY core_loss_events SCHEMA core_loss_input UNBRANCHED;
+      CREATE RELAY core_loss_events SCHEMA core_loss_input UNPARAMETRIZED;
       CREATE NATS CLIENT core_loss_in CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS SUBJECT INGESTOR core_loss_ingestor
         FROM core_loss_in SUBJECT 'core_loss_in_{{test_id}}'
@@ -285,7 +285,7 @@ Feature: NATS emission
         ON QUIESCE DROP DECODE USING core_loss_input_codec
         TO core_loss_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -338,7 +338,7 @@ Feature: NATS emission
       CREATE JAQ JSON CODEC core_loss_input_codec TO SCHEMA core_loss_input
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC core_loss_codec FROM WIRE SCHEMA core_loss_wire TO SCHEMA core_loss_event;
-      CREATE RELAY core_loss_events SCHEMA core_loss_event UNBRANCHED;
+      CREATE RELAY core_loss_events SCHEMA core_loss_event UNPARAMETRIZED;
       CREATE NATS CLIENT core_loss_in CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS SUBJECT INGESTOR core_loss_ingestor
         FROM core_loss_in SUBJECT 'core_loss_in_{{test_id}}'
@@ -347,7 +347,7 @@ Feature: NATS emission
         TO core_loss_events
           INHERIT ALL
           SET padding = repeat('x', 1000)
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -436,7 +436,7 @@ Feature: NATS emission
 
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY columnar_events SCHEMA columnar_event BRANCHED BY by_tenant CAPACITY 64;
+      CREATE RELAY columnar_events SCHEMA columnar_event PARAMETRIZED BY by_tenant CAPACITY 64;
 
       CREATE NATS CLIENT nats_main
         CONFIG {
@@ -449,7 +449,7 @@ Feature: NATS emission
         ON QUIESCE DROP DECODE USING columnar_event_codec
         TO columnar_events
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH EACH 2s MAX BATCH SIZE 16MiB
         ON MESSAGE ERROR LOG
@@ -540,7 +540,7 @@ Feature: NATS emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -551,7 +551,7 @@ Feature: NATS emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -622,7 +622,7 @@ Feature: NATS emission
         FROM WIRE SCHEMA narrow_event_wire
         TO SCHEMA narrow_event;
 
-      CREATE RELAY narrow_events SCHEMA narrow_event UNBRANCHED CAPACITY 64;
+      CREATE RELAY narrow_events SCHEMA narrow_event UNPARAMETRIZED CAPACITY 64;
 
       CREATE NATS CLIENT nats_main
         CONFIG {
@@ -635,7 +635,7 @@ Feature: NATS emission
         ON QUIESCE DROP DECODE USING narrow_event_codec
         TO narrow_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 1s MAX BATCH SIZE 64MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -705,7 +705,7 @@ Feature: NATS emission
         TO SCHEMA notification;
       CREATE SCHEMA user_id_branch ( user_id I64 );
       CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -717,7 +717,7 @@ Feature: NATS emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_kafka_notifications
+          PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -794,14 +794,14 @@ Feature: NATS emission
       CREATE WIRE JSON CODEC window_record_codec
         FROM WIRE SCHEMA window_record_wire
         TO SCHEMA window_record;
-      CREATE RELAY window_records SCHEMA window_input UNBRANCHED;
+      CREATE RELAY window_records SCHEMA window_input UNPARAMETRIZED;
       CREATE NATS CLIENT nats_in CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS SUBJECT INGESTOR window_in
         FROM nats_in SUBJECT 'window_in_{{test_id}}' QUEUE GROUP 'window_in_group_{{test_id}}' INSTANCES 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING window_input_codec
         TO window_records
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -865,7 +865,7 @@ Feature: NATS emission
       CREATE JAQ JSON CODEC held_events_codec TO SCHEMA held_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC held_event_codec FROM WIRE SCHEMA held_event_wire TO SCHEMA held_event;
-      CREATE RELAY held_events SCHEMA held_event UNBRANCHED;
+      CREATE RELAY held_events SCHEMA held_event UNPARAMETRIZED;
       CREATE VHOST edge held-nats-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT held_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR held_ingestor
@@ -874,7 +874,7 @@ Feature: NATS emission
         TIMESTAMP NOW
         TO held_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

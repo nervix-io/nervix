@@ -191,11 +191,11 @@ impl WireValues<'_> {
         bodies.push(ReplyBody::Inspection(InspectionOutcome::NotLeader(
             self.redirect(),
         )));
-        for branched in [false, true] {
+        for parametrized in [false, true] {
             let fields = self.arbitrary.schema_fields(0);
-            let branch = if branched {
+            let branch = if parametrized {
                 Some(
-                    RowBranch::new(self.arbitrary.name(), self.arbitrary.schema_fields(1))
+                    RowParametrization::new(self.arbitrary.name(), self.arbitrary.schema_fields(1))
                         .assured("a nonempty branch"),
                 )
             } else {

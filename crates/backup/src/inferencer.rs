@@ -109,7 +109,7 @@ impl InferencerStateDescriptor {
     /// Validates metadata and derives the exact raw length without allocating any tensor values.
     pub fn validate(&self, path: &str) -> Result<(), Report<ArchiveReadError>> {
         validate_branch(path, &self.branch)?;
-        if self.branch.is_branched() != self.branch_fingerprint.is_some() {
+        if self.branch.is_parametrized() != self.branch_fingerprint.is_some() {
             return Err(invalid(path, "inferencer branch identity"));
         }
         if self.incarnation == 0 {

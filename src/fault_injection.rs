@@ -493,7 +493,7 @@ pub(crate) struct WasmStateResetRequest {
 }
 
 pub(crate) enum WasmStateResetRequestTarget {
-    Unbranched,
+    Unparametrized,
     Branch(Vec<RemoteRuntimeField>),
     AllBranches,
 }
@@ -925,7 +925,7 @@ impl FaultInjection {
         .await
     }
 
-    pub async fn reset_unbranched_wasm_processor(
+    pub async fn reset_unparametrized_wasm_processor(
         &self,
         node: &ClusterNodeName,
         domain: DomainName,
@@ -937,7 +937,7 @@ impl FaultInjection {
             domain,
             processor,
             reference,
-            WasmStateResetRequestTarget::Unbranched,
+            WasmStateResetRequestTarget::Unparametrized,
         )
         .await
     }

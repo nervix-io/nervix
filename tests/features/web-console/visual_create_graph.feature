@@ -60,12 +60,12 @@ Feature: A complete graph is built from the console's visual forms
     And selector ".create-schema-ref .create-choice-search" is filled with "graph_event"
     Then selector ".create-schema-ref [data-value='graph_event']" exists
     When selector ".create-schema-ref [data-value='graph_event']" is clicked
-    And selector ".create-branching-options [data-value='UNBRANCHED']" is clicked
-    Then selector ".create-preview" contains "CREATE RELAY graph_input SCHEMA graph_event UNBRANCHED"
+    And selector ".create-parametrization-options [data-value='UNPARAMETRIZED']" is clicked
+    Then selector ".create-preview" contains "CREATE RELAY graph_input SCHEMA graph_event UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "position 4"
     When selector ".create-name" is filled with "graph_output"
-    Then selector ".create-preview" contains "CREATE RELAY graph_output SCHEMA graph_event UNBRANCHED"
+    Then selector ".create-preview" contains "CREATE RELAY graph_output SCHEMA graph_event UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "position 5"
     When selector ".create-close" is clicked
@@ -102,7 +102,7 @@ Feature: A complete graph is built from the console's visual forms
     Then selector ".create-ingestor-codec [data-value='graph_codec']" exists
     When selector ".create-ingestor-codec [data-value='graph_codec']" is clicked
     And selector ".create-ingestor-timestamp [data-timestamp='now']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-ingestor-route .create-ingestor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-ingestor-route .create-ingestor-relay .create-choice-search" is filled with "graph_input"
     Then selector ".create-ingestor-route .create-ingestor-relay [data-value='graph_input']" exists
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='graph_input']" is clicked
@@ -117,7 +117,7 @@ Feature: A complete graph is built from the console's visual forms
     And selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='junction']" is clicked
     And selector ".create-name" is filled with "graph_junction"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "graph_input"
     Then selector ".create-processor-input [data-value='graph_input']" exists
     When selector ".create-processor-input [data-value='graph_input']" is clicked

@@ -18,8 +18,8 @@ use nervix_models::{
 
 use super::*;
 use crate::{
-    CommandDisposition, Reply, ReplyBody, ReplyDelivery, RowBranch, ServerFrame, ServerMessage,
-    SessionLimits, StateRowsEncoder, VerifiedFrame,
+    CommandDisposition, Reply, ReplyBody, ReplyDelivery, RowParametrization, ServerFrame,
+    ServerMessage, SessionLimits, StateRowsEncoder, VerifiedFrame,
     tests::{
         fixtures::{name, request, round_trip_reply},
         samples::command_outcome,
@@ -46,14 +46,14 @@ pub(crate) fn inspection(value: u64) -> StateInspection {
             field("high", ParseAsType::Datetime, false),
         ],
         branch: Some(
-            RowBranch::new(
+            RowParametrization::new(
                 name("by_tenant"),
                 vec![field("tenant", ParseAsType::String, true)],
             )
             .assured("the branch has one field"),
         ),
     };
-    let mut rows = StateRowsEncoder::branched(&limits, |writer| writer.push_redacted())
+    let mut rows = StateRowsEncoder::parametrized(&limits, |writer| writer.push_redacted())
         .assured("a redacted key fits");
     rows.push_row(|writer| {
         writer.push_u64(value)?;
@@ -492,7 +492,7 @@ fn license_capabilities(rows: &[(&str, &str, Option<Timestamp>)]) -> StateInspec
         ],
         branch: None,
     };
-    let mut encoder = StateRowsEncoder::unbranched(&limits);
+    let mut encoder = StateRowsEncoder::unparametrized(&limits);
     for (condition, state, deadline) in rows {
         encoder
             .push_row(|writer| {
@@ -542,7 +542,7 @@ fn a_license_summary_renders_one_line_per_typed_cell() {
         ],
         branch: None,
     };
-    let mut encoder = StateRowsEncoder::unbranched(&limits);
+    let mut encoder = StateRowsEncoder::unparametrized(&limits);
     encoder
         .push_row(|writer| {
             writer.push_string("activated")?;
@@ -1013,7 +1013,7 @@ fn every_wasm_stage_reset_and_recovery_variant_has_a_lossless_wire_variant() {
     }
     for &reason in wasm::ALL_WASM_RESET_REASONS {
         for scope in [
-            WasmStateResetScope::Unbranched,
+            WasmStateResetScope::Unparametrized,
             WasmStateResetScope::Branch(BranchKeyFingerprint::new([9; 32])),
             WasmStateResetScope::AllBranches,
         ] {
@@ -1045,8 +1045,8 @@ fn every_wasm_stage_reset_and_recovery_variant_has_a_lossless_wire_variant() {
             cases.push(state);
         }
     }
-    let mut unbranched = wasm_inspection();
-    let StateInspectionResult::Page(page) = &mut unbranched.result else {
+    let mut unparametrized = wasm_inspection();
+    let StateInspectionResult::Page(page) = &mut unparametrized.result else {
         panic!("page");
     };
     let unit = page.units[0].wasm.as_mut().assured("WASM facts");
@@ -1061,7 +1061,7 @@ fn every_wasm_stage_reset_and_recovery_variant_has_a_lossless_wire_variant() {
         required_replicas: None,
         confirmed_replicas: None,
     });
-    cases.push(unbranched);
+    cases.push(unparametrized);
     for state in cases {
         assert_eq!(
             round_trip_wasm_state(state.clone()).state.as_deref(),
@@ -1165,13 +1165,13 @@ struct CraftedCheckpoint {
 }
 
 impl CraftedUnit {
-    /// Two ordered branch entries with a checkpoint and a recovery, and a ready unbranched reset.
+    /// Two ordered branch entries with a checkpoint and a recovery, and a ready unparametrized reset.
     fn valid() -> Self {
         Self {
             default_generation: 1,
             reset: Some(CraftedReset {
                 generation: 2,
-                scope: crate::wire::WasmStateScope::WasmUnbranchedScope,
+                scope: crate::wire::WasmStateScope::WasmUnparametrizedScope,
             }),
             entries: 2,
             branches: vec![
@@ -1202,8 +1202,10 @@ impl CraftedUnit {
         let reset = match &self.reset {
             Some(crafted) => {
                 let request = fbb.create_string("reset-0003");
-                let scope =
-                    wire::WasmUnbranchedScope::create(&mut fbb, &wire::WasmUnbranchedScopeArgs {});
+                let scope = wire::WasmUnparametrizedScope::create(
+                    &mut fbb,
+                    &wire::WasmUnparametrizedScopeArgs {},
+                );
                 Some(wire::WasmResetFacts::create(
                     &mut fbb,
                     &wire::WasmResetFactsArgs {
@@ -1513,7 +1515,7 @@ fn a_checkpoint_without_a_durability_boundary_renders_its_replica_counts_as_unkn
     assert_eq!(
         super::wasm::entry_lines(&state),
         vec![
-            "checkpoint branch=unbranched generation=1 committed_revision=none \
+            "checkpoint branch=unparametrized generation=1 committed_revision=none \
              latest_revision=none stage=EMPTY required_replicas=unknown confirmed_replicas=unknown"
                 .to_string()
         ]

@@ -810,7 +810,8 @@ mod tests {
 
     #[test]
     fn route_expression_expectations_keep_their_semantic_scope() {
-        let prefix = "CREATE JUNCTION normalizer FROM incoming UNBRANCHED TO outgoing SET value = ";
+        let prefix =
+            "CREATE JUNCTION normalizer FROM incoming UNPARAMETRIZED TO outgoing SET value = ";
         let source = format!("{prefix}co");
         let functions = suggest_client_expectations(&source, source.len());
         assert!(functions.contains(&CompletionExpectation::Semantic(
@@ -825,7 +826,7 @@ mod tests {
                 if relay.as_str() == "incoming"
         )));
 
-        let source = "CREATE JUNCTION normalizer FROM incoming UNBRANCHED TO outgoing SET va";
+        let source = "CREATE JUNCTION normalizer FROM incoming UNPARAMETRIZED TO outgoing SET va";
         let output_fields = suggest_client_expectations(source, source.len());
         assert!(output_fields.iter().any(|expectation| matches!(
             expectation,
@@ -983,7 +984,7 @@ mod tests {
     #[test]
     fn a_window_route_value_carries_its_window_and_the_calls_it_is_inside() {
         let count = "CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 \
-                     MESSAGES UNBRANCHED TO histories SET ";
+                     MESSAGES UNPARAMETRIZED TO histories SET ";
         let unbounded = WindowStateLimit::Unbounded;
         for (tail, enclosing) in [
             ("cpu_values = ", &[][..]),
@@ -1026,8 +1027,8 @@ mod tests {
         );
 
         let duration = "CREATE IF NOT EXISTS WINDOW PROCESSOR history FROM readings WIDTH 10s \
-                        DURATION STEP 1s DURATION MAX STATE SIZE 1MiB BRANCHED BY by_device TO \
-                        histories SET cpu_values = ";
+                        DURATION STEP 1s DURATION MAX STATE SIZE 1MiB PARAMETRIZED BY by_device \
+                        TO histories SET cpu_values = ";
         let one_mebibyte = NonZeroU64::new(1_048_576).expect("one mebibyte is positive");
         assert_eq!(
             builtin_scopes(duration),
@@ -1039,7 +1040,7 @@ mod tests {
         );
 
         let combined = "CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES 10s \
-                        DURATION STEP 1 MESSAGES UNBRANCHED TO histories SET cpu_values = ";
+                        DURATION STEP 1 MESSAGES UNPARAMETRIZED TO histories SET cpu_values = ";
         let both = WindowBound {
             messages: Some(3),
             duration: Some("10s".to_string()),
@@ -1053,7 +1054,7 @@ mod tests {
     #[test]
     fn positions_outside_a_window_route_value_keep_the_ordinary_functions() {
         let window = "CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 \
-                      MESSAGES UNBRANCHED";
+                      MESSAGES UNPARAMETRIZED";
         for input in [
             format!(
                 "{window} TO histories SET cpu_values = COLLECT_ARRAY(input.cpu) WHERE \
@@ -1065,7 +1066,7 @@ mod tests {
             ),
             "CREATE WINDOW PROCESSOR history FROM readings WHERE ".to_string(),
             "CREATE WINDOW PROCESSOR history FROM readings FILTER WHERE input.cpu > ".to_string(),
-            "CREATE JUNCTION copy FROM readings UNBRANCHED TO histories SET cpu_values = "
+            "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO histories SET cpu_values = "
                 .to_string(),
         ] {
             assert_eq!(
@@ -1329,7 +1330,7 @@ mod tests {
     fn held_grammar_parses_as_a_grammar_built_for_each_input() {
         let inputs = [
             "DESCRIBE DOMAIN;",
-            "CREATE SCHEMA event ( seq I64 ); CREATE RELAY events SCHEMA event UNBRANCHED;",
+            "CREATE SCHEMA event ( seq I64 ); CREATE RELAY events SCHEMA event UNPARAMETRIZED;",
             "CREATE RELAY;",
             "SHOW CLUSTER STATUS;",
             "CREATE SCHEMA broken ( value BOGUS );",
@@ -1363,9 +1364,9 @@ mod tests {
         let inputs = [
             "",
             "CREATE SCHE",
-            "CREATE JUNCTION normalizer FROM incoming UNBRANCHED TO outgoing SET value = co",
+            "CREATE JUNCTION normalizer FROM incoming UNPARAMETRIZED TO outgoing SET value = co",
             "ALTER SCHEMA event ADD ",
-            "CREATE RELAY events SCHEMA event UNBRANCHED ",
+            "CREATE RELAY events SCHEMA event UNPARAMETRIZED ",
             "BACKUP DOMAIN TO '/tmp/c.nvxb' WI",
             "RESTORE DOMAIN prod FROM 'p.nvxb' ",
             "DESCRIBE BACKUP '/tmp/c.nvxb' ",

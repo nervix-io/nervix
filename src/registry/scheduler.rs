@@ -621,7 +621,7 @@ fn place_scheduled_node(
         .map(|assignment| assignment.unit)
         .collect::<Vec<_>>();
     let mut scheduled_node = ScheduledNode::new((*node.config).clone(), schema_fingerprint)
-        .with_resolved_branching(node.resolved_branching)
+        .with_resolved_parametrization(node.resolved_parametrization)
         .with_units(&declared_units);
     for assignment in assignments {
         let primary = assignment.nodes.first().cloned();
@@ -1240,8 +1240,8 @@ mod tests {
     #[cfg(feature = "testing")]
     use nervix_models::ModelName;
     use nervix_models::{
-        AckMode, BranchSelection, CodecName, CreateIngestor, CreateJunction, EndpointName,
-        GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor, IngestorEntity, IngestorName,
+        AckMode, CodecName, CreateIngestor, CreateJunction, EndpointName, GeneralErrorPolicy,
+        HttpEndpointIngestor, HttpIngestor, IngestorEntity, IngestorName, NodeParametrization,
         ProcessorInputs, SyslogIngestor, SyslogListenerIngestor, WebsocketsEndpointIngestor,
         WebsocketsIngestor,
     };
@@ -1253,9 +1253,9 @@ mod tests {
         test_fixtures::{
             branch_for_relay, branch_schema, client_model, codec, emitter, endpoint,
             full_graph_batch, ingestor, ingestor_with_params, named, placement, processor,
-            reingestor, relay, relay_branched_by_relay_branch, relay_branched_like, scheduled_node,
-            schema, syslog_client, temp_db_path, unbranched_transforming_outputs, vhost,
-            wire_schema,
+            reingestor, relay, relay_parametrized_by_relay_branch, relay_parametrized_like,
+            scheduled_node, schema, syslog_client, temp_db_path,
+            unparametrized_transforming_outputs, vhost, wire_schema,
         },
     };
 
@@ -1409,8 +1409,8 @@ mod tests {
                             vec![named("source_a"), named("source_b"), named("source_c")],
                             Vec::new(),
                         ),
-                        output_routes: unbranched_transforming_outputs("joined"),
-                        branched_by: BranchSelection::unbranched(),
+                        output_routes: unparametrized_transforming_outputs("joined"),
+                        parametrized_by: NodeParametrization::unparametrized(),
                         mode: AckMode::Attached,
                         filter_where: None,
                         materialized_state: Vec::new(),
@@ -1480,7 +1480,7 @@ mod tests {
             std::num::NonZeroU16::new(partitions).expect("a positive partition count"),
         );
         let relay_model = if materialized {
-            let Model::Relay(mut relay) = crate::registry::test_fixtures::relay_branched_by(
+            let Model::Relay(mut relay) = crate::registry::test_fixtures::relay_parametrized_by(
                 relay_name,
                 "event_schema",
                 "by_tenant",
@@ -1490,7 +1490,7 @@ mod tests {
             relay.materialized_state = Some(nervix_models::MaterializedRelayState::LastByTimestamp);
             Model::Relay(relay)
         } else {
-            crate::registry::test_fixtures::relay_branched_by(
+            crate::registry::test_fixtures::relay_parametrized_by(
                 relay_name,
                 "event_schema",
                 "by_tenant",
@@ -1519,7 +1519,7 @@ mod tests {
         let registry = Registry::open(&path).assured("the test database is writable");
         let domain = DomainName::parse("default").assured("the fixture name is valid");
         let mut models = partitioned_relay_models("events", 4, true);
-        models.push(crate::registry::test_fixtures::relay_branched_by(
+        models.push(crate::registry::test_fixtures::relay_parametrized_by(
             "outputs",
             "event_schema",
             "by_tenant",
@@ -1529,7 +1529,7 @@ mod tests {
         else {
             unreachable!("the junction fixture constructs a junction");
         };
-        junction.branched_by = nervix_models::BranchSelection::branched_by(
+        junction.parametrized_by = nervix_models::NodeParametrization::parametrized_by(
             "by_tenant"
                 .try_into()
                 .assured("the fixture branch name is valid"),
@@ -2012,13 +2012,13 @@ mod tests {
                     client_model("broker_b"),
                     client_model("broker_c"),
                     client_model("broker_out"),
-                    relay_branched_by_relay_branch("root_a", "event_schema"),
-                    relay_branched_by_relay_branch("root_b", "event_schema"),
-                    relay_branched_by_relay_branch("root_c", "event_schema"),
-                    relay_branched_like("branch_a", "event_schema", "root_a"),
-                    relay_branched_like("branch_b", "event_schema", "root_b"),
-                    relay_branched_like("branch_c", "event_schema", "root_c"),
-                    relay_branched_by_relay_branch("shared", "event_schema"),
+                    relay_parametrized_by_relay_branch("root_a", "event_schema"),
+                    relay_parametrized_by_relay_branch("root_b", "event_schema"),
+                    relay_parametrized_by_relay_branch("root_c", "event_schema"),
+                    relay_parametrized_like("branch_a", "event_schema", "root_a"),
+                    relay_parametrized_like("branch_b", "event_schema", "root_b"),
+                    relay_parametrized_like("branch_c", "event_schema", "root_c"),
+                    relay_parametrized_by_relay_branch("shared", "event_schema"),
                     branch_schema("value_branch", &["value"]),
                     branch_for_relay("root_a", "value_branch"),
                     branch_for_relay("root_b", "value_branch"),
@@ -2110,7 +2110,7 @@ mod tests {
                     Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
                         name: IngestorName::parse("http_ing").expect("valid identifier"),
-                        output_routes: unbranched_transforming_outputs("notifications"),
+                        output_routes: unparametrized_transforming_outputs("notifications"),
                         input: nervix_models::IngestorInput::Transport(
                             nervix_models::TransportIngestorInput {
                                 source: IngestorEntity::Http(HttpIngestor::Endpoint(
@@ -2226,7 +2226,7 @@ mod tests {
                     Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
                         name: IngestorName::parse("ws_ing").expect("valid identifier"),
-                        output_routes: unbranched_transforming_outputs("notifications"),
+                        output_routes: unparametrized_transforming_outputs("notifications"),
                         input: nervix_models::IngestorInput::Transport(
                             nervix_models::TransportIngestorInput {
                                 source: IngestorEntity::Websockets(WebsocketsIngestor::Endpoint(

@@ -569,8 +569,8 @@ Transaction commit plans and step effects hold no lifecycle step.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_efcdbe8044305698_logs`, `raft_efcdbe8044305698_meta`, `raft_efcdbe8044305698_state` and
-`raft_efcdbe8044305698_snapshots`, named by the stored-shape marker `efcdbe8044305698` ([Keyspace
+`raft_d43fa09c0c42f3e6_logs`, `raft_d43fa09c0c42f3e6_meta`, `raft_d43fa09c0c42f3e6_state` and
+`raft_d43fa09c0c42f3e6_snapshots`, named by the stored-shape marker `d43fa09c0c42f3e6` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -596,7 +596,7 @@ an ingestor body writes, an emitter's `INSTANCES` declaration, the `DURATION` ty
 duration literals expressions, subscription bindings and branch selections hold,
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
 whose signaling data exists only on its WebSockets variant, the branch partition count every
-resolved branch declaration of the committed schedule carries, and the partition epoch the
+resolved parametrization of the committed schedule carries, and the partition epoch the
 committed schedule records for every branch whose count changed. It identifies
 the current statement shape as well, which the statements a transaction keeps are stored in:
 `ALTER PARAMETRIZER` and `DESCRIBE INFERENCER` among those statements, a `SET LABELS` whose one edit

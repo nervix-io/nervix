@@ -17,7 +17,7 @@ use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
-    RowBranch, RowSchema, SessionLimits, StateInspection, StateInspectionPage,
+    RowParametrization, RowSchema, SessionLimits, StateInspection, StateInspectionPage,
     StateInspectionResult, StateInspectionSection, StateInspectionUnit, StateRowsEncoder,
 };
 use nervix_interconnect::{
@@ -28,7 +28,7 @@ use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIdentity, ClusterSchedule, CreateCorrelator,
     CreateDeduplicator, CreateRelay, CreateReorderer, CreateSchema, CreateWindowProcessor,
     DomainName, DomainNodeRef, DomainSchedule, Expression, FieldScope, ModelKind, NodeRef,
-    ParseAsType, ProcessorStateSection, ResolvedBranching, ResolvedStateBranchSelection,
+    ParseAsType, ProcessorStateSection, ResolvedParametrization, ResolvedStateBranchSelection,
     ScheduledNode, SchemaField, ShowProcessorState, StateInspectedProcessor,
     StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
     StateInspectionPosition, StateInspectionRejection, StateInspectionStage, Unit,
@@ -214,12 +214,12 @@ fn relay_schema_fields(
 }
 
 fn branch_fields(node: &ScheduledNode) -> Vec<SchemaField> {
-    match &node.resolved_branching {
+    match &node.resolved_parametrization {
         Some(
-            ResolvedBranching::Branched { schema, .. }
-            | ResolvedBranching::AwaitingTopology { schema, .. },
+            ResolvedParametrization::Parametrized { schema, .. }
+            | ResolvedParametrization::AwaitingTopology { schema, .. },
         ) => schema.fields.clone(),
-        Some(ResolvedBranching::Unbranched) | None => Vec::new(),
+        Some(ResolvedParametrization::Unparametrized) | None => Vec::new(),
     }
 }
 
@@ -303,11 +303,11 @@ fn processor_layout(
         _ => Err(StateInspectionRejection::UnknownEntity),
     }?;
     if let ModelKind::Deduplicator | ModelKind::WindowProcessor = processor.kind
-        && let Some(ResolvedBranching::Branched {
+        && let Some(ResolvedParametrization::Parametrized {
             parametrizer,
             partitions,
             ..
-        }) = &layout.node.resolved_branching
+        }) = &layout.node.resolved_parametrization
         && schedule.partition_transition_of(parametrizer).is_some()
     {
         layout.moving_partitions = Some(*partitions);
@@ -405,7 +405,7 @@ struct ProcessorInspectionPlan {
     processor: NodeRef,
     layout: ProcessorLayout,
     control_revision: u64,
-    branch: Option<RowBranch>,
+    branch: Option<RowParametrization>,
     selection: StateInspectionBranchSelection,
     rows: usize,
     sections: usize,
@@ -568,20 +568,22 @@ fn cursor_reads_this_state(
         && node.units.contains_key(unit)
 }
 
-/// The branch selector a `SHOW ... STATE` names, resolved against the processor's branching.
+/// The branch selector a `SHOW ... STATE` names, resolved against the processor's parametrization.
 fn resolve_selection(
     show: &ShowProcessorState,
-    branching: &ResolvedBranching,
+    parametrization: &ResolvedParametrization,
 ) -> Result<StateInspectionBranchSelection, StateInspectionRejection> {
     let Some(selection) = &show.selection else {
         return Ok(StateInspectionBranchSelection::All);
     };
     let resolved = selection
-        .resolve(branching)
+        .resolve(parametrization)
         .map_err(|error| inspection_refusal(error, StateInspectionRejection::InvalidSelection))?;
     Ok(match resolved {
         ResolvedStateBranchSelection::AllBranches => StateInspectionBranchSelection::All,
-        ResolvedStateBranchSelection::Unbranched => StateInspectionBranchSelection::Unbranched,
+        ResolvedStateBranchSelection::Unparametrized => {
+            StateInspectionBranchSelection::Unparametrized
+        }
         ResolvedStateBranchSelection::Branch { fingerprint, .. } => {
             StateInspectionBranchSelection::Branch(fingerprint)
         }
@@ -698,26 +700,26 @@ impl SessionServiceImpl {
                 &processor,
             )
             .await?;
-        let branching = layout
+        let parametrization = layout
             .node
-            .resolved_branching
+            .resolved_parametrization
             .as_ref()
             .ok_or(StateInspectionRejection::NotReady)?;
-        let selection = resolve_selection(show, branching)?;
-        let branch = match branching {
-            ResolvedBranching::Unbranched => None,
-            ResolvedBranching::Branched {
+        let selection = resolve_selection(show, parametrization)?;
+        let branch = match parametrization {
+            ResolvedParametrization::Unparametrized => None,
+            ResolvedParametrization::Parametrized {
                 parametrizer,
                 schema,
                 ..
             }
-            | ResolvedBranching::AwaitingTopology {
+            | ResolvedParametrization::AwaitingTopology {
                 parametrizer,
                 schema,
             } => Some(
-                RowBranch::new(parametrizer.clone(), schema.fields.clone()).map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::NotReady)
-                })?,
+                RowParametrization::new(parametrizer.clone(), schema.fields.clone()).map_err(
+                    |error| inspection_refusal(error, StateInspectionRejection::NotReady),
+                )?,
             ),
         };
         let limits = self.inner.session_limits;
@@ -1483,7 +1485,7 @@ struct EncodedOwnerPage {
 /// the first row whose frame no longer fits the reply.
 fn encode_page(
     page: OwnerPage,
-    branch: Option<&RowBranch>,
+    branch: Option<&RowParametrization>,
     limits: &SessionLimits,
     byte_limit: usize,
     cancellation: &nervix_execution::Cancellation,
@@ -1524,12 +1526,12 @@ fn encode_page(
                 return Err(StateInspectionRejection::NotReady);
             };
             let mut encoder = match (branch, key) {
-                (None, None) => StateRowsEncoder::unbranched(limits),
+                (None, None) => StateRowsEncoder::unparametrized(limits),
                 (Some(branch), Some(key)) => {
                     key.conform_to(branch.fields()).map_err(|error| {
                         inspection_refusal(error, StateInspectionRejection::NotReady)
                     })?;
-                    StateRowsEncoder::branched(limits, |writer| {
+                    StateRowsEncoder::parametrized(limits, |writer| {
                         for field in branch.fields() {
                             if field.sensitive {
                                 writer.push_redacted()?;

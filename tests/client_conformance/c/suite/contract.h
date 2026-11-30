@@ -1330,7 +1330,7 @@ static void suite_await_resting_rows(nx_session *session) {
     for (int attempt = 0; attempt < 480; ++attempt) {
         size_t mark = suite_mark();
         nx_outcome *outcome = suite_execute(session,
-            "SHOW WINDOW PROCESSOR c_resting STATE FOR UNBRANCHED FORMAT JSON;");
+            "SHOW WINDOW PROCESSOR c_resting STATE FOR UNPARAMETRIZED FORMAT JSON;");
         nx_inspection *inspection = NULL;
         suite_check(nx_outcome_inspection(outcome, &inspection));
         HOLD(nx_inspection, inspection);
@@ -1349,16 +1349,16 @@ static void suite_await_resting_rows(nx_session *session) {
 static nx_producer *suite_rows_resting_in_a_window(nx_session *session, const char *domain) {
     suite_completed(session, "CREATE SCHEMA c_reading ( id U32 );");
     suite_completed(session, "CREATE SCHEMA c_summary ( samples I64 );");
-    suite_completed(session, "CREATE RELAY c_readings SCHEMA c_reading UNBRANCHED;");
-    suite_completed(session, "CREATE RELAY c_summaries SCHEMA c_summary UNBRANCHED;");
+    suite_completed(session, "CREATE RELAY c_readings SCHEMA c_reading UNPARAMETRIZED;");
+    suite_completed(session, "CREATE RELAY c_summaries SCHEMA c_summary UNPARAMETRIZED;");
     suite_completed(session,
         "CREATE CLIENT PRODUCER INGESTOR c_readings_in FROM SCHEMA c_reading "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-        "TIMESTAMP NOW TO c_readings INHERIT ALL UNBRANCHED "
+        "TIMESTAMP NOW TO c_readings INHERIT ALL UNPARAMETRIZED "
         "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
     suite_completed(session,
         "CREATE WINDOW PROCESSOR c_resting FROM c_readings "
-        "WIDTH 100 MESSAGES STEP 100 MESSAGES UNBRANCHED "
+        "WIDTH 100 MESSAGES STEP 100 MESSAGES UNPARAMETRIZED "
         "TO c_summaries SET samples = COUNT(input.id) ON MESSAGE ERROR LOG;");
     nx_fields *fields = nx_fields_new();
     HOLD(nx_fields, fields);
@@ -1493,17 +1493,17 @@ static void test_stop_report_says_how_the_stop_ended_and_what_it_cut(void) {
 static void test_inspection_retains_typed_state_after_its_outcome_is_released(void) {
     nx_session *session = suite_connect(NULL, NULL);
     nx_outcome *created = suite_completed(session,
-        "CREATE RELAY c_state SCHEMA suite_row UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
+        "CREATE RELAY c_state SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
     suite_completed(session,
         "CREATE CLIENT PRODUCER INGESTOR c_state_in FROM SCHEMA suite_row "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-        "TIMESTAMP NOW TO c_state INHERIT ALL UNBRANCHED "
+        "TIMESTAMP NOW TO c_state INHERIT ALL UNPARAMETRIZED "
         "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
     nx_producer *producer = suite_producer(session, "c_state_in");
     uint64_t submission = suite_submit(producer, suite_build(producer, 1901));
     REQUIRE(nx_submission_outcome_result(suite_rejoin(producer, submission)) == NX_SUBMISSION_COMPLETED);
     suite_check(nx_producer_close(producer, suite_deadline(120000)));
-    const char *show = "SHOW RELAY c_state MATERIALIZED STATE FOR UNBRANCHED LIMIT 10 FORMAT JSON;";
+    const char *show = "SHOW RELAY c_state MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 10 FORMAT JSON;";
     suite_await_state_rows(session, show, 1);
     // ANCHOR: inspection
     {
@@ -1547,7 +1547,7 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
     suite_drop(outcome); /* The inspection keeps what it read after its outcome is released. */
     uint64_t branches = 0, rows = 0, bytes = 0;
     REQUIRE(nx_inspection_counts(inspection, &branches, &rows, &bytes)); /* false when refused */
-    REQUIRE(branches == 0 && rows == 1 && bytes > 0); /* one row: the last of an unbranched relay */
+    REQUIRE(branches == 0 && rows == 1 && bytes > 0); /* one row: the last of an unparametrized relay */
     const uint8_t *json = NULL;
     size_t json_len = 0;
     nx_inspection_json(inspection, &json, &json_len);
@@ -1632,7 +1632,7 @@ static void test_b7_subscription_gap_end_and_variant_accessors(void) {
     REQUIRE(restored);
     suite_completed(watching, "DELETE SUBSCRIPTION c_gap;");
     suite_completed(watching, "CREATE SCHEMA c_ending_schema ( value I64 );");
-    suite_completed(watching, "CREATE RELAY c_ending SCHEMA c_ending_schema UNBRANCHED;");
+    suite_completed(watching, "CREATE RELAY c_ending SCHEMA c_ending_schema UNPARAMETRIZED;");
     suite_completed(watching, "CREATE SUBSCRIPTION c_ended TO c_ending;");
     suite_completed(watching, "DROP RELAY c_ending;");
     nx_event *last = NULL;
@@ -1997,22 +1997,22 @@ static void test_b11_read_the_attached_clock_before_ticks_and_project_it(void) {
 static void suite_failing_junction(nx_session *session, const char *prefix) {
     char query[640];
     int length = snprintf(query, sizeof query,
-        "CREATE RELAY %s_readings SCHEMA suite_row UNBRANCHED;", prefix);
+        "CREATE RELAY %s_readings SCHEMA suite_row UNPARAMETRIZED;", prefix);
     REQUIRE(length > 0 && (size_t)length < sizeof query);
     suite_completed(session, query);
     length = snprintf(query, sizeof query,
-        "CREATE RELAY %s_ratios SCHEMA suite_row UNBRANCHED;", prefix);
+        "CREATE RELAY %s_ratios SCHEMA suite_row UNPARAMETRIZED;", prefix);
     REQUIRE(length > 0 && (size_t)length < sizeof query);
     suite_completed(session, query);
     length = snprintf(query, sizeof query,
         "CREATE CLIENT PRODUCER INGESTOR %s_in FROM SCHEMA suite_row "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-        "TIMESTAMP NOW TO %s_readings INHERIT ALL UNBRANCHED "
+        "TIMESTAMP NOW TO %s_readings INHERIT ALL UNPARAMETRIZED "
         "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;", prefix, prefix);
     REQUIRE(length > 0 && (size_t)length < sizeof query);
     suite_completed(session, query);
     length = snprintf(query, sizeof query,
-        "CREATE JUNCTION %s_scorer FROM %s_readings UNBRANCHED TO %s_ratios "
+        "CREATE JUNCTION %s_scorer FROM %s_readings UNPARAMETRIZED TO %s_ratios "
         "INHERIT ALL SET amount = input.amount / (input.amount - input.amount) "
         "FLUSH IMMEDIATE ON MESSAGE ERROR LOG;", prefix, prefix, prefix);
     REQUIRE(length > 0 && (size_t)length < sizeof query);
@@ -2360,7 +2360,7 @@ static void test_b16_consumer_gaps_and_contract_changes_require_checked_reopens(
     suite_completed(publishing,
         "CREATE CLIENT PRODUCER INGESTOR c_changing FROM SCHEMA suite_row "
         "MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-        "TIMESTAMP NOW TO watched_rows INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant "
+        "TIMESTAMP NOW TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
         "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
     nx_producer *changing = suite_producer(publishing, "c_changing");
     suite_completed(publishing,
@@ -2438,7 +2438,7 @@ static void test_b1_cancel_an_admitted_commit_and_recover_its_recorded_outcome(v
     suite_completed(administration,
         "CREATE CLIENT PRODUCER INGESTOR c_commit_input FROM SCHEMA suite_row "
         "MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-        "TIMESTAMP NOW TO typed_rows INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant "
+        "TIMESTAMP NOW TO typed_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
         "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
     nx_producer *producer = suite_producer(session, "c_commit_input");
     nx_consumer *consumer = suite_consumer(session);
@@ -2447,7 +2447,7 @@ static void test_b1_cancel_an_admitted_commit_and_recover_its_recorded_outcome(v
     suite_completed(administration, "BEGIN;");
     suite_completed(administration,
         "ALTER CLIENT PRODUCER INGESTOR c_commit_input REPLACE ROUTE TO typed_rows "
-        "INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant "
+        "INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
         "FLUSH EACH 10ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;");
     nx_execution *execution = suite_prepare(administration, "COMMIT;");
     nx_cancel *cancel = suite_deadline(120000);

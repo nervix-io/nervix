@@ -19,7 +19,7 @@ Feature: Header models
       CREATE SCHEMA event (event_id STRING, tenant STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (event_id string, tenant string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:6650' };
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE HTTP CLIENT api CONFIG {
@@ -112,7 +112,7 @@ Feature: Header models
       CREATE SCHEMA event (event_id STRING, tenant STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (event_id string, tenant string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge header-models-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events_ingestor
@@ -120,7 +120,7 @@ Feature: Header models
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -183,7 +183,7 @@ Feature: Header models
       CREATE SCHEMA event (event_id STRING, attempt I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (event_id string, attempt integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:1',

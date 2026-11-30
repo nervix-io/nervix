@@ -20,7 +20,7 @@ Feature: Attached record outcomes across independent branch deliveries
       CREATE WIRE JSON CODEC ack_owner_codec FROM WIRE SCHEMA ack_owner_wire TO SCHEMA ack_owner_event;
       CREATE SCHEMA ack_owner_key ( branch_name STRING );
       CREATE PARAMETRIZER ack_owner_branch SCHEMA ack_owner_key TTL 5m;
-      CREATE RELAY ack_owner_records SCHEMA ack_owner_event BRANCHED BY ack_owner_branch;
+      CREATE RELAY ack_owner_records SCHEMA ack_owner_event PARAMETRIZED BY ack_owner_branch;
       CREATE KAFKA CLIENT ack_owner_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -30,7 +30,7 @@ Feature: Attached record outcomes across independent branch deliveries
           MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 100ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING ack_owner_codec
         TO ack_owner_records INHERIT ALL
-          BRANCHED BY ack_owner_branch SET branch_name = message.branch_name
+          PARAMETRIZED BY ack_owner_branch SET branch_name = message.branch_name
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER ack_owner_emitter

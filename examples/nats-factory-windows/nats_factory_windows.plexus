@@ -105,21 +105,21 @@ CREATE IF NOT EXISTS SCHEMA asset_signal_branch (
 
 CREATE PARAMETRIZER by_site SCHEMA site_branch TTL 5m;
 
-CREATE RELAY signals_by_site SCHEMA machine_signal BRANCHED BY by_site CAPACITY 256;
-CREATE RELAY rejected_signals SCHEMA machine_signal BRANCHED BY by_site CAPACITY 64;
-CREATE RELAY battery_alerts SCHEMA machine_signal BRANCHED BY by_site CAPACITY 64;
-CREATE RELAY clean_signals SCHEMA machine_signal BRANCHED BY by_site CAPACITY 256;
+CREATE RELAY signals_by_site SCHEMA machine_signal PARAMETRIZED BY by_site CAPACITY 256;
+CREATE RELAY rejected_signals SCHEMA machine_signal PARAMETRIZED BY by_site CAPACITY 64;
+CREATE RELAY battery_alerts SCHEMA machine_signal PARAMETRIZED BY by_site CAPACITY 64;
+CREATE RELAY clean_signals SCHEMA machine_signal PARAMETRIZED BY by_site CAPACITY 256;
 
 CREATE PARAMETRIZER by_asset_signal SCHEMA asset_signal_branch TTL 5m;
-CREATE RELAY signals_by_asset SCHEMA machine_signal BRANCHED BY by_asset_signal CAPACITY 256;
-CREATE RELAY signals_ordered SCHEMA machine_signal BRANCHED BY by_asset_signal CAPACITY 256;
-CREATE RELAY critical_signals SCHEMA machine_signal BRANCHED BY by_asset_signal CAPACITY 64;
-CREATE RELAY drift_signals SCHEMA machine_signal BRANCHED BY by_asset_signal CAPACITY 64;
-CREATE RELAY normal_signals SCHEMA machine_signal BRANCHED BY by_asset_signal CAPACITY 128;
-CREATE RELAY signal_windows SCHEMA signal_window BRANCHED BY by_asset_signal CAPACITY 64;
+CREATE RELAY signals_by_asset SCHEMA machine_signal PARAMETRIZED BY by_asset_signal CAPACITY 256;
+CREATE RELAY signals_ordered SCHEMA machine_signal PARAMETRIZED BY by_asset_signal CAPACITY 256;
+CREATE RELAY critical_signals SCHEMA machine_signal PARAMETRIZED BY by_asset_signal CAPACITY 64;
+CREATE RELAY drift_signals SCHEMA machine_signal PARAMETRIZED BY by_asset_signal CAPACITY 64;
+CREATE RELAY normal_signals SCHEMA machine_signal PARAMETRIZED BY by_asset_signal CAPACITY 128;
+CREATE RELAY signal_windows SCHEMA signal_window PARAMETRIZED BY by_asset_signal CAPACITY 64;
 
 CREATE PARAMETRIZER by_site_critical SCHEMA site_branch TTL 5m;
-CREATE RELAY site_critical_signals SCHEMA machine_signal BRANCHED BY by_site_critical CAPACITY 64;
+CREATE RELAY site_critical_signals SCHEMA machine_signal PARAMETRIZED BY by_site_critical CAPACITY 64;
 
 CREATE NATS CLIENT nats_edge
   CONFIG {
@@ -135,7 +135,7 @@ CREATE NATS SUBJECT INGESTOR nats_machine_signals
     SET status = lower(trim(message.status)),
         sensor = lower(trim(message.sensor)),
         unit = lower(trim(message.unit))
-    BRANCHED BY by_site SET site = message.site
+    PARAMETRIZED BY by_site SET site = message.site
     FLUSH EACH 250ms MAX BATCH SIZE 32kb
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -145,7 +145,7 @@ CREATE DEDUPLICATOR intake_quality_gate
   ATTACHED
   DEDUPLICATE ON input.site, input.line, input.asset_id, input.sensor, input.ts, input.seq
   MAX TIME 5m
-  BRANCHED BY by_site
+  PARAMETRIZED BY by_site
   TO rejected_signals
     INHERIT ALL
     WHERE asset_id = '' OR sensor = '' OR status = 'offline'
@@ -166,7 +166,7 @@ CREATE REINGESTOR asset_signal_repartition
   ATTACHED
   TO signals_by_asset
     INHERIT ALL
-    BRANCHED BY by_asset_signal SET site = message.site, line = message.line, asset_id = message.asset_id, sensor = message.sensor
+    PARAMETRIZED BY by_asset_signal SET site = message.site, line = message.line, asset_id = message.asset_id, sensor = message.sensor
     FLUSH EACH 250ms MAX BATCH SIZE 32kb
     ON MESSAGE ERROR LOG;
 
@@ -175,7 +175,7 @@ CREATE REORDERER asset_signal_reorderer
   ATTACHED
   BY input.ts, input.seq
   MAX TIME 5s
-  BRANCHED BY by_asset_signal
+  PARAMETRIZED BY by_asset_signal
   TO signals_ordered
     INHERIT ALL
     FLUSH EACH 500ms MAX BATCH SIZE 32kb
@@ -186,7 +186,7 @@ CREATE DEDUPLICATOR process_alert_splitter
   ATTACHED
   DEDUPLICATE ON input.site, input.line, input.asset_id, input.sensor, input.ts, input.seq
   MAX TIME 5m
-  BRANCHED BY by_asset_signal
+  PARAMETRIZED BY by_asset_signal
   TO critical_signals
     INHERIT ALL
     WHERE status = 'fault' OR value >= critical_high
@@ -207,7 +207,7 @@ CREATE WINDOW PROCESSOR asset_signal_window
   ATTACHED
   WIDTH 20 MESSAGES 30s DURATION
   STEP 10 MESSAGES 10s DURATION
-  BRANCHED BY by_asset_signal
+  PARAMETRIZED BY by_asset_signal
   TO signal_windows
     SET site = first(input.site),
         line = first(input.line),
@@ -232,7 +232,7 @@ CREATE REINGESTOR site_critical_repartition
   ATTACHED
   TO site_critical_signals
     INHERIT ALL
-    BRANCHED BY by_site_critical SET site = message.site
+    PARAMETRIZED BY by_site_critical SET site = message.site
     FLUSH EACH 250ms MAX BATCH SIZE 32kb
     ON MESSAGE ERROR LOG;
 

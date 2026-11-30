@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
-    RowBranch, RowSchema, SessionLimits, StateInspection, StateInspectionPage,
+    RowParametrization, RowSchema, SessionLimits, StateInspection, StateInspectionPage,
     StateInspectionResult, StateInspectionSection, StateInspectionUnit, StateRowsEncoder,
     StateWatermarkColumns,
 };
@@ -26,7 +26,7 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CreateRelay, CreateSchema,
-    DomainName, DomainNodeRef, ModelKind, NodeRef, ParseAsType, RelayName, ResolvedBranching,
+    DomainName, DomainNodeRef, ModelKind, NodeRef, ParseAsType, RelayName, ResolvedParametrization,
     ResolvedStateBranchSelection, ScheduledNode, ShowRelayMaterializedState, StateBranchSelection,
     StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
     StateInspectionPageRequest, StateInspectionPosition, StateInspectionRejection, Unit, UnitKind,
@@ -254,7 +254,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         relay: &CreateRelay,
-        branching: &ResolvedBranching,
+        parametrization: &ResolvedParametrization,
     ) -> CommandResult {
         let state = self.inner.consensus.current_runtime_state().await;
         let scheduled = state.schedule.domain(domain).and_then(|domain| {
@@ -293,7 +293,7 @@ impl SessionServiceImpl {
             }
         }
         command_ok(append_metrics_lines(
-            format_relay_describe_output(relay, branching, scheduled),
+            format_relay_describe_output(relay, parametrization, scheduled),
             lines,
         ))
     }
@@ -416,39 +416,39 @@ impl SessionServiceImpl {
         let schema = domain_schedule
             .configured::<CreateSchema>(&relay.config.schema)
             .ok_or(StateInspectionRejection::NotReady)?;
-        let branching = relay
+        let parametrization = relay
             .node
-            .resolved_branching
+            .resolved_parametrization
             .as_ref()
             .ok_or(StateInspectionRejection::NotReady)?;
         let selection = match selection {
             None => StateInspectionBranchSelection::All,
-            Some(selection) => match selection.resolve(branching).map_err(|error| {
+            Some(selection) => match selection.resolve(parametrization).map_err(|error| {
                 inspection_refusal(error, StateInspectionRejection::InvalidSelection)
             })? {
                 ResolvedStateBranchSelection::AllBranches => StateInspectionBranchSelection::All,
-                ResolvedStateBranchSelection::Unbranched => {
-                    StateInspectionBranchSelection::Unbranched
+                ResolvedStateBranchSelection::Unparametrized => {
+                    StateInspectionBranchSelection::Unparametrized
                 }
                 ResolvedStateBranchSelection::Branch { fingerprint, .. } => {
                     StateInspectionBranchSelection::Branch(fingerprint)
                 }
             },
         };
-        let branch = match branching {
-            ResolvedBranching::Unbranched => None,
-            ResolvedBranching::Branched {
+        let branch = match parametrization {
+            ResolvedParametrization::Unparametrized => None,
+            ResolvedParametrization::Parametrized {
                 parametrizer,
                 schema,
                 ..
             }
-            | ResolvedBranching::AwaitingTopology {
+            | ResolvedParametrization::AwaitingTopology {
                 parametrizer,
                 schema,
             } => Some(
-                RowBranch::new(parametrizer.clone(), schema.fields.clone()).map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::NotReady)
-                })?,
+                RowParametrization::new(parametrizer.clone(), schema.fields.clone()).map_err(
+                    |error| inspection_refusal(error, StateInspectionRejection::NotReady),
+                )?,
             ),
         };
         let limits = self.inner.session_limits;
@@ -1134,12 +1134,12 @@ fn encode_records(
         let columns = ArrowRowBatch::new(payload_schema, record.row.batch().batch())
             .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
         let mut encoder = match (&payload_schema.branch, &record.branch) {
-            (None, None) => StateRowsEncoder::unbranched(limits),
+            (None, None) => StateRowsEncoder::unparametrized(limits),
             (Some(branch), Some(key)) => {
                 key.conform_to(branch.fields()).map_err(|error| {
                     inspection_refusal(error, StateInspectionRejection::NotReady)
                 })?;
-                StateRowsEncoder::branched(limits, |writer| {
+                StateRowsEncoder::parametrized(limits, |writer| {
                     for field in branch.fields() {
                         if field.sensitive {
                             writer.push_redacted()?;

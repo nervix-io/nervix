@@ -23,8 +23,8 @@ Feature: Domain metrics
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_domain_metrics_source SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY domain_metrics_raw SCHEMA transaction BRANCHED BY by_domain_metrics_source;
-        CREATE RELAY domain_metrics_deduped SCHEMA transaction BRANCHED BY by_domain_metrics_source;
+        CREATE RELAY domain_metrics_raw SCHEMA transaction PARAMETRIZED BY by_domain_metrics_source;
+        CREATE RELAY domain_metrics_deduped SCHEMA transaction PARAMETRIZED BY by_domain_metrics_source;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT domain_metrics_ingress ON edge PATH '/domain-metrics';
         CREATE HTTP ENDPOINT INGESTOR domain_metrics_ingestor
@@ -32,7 +32,7 @@ Feature: Domain metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO domain_metrics_raw
         INHERIT ALL
-        BRANCHED BY by_domain_metrics_source
+        PARAMETRIZED BY by_domain_metrics_source
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -40,7 +40,7 @@ Feature: Domain metrics
         CREATE DEDUPLICATOR domain_metrics_dedup FROM domain_metrics_raw
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_domain_metrics_source
+        PARAMETRIZED BY by_domain_metrics_source
         TO domain_metrics_deduped
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB

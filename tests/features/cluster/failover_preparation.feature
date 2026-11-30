@@ -11,7 +11,7 @@ Feature: Publish a prepared failover when eligible nodes stay the same
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA recovery_event ( id I64 );
-      CREATE RELAY recovered_events SCHEMA recovery_event UNBRANCHED;
+      CREATE RELAY recovered_events SCHEMA recovery_event UNPARAMETRIZED;
       START;
       RELOCATE RELAY recovered_events ONTO NODE {{owner}} IGNORE PREFERENCES;
       SHOW CLUSTER STATUS;

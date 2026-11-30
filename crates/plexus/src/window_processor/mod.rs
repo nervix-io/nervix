@@ -15,18 +15,18 @@ use std::num::NonZeroU64;
 use chumsky::prelude::*;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AckMode, BranchSelection, CreateStatement, CreateWindowProcessor, Expression,
-    MaterializedStateDependency, ProcessorInputs, WindowBound, WindowProcessorName,
-    WindowRouteValue, WindowStateLimit, parse_duration_text,
+    AckMode, CreateStatement, CreateWindowProcessor, Expression, MaterializedStateDependency,
+    NodeParametrization, ProcessorInputs, WindowBound, WindowProcessorName, WindowRouteValue,
+    WindowStateLimit, parse_duration_text,
 };
 
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
-        LexedInput, ParseError, ParseFromSourceError, ack_mode, boxed_choice, branch_selection,
-        byte_size_lit, duration_lit, explicit_processor_outputs, filter_where_clause,
-        from_relay_clauses, if_not_exists_clause, into_parse_error, kw, kw_phrase2, kw_phrase3,
-        lex_input, materialized_state_dependencies, output_route_head, suggest_from,
+        LexedInput, ParseError, ParseFromSourceError, ack_mode, boxed_choice, byte_size_lit,
+        duration_lit, explicit_processor_outputs, filter_where_clause, from_relay_clauses,
+        if_not_exists_clause, into_parse_error, kw, kw_phrase2, kw_phrase3, lex_input,
+        materialized_state_dependencies, node_parametrization, output_route_head, suggest_from,
         window_processor_name,
     },
     semantic_program::{open_assignment, open_builtin_calls},
@@ -219,7 +219,7 @@ struct WindowDeclaration {
     width: WindowBound,
     step: WindowBound,
     state_limit: WindowStateLimit,
-    branched_by: BranchSelection,
+    parametrized_by: NodeParametrization,
     materialized_state: Vec<MaterializedStateDependency>,
 }
 
@@ -240,11 +240,11 @@ fn declaration<'src>()
         .map(|(head, (width, step))| ((head, width), step))
         .boxed()
         .then(state_limit())
-        .then(branch_selection())
+        .then(node_parametrization())
         .then(materialized_state_dependencies())
         .map(|parsed| {
             let (parsed, materialized_state) = parsed;
-            let (parsed, branched_by) = parsed;
+            let (parsed, parametrized_by) = parsed;
             let (parsed, state_limit) = parsed;
             let ((head, width), step) = parsed;
             let ((((if_not_exists, name), from), mode), filter_where) = head;
@@ -257,7 +257,7 @@ fn declaration<'src>()
                 width,
                 step,
                 state_limit,
-                branched_by,
+                parametrized_by,
                 materialized_state,
             }
         })
@@ -277,7 +277,7 @@ pub fn create_window_processor_parser<'src>()
                         name: declaration.name,
                         from: declaration.from,
                         output_routes,
-                        branched_by: declaration.branched_by,
+                        parametrized_by: declaration.parametrized_by,
                         width: declaration.width,
                         step: declaration.step,
                         state_limit: declaration.state_limit,
@@ -369,7 +369,7 @@ mod tests {
     fn input_acknowledgement_clause() {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE WINDOW PROCESSOR tested FROM incoming",
-            "WIDTH 3 MESSAGES STEP 3 MESSAGES UNBRANCHED TO outgoing SET value = \
+            "WIDTH 3 MESSAGES STEP 3 MESSAGES UNPARAMETRIZED TO outgoing SET value = \
              COUNT(input.value) ON MESSAGE ERROR LOG",
         );
         crate::conformance_support::assert_offers_exactly(
@@ -394,7 +394,7 @@ mod tests {
                 WIDTH 100 MESSAGES 10s DURATION
                 STEP 10 MESSAGES 1s DURATION
                 MAX STATE SIZE 1MiB
-                BRANCHED BY tenant
+                PARAMETRIZED BY tenant
                 TO s2
                 SET latency_p99 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 99, 2048, 0, 10000, '2s'),
                     time = MAX(input.timestamp),
@@ -440,7 +440,7 @@ mod tests {
                 DETACHED
                 WIDTH 100 MESSAGES
                 STEP 100 MESSAGES
-                BRANCHED BY tenant
+                PARAMETRIZED BY tenant
                 TO s2 SET count = COUNT(input.value) ON MESSAGE ERROR LOG;
         "#;
 
@@ -457,8 +457,8 @@ mod tests {
     #[test]
     fn rejects_zero_state_limit() {
         let input = "CREATE WINDOW PROCESSOR p FROM s WIDTH 2s DURATION STEP 1s DURATION MAX \
-                     STATE SIZE 0B UNBRANCHED TO out SET n = COUNT(input.value) ON MESSAGE ERROR \
-                     LOG;";
+                     STATE SIZE 0B UNPARAMETRIZED TO out SET n = COUNT(input.value) ON MESSAGE \
+                     ERROR LOG;";
         assert!(parse_create_window_processor_tokens(&to_tokens(input)).is_err());
     }
 
@@ -467,7 +467,7 @@ mod tests {
         let input = "CREATE WINDOW PROCESSOR p FROM s WIDTH 2s DURATION STEP 1s DURATION ";
         let suggestions = suggest_create_window_processor(input, input.len());
         assert!(suggestions.contains(&"MAX STATE SIZE".to_string()));
-        assert!(suggestions.contains(&"BRANCHED BY".to_string()));
+        assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
     }
 
     #[test]
@@ -483,8 +483,8 @@ mod tests {
             ),
         ] {
             let source = format!(
-                "CREATE WINDOW PROCESSOR p FROM s {bounds} MAX STATE SIZE 1MiB UNBRANCHED TO out \
-                 SET n = COUNT(input.value) ON MESSAGE ERROR LOG;"
+                "CREATE WINDOW PROCESSOR p FROM s {bounds} MAX STATE SIZE 1MiB UNPARAMETRIZED TO \
+                 out SET n = COUNT(input.value) ON MESSAGE ERROR LOG;"
             );
             let error = crate::statement::parse_statement(&source)
                 .expect_err("the window bound names no duration");
@@ -496,7 +496,7 @@ mod tests {
     fn a_window_duration_longer_than_a_duration_is_refused() {
         // The duration literal itself refuses the text before the window reads it.
         let source = "CREATE WINDOW PROCESSOR p FROM s WIDTH 18446744073709551615s DURATION STEP \
-                      1s DURATION MAX STATE SIZE 1MiB UNBRANCHED TO out SET n = \
+                      1s DURATION MAX STATE SIZE 1MiB UNPARAMETRIZED TO out SET n = \
                       COUNT(input.value) ON MESSAGE ERROR LOG;";
         assert!(
             crate::statement::parse_statement(source).is_err(),
@@ -511,7 +511,7 @@ mod tests {
                 FROM s1
                 WIDTH 100 MESSAGES
                 STEP 101 MESSAGES
-                BRANCHED BY tenant
+                PARAMETRIZED BY tenant
                 TO s2 SET count = COUNT(input.value) ON MESSAGE ERROR LOG;
         "#;
         assert!(parse_create_window_processor_tokens(&to_tokens(input)).is_err());
@@ -524,7 +524,7 @@ mod tests {
                 FROM s1
                 WIDTH 100 MESSAGES
                 STEP 1s DURATION
-                BRANCHED BY tenant
+                PARAMETRIZED BY tenant
                 TO s2 SET count = COUNT(input.value) ON MESSAGE ERROR LOG;
         "#;
         assert!(parse_create_window_processor_tokens(&to_tokens(input)).is_err());

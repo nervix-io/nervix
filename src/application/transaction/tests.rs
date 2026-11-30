@@ -591,8 +591,8 @@ async fn process_command_commits_explicit_transaction_without_trailing_semicolon
     let result = service
         .test_command(
             CommandRequest {
-                query: "BEGIN; CREATE RELAY notifications SCHEMA notification UNBRANCHED; CREATE \
-                        SCHEMA notification ( user_id U32 ); COMMIT"
+                query: "BEGIN; CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED; \
+                        CREATE SCHEMA notification ( user_id U32 ); COMMIT"
                     .to_string(),
                 domain: Some(named("prod")),
                 execution_reference: test_execution_reference(),

@@ -1759,7 +1759,7 @@ decision, so a restored coordinator serves intake after `RESUME` even when its r
 Each domain revision installs its ingestor plans with its schedule. Building a domain, swapping or
 relocating an ingestor, starting the ingestors a runtime revision leaves missing, and placing Kafka
 domain offsets all read those same plans; none of them reads the ingestor's Model. Starting an
-ingestor binds its codec, node filter, routes and branched entrypoints against the installed domain
+ingestor binds its codec, node filter, routes and parametrized entrypoints against the installed domain
 surfaces and parses its declared acknowledgement before any connector instance opens, so a start
 that fails leaves nothing running.
 Instance-capable entities declare `Count(NonZeroU64)` or `PerTransportPartition` in the vocabulary.

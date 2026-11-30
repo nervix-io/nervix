@@ -71,7 +71,7 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
 
     use crate::{
-        AckMode, BranchSelection, CreateWindowProcessor, FlushPolicy, ProcessorInputs,
+        AckMode, CreateWindowProcessor, FlushPolicy, NodeParametrization, ProcessorInputs,
         ProcessorOutput, ProcessorOutputs, WindowBound, WindowStateLimit,
     };
 
@@ -92,7 +92,7 @@ mod tests {
                 named("summaries"),
                 FlushPolicy::Immediate,
             )]),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             width: WindowBound {
                 messages: Some(2),
                 duration: None,

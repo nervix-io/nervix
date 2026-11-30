@@ -5,7 +5,7 @@ Feature: Iceberg declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE S3 CLIENT storage CONFIG {
         'endpoint' = 'http://127.0.0.1:9000',
         'region' = 'us-east-1',
@@ -39,7 +39,7 @@ Feature: Iceberg declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE <connector> CLIENT storage CONFIG { <storage> };
       CREATE ICEBERG_REST CLIENT catalog CONFIG {
         'uri' = 'http://127.0.0.1:8181',
@@ -76,7 +76,7 @@ Feature: Iceberg declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE S3 CLIENT storage CONFIG {
         'endpoint' = 'http://127.0.0.1:9000',
         'region' = 'us-east-1',
@@ -114,7 +114,7 @@ Feature: Iceberg declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE S3 CLIENT storage CONFIG {
         'endpoint' = 'http://127.0.0.1:9000',
         'region' = 'us-east-1',
@@ -187,7 +187,7 @@ Feature: Iceberg declarations
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-namespace-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notification_ingress
       ON edge
@@ -197,7 +197,7 @@ Feature: Iceberg declarations
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -284,7 +284,7 @@ Feature: Iceberg declarations
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-alteration-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notification_ingress
       ON edge
@@ -294,7 +294,7 @@ Feature: Iceberg declarations
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -362,7 +362,7 @@ Feature: Iceberg declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE S3 CLIENT storage CONFIG {
         'endpoint' = 'http://127.0.0.1:9000',
         'region' = 'us-east-1',
@@ -404,7 +404,7 @@ Feature: Iceberg declarations
     When these Plexus commands are executed
       """
       CREATE SCHEMA notification (user_id I64);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE AZURE_BLOB CLIENT azure_main CONFIG {
         'account_name' = 'fixture',
         'account_key' = 'ZmFrZS1hY2NvdW50LWtleQ=='

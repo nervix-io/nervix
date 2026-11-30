@@ -7,7 +7,7 @@ Feature: Nervix clients preserve restore identity after an invalid reply
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( value STRING );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "reply-validation.nvxb" reporting JSON

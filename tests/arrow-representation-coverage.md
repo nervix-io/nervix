@@ -25,7 +25,7 @@ An ordinary randomized run of these server carrier properties hands a property a
 and a choice read after they run out takes its first option. Each therefore reads what shapes its
 case before the case:
 the damage and the share of the encoding where it lands, the defect a payload carries, the message
-damaged bytes are read as, how a stream ends, whether the batch is branched and which rows are
+damaged bytes are read as, how a stream ends, whether the batch is parametrized and which rows are
 registered, and the format, row count and first damaged payload of a payload group. What can wait
 is read after the case, so that it takes none of the bytes an ordinary run has for a schema and its
 values: the further damaged payloads of a group. The batch is generated from the bytes that remain,

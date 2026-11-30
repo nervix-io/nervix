@@ -14,7 +14,7 @@ the executed level
   reconfiguration, relay materialized state — the `ALTER RELAY` in
   [Generators](./quickstart-generators.md) ran at this level)
 - `DOMAIN_PAUSE` — domain ingestion stops, in-flight work drains, the new graph is installed
-  atomically, and flow resumes (schema and branching changes)
+  atomically, and flow resumes (schema and parametrization changes)
 
 Before altering anything, `SHOW CREATE <kind> <name>;` prints the current canonical definition.
 

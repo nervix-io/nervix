@@ -7,7 +7,7 @@ Feature: Standalone command completion after another coordinator commits
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA recovery_event (key I64);
-      CREATE RELAY recovery_input SCHEMA recovery_event UNBRANCHED;
+      CREATE RELAY recovery_input SCHEMA recovery_event UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "original_leader"
@@ -15,7 +15,7 @@ Feature: Standalone command completion after another coordinator commits
     And the leader refuses the next model publication in domain "{{domain}}" and the pause release after it with "a saturated consensus log"
     When this Plexus command request with execution reference "completed-command-{{test_id}}" begins executing in the background on the leader node
       """
-      CREATE RELAY recovered_command SCHEMA recovery_event UNBRANCHED;
+      CREATE RELAY recovered_command SCHEMA recovery_event UNPARAMETRIZED;
       """
     Then standalone preparation on node "{{original_leader}}" reaches its commit_failure boundary
     And the refusal of the model publication in domain "{{domain}}" and of its pause release was delivered
@@ -25,7 +25,7 @@ Feature: Standalone command completion after another coordinator commits
     Then the background command request succeeds
     When this Plexus command request with execution reference "completed-command-{{test_id}}" is executed on the leader node
       """
-      CREATE RELAY recovered_command SCHEMA recovery_event UNBRANCHED;
+      CREATE RELAY recovered_command SCHEMA recovery_event UNPARAMETRIZED;
       """
     Then the last command request succeeded
     When these Plexus statements are executed on the leader node

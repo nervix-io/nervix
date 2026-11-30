@@ -107,7 +107,7 @@ async fn materialized_membership_is_reconciled_against_the_routing_its_epoch_fol
             RuntimeMaterializedRelaySpec::new(
                 state_schema.arrow_schema(),
                 VmSchemaSensitivity::default(),
-                ResolvedBranching::unbranched(),
+                ResolvedParametrization::unparametrized(),
             ),
         )]
         .into_iter()
@@ -334,7 +334,7 @@ async fn a_parked_message_that_still_waits_stays_parked_through_its_re_evaluatio
             RuntimeMaterializedRelaySpec::new(
                 state_schema.arrow_schema(),
                 VmSchemaSensitivity::default(),
-                ResolvedBranching::unbranched(),
+                ResolvedParametrization::unparametrized(),
             ),
         )]
         .into_iter()

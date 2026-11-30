@@ -7,7 +7,7 @@ Feature: OTEL declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (event_ts DATETIME, body STRING);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG {
         'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
       };
@@ -41,7 +41,7 @@ Feature: OTEL declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (event_ts DATETIME, body STRING);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG {
         'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
       };
@@ -86,7 +86,7 @@ Feature: OTEL declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (event_ts DATETIME, body STRING, span_id STRING <fields>);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG {
         'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
       };
@@ -118,7 +118,7 @@ Feature: OTEL declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (event_ts DATETIME, body STRING, raw BYTES);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG {
         'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
       };
@@ -147,7 +147,7 @@ Feature: OTEL declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (event_ts DATETIME, count U64, buckets <counts>, bounds <bounds>, signed I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG {
         'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
       };

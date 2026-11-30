@@ -591,9 +591,9 @@ cannot complete, because the schedule assigns fewer replicas than it was capture
 longer executes the processor, fails and negatively acknowledges what it held.
 
 Runtime teardown gives each processor task a stop grace, and the processor task gives each of its
-branch tasks one of its own. A branched ingestor or reingestor route has no grace: the save stops
+branch tasks one of its own. A parametrized ingestor or reingestor route has no grace: the save stops
 it as a completed domain stop's teardown does, and it finishes the delivery of every branch.
-Terminal teardown ends every branched route no save stopped at once, as an enforced stop ends it:
+Terminal teardown ends every parametrized route no save stopped at once, as an enforced stop ends it:
 a delivery it still holds, such as one to a peer that is stopping with this node, is cut, as the
 save's cuts are. A processor task still stopping its branches when its grace ends is
 ended together with every branch task it holds. A branch still waiting for its checkpoint therefore

@@ -444,14 +444,14 @@ impl Runtime {
             output_routes,
             filter_where,
             rate_limit,
-            branched_templates,
+            parametrized_templates,
             metrics,
         } = dependencies;
         let domain = &ingestor.domain;
-        let branched_runtime = self.start_branched_entrypoint_runtimes(
+        let parametrized_runtime = self.start_parametrized_entrypoint_runtimes(
             domain,
             &ModelName::from(&ingestor.name),
-            branched_templates,
+            parametrized_templates,
         );
         let instance_index = ingestor.instance_index();
         let readiness = self.prepare_ingestor_readiness(domain, &ingestor.name, ingestor.unit);
@@ -469,7 +469,7 @@ impl Runtime {
             filter_where: filter_where.clone(),
             codec: codec.clone(),
             metrics: metrics.clone(),
-            branched_senders: branched_runtime.senders.clone(),
+            parametrized_senders: parametrized_runtime.senders.clone(),
             quiesce: quiesce.clone(),
             shutdown: shutdown_tx.subscribe(),
             readiness,
@@ -507,7 +507,7 @@ impl Runtime {
             ingestor.runtime_key(),
             IngestorRuntime {
                 shutdown: shutdown_tx,
-                branched: branched_runtime.runtimes,
+                parametrized: parametrized_runtime.runtimes,
                 tasks,
                 domain_offsets,
             },
@@ -547,7 +547,7 @@ pub(super) struct RuntimeIngestorHostSpec {
     pub(super) filter_where: Option<CompiledProgramWithMaterializedInterest>,
     pub(super) codec: Arc<CompiledCodec>,
     pub(super) metrics: MessageMetricsHandle,
-    pub(super) branched_senders: HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+    pub(super) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     pub(super) quiesce: Arc<IngestorQuiesceControl>,
     pub(super) shutdown: watch::Receiver<bool>,
     pub(super) unit: Unit,
@@ -573,7 +573,7 @@ pub(super) struct RuntimeIngestorHost {
     filter_where: Option<CompiledProgramWithMaterializedInterest>,
     codec: Arc<CompiledCodec>,
     metrics: MessageMetricsHandle,
-    branched_senders: HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+    parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     quiesce: Arc<IngestorQuiesceControl>,
     quiesce_observation: IngestorQuiesceObservation,
     ack_root_trackers: IngestorAckRootTrackers,
@@ -709,7 +709,7 @@ impl RuntimeIngestorHost {
             filter_where: spec.filter_where,
             codec: spec.codec,
             metrics: spec.metrics,
-            branched_senders: spec.branched_senders,
+            parametrized_senders: spec.parametrized_senders,
             quiesce: spec.quiesce,
             quiesce_observation,
             ack_root_trackers,
@@ -754,7 +754,7 @@ impl RuntimeIngestorHost {
             filter_where: self.filter_where.clone(),
             codec: self.codec.clone(),
             metrics: self.metrics.clone(),
-            branched_senders: self.branched_senders.clone(),
+            parametrized_senders: self.parametrized_senders.clone(),
             decode_rejections: self.decode_rejections.clone(),
             header_values_dropped: self.interactions.header_values_dropped.clone(),
             unfolding_refused: self.interactions.unfolding_refused.clone(),
@@ -1230,7 +1230,7 @@ impl RuntimeIngestorHost {
         for _ in &metadata {
             nervix_primitives::task::consume_budget().await;
             let root = roots.dispatched();
-            if self.branched_senders.is_empty() {
+            if self.parametrized_senders.is_empty() {
                 acks.push(root.clone());
             } else {
                 acks.push(root.attached());
@@ -1257,7 +1257,7 @@ impl RuntimeIngestorHost {
             .flush_ingest_collector(
                 &self.domain,
                 &self.ingestor,
-                &self.branched_senders,
+                &self.parametrized_senders,
                 &mut collector,
             )
             .await
@@ -1694,7 +1694,7 @@ impl IngestorLoopServices for RuntimeIngestorHost {
             .flush_ingest_collector(
                 &self.domain,
                 &self.ingestor,
-                &self.branched_senders,
+                &self.parametrized_senders,
                 &mut self.collector,
             )
             .await
@@ -2024,7 +2024,7 @@ impl RuntimeIngestorHost {
             None
         };
         let routed_ack = match &response_root {
-            Some((root, _)) if self.branched_senders.is_empty() => root.clone(),
+            Some((root, _)) if self.parametrized_senders.is_empty() => root.clone(),
             Some((root, _)) => root.attached(),
             None => AckSet::empty(),
         };

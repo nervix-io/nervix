@@ -82,7 +82,7 @@ fn a_reingestor_on_another_node_consumes_the_relays_this_node_owns() {
         from: nervix_models::ProcessorInputs::single(named("incoming")),
         output_routes: with_inherit_all(nervix_models::ProcessorOutputs::single(named("outgoing")))
             .with_flush_policy(FlushPolicy::Immediate)
-            .with_branch(nervix_models::OutputBranch::Unbranched),
+            .with_parametrization(nervix_models::RouteParametrization::Unparametrized),
         mode: AckMode::Detached,
         materialized_state: Vec::new(),
         filter_where: None,

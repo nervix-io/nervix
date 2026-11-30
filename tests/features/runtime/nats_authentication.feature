@@ -25,15 +25,15 @@ Feature: NATS client authentication
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY delivered SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY delivered SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT authenticated MOUNT nats_identity VERSION 1 CONFIG {
         'addr' = '{{nats_<method>_addr}}', '<key>' = '<value>'
       };
       CREATE NATS SUBJECT INGESTOR intake
         FROM authenticated SUBJECT 'auth_in_{{test_id}}' QUEUE GROUP 'input' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS SUBJECT EMITTER forward FROM notifications
         TO authenticated SUBJECT 'auth_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -42,7 +42,7 @@ Feature: NATS client authentication
       CREATE NATS SUBJECT INGESTOR returning
         FROM authenticated SUBJECT 'auth_out_{{test_id}}' QUEUE GROUP 'output' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO delivered INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO delivered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received TO delivered;
       START;
@@ -81,12 +81,12 @@ Feature: NATS client authentication
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT unauthenticated CONFIG { 'addr' = '{{nats_<method>_addr}}' };
       CREATE NATS SUBJECT INGESTOR refused
         FROM unauthenticated SUBJECT 'auth_{{test_id}}' QUEUE GROUP 'refused' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS SUBJECT EMITTER refused_out FROM notifications
         TO unauthenticated SUBJECT 'auth_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s

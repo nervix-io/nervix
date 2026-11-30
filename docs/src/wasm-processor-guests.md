@@ -24,7 +24,7 @@ shared. Mutable guest memory is not.
 
 Capacity therefore grows with the linear-memory pages dirtied by each live branch, not with a full
 copy of compiled machine code per branch; each node the processor is assigned to holds one copy.
-See [Capacity Planning For Branched Graphs](capacity-planning.md#per-branch-cost-structure).
+See [Capacity Planning For Parametrized Graphs](capacity-planning.md#per-branch-cost-structure).
 
 WASM processor output flush is guest-controlled. `CREATE WASM PROCESSOR` does not accept `FLUSH EACH` or `FLUSH IMMEDIATE`; Nervix routes batches returned from `nervix_process_batch`, batches returned later from `nervix_on_timeout` callbacks requested by the guest, and batches released by `nervix_flush` when the host quiesces the branch, through the processor's declared `TO` clauses.
 
@@ -236,7 +236,7 @@ are targeting.
 
 `branch_key` is the branch key of this instance as its canonical JSON
 text, for example `{"tenant":"alpha"}`. It is absent for the explicit
-unbranched instance of an unbranched processor; an unbranched execution is
+unparametrized instance of an unparametrized processor; an unparametrized execution is
 never represented by an empty key.
 
 `ProcessorTypeKind` is a FlatBuffers enum with these scalar variants:
@@ -543,7 +543,7 @@ See [Resource Versions And Bindings](./resource-versions.md#classification-and-s
 
 #### Coordinated reset
 
-The control plane can replace the state lifetime of the explicit unbranched instance, one branch,
+The control plane can replace the state lifetime of the explicit unparametrized instance, one branch,
 or every branch of a WASM processor, and a guest can ask for the lifetime of its own branch
 to be replaced through the same operation. One-branch reset leaves every sibling generation and
 task intact. All-branches reset advances the processor's shared generation and also covers branches
@@ -1042,7 +1042,7 @@ wasm processor '<processor>' <stage> failed (<branch>, resource '<resource>' ver
 ```
 
 `<branch>` is `branch` followed by the lowercase hexadecimal fingerprint of the branch's
-key, or `unbranched`. The fingerprint is the one `SHOW WASM PROCESSOR <processor> STATE` names
+key, or `unparametrized`. The fingerprint is the one `SHOW WASM PROCESSOR <processor> STATE` names
 the branch's entry by, and a diagnostic never contains the key's field values, which the branch
 schema may declare `SENSITIVE`. `<export>` names the
 guest export whose call failed, or the export that runs the failed operation. `<revision>` appears

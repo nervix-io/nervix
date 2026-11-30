@@ -351,7 +351,7 @@ impl Runtime {
                 ingestor.runtime_key(),
                 IngestorRuntime {
                     shutdown,
-                    branched: Vec::new(),
+                    parametrized: Vec::new(),
                     tasks: Vec::new(),
                     domain_offsets: None,
                 },
@@ -467,7 +467,7 @@ mod tests {
                 "events",
             )))
             .with_flush_policy(FlushPolicy::Immediate)
-            .with_branch(OutputBranch::Unbranched),
+            .with_parametrization(RouteParametrization::Unparametrized),
             input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
                 source: entity,
                 codec: named("json"),
@@ -511,7 +511,7 @@ mod tests {
                 name: named("events"),
                 schema: named("payload"),
                 buffer: nonzero_ext::nonzero!(2usize),
-                branching: nervix_models::RelayBranching::unbranched(),
+                parametrization: nervix_models::RelayParametrization::unparametrized(),
                 materialized_state: None,
             }),
             client_model,

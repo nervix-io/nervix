@@ -5,7 +5,7 @@ Nervix is experimental software in active development. It is intended for evalua
 This section takes you from nothing to a running Nervix graph. It is a hands-on tutorial: each
 step is a small, complete change that you apply to a live single-node cluster and verify before
 moving on. You build one graph throughout — it starts as a trivial pass-through pipeline and grows
-into a branched graph with conditional routing and structured error handling.
+into a parametrized graph with conditional routing and structured error handling.
 
 - [Installation](./quickstart-installation.md): getting Nervix onto your machine
 - [Running Nervix](./quickstart-running.md): starting a single-node server, connecting a client,
@@ -14,7 +14,7 @@ into a branched graph with conditional routing and structured error handling.
   Kafka topic and publish them to a Redis Pub/Sub channel
 - [Conditional Routing](./quickstart-conditional-routing.md): split the stream with a junction,
   route filters, and computed fields
-- [Branched Processing](./quickstart-branched-processing.md): partition the stream per customer
+- [Parametrized Processing](./quickstart-branched-processing.md): partition the stream per customer
   and deduplicate independently inside each branch
 - [Error Routes](./quickstart-error-routes.md): capture failing records as structured errors on a
   dead-letter relay

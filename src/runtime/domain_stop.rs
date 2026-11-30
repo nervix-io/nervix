@@ -372,7 +372,7 @@ impl Runtime {
         self.inner.domains.get(domain)?.stop_teardown
     }
 
-    /// How the branched routes of `domain` end when its execution stops: at once when an enforced
+    /// How the parametrized routes of `domain` end when its execution stops: at once when an enforced
     /// stop tears the domain down, and by finishing what they hold for every other teardown.
     pub(in crate::runtime) fn domain_route_stop(&self, domain: &DomainName) -> RouteStop {
         match self.stop_teardown(domain) {

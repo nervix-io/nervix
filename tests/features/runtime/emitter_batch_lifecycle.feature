@@ -24,14 +24,14 @@ Feature: Emitter batch lifecycle
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_source CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_source TOPIC 'batch_shutdown_in_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'batch_shutdown_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 50ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
@@ -80,13 +80,13 @@ Feature: Emitter batch lifecycle
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge batch-move-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
@@ -162,8 +162,8 @@ Feature: Emitter batch lifecycle
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY settings SCHEMA tenant_configuration BRANCHED BY by_tenant
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY settings SCHEMA tenant_configuration PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge batch-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -172,14 +172,14 @@ Feature: Emitter batch lifecycle
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TIMESTAMP NOW
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR configuration_ingestor
         FROM configuration_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING configuration_codec
         TIMESTAMP NOW
-        TO settings INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO settings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
@@ -260,14 +260,14 @@ Feature: Emitter batch lifecycle
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1 EVICT LRU;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge batch-lifecycle-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
-          INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+          INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
@@ -327,7 +327,7 @@ Feature: Emitter batch lifecycle
       | 3            | node-2      | node-1        |                                     | {"seq":5,"tenant":"acme"}                             | {"seq":6,"tenant":"acme"} |
 
   @emitter_batch_lifecycle
-  Scenario Outline: Each source retains its own branches beside an unbranched input
+  Scenario Outline: Each source retains its own branches beside an unparametrized input
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -345,9 +345,9 @@ Feature: Emitter batch lifecycle
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER first_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1 EVICT LRU;
       CREATE PARAMETRIZER second_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1 EVICT LRU;
-      CREATE RELAY plain_events SCHEMA event UNBRANCHED;
-      CREATE RELAY first_events SCHEMA event BRANCHED BY first_tenant;
-      CREATE RELAY second_events SCHEMA event BRANCHED BY second_tenant;
+      CREATE RELAY plain_events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY first_events SCHEMA event PARAMETRIZED BY first_tenant;
+      CREATE RELAY second_events SCHEMA event PARAMETRIZED BY second_tenant;
       CREATE VHOST edge batch-source-retention-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT plain_ingress ON edge PATH '/plain';
       CREATE HTTP ENDPOINT first_ingress ON edge PATH '/first';
@@ -355,18 +355,18 @@ Feature: Emitter batch lifecycle
       CREATE HTTP ENDPOINT INGESTOR plain_ingestor
         FROM plain_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO plain_events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO plain_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR first_ingestor
         FROM first_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO first_events INHERIT ALL BRANCHED BY first_tenant SET tenant = message.tenant
+        TO first_events INHERIT ALL PARAMETRIZED BY first_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR second_ingestor
         FROM second_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO second_events INHERIT ALL BRANCHED BY second_tenant SET tenant = message.tenant
+        TO second_events INHERIT ALL PARAMETRIZED BY second_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
@@ -444,14 +444,14 @@ Feature: Emitter batch lifecycle
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 400s;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge batch-expiry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TIMESTAMP NOW
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
@@ -522,8 +522,8 @@ Feature: Emitter batch lifecycle
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 400s;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY settings SCHEMA tenant_configuration BRANCHED BY by_tenant
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY settings SCHEMA tenant_configuration PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge batch-wait-expiry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -532,14 +532,14 @@ Feature: Emitter batch lifecycle
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TIMESTAMP NOW
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR configuration_ingestor
         FROM configuration_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING configuration_codec
         TIMESTAMP NOW
-        TO settings INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO settings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
@@ -610,14 +610,14 @@ Feature: Emitter batch lifecycle
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_source CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_source TOPIC 'batch_policy_in_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'batch_policy_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 50ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
@@ -734,7 +734,7 @@ Feature: Emitter batch lifecycle
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_source CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_source TOPIC 'batch_stop_in_{{test_id}}'
@@ -742,7 +742,7 @@ Feature: Emitter batch lifecycle
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 50ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TIMESTAMP NOW
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',

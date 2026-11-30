@@ -39,18 +39,18 @@ Feature: Duration values
       CREATE JAQ JSON CODEC job_codec TO SCHEMA job WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY jobs SCHEMA job BRANCHED BY by_tenant;
-      CREATE RELAY job_plans SCHEMA job_plan BRANCHED BY by_tenant;
-      CREATE RELAY quick_plans SCHEMA quick_plan BRANCHED BY by_tenant;
+      CREATE RELAY jobs SCHEMA job PARAMETRIZED BY by_tenant;
+      CREATE RELAY job_plans SCHEMA job_plan PARAMETRIZED BY by_tenant;
+      CREATE RELAY quick_plans SCHEMA quick_plan PARAMETRIZED BY by_tenant;
       CREATE VHOST edge duration-values-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/jobs';
       CREATE HTTP ENDPOINT INGESTOR job_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
-        TO jobs INHERIT ALL BRANCHED BY by_tenant
+        TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION plan_jobs FROM jobs BRANCHED BY by_tenant
+      CREATE JUNCTION plan_jobs FROM jobs PARAMETRIZED BY by_tenant
         TO job_plans
           SET tenant = input.tenant,
               id = input.id,
@@ -124,8 +124,8 @@ Feature: Duration values
       CREATE JAQ JSON CODEC sample_codec TO SCHEMA sample WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA window_branch (window DURATION);
       CREATE PARAMETRIZER by_window SCHEMA window_branch TTL 5m;
-      CREATE RELAY timed_samples SCHEMA timed_sample BRANCHED BY by_window;
-      CREATE RELAY window_counts SCHEMA window_count BRANCHED BY by_window;
+      CREATE RELAY timed_samples SCHEMA timed_sample PARAMETRIZED BY by_window;
+      CREATE RELAY window_counts SCHEMA window_count PARAMETRIZED BY by_window;
       CREATE VHOST edge duration-branches-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/samples';
       CREATE HTTP ENDPOINT INGESTOR sample_ingestor FROM ingress MODE NO ACK
@@ -133,13 +133,13 @@ Feature: Duration values
         TO timed_samples
           SET id = input.id,
               window = CASE WHEN input.priority > 5 THEN 5m ELSE 1h END
-          BRANCHED BY by_window
+          PARAMETRIZED BY by_window
           SET window = message.window
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR count_windows FROM timed_samples WIDTH 2 MESSAGES STEP 2 MESSAGES
-        BRANCHED BY by_window TO window_counts
+        PARAMETRIZED BY by_window TO window_counts
         SET window = FIRST(input.window),
             samples = COUNT(input.id),
             first_id = FIRST(input.id)
@@ -185,9 +185,9 @@ Feature: Duration values
       CREATE JAQ JSON CODEC request_codec TO SCHEMA request WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY timed_requests SCHEMA timed_request BRANCHED BY by_tenant;
-      CREATE RELAY first_waits SCHEMA first_wait BRANCHED BY by_tenant;
-      CREATE RELAY ordered_waits SCHEMA first_wait BRANCHED BY by_tenant;
+      CREATE RELAY timed_requests SCHEMA timed_request PARAMETRIZED BY by_tenant;
+      CREATE RELAY first_waits SCHEMA first_wait PARAMETRIZED BY by_tenant;
+      CREATE RELAY ordered_waits SCHEMA first_wait PARAMETRIZED BY by_tenant;
       CREATE VHOST edge duration-keys-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/requests';
       CREATE HTTP ENDPOINT INGESTOR request_ingestor FROM ingress MODE NO ACK
@@ -196,7 +196,7 @@ Feature: Duration values
           SET tenant = input.tenant,
               id = input.id,
               wait = CASE WHEN input.priority > 5 THEN 30s ELSE 2m END
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
@@ -204,13 +204,13 @@ Feature: Duration values
       CREATE DEDUPLICATOR first_per_wait FROM timed_requests
         DEDUPLICATE ON input.wait
         MAX TIME 10m
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO first_waits INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE REORDERER order_by_wait FROM timed_requests
         COLLECT FOR 2s MAX BATCH SIZE 1MiB
         BY input.wait
         MAX TIME 10m
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO ordered_waits INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION first_waits_subscription TO first_waits;
       START;
@@ -263,9 +263,9 @@ Feature: Duration values
       CREATE JAQ JSON CODEC attempt_codec TO SCHEMA attempt WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 4 EVICT LRU;
-      CREATE RELAY timed_attempts SCHEMA timed_attempt BRANCHED BY by_tenant;
-      CREATE RELAY wait_summaries SCHEMA wait_summary BRANCHED BY by_tenant;
-      CREATE RELAY wait_sketches SCHEMA wait_sketch BRANCHED BY by_tenant;
+      CREATE RELAY timed_attempts SCHEMA timed_attempt PARAMETRIZED BY by_tenant;
+      CREATE RELAY wait_summaries SCHEMA wait_summary PARAMETRIZED BY by_tenant;
+      CREATE RELAY wait_sketches SCHEMA wait_sketch PARAMETRIZED BY by_tenant;
       CREATE VHOST edge duration-windows-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/attempts';
       CREATE HTTP ENDPOINT INGESTOR attempt_ingestor FROM ingress MODE NO ACK
@@ -274,13 +274,13 @@ Feature: Duration values
           SET tenant = input.tenant,
               id = input.id,
               wait = CASE input.priority WHEN 1 THEN 2m WHEN 2 THEN 750ms ELSE 45s END
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR summarize_waits FROM timed_attempts WIDTH 3 MESSAGES STEP 3 MESSAGES
-        BRANCHED BY by_tenant TO wait_summaries
+        PARAMETRIZED BY by_tenant TO wait_summaries
         SET tenant = FIRST(input.tenant),
             shortest = MIN(input.wait),
             longest = MAX(input.wait),
@@ -292,7 +292,7 @@ Feature: Duration values
             attempts = COUNT(input.wait)
         ON MESSAGE ERROR LOG;
       CREATE WINDOW PROCESSOR sketch_waits FROM timed_attempts WIDTH 10s DURATION STEP 5s DURATION
-        MAX STATE SIZE 1MiB BRANCHED BY by_tenant TO wait_sketches
+        MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO wait_sketches
         SET tenant = FIRST(input.tenant),
             distinct_waits = APPROX_COUNT_DISTINCT(input.wait, 10),
             frequent_waits = APPROX_TOP_K(input.wait, 2, 16)
@@ -335,9 +335,9 @@ Feature: Duration values
       CREATE JAQ JSON CODEC call_codec TO SCHEMA call WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY policies SCHEMA policy BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY calls SCHEMA call BRANCHED BY by_tenant;
-      CREATE RELAY judged_calls SCHEMA judged_call BRANCHED BY by_tenant;
+      CREATE RELAY policies SCHEMA policy PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY calls SCHEMA call PARAMETRIZED BY by_tenant;
+      CREATE RELAY judged_calls SCHEMA judged_call PARAMETRIZED BY by_tenant;
       CREATE VHOST edge duration-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT policy_ingress ON edge PATH '/policies';
       CREATE HTTP ENDPOINT call_ingress ON edge PATH '/calls';
@@ -346,18 +346,18 @@ Feature: Duration values
         TO policies
           SET tenant = input.tenant,
               timeout = IF input.level > 1 THEN 1m 30s ELSE 10s END
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR call_ingestor FROM call_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING call_codec
-        TO calls INHERIT ALL BRANCHED BY by_tenant
+        TO calls INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION judge_calls FROM calls BRANCHED BY by_tenant
+      CREATE JUNCTION judge_calls FROM calls PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE policies REQUIRED WAIT
         TO judged_calls
           SET tenant = input.tenant,
@@ -398,7 +398,7 @@ Feature: Duration values
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA timed (id STRING, wait DURATION);
-      CREATE RELAY timed_events SCHEMA timed UNBRANCHED;
+      CREATE RELAY timed_events SCHEMA timed UNPARAMETRIZED;
       CREATE POSTGRES CLIENT postgres_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'postgres://test:test@127.0.0.1:5432/test?sslmode=disable' };
       CREATE MYSQL CLIENT mysql_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'mysql://test:test@127.0.0.1:3306/test' };
       CREATE CLICKHOUSE CLIENT clickhouse_main CONFIG { 'addr' = 'http://127.0.0.1:8123', 'user' = 'default', 'database' = 'test', 'timeout_ms' = '1000' };
@@ -426,12 +426,12 @@ Feature: Duration values
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA timed (id STRING, wait DURATION);
       CREATE SCHEMA plain (id STRING, count I64);
-      CREATE RELAY timed_events SCHEMA timed UNBRANCHED;
-      CREATE RELAY plain_events SCHEMA plain UNBRANCHED;
+      CREATE RELAY timed_events SCHEMA timed UNPARAMETRIZED;
+      CREATE RELAY plain_events SCHEMA plain UNPARAMETRIZED;
       """
     When these Plexus commands fail with "<diagnostic>"
       """
-      CREATE JUNCTION check_wait FROM timed_events UNBRANCHED TO <target> SET id = input.id, <assignment> FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE JUNCTION check_wait FROM timed_events UNPARAMETRIZED TO <target> SET id = input.id, <assignment> FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
 
     Examples:

@@ -2,7 +2,7 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Incomplete relay editor state — its schema and branch references, the branching
+//! - **Owns.** Incomplete relay editor state — its schema and branch references, the parametrization
 //!   decision, capacity, and materialized state — and its one-way conversion into the current
 //!   relay Model.
 //! - **Depends on.** Vocabulary Models and names, and the create dialog's selected references.
@@ -17,8 +17,8 @@ use std::num::NonZeroUsize;
 
 use error_stack::Report;
 use nervix_models::{
-    CreateRelay, MaterializedRelayState, ModelKind, NodeRef, ParametrizerName, RelayBranching,
-    RelayName, SchemaName, default_relay_buffer,
+    CreateRelay, MaterializedRelayState, ModelKind, NodeRef, ParametrizerName, RelayName,
+    RelayParametrization, SchemaName, default_relay_buffer,
 };
 use thiserror::Error;
 
@@ -29,7 +29,7 @@ pub(super) struct RelayDraft {
     pub(super) name: String,
     pub(super) if_not_exists: bool,
     pub(super) schema: Option<SelectedReference<SchemaName>>,
-    pub(super) branching: BranchingDraft,
+    pub(super) parametrization: RelayParametrizationDraft,
     pub(super) capacity: String,
     /// No materialized state is a relay's own valid configuration, not a missing choice.
     pub(super) materialized_state: Option<MaterializedRelayState>,
@@ -42,44 +42,44 @@ impl Default for RelayDraft {
             name: String::new(),
             if_not_exists: false,
             schema: None,
-            branching: BranchingDraft::Unselected,
+            parametrization: RelayParametrizationDraft::Unselected,
             capacity: default_relay_buffer().to_string(),
             materialized_state: None,
         }
     }
 }
 
-/// How a relay's records are branched, as far as the operator has decided. Choosing nothing and
-/// choosing unbranched execution are different states, so a relay never becomes unbranched by
+/// How a relay's records are parametrized, as far as the operator has decided. Choosing nothing and
+/// choosing unparametrized execution are different states, so a relay never becomes unparametrized by
 /// omission.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum BranchingDraft {
+pub(super) enum RelayParametrizationDraft {
     Unselected,
-    Unbranched,
-    /// `BRANCHED BY`, together with the branch its picker selected once there is one.
-    BranchedBy(Option<SelectedReference<ParametrizerName>>),
+    Unparametrized,
+    /// `PARAMETRIZED BY`, together with the branch its picker selected once there is one.
+    ParametrizedBy(Option<SelectedReference<ParametrizerName>>),
 }
 
-impl BranchingDraft {
-    pub(super) fn is_unbranched(&self) -> bool {
+impl RelayParametrizationDraft {
+    pub(super) fn is_unparametrized(&self) -> bool {
         match self {
-            Self::Unbranched => true,
-            Self::Unselected | Self::BranchedBy(_) => false,
+            Self::Unparametrized => true,
+            Self::Unselected | Self::ParametrizedBy(_) => false,
         }
     }
 
-    pub(super) fn is_branched(&self) -> bool {
+    pub(super) fn is_parametrized(&self) -> bool {
         match self {
-            Self::BranchedBy(_) => true,
-            Self::Unselected | Self::Unbranched => false,
+            Self::ParametrizedBy(_) => true,
+            Self::Unselected | Self::Unparametrized => false,
         }
     }
 
     /// The branch the picker selected, whether or not it still belongs to the draft's domain.
     pub(super) fn selected_parametrizer(&self) -> Option<&SelectedReference<ParametrizerName>> {
         match self {
-            Self::BranchedBy(branch) => branch.as_ref(),
-            Self::Unselected | Self::Unbranched => None,
+            Self::ParametrizedBy(branch) => branch.as_ref(),
+            Self::Unselected | Self::Unparametrized => None,
         }
     }
 }
@@ -100,27 +100,27 @@ impl RelayDraft {
         }
     }
 
-    pub(super) fn choose_unbranched(&mut self) {
-        self.branching = BranchingDraft::Unbranched;
+    pub(super) fn choose_unparametrized(&mut self) {
+        self.parametrization = RelayParametrizationDraft::Unparametrized;
     }
 
-    /// Chooses `BRANCHED BY`. Choosing it again keeps the branch already selected.
-    pub(super) fn choose_branched(&mut self) {
-        if let BranchingDraft::BranchedBy(_) = self.branching {
+    /// Chooses `PARAMETRIZED BY`. Choosing it again keeps the branch already selected.
+    pub(super) fn choose_parametrized(&mut self) {
+        if let RelayParametrizationDraft::ParametrizedBy(_) = self.parametrization {
             return;
         }
-        self.branching = BranchingDraft::BranchedBy(None);
+        self.parametrization = RelayParametrizationDraft::ParametrizedBy(None);
     }
 
-    pub(super) fn select_branch(&mut self, node: &NodeRef) {
+    pub(super) fn select_parametrizer(&mut self, node: &NodeRef) {
         if node.kind == ModelKind::Parametrizer {
             let parametrizer = SelectedReference::chosen(ParametrizerName::from(&node.identifier));
-            self.branching = BranchingDraft::BranchedBy(Some(parametrizer));
+            self.parametrization = RelayParametrizationDraft::ParametrizedBy(Some(parametrizer));
         }
     }
 
     pub(super) fn selects_branch(&self, node: &NodeRef) -> bool {
-        match self.branching.selected_parametrizer() {
+        match self.parametrization.selected_parametrizer() {
             Some(branch) => branch.selects(ModelKind::Parametrizer, node),
             None => false,
         }
@@ -132,7 +132,7 @@ impl RelayDraft {
         if let Some(schema) = &mut self.schema {
             schema.invalidate();
         }
-        if let BranchingDraft::BranchedBy(Some(branch)) = &mut self.branching {
+        if let RelayParametrizationDraft::ParametrizedBy(Some(branch)) = &mut self.parametrization {
             branch.invalidate();
         }
     }
@@ -146,19 +146,19 @@ impl RelayDraft {
         let Some(schema) = schema.current_name() else {
             return Err(Report::new(RelayDraftError::SchemaChanged));
         };
-        let branching = match &self.branching {
-            BranchingDraft::Unselected => {
-                return Err(Report::new(RelayDraftError::BranchingRequired));
+        let parametrization = match &self.parametrization {
+            RelayParametrizationDraft::Unselected => {
+                return Err(Report::new(RelayDraftError::ParametrizationRequired));
             }
-            BranchingDraft::Unbranched => RelayBranching::unbranched(),
-            BranchingDraft::BranchedBy(None) => {
-                return Err(Report::new(RelayDraftError::BranchRequired));
+            RelayParametrizationDraft::Unparametrized => RelayParametrization::unparametrized(),
+            RelayParametrizationDraft::ParametrizedBy(None) => {
+                return Err(Report::new(RelayDraftError::ParametrizerRequired));
             }
-            BranchingDraft::BranchedBy(Some(branch)) => {
+            RelayParametrizationDraft::ParametrizedBy(Some(branch)) => {
                 let Some(branch) = branch.current_name() else {
-                    return Err(Report::new(RelayDraftError::BranchChanged));
+                    return Err(Report::new(RelayDraftError::ParametrizerChanged));
                 };
-                RelayBranching::branched_by(branch.clone())
+                RelayParametrization::parametrized_by(branch.clone())
             }
         };
         let buffer = self
@@ -171,7 +171,7 @@ impl RelayDraft {
             name,
             schema: schema.clone(),
             buffer,
-            branching,
+            parametrization,
             materialized_state: self.materialized_state.clone(),
         })
     }
@@ -185,12 +185,12 @@ pub(super) enum RelayDraftError {
     SchemaRequired,
     #[error("The selected schema belongs to a changed context; select it again")]
     SchemaChanged,
-    #[error("Choose UNBRANCHED or a parametrizer")]
-    BranchingRequired,
-    #[error("Choose a parametrizer for BRANCHED BY")]
-    BranchRequired,
-    #[error("The selected branch belongs to a changed context; select it again")]
-    BranchChanged,
+    #[error("Choose UNPARAMETRIZED or a parametrizer")]
+    ParametrizationRequired,
+    #[error("Choose a parametrizer for PARAMETRIZED BY")]
+    ParametrizerRequired,
+    #[error("The selected parametrizer belongs to a changed context; select it again")]
+    ParametrizerChanged,
     #[error("Capacity must be a positive integer")]
     Capacity,
 }
@@ -206,12 +206,12 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
         CreateStatement, MaterializedRelayState, Model, ModelKind, ModelName, NodeRef,
-        ParametrizerName, RelayBranching, RequestedResourceVersion, SchemaName, Statement,
+        ParametrizerName, RelayParametrization, RequestedResourceVersion, SchemaName, Statement,
     };
     use nervix_plexus::client_statement::{ClientStatement, parse_client_statement};
     use strum::IntoEnumIterator as _;
 
-    use super::{BranchingDraft, RelayDraft, RelayDraftError};
+    use super::{RelayDraft, RelayDraftError, RelayParametrizationDraft};
 
     fn node(kind: ModelKind, name: &str) -> NodeRef {
         NodeRef::new(
@@ -242,23 +242,23 @@ mod tests {
     }
 
     #[test]
-    fn every_branching_and_materialized_state_becomes_the_exact_relay_model() {
+    fn every_parametrization_and_materialized_state_becomes_the_exact_relay_model() {
         let mut draft = RelayDraft {
             name: "orders".to_string(),
             ..RelayDraft::default()
         };
         assert_eq!(draft.capacity, "1");
         draft.select_schema(&node(ModelKind::Schema, "order_record"));
-        draft.choose_branched();
-        draft.select_branch(&node(ModelKind::Parametrizer, "by_tenant"));
-        draft.choose_branched();
+        draft.choose_parametrized();
+        draft.select_parametrizer(&node(ModelKind::Parametrizer, "by_tenant"));
+        draft.choose_parametrized();
         draft.capacity = " 4 ".to_string();
         for state in MaterializedRelayState::iter() {
             draft.materialized_state = Some(state.clone());
-            let relay = draft.build().assured("the branched draft is complete");
+            let relay = draft.build().assured("the parametrized draft is complete");
             assert_eq!(
-                relay.branching,
-                RelayBranching::branched_by(
+                relay.parametrization,
+                RelayParametrization::parametrized_by(
                     ParametrizerName::parse("by_tenant").assured("valid branch name")
                 )
             );
@@ -267,26 +267,28 @@ mod tests {
             let source = assert_canonical_round_trip(Model::Relay(relay), true);
             assert_eq!(
                 source,
-                "CREATE IF NOT EXISTS RELAY orders SCHEMA order_record BRANCHED BY by_tenant \
+                "CREATE IF NOT EXISTS RELAY orders SCHEMA order_record PARAMETRIZED BY by_tenant \
                  CAPACITY 4 WITH MATERIALIZED STATE LAST BY TIMESTAMP;"
             );
         }
 
-        draft.choose_unbranched();
+        draft.choose_unparametrized();
         draft.materialized_state = None;
-        let relay = draft.build().assured("the unbranched draft is complete");
+        let relay = draft
+            .build()
+            .assured("the unparametrized draft is complete");
         assert_eq!(
             relay.buffer,
             NonZeroUsize::new(4).assured("four is nonzero")
         );
         assert_eq!(
             assert_canonical_round_trip(Model::Relay(relay), false),
-            "CREATE RELAY orders SCHEMA order_record UNBRANCHED CAPACITY 4;"
+            "CREATE RELAY orders SCHEMA order_record UNPARAMETRIZED CAPACITY 4;"
         );
     }
 
     #[test]
-    fn unselected_branching_and_missing_references_remain_explicit_errors() {
+    fn unselected_parametrization_and_missing_references_remain_explicit_errors() {
         let mut draft = RelayDraft {
             name: "not a relay".to_string(),
             ..RelayDraft::default()
@@ -297,13 +299,16 @@ mod tests {
         draft.select_schema(&node(ModelKind::Relay, "order_record"));
         assert_eq!(draft_error(&draft), RelayDraftError::SchemaRequired);
         draft.select_schema(&node(ModelKind::Schema, "order_record"));
-        assert_eq!(draft.branching, BranchingDraft::Unselected);
-        assert_eq!(draft_error(&draft), RelayDraftError::BranchingRequired);
-        draft.choose_branched();
-        assert_eq!(draft_error(&draft), RelayDraftError::BranchRequired);
-        draft.select_branch(&node(ModelKind::Schema, "by_tenant"));
-        assert_eq!(draft_error(&draft), RelayDraftError::BranchRequired);
-        draft.select_branch(&node(ModelKind::Parametrizer, "by_tenant"));
+        assert_eq!(draft.parametrization, RelayParametrizationDraft::Unselected);
+        assert_eq!(
+            draft_error(&draft),
+            RelayDraftError::ParametrizationRequired
+        );
+        draft.choose_parametrized();
+        assert_eq!(draft_error(&draft), RelayDraftError::ParametrizerRequired);
+        draft.select_parametrizer(&node(ModelKind::Schema, "by_tenant"));
+        assert_eq!(draft_error(&draft), RelayDraftError::ParametrizerRequired);
+        draft.select_parametrizer(&node(ModelKind::Parametrizer, "by_tenant"));
         draft.capacity = "0".to_string();
         assert_eq!(draft_error(&draft), RelayDraftError::Capacity);
         draft.capacity = "many".to_string();
@@ -319,11 +324,11 @@ mod tests {
             ..RelayDraft::default()
         };
         draft.select_schema(&schema);
-        draft.select_branch(&parametrizer);
+        draft.select_parametrizer(&parametrizer);
         assert!(draft.selects_schema(&schema));
         assert!(draft.selects_branch(&parametrizer));
-        assert!(draft.branching.is_branched());
-        assert!(!draft.branching.is_unbranched());
+        assert!(draft.parametrization.is_parametrized());
+        assert!(!draft.parametrization.is_unparametrized());
 
         draft.invalidate_references();
         assert!(!draft.selects_schema(&schema));
@@ -337,13 +342,13 @@ mod tests {
         );
         assert_eq!(draft_error(&draft), RelayDraftError::SchemaChanged);
         draft.select_schema(&schema);
-        assert_eq!(draft_error(&draft), RelayDraftError::BranchChanged);
-        draft.select_branch(&parametrizer);
+        assert_eq!(draft_error(&draft), RelayDraftError::ParametrizerChanged);
+        draft.select_parametrizer(&parametrizer);
         assert!(draft.build().is_ok());
 
-        draft.choose_unbranched();
+        draft.choose_unparametrized();
         assert!(!draft.selects_branch(&parametrizer));
-        assert_eq!(draft.branching.selected_parametrizer(), None);
+        assert_eq!(draft.parametrization.selected_parametrizer(), None);
         draft.invalidate_references();
         assert_eq!(draft_error(&draft), RelayDraftError::SchemaChanged);
         assert_eq!(

@@ -37,7 +37,7 @@ impl RetainedStateOpening {
 pub(super) struct ProcessorNodeBranch<'a> {
     /// The scheduled unit that runs the branch.
     pub(super) unit: Unit,
-    /// The branch's key, absent for unbranched execution.
+    /// The branch's key, absent for unparametrized execution.
     pub(super) key: &'a Option<BranchKey>,
     /// The incarnation of the branch lifetime, which its retained state belongs to.
     pub(super) incarnation: u64,
@@ -905,7 +905,7 @@ impl BranchTemplate {
         }
         let dispatcher = runtime.inner.remote_dispatcher.load();
         let physical_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
-        // Unbranched execution has no per-branch series: it records only the node's own.
+        // Unparametrized execution has no per-branch series: it records only the node's own.
         let branch = key.as_ref().map(BranchKey::fingerprint);
         let source_metrics =
             runtime

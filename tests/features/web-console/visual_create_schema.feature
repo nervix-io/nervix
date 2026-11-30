@@ -34,12 +34,12 @@ Feature: Web console visual schema and branch creation
     And selector ".prompt-row input" is filled with "SHOW CREATE PARAMETRIZER visual_by_tenant;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "CREATE PARAMETRIZER visual_by_tenant SCHEMA visual_branch_key TTL 5m;" exactly 2 times
-    When selector ".prompt-row input" is filled with "CREATE RELAY visual_relay SCHEMA visual_branch_key BRANCHED BY visual_by_tenant;"
+    When selector ".prompt-row input" is filled with "CREATE RELAY visual_relay SCHEMA visual_branch_key PARAMETRIZED BY visual_by_tenant;"
     And selector ".prompt-row input" is pressed with "Enter"
-    Then selector ".terminal" contains "CREATE RELAY visual_relay SCHEMA visual_branch_key BRANCHED BY visual_by_tenant;"
+    Then selector ".terminal" contains "CREATE RELAY visual_relay SCHEMA visual_branch_key PARAMETRIZED BY visual_by_tenant;"
     When selector ".prompt-row input" is filled with "SHOW CREATE RELAY visual_relay;"
     And selector ".prompt-row input" is pressed with "Enter"
-    Then selector ".terminal" contains "CREATE RELAY visual_relay SCHEMA visual_branch_key BRANCHED BY visual_by_tenant CAPACITY 1;"
+    Then selector ".terminal" contains "CREATE RELAY visual_relay SCHEMA visual_branch_key PARAMETRIZED BY visual_by_tenant CAPACITY 1;"
 
     Examples:
       | cluster_size |

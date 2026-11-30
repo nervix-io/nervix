@@ -931,7 +931,7 @@ impl SessionServiceImpl {
 #[cfg(test)]
 mod tests {
     use nervix_models::{
-        AckMode, BranchSelection, InferencerTensorElementType, InferencerTensorRepresentation,
+        AckMode, InferencerTensorElementType, InferencerTensorRepresentation, NodeParametrization,
         ProcessorInputs, ProcessorOutputs,
     };
     use nonzero_ext::nonzero;
@@ -1530,7 +1530,7 @@ mod tests {
             name: named("scoring"),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             resource: named("model"),
             resource_version: 1,
             file: "model.onnx".to_string(),

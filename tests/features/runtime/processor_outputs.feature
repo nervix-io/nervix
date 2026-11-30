@@ -29,10 +29,10 @@ Feature: Processor output routing
       CREATE WIRE JSON CODEC routed_event_codec
         FROM WIRE SCHEMA routed_event_wire
         TO SCHEMA routed_event;
-      CREATE RELAY source_events SCHEMA routed_event UNBRANCHED;
-      CREATE RELAY successful_events SCHEMA routed_event UNBRANCHED;
-      CREATE RELAY failing_events SCHEMA routed_event UNBRANCHED;
-      CREATE RELAY route_errors SCHEMA error_record UNBRANCHED;
+      CREATE RELAY source_events SCHEMA routed_event UNPARAMETRIZED;
+      CREATE RELAY successful_events SCHEMA routed_event UNPARAMETRIZED;
+      CREATE RELAY failing_events SCHEMA routed_event UNPARAMETRIZED;
+      CREATE RELAY route_errors SCHEMA error_record UNPARAMETRIZED;
       CREATE VHOST edge output-error-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -40,13 +40,13 @@ Feature: Processor output routing
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routed_event_codec
         TO source_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION project_events
         FROM source_events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO successful_events
           INHERIT ALL
           SET result = 10
@@ -104,9 +104,9 @@ Feature: Processor output routing
       CREATE WIRE JSON CODEC routed_event_codec
         FROM WIRE SCHEMA routed_event_wire
         TO SCHEMA routed_event;
-      CREATE RELAY incoming_events SCHEMA routed_event UNBRANCHED;
-      CREATE RELAY immediate_events SCHEMA routed_event UNBRANCHED;
-      CREATE RELAY delayed_events SCHEMA routed_event UNBRANCHED;
+      CREATE RELAY incoming_events SCHEMA routed_event UNPARAMETRIZED;
+      CREATE RELAY immediate_events SCHEMA routed_event UNPARAMETRIZED;
+      CREATE RELAY delayed_events SCHEMA routed_event UNPARAMETRIZED;
       CREATE VHOST edge output-flush-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -114,13 +114,13 @@ Feature: Processor output routing
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routed_event_codec
         TO incoming_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events
         FROM incoming_events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO immediate_events
           INHERIT ALL
           SET route = "immediate"
@@ -185,9 +185,9 @@ Feature: Processor output routing
       CREATE WIRE JSON CODEC routed_event_codec
         FROM WIRE SCHEMA routed_event_wire
         TO SCHEMA routed_event;
-      CREATE RELAY incoming_events SCHEMA routed_event UNBRANCHED;
-      CREATE RELAY immediate_events SCHEMA routed_event UNBRANCHED;
-      CREATE RELAY delayed_events SCHEMA routed_event UNBRANCHED;
+      CREATE RELAY incoming_events SCHEMA routed_event UNPARAMETRIZED;
+      CREATE RELAY immediate_events SCHEMA routed_event UNPARAMETRIZED;
+      CREATE RELAY delayed_events SCHEMA routed_event UNPARAMETRIZED;
       CREATE VHOST edge output-recovery-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -195,13 +195,13 @@ Feature: Processor output routing
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routed_event_codec
         TO incoming_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events
         FROM incoming_events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO immediate_events
           INHERIT ALL
           SET route = "immediate"
@@ -281,8 +281,8 @@ Feature: Processor output routing
         FROM WIRE SCHEMA event_wire
         TO SCHEMA event_in;
 
-      CREATE RELAY error_events SCHEMA event_projection UNBRANCHED;
-      CREATE RELAY audit_events SCHEMA event_projection UNBRANCHED;
+      CREATE RELAY error_events SCHEMA event_projection UNPARAMETRIZED;
+      CREATE RELAY audit_events SCHEMA event_projection UNPARAMETRIZED;
 
       CREATE VHOST edge http-ingestor-output-{{test_id}}.example.com;
 
@@ -299,14 +299,14 @@ Feature: Processor output routing
           SET route = "error",
               normalized = lower(trim(input.raw))
           WHERE input.level = "ERROR"
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         TO audit_events
           INHERIT id
           SET route = "audit",
               normalized = lower(trim(input.raw))
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -363,7 +363,7 @@ Feature: Processor output routing
       CREATE WIRE JSON CODEC source_event_codec
         FROM WIRE SCHEMA source_event_wire
         TO SCHEMA source_event;
-      CREATE RELAY projected_events SCHEMA projected_event UNBRANCHED;
+      CREATE RELAY projected_events SCHEMA projected_event UNPARAMETRIZED;
       CREATE VHOST edge sequential-set-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -372,7 +372,7 @@ Feature: Processor output routing
         TO projected_events
         INHERIT ALL
         SET amount = 1, amount = amount + 1
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -411,13 +411,13 @@ Feature: Processor output routing
       );
       CREATE RELAY source_events
         SCHEMA source_event
-        UNBRANCHED
+        UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY projected_events SCHEMA projected_event UNBRANCHED;
+      CREATE RELAY projected_events SCHEMA projected_event UNPARAMETRIZED;
       CREATE GENERATOR project_events
         USING MATERIALIZED STATE source_events
         EACH 100ms
-        UNBRANCHED
+        UNPARAMETRIZED
         TO projected_events
         SET note = relay_state.source_events.note
         FLUSH IMMEDIATE
@@ -455,11 +455,11 @@ Feature: Processor output routing
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA id_branch ( id STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_source_logs_a SCHEMA id_branch TTL 5m;
-        CREATE RELAY incoming_logs_a SCHEMA notification BRANCHED BY by_source_logs_a;
-        CREATE RELAY incoming_logs_b SCHEMA notification BRANCHED BY by_source_logs_a;
-        CREATE RELAY errors_ss SCHEMA notification BRANCHED BY by_source_logs_a;
-        CREATE RELAY warnings_ss SCHEMA notification BRANCHED BY by_source_logs_a;
-        CREATE RELAY info_ss SCHEMA notification BRANCHED BY by_source_logs_a;
+        CREATE RELAY incoming_logs_a SCHEMA notification PARAMETRIZED BY by_source_logs_a;
+        CREATE RELAY incoming_logs_b SCHEMA notification PARAMETRIZED BY by_source_logs_a;
+        CREATE RELAY errors_ss SCHEMA notification PARAMETRIZED BY by_source_logs_a;
+        CREATE RELAY warnings_ss SCHEMA notification PARAMETRIZED BY by_source_logs_a;
+        CREATE RELAY info_ss SCHEMA notification PARAMETRIZED BY by_source_logs_a;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress_a
         ON edge
@@ -472,7 +472,7 @@ Feature: Processor output routing
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming_logs_a
         INHERIT ALL
-        BRANCHED BY by_source_logs_a
+        PARAMETRIZED BY by_source_logs_a
         SET id = message.id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -482,7 +482,7 @@ Feature: Processor output routing
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming_logs_b
         INHERIT ALL
-        BRANCHED BY by_source_logs_a
+        PARAMETRIZED BY by_source_logs_a
         SET id = message.id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -490,7 +490,7 @@ Feature: Processor output routing
         CREATE DEDUPLICATOR log_splitter FROM incoming_logs_a WHERE input.level != "skip", incoming_logs_b WHERE input.level != "hold" FILTER WHERE input.active
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        BRANCHED BY by_source_logs_a
+        PARAMETRIZED BY by_source_logs_a
         TO errors_ss
         INHERIT ALL
         WHERE level = "error"
@@ -550,7 +550,7 @@ Feature: Processor output routing
       | 1            | 0             |
       | 3            | 0             |
 
-  Scenario Outline: Single processor output route preserves branching and applies destination rewrites
+  Scenario Outline: Single processor output route preserves parametrization and applies destination rewrites
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -584,8 +584,8 @@ Feature: Processor output routing
         TO SCHEMA notification_in;
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification_in BRANCHED BY by_http_notifications;
-        CREATE RELAY projected_notifications SCHEMA notification_out BRANCHED BY by_http_notifications;
+        CREATE RELAY notifications SCHEMA notification_in PARAMETRIZED BY by_http_notifications;
+        CREATE RELAY projected_notifications SCHEMA notification_out PARAMETRIZED BY by_http_notifications;
         CREATE VHOST edge http-output-route-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -595,7 +595,7 @@ Feature: Processor output routing
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_http_notifications
+          PARAMETRIZED BY by_http_notifications
           SET tenant = message.tenant,
               user_id = message.user_id
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -606,7 +606,7 @@ Feature: Processor output routing
         FILTER WHERE input.active
         DEDUPLICATE ON input.tenant, input.user_id
         MAX TIME 10m
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         TO projected_notifications
           INHERIT ALL EXCEPT raw, active
           SET normalized = lower(trim(input.raw)),
@@ -676,10 +676,10 @@ Feature: Processor output routing
         TO SCHEMA notification_in;
         CREATE IF NOT EXISTS SCHEMA id_branch ( id STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_source_logs SCHEMA id_branch TTL 5m;
-        CREATE RELAY incoming_logs SCHEMA notification_in BRANCHED BY by_source_logs;
-        CREATE RELAY errors_ss SCHEMA notification_out BRANCHED BY by_source_logs;
-        CREATE RELAY warnings_ss SCHEMA notification_out BRANCHED BY by_source_logs;
-        CREATE RELAY info_ss SCHEMA notification_out BRANCHED BY by_source_logs;
+        CREATE RELAY incoming_logs SCHEMA notification_in PARAMETRIZED BY by_source_logs;
+        CREATE RELAY errors_ss SCHEMA notification_out PARAMETRIZED BY by_source_logs;
+        CREATE RELAY warnings_ss SCHEMA notification_out PARAMETRIZED BY by_source_logs;
+        CREATE RELAY info_ss SCHEMA notification_out PARAMETRIZED BY by_source_logs;
         CREATE VHOST edge http-project-output-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -689,7 +689,7 @@ Feature: Processor output routing
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming_logs
           INHERIT ALL
-          BRANCHED BY by_source_logs
+          PARAMETRIZED BY by_source_logs
           SET id = message.id
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
@@ -699,7 +699,7 @@ Feature: Processor output routing
         FILTER WHERE input.active
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        BRANCHED BY by_source_logs
+        PARAMETRIZED BY by_source_logs
         TO errors_ss
           INHERIT ALL EXCEPT level, legacy
           SET severity = lower(input.level)
@@ -799,11 +799,11 @@ Feature: Processor output routing
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_branch_state SCHEMA tenant_branch TTL 5m;
         CREATE RELAY tenant_preferences
-        SCHEMA preference BRANCHED BY by_branch_state
+        SCHEMA preference PARAMETRIZED BY by_branch_state
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-        CREATE RELAY incoming SCHEMA notification BRANCHED BY by_branch_state;
-        CREATE RELAY primary_out SCHEMA notification BRANCHED BY by_branch_state;
-        CREATE RELAY audit_out SCHEMA notification BRANCHED BY by_branch_state;
+        CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_branch_state;
+        CREATE RELAY primary_out SCHEMA notification PARAMETRIZED BY by_branch_state;
+        CREATE RELAY audit_out SCHEMA notification PARAMETRIZED BY by_branch_state;
         CREATE VHOST edge http-branch-state-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT state_ingress ON edge PATH '/branch-state';
         CREATE HTTP ENDPOINT ingress ON edge PATH '/branch-input';
@@ -812,7 +812,7 @@ Feature: Processor output routing
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING preference_codec
         TO tenant_preferences
         INHERIT ALL
-        BRANCHED BY by_branch_state
+        PARAMETRIZED BY by_branch_state
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -822,7 +822,7 @@ Feature: Processor output routing
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming
         INHERIT ALL
-        BRANCHED BY by_branch_state
+        PARAMETRIZED BY by_branch_state
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -830,7 +830,7 @@ Feature: Processor output routing
         CREATE DEDUPLICATOR branch_state_fanout FROM incoming
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        BRANCHED BY by_branch_state
+        PARAMETRIZED BY by_branch_state
         USING MATERIALIZED STATE tenant_preferences REQUIRED WAIT
         TO primary_out
           INHERIT ALL

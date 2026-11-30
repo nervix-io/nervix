@@ -33,7 +33,7 @@ Feature: Web console visual creation with a delayed initial domain publication
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA initial_event (message STRING);
-      CREATE RELAY initial_input SCHEMA initial_event UNBRANCHED;
+      CREATE RELAY initial_input SCHEMA initial_event UNPARAMETRIZED;
       """
     And the web console is opened on the leader node with its initial session frames held
     Then selector ".domain-select" contains "loading domains"
@@ -58,7 +58,7 @@ Feature: Web console visual creation with a delayed initial domain publication
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA initial_key (tenant U32);
-      CREATE RELAY initial_events SCHEMA initial_key UNBRANCHED;
+      CREATE RELAY initial_events SCHEMA initial_key UNPARAMETRIZED;
       CREATE VHOST initial_host initial-{{test_id}}.example.com;
       CREATE RESOURCE initial_bundle;
       """

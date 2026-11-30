@@ -12,8 +12,8 @@ Feature: VM functions remain valid through public graph changes
       CREATE SCHEMA function_output (id STRING, result STRING);
       CREATE WIRE JSON SCHEMA function_wire MODE STRICT (id string, value string);
       CREATE WIRE JSON CODEC function_codec FROM WIRE SCHEMA function_wire TO SCHEMA function_input;
-      CREATE RELAY function_inputs SCHEMA function_input UNBRANCHED;
-      CREATE RELAY function_outputs SCHEMA function_output UNBRANCHED;
+      CREATE RELAY function_inputs SCHEMA function_input UNPARAMETRIZED;
+      CREATE RELAY function_outputs SCHEMA function_output UNPARAMETRIZED;
       CREATE VHOST edge vm-replan-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/functions';
       CREATE HTTP ENDPOINT INGESTOR ingestor
@@ -21,13 +21,13 @@ Feature: VM functions remain valid through public graph changes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING function_codec
         TO function_inputs
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION transform
         FROM function_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO function_outputs
           SET id = input.id,
               result = upper(input.value)
@@ -55,7 +55,7 @@ Feature: VM functions remain valid through public graph changes
       DROP JUNCTION transform;
       CREATE JUNCTION transform
         FROM function_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO function_outputs
           SET id = input.id,
               result = abs(input.value)
@@ -94,8 +94,8 @@ Feature: VM functions remain valid through public graph changes
       CREATE SCHEMA pattern_output (id STRING, result STRING);
       CREATE WIRE JSON SCHEMA pattern_wire MODE STRICT (id string, text string);
       CREATE WIRE JSON CODEC pattern_codec FROM WIRE SCHEMA pattern_wire TO SCHEMA pattern_input;
-      CREATE RELAY pattern_inputs SCHEMA pattern_input UNBRANCHED;
-      CREATE RELAY pattern_outputs SCHEMA pattern_output UNBRANCHED;
+      CREATE RELAY pattern_inputs SCHEMA pattern_input UNPARAMETRIZED;
+      CREATE RELAY pattern_outputs SCHEMA pattern_output UNPARAMETRIZED;
       CREATE VHOST edge vm-pattern-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/patterns';
       CREATE HTTP ENDPOINT INGESTOR ingestor
@@ -103,13 +103,13 @@ Feature: VM functions remain valid through public graph changes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING pattern_codec
         TO pattern_inputs
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION patternize
         FROM pattern_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO pattern_outputs
           SET id = input.id,
               result = regexp_replace(input.text, '^a', 'A')
@@ -132,7 +132,7 @@ Feature: VM functions remain valid through public graph changes
       DROP JUNCTION patternize;
       CREATE JUNCTION patternize
         FROM pattern_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO pattern_outputs
           SET id = input.id,
               result = regexp_replace(input.text, '^p', 'B')

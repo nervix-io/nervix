@@ -1,5 +1,5 @@
 //! Opaque drivers for measuring data-plane work the node admits through its bounded executor:
-//! preparing a branched entrypoint input, encoding an emitter's rows through a codec
+//! preparing a parametrized entrypoint input, encoding an emitter's rows through a codec
 //! transformation, and flushing those rows through the production emitter host.
 //!
 //! Layer: test harness.
@@ -27,7 +27,7 @@ use super::{
     BranchAckBoundary, BranchKey, CompiledCodec, DomainClockLifecycle, DomainRoutingSnapshot,
     EmitterConnectorContext, EmitterPublishBatch, Executor, RelayMessage, RelayRecordBatch,
     Runtime, SharedRemoteAckTiming, emitter_encoding::encode_pending_broker_payloads,
-    prepare_branched_entrypoint_input,
+    prepare_parametrized_entrypoint_input,
 };
 use crate::{
     runtime_ack::AckSet,
@@ -132,9 +132,9 @@ fn tenant_batches(
     batches
 }
 
-/// One branched entrypoint input, prepared into its branch batches through the executor as an
+/// One parametrized entrypoint input, prepared into its branch batches through the executor as an
 /// ingestor's route task prepares every input it forwards.
-pub struct BranchedInputBenchmark {
+pub struct ParametrizedInputBenchmark {
     runtime: nervix_primitives::runtime::Runtime,
     executor: Executor,
     /// The remote acknowledgement timing a route task keeps from its start.
@@ -142,7 +142,7 @@ pub struct BranchedInputBenchmark {
     input: RelayRecordBatch,
 }
 
-impl BranchedInputBenchmark {
+impl ParametrizedInputBenchmark {
     /// An input of `rows` rows spread evenly over `branches` branch keys.
     pub fn new(rows: usize, branches: usize) -> Self {
         let schema = benchmark_schema();
@@ -158,7 +158,7 @@ impl BranchedInputBenchmark {
 
     /// Prepare one copy of the input, and answer how many branch batches it produced.
     pub fn prepare(&self) -> usize {
-        let prepared = self.runtime.block_on(prepare_branched_entrypoint_input(
+        let prepared = self.runtime.block_on(prepare_parametrized_entrypoint_input(
             &self.executor,
             &self.ack_timing,
             self.input.clone(),

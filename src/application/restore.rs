@@ -928,8 +928,8 @@ mod backup_state_warning_tests {
 
         use meticulous::{OptionExt as _, ResultExt as _};
         use nervix_models::{
-            CreateRelay, CreateSchema, Model, ParametrizerName, RelayBranching, RelayName,
-            ResolvedBranching, SchemaName,
+            CreateRelay, CreateSchema, Model, ParametrizerName, RelayName, RelayParametrization,
+            ResolvedParametrization, SchemaName,
         };
 
         let parametrizer =
@@ -939,7 +939,7 @@ mod backup_state_warning_tests {
             name: RelayName::parse("events").assured("the test relay name is valid"),
             schema: SchemaName::parse("event").assured("the test schema name is valid"),
             buffer: NonZeroUsize::MIN,
-            branching: RelayBranching::branched_by(parametrizer.clone()),
+            parametrization: RelayParametrization::parametrized_by(parametrizer.clone()),
             materialized_state: None,
         };
         let node = ScheduledNode::new(Model::Relay(relay), SchemaFingerprint::from_digest([3; 32]));
@@ -954,7 +954,7 @@ mod backup_state_warning_tests {
         let count = nervix_models::ResolvedParametrizerPartitions::Direct(
             NonZeroU16::new(count).assured("the test partition count is positive"),
         );
-        node.with_resolved_branching(Some(ResolvedBranching::branched(
+        node.with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
             parametrizer,
             key_schema,
             count,

@@ -18,12 +18,12 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_fields ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_fields TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge explicit-keys-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE <connector> CLIENT destination CONFIG { <config> };
       CREATE <connector> TOPIC EMITTER keyed FROM events
@@ -89,12 +89,12 @@ Feature: Explicit emitter record keys and destination partitions
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_fields ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_fields TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge keyed-batches-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE <connector> CLIENT destination CONFIG { <config> };
       CREATE <connector> TOPIC EMITTER keyed FROM events
@@ -141,12 +141,12 @@ Feature: Explicit emitter record keys and destination partitions
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_fields ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_fields TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge explicit-partitions-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE <connector> CLIENT destination CONFIG { <config> };
       CREATE <connector> TOPIC EMITTER partitioned FROM events
@@ -197,12 +197,12 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge key-routing-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT destination CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER keyed FROM events
         TO destination TOPIC 'key_routing_{{test_id}}'
@@ -247,18 +247,18 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE SCHEMA location_fields ( zone I64, tenant STRING );
       CREATE PARAMETRIZER tenant_source SCHEMA tenant_fields TTL 5m PARTITIONS 4;
       CREATE PARAMETRIZER location_source SCHEMA location_fields TTL 5m;
-      CREATE RELAY first_events SCHEMA event BRANCHED BY tenant_source;
-      CREATE RELAY second_events SCHEMA event BRANCHED BY location_source;
+      CREATE RELAY first_events SCHEMA event PARAMETRIZED BY tenant_source;
+      CREATE RELAY second_events SCHEMA event PARAMETRIZED BY location_source;
       CREATE VHOST edge source-destinations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT first_intake ON edge PATH '/a';
       CREATE HTTP ENDPOINT second_intake ON edge PATH '/b';
       CREATE HTTP ENDPOINT INGESTOR first_source FROM first_intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO first_events INHERIT ALL BRANCHED BY tenant_source SET tenant = message.tenant
+        TO first_events INHERIT ALL PARAMETRIZED BY tenant_source SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR second_source FROM second_intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO second_events INHERIT ALL BRANCHED BY location_source
+        TO second_events INHERIT ALL PARAMETRIZED BY location_source
         SET zone = message.zone, tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE <connector> CLIENT destination CONFIG { <config> };
@@ -303,7 +303,7 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE WIRE JSON CODEC public_codec FROM WIRE SCHEMA public_wire TO SCHEMA public_event;
       CREATE SCHEMA tenant_fields ( tenant STRING SENSITIVE );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_fields TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA incoming BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA incoming PARAMETRIZED BY by_tenant;
       CREATE <connector> CLIENT destination CONFIG { <config> };
       """
     When these Plexus commands fail with "envelope KEY requires"
@@ -401,18 +401,18 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE SCHEMA location_fields ( zone I64, tenant STRING );
       CREATE PARAMETRIZER tenant_source SCHEMA tenant_fields TTL 5m PARTITIONS 4;
       CREATE PARAMETRIZER location_source SCHEMA location_fields TTL 5m;
-      CREATE RELAY first_events SCHEMA event BRANCHED BY tenant_source;
-      CREATE RELAY second_events SCHEMA event BRANCHED BY location_source;
+      CREATE RELAY first_events SCHEMA event PARAMETRIZED BY tenant_source;
+      CREATE RELAY second_events SCHEMA event PARAMETRIZED BY location_source;
       CREATE VHOST edge explicit-group-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT first_intake ON edge PATH '/a';
       CREATE HTTP ENDPOINT second_intake ON edge PATH '/b';
       CREATE HTTP ENDPOINT INGESTOR first_source FROM first_intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO first_events INHERIT ALL BRANCHED BY tenant_source SET tenant = message.tenant
+        TO first_events INHERIT ALL PARAMETRIZED BY tenant_source SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR second_source FROM second_intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO second_events INHERIT ALL BRANCHED BY location_source
+        TO second_events INHERIT ALL PARAMETRIZED BY location_source
         SET zone = message.zone, tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SQS CLIENT destination CONFIG {

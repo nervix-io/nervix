@@ -45,8 +45,8 @@ const WORKLOADS: [Workload; 2] = [
     },
     Workload {
         name: "model_batch",
-        query: "CREATE SCHEMA event ( seq I64 ); CREATE RELAY events SCHEMA event UNBRANCHED; \
-                CREATE RELAY copies SCHEMA event UNBRANCHED CAPACITY 4;",
+        query: "CREATE SCHEMA event ( seq I64 ); CREATE RELAY events SCHEMA event UNPARAMETRIZED; \
+                CREATE RELAY copies SCHEMA event UNPARAMETRIZED CAPACITY 4;",
     },
 ];
 

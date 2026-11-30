@@ -14,9 +14,9 @@ use std::{
 
 use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
 use nervix_models::{
-    AckMode, BranchKeyFingerprint, BranchSelection, ClusterNodeIdentity, ClusterNodeIncarnation,
-    ClusterNodeName, CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainSchedule,
-    DomainStartPoint, DomainState, DomainStatus, GeneralErrorPolicy, Model, ProcessorInputs,
+    AckMode, BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
+    CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainSchedule, DomainStartPoint,
+    DomainState, DomainStatus, GeneralErrorPolicy, Model, NodeParametrization, ProcessorInputs,
     ProcessorOutputs, RelayName, ResourceName, ResourceNodeState, ResourceNodeStatus,
     ResourceReplicaKey, ScheduledNode, SchemaFingerprint, WasmProcessorLimits, WasmProcessorName,
     WasmStateGeneration,
@@ -525,7 +525,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
             name: WasmProcessorName::parse("guest")?,
             from: ProcessorInputs::single(RelayName::parse("input")?),
             output_routes: ProcessorOutputs::single(RelayName::parse("output")?),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             resource: ResourceName::parse("guest_bundle")?,
             resource_version: 1,
             file: "processors/guest.wasm".to_string(),

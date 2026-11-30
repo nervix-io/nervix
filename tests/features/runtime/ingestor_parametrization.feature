@@ -1,5 +1,5 @@
-Feature: Ingestor branching
-  Scenario Outline: UNBRANCHED ingestors round-trip without synthetic branch schema
+Feature: Ingestor parametrization
+  Scenario Outline: UNPARAMETRIZED ingestors round-trip without synthetic branch schema
     Given a <cluster_size> node nervix cluster is started
     When these Plexus commands are executed on the leader node
       """
@@ -7,10 +7,10 @@ Feature: Ingestor branching
       CREATE SCHEMA notification ( user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
-      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNBRANCHED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR http_notifications;
       """
     Then the last command output contains
@@ -20,7 +20,7 @@ Feature: Ingestor branching
         DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -41,7 +41,7 @@ Feature: Ingestor branching
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification ( user_id I64 );
-      CREATE RELAY message SCHEMA notification UNBRANCHED;
+      CREATE RELAY message SCHEMA notification UNPARAMETRIZED;
       """
 
     Examples:
@@ -75,8 +75,8 @@ Feature: Ingestor branching
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA bucket_branch (bucket I64);
       CREATE PARAMETRIZER by_bucket SCHEMA bucket_branch TTL 5m;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_bucket;
-      CREATE RELAY branch_failures SCHEMA branch_failure UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_bucket;
+      CREATE RELAY branch_failures SCHEMA branch_failure UNPARAMETRIZED;
       CREATE VHOST edge ingestor-branch-error-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -84,7 +84,7 @@ Feature: Ingestor branching
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_batch_codec
         TO readings
           INHERIT ALL
-          BRANCHED BY by_bucket SET bucket = message.amount / message.divisor
+          PARAMETRIZED BY by_bucket SET bucket = message.amount / message.divisor
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR SEND TO branch_failures
           SET failed_id = input.id,

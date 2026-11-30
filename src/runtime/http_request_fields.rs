@@ -466,7 +466,7 @@ impl CompiledHttpRequestFields {
                 request,
                 &local_namespaces,
                 context.available_materialized_streams,
-                context.current_branching,
+                context.current_parametrization,
             )
             .change_context(HttpRequestFieldsError::MaterializedState {
                 emitter: emitter.clone(),
@@ -1068,7 +1068,7 @@ mod tests {
         let source = source_schema();
         let materialized = HashMap::default();
         let lookups = HashMap::default();
-        let branching = ResolvedBranching::unbranched();
+        let parametrization = ResolvedParametrization::unparametrized();
         let output = output.map(|output| RuntimeVmSchema {
             schema: output.arrow_schema(),
             sensitivity: output.vm_sensitivity(),
@@ -1088,7 +1088,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &materialized,
                 available_lookups: &lookups,
-                current_branching: &branching,
+                current_parametrization: &parametrization,
                 udfs: None,
             },
         )
@@ -1100,7 +1100,7 @@ mod tests {
         let source = source_schema();
         let materialized = HashMap::default();
         let lookups = HashMap::default();
-        let branching = ResolvedBranching::unbranched();
+        let parametrization = ResolvedParametrization::unparametrized();
         let plan = connector(
             "input.divisor",
             "'/events'",
@@ -1121,7 +1121,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &materialized,
                 available_lookups: &lookups,
-                current_branching: &branching,
+                current_parametrization: &parametrization,
                 udfs: None,
             },
         )

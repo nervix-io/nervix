@@ -1,15 +1,17 @@
-//! Resolved branch declaration operations.
+//! Resolved parametrization operations.
 //!
 //! Layer: vocabulary.
 //! - **Owns.** Branch identity, key-schema comparison and declared unit accessors.
-//! - **Depends on.** Typed branch declarations, schema definitions and vocabulary names.
+//! - **Depends on.** Typed parametrizations, schema definitions and vocabulary names.
 //! - **Must not know.** Registry validation, scheduling decisions or runtime tasks.
 
-use super::{FieldName, ParametrizerName, ResolvedBranching, ResolvedParametrizerPartitions, Unit};
+use super::{
+    FieldName, ParametrizerName, ResolvedParametrization, ResolvedParametrizerPartitions, Unit,
+};
 
-impl ResolvedBranching {
-    pub fn unbranched() -> Self {
-        Self::Unbranched
+impl ResolvedParametrization {
+    pub fn unparametrized() -> Self {
+        Self::Unparametrized
     }
 
     pub fn awaiting_topology(
@@ -28,16 +30,16 @@ impl ResolvedBranching {
 
     pub fn with_partitions(self, partitions: ResolvedParametrizerPartitions) -> Self {
         match self {
-            Self::Unbranched => Self::Unbranched,
+            Self::Unparametrized => Self::Unparametrized,
             Self::AwaitingTopology {
                 parametrizer,
                 schema,
             }
-            | Self::Branched {
+            | Self::Parametrized {
                 parametrizer,
                 schema,
                 ..
-            } => Self::Branched {
+            } => Self::Parametrized {
                 parametrizer,
                 schema,
                 partitions,
@@ -45,12 +47,12 @@ impl ResolvedBranching {
         }
     }
 
-    pub fn branched(
+    pub fn parametrized(
         parametrizer: ParametrizerName,
         schema: impl Into<crate::SchemaDefinition>,
         partitions: ResolvedParametrizerPartitions,
     ) -> Self {
-        Self::Branched {
+        Self::Parametrized {
             parametrizer,
             schema: schema.into(),
             partitions,
@@ -59,10 +61,9 @@ impl ResolvedBranching {
 
     pub fn parametrizer(&self) -> Option<&ParametrizerName> {
         match self {
-            Self::Unbranched => None,
-            Self::Branched { parametrizer, .. } | Self::AwaitingTopology { parametrizer, .. } => {
-                Some(parametrizer)
-            }
+            Self::Unparametrized => None,
+            Self::Parametrized { parametrizer, .. }
+            | Self::AwaitingTopology { parametrizer, .. } => Some(parametrizer),
         }
     }
 
@@ -72,36 +73,40 @@ impl ResolvedBranching {
         self.parametrizer() == other.parametrizer() && self.schema() == other.schema()
     }
 
-    /// The partitions of the branch, when the declaration is branched.
+    /// The partitions of the branch, when the declaration is parametrized.
     pub fn partitions(&self) -> Option<ResolvedParametrizerPartitions> {
         match self {
-            Self::Unbranched | Self::AwaitingTopology { .. } => None,
-            Self::Branched { partitions, .. } => Some(*partitions),
+            Self::Unparametrized | Self::AwaitingTopology { .. } => None,
+            Self::Parametrized { partitions, .. } => Some(*partitions),
         }
     }
 
     /// The units a relay of this declaration is scheduled as: one `Single` unit when it is
-    /// unbranched or its branch has one partition, and one `Partition` unit per partition
+    /// unparametrized or its branch has one partition, and one `Partition` unit per partition
     /// otherwise.
     pub fn units(&self) -> Vec<Unit> {
         match self {
-            Self::Unbranched => vec![Unit::SINGLE],
+            Self::Unparametrized => vec![Unit::SINGLE],
             Self::AwaitingTopology { .. } => Vec::new(),
-            Self::Branched { partitions, .. } => partitions.units(),
+            Self::Parametrized { partitions, .. } => partitions.units(),
         }
     }
 
     pub fn schema(&self) -> Option<&crate::SchemaDefinition> {
         match self {
-            Self::Unbranched => None,
-            Self::Branched { schema, .. } | Self::AwaitingTopology { schema, .. } => Some(schema),
+            Self::Unparametrized => None,
+            Self::Parametrized { schema, .. } | Self::AwaitingTopology { schema, .. } => {
+                Some(schema)
+            }
         }
     }
 
     pub fn fields(&self) -> &[crate::SchemaField] {
         match self {
-            Self::Unbranched => &[],
-            Self::Branched { schema, .. } | Self::AwaitingTopology { schema, .. } => &schema.fields,
+            Self::Unparametrized => &[],
+            Self::Parametrized { schema, .. } | Self::AwaitingTopology { schema, .. } => {
+                &schema.fields
+            }
         }
     }
 
@@ -109,7 +114,7 @@ impl ResolvedBranching {
         self.fields().iter().map(|field| &field.name)
     }
 
-    pub fn is_unbranched(&self) -> bool {
-        matches!(self, Self::Unbranched)
+    pub fn is_unparametrized(&self) -> bool {
+        matches!(self, Self::Unparametrized)
     }
 }

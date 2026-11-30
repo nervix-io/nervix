@@ -132,8 +132,8 @@ mod tests {
     fn statement(queue: &str, mode: &str) -> String {
         format!(
             "CREATE SQS QUEUE INGESTOR intake FROM sqs_main QUEUE '{queue}' INSTANCES 2 MODE \
-             {mode} ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNBRANCHED \
-             FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             {mode} ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL \
+             UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
         )
     }
 

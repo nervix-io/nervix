@@ -15,7 +15,8 @@ use super::{
     *,
 };
 use crate::registry::test_fixtures::{
-    branch, branch_schema_with_types, named, relay_branched_by, schema, wasm_processor_branched_by,
+    branch, branch_schema_with_types, named, relay_parametrized_by, schema,
+    wasm_processor_parametrized_by,
 };
 
 fn rebind_tls(version: RequestedResourceVersion, members: Option<Vec<NodeRef>>) -> Statement {
@@ -375,9 +376,9 @@ fn a_wasm_rebinding_reports_a_guest_state_reset_over_every_branch() {
             schema("event_schema"),
             branch_schema_with_types("tenant_schema", &[("tenant", ParseAsType::String)]),
             branch("by_tenant", "tenant_schema"),
-            relay_branched_by("raw_events", "event_schema", "by_tenant"),
-            relay_branched_by("filtered_events", "event_schema", "by_tenant"),
-            wasm_processor_branched_by(
+            relay_parametrized_by("raw_events", "event_schema", "by_tenant"),
+            relay_parametrized_by("filtered_events", "event_schema", "by_tenant"),
+            wasm_processor_parametrized_by(
                 "filter_events",
                 "raw_events",
                 "filtered_events",
@@ -455,9 +456,9 @@ fn a_wasm_rebinding_to_the_bound_version_reports_no_guest_state_reset() {
             schema("event_schema"),
             branch_schema_with_types("tenant_schema", &[("tenant", ParseAsType::String)]),
             branch("by_tenant", "tenant_schema"),
-            relay_branched_by("raw_events", "event_schema", "by_tenant"),
-            relay_branched_by("filtered_events", "event_schema", "by_tenant"),
-            wasm_processor_branched_by(
+            relay_parametrized_by("raw_events", "event_schema", "by_tenant"),
+            relay_parametrized_by("filtered_events", "event_schema", "by_tenant"),
+            wasm_processor_parametrized_by(
                 "filter_events",
                 "raw_events",
                 "filtered_events",

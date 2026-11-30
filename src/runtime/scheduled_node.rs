@@ -16,7 +16,7 @@ pub(super) struct ExecutionBuildDeps<'a> {
     pub(super) vm_settings: nervix_vm::VmSettings,
     pub(super) domain: &'a DomainName,
     pub(super) relay_schemas: &'a HashMap<RelayName, Arc<CompiledSchema>>,
-    pub(super) relay_branchings: &'a HashMap<RelayName, ResolvedBranching>,
+    pub(super) relay_parametrizations: &'a HashMap<RelayName, ResolvedParametrization>,
     pub(super) materialized_relay_specs: &'a HashMap<RelayName, RuntimeMaterializedRelaySpec>,
     pub(super) lookups: &'a HashMap<LookupName, Arc<LookupRuntime>>,
     pub(super) udfs: Option<&'a UdfExecutor>,
@@ -33,7 +33,7 @@ impl<'a> ExecutionBuildDeps<'a> {
             vm_settings,
             domain,
             relay_schemas: &routing.relay_schemas,
-            relay_branchings: &routing.relay_branchings,
+            relay_parametrizations: &routing.relay_parametrizations,
             materialized_relay_specs: &routing.materialized_stream_specs,
             lookups: &routing.lookups,
             udfs: Some(&routing.udfs),
@@ -44,7 +44,7 @@ impl<'a> ExecutionBuildDeps<'a> {
 #[derive(Debug, Clone)]
 pub(super) struct EmitterTaskDeps {
     pub(super) input_schema: Arc<CompiledSchema>,
-    pub(super) input_branching: ResolvedBranching,
+    pub(super) input_parametrization: ResolvedParametrization,
     pub(super) materialized_relay_specs: HashMap<RelayName, RuntimeMaterializedRelaySpec>,
     pub(super) lookups: HashMap<LookupName, Arc<LookupRuntime>>,
 }
@@ -236,7 +236,7 @@ mod tests {
     use nervix_models::{
         CreateClientKafka, CreateIngestor, FlushPolicy, GeneralErrorPolicy, IngestQuiesceMode,
         IngestorEntity, KafkaConsumerGroupName, KafkaIngestMode, KafkaIngestor, KafkaOffsetMode,
-        KafkaTopicIngestor, Model, OutputBranch, ParseAsType, ProcessorOutputs,
+        KafkaTopicIngestor, Model, ParseAsType, ProcessorOutputs, RouteParametrization,
     };
     use nonzero_ext::nonzero;
 
@@ -248,7 +248,7 @@ mod tests {
             name: named(name),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                 .with_flush_policy(FlushPolicy::Immediate)
-                .with_branch(OutputBranch::Unbranched),
+                .with_parametrization(RouteParametrization::Unparametrized),
             input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
                 source: IngestorEntity::Kafka(KafkaIngestor::Topic(KafkaTopicIngestor {
                     client: named("kafka"),

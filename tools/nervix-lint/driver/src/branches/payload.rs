@@ -19,7 +19,7 @@ pub(super) fn field(owner: &str, field: &str) -> bool {
             owner,
             "nervix_server::runtime::relay_batch::RelayRecordBatch"
                 | "nervix_server::runtime::relay_batch::UnkeyedRelayBatchParts"
-                | "nervix_server::runtime::ingest_group::BranchedEntrypointBatch"
+                | "nervix_server::runtime::ingest_group::EntrypointDispatchBatch"
                 | "nervix_server::runtime::correlator::CorrelatorMatchedBatch"
                 | "nervix_server::runtime::vm_input::VmInputProjectionSources"
                 | "nervix_server::runtime::filter_map::FilterMapBatchInputs"

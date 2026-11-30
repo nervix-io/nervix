@@ -26,17 +26,17 @@ Feature: Generator node
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY input_branch
+        PARAMETRIZED BY input_branch
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE RELAY generated_notifications
         SCHEMA notification
-        BRANCHED BY output_branch;
+        PARAMETRIZED BY output_branch;
 
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
         EACH 100ms
-        BRANCHED BY output_branch
+        PARAMETRIZED BY output_branch
         TO generated_notifications
           SET tenant = relay_state.notifications.tenant,
               amount = relay_state.notifications.amount
@@ -88,12 +88,12 @@ Feature: Generator node
 
       CREATE RELAY left_notifications
         SCHEMA notification
-        BRANCHED BY tenant_branch
+        PARAMETRIZED BY tenant_branch
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE RELAY generated_notifications
         SCHEMA generated_notification
-        BRANCHED BY tenant_branch;
+        PARAMETRIZED BY tenant_branch;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -107,7 +107,7 @@ Feature: Generator node
         TIMESTAMP NOW
         TO left_notifications
           INHERIT ALL
-          BRANCHED BY tenant_branch
+          PARAMETRIZED BY tenant_branch
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -116,7 +116,7 @@ Feature: Generator node
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE left_notifications
         EACH 100ms
-        BRANCHED BY tenant_branch
+        PARAMETRIZED BY tenant_branch
         TO generated_notifications
           SET tenant = relay_state.left_notifications.tenant,
               total = relay_state.left_notifications.amount
@@ -148,7 +148,7 @@ Feature: Generator node
 
   @execution_resource_plan
   Scenario Outline: Generator recreates only the evicted branch after restart
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -163,18 +163,18 @@ Feature: Generator node
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_branch_schema (tenant STRING);
       CREATE PARAMETRIZER tenant_branch SCHEMA tenant_branch_schema TTL 5m MAX BRANCHES 1 EVICT LRU;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY tenant_branch
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY tenant_branch
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY generated_notifications SCHEMA generated_notification BRANCHED BY tenant_branch;
+      CREATE RELAY generated_notifications SCHEMA generated_notification PARAMETRIZED BY tenant_branch;
       CREATE VHOST edge generator-lru-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR notification_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TIMESTAMP NOW
-        TO notifications INHERIT ALL BRANCHED BY tenant_branch
+        TO notifications INHERIT ALL PARAMETRIZED BY tenant_branch
           SET tenant = message.tenant FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms
-        BRANCHED BY tenant_branch
+        PARAMETRIZED BY tenant_branch
         TO generated_notifications
           SET tenant = branch.tenant, total = relay_state.notifications.amount
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
@@ -257,12 +257,12 @@ Feature: Generator node
 
       CREATE RELAY generator_metrics
         SCHEMA generator_metric
-        BRANCHED BY generator_tenant_branch
+        PARAMETRIZED BY generator_tenant_branch
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE RELAY projected_generator_metrics
         SCHEMA generator_metric
-        BRANCHED BY generator_tenant_branch;
+        PARAMETRIZED BY generator_tenant_branch;
 
       CREATE VHOST edge generator-columnar-{{test_id}}.example.com;
 
@@ -276,7 +276,7 @@ Feature: Generator node
         TIMESTAMP NOW
         TO generator_metrics
           INHERIT ALL
-          BRANCHED BY generator_tenant_branch
+          PARAMETRIZED BY generator_tenant_branch
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -285,7 +285,7 @@ Feature: Generator node
       CREATE GENERATOR project_generator_metrics
         USING MATERIALIZED STATE generator_metrics
         EACH 100ms
-        BRANCHED BY generator_tenant_branch
+        PARAMETRIZED BY generator_tenant_branch
         TO projected_generator_metrics
           SET tenant = branch.tenant,
               samples = relay_state.generator_metrics.samples,
@@ -339,11 +339,11 @@ Feature: Generator node
         TO SCHEMA notification;
 
       CREATE RELAY notifications
-        SCHEMA notification UNBRANCHED
+        SCHEMA notification UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE RELAY generated_notifications
-        SCHEMA notification UNBRANCHED;
+        SCHEMA notification UNPARAMETRIZED;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -357,7 +357,7 @@ Feature: Generator node
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -365,7 +365,7 @@ Feature: Generator node
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
         EACH 100ms
-        UNBRANCHED
+        UNPARAMETRIZED
         TO generated_notifications
           SET user_id = relay_state.notifications.user_id,
               amount = relay_state.notifications.amount
@@ -414,11 +414,11 @@ Feature: Generator node
         TO SCHEMA notification;
 
       CREATE RELAY notifications
-        SCHEMA notification UNBRANCHED
+        SCHEMA notification UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE RELAY generated_notifications
-        SCHEMA notification UNBRANCHED;
+        SCHEMA notification UNPARAMETRIZED;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -432,7 +432,7 @@ Feature: Generator node
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -440,7 +440,7 @@ Feature: Generator node
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
         EACH 100ms
-        UNBRANCHED
+        UNPARAMETRIZED
         TO generated_notifications
           SET user_id = relay_state.notifications.user_id,
               amount = relay_state.notifications.amount
@@ -509,11 +509,11 @@ Feature: Generator node
         TTL 2d;
 
       CREATE RELAY notifications
-        SCHEMA notification BRANCHED BY tenant_branch
+        SCHEMA notification PARAMETRIZED BY tenant_branch
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE RELAY generated_notifications
-        SCHEMA generated_notification BRANCHED BY tenant_branch;
+        SCHEMA generated_notification PARAMETRIZED BY tenant_branch;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -527,7 +527,7 @@ Feature: Generator node
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          BRANCHED BY tenant_branch
+          PARAMETRIZED BY tenant_branch
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
@@ -536,7 +536,7 @@ Feature: Generator node
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
         EACH <cadence>
-        BRANCHED BY tenant_branch
+        PARAMETRIZED BY tenant_branch
         TO generated_notifications
           SET tenant = relay_state.notifications.tenant,
               user_id = relay_state.notifications.user_id,
@@ -602,9 +602,9 @@ Feature: Generator node
         TO SCHEMA generator_source_value;
       CREATE RELAY generator_source_values
         SCHEMA generator_source_value
-        UNBRANCHED
+        UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY generated_values SCHEMA generated_value UNBRANCHED;
+      CREATE RELAY generated_values SCHEMA generated_value UNPARAMETRIZED;
       CREATE VHOST edge generator-snapshot-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT generator_source_endpoint ON edge PATH '/values';
       CREATE HTTP ENDPOINT INGESTOR generator_ingestor
@@ -613,14 +613,14 @@ Feature: Generator node
         TIMESTAMP NOW
         TO generator_source_values
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE GENERATOR project_generator_state
         USING MATERIALIZED STATE generator_source_values
         EACH 100ms
-        UNBRANCHED
+        UNPARAMETRIZED
         TO generated_values
           SET id = relay_state.generator_source_values.id,
               route = 'original',
@@ -682,10 +682,10 @@ Feature: Generator node
         TO SCHEMA generator_error_source;
       CREATE RELAY generator_error_sources
         SCHEMA generator_error_source
-        UNBRANCHED
+        UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY generator_error_outputs SCHEMA generator_error_output UNBRANCHED;
-      CREATE RELAY generator_error_records SCHEMA generator_error_record UNBRANCHED;
+      CREATE RELAY generator_error_outputs SCHEMA generator_error_output UNPARAMETRIZED;
+      CREATE RELAY generator_error_records SCHEMA generator_error_record UNPARAMETRIZED;
       CREATE VHOST edge generator-errors-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT generator_error_endpoint ON edge PATH '/values';
       CREATE HTTP ENDPOINT INGESTOR generator_error_ingestor
@@ -694,14 +694,14 @@ Feature: Generator node
         TIMESTAMP NOW
         TO generator_error_sources
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE GENERATOR failing_generator
         USING MATERIALIZED STATE generator_error_sources
         EACH 100ms
-        UNBRANCHED
+        UNPARAMETRIZED
         TO generator_error_outputs
           SET id = relay_state.generator_error_sources.id,
               result = 10 / relay_state.generator_error_sources.divisor

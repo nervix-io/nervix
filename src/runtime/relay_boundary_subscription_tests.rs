@@ -33,7 +33,7 @@ fn notification_schedule(domain: &DomainName, relay: Option<bool>) -> DomainSche
             name: named("notifications"),
             schema,
             buffer: nonzero!(2usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: None,
         })));
     }
@@ -51,7 +51,7 @@ fn notification_definition(sensitive: bool) -> RelaySubscriptionDefinition {
             sensitive,
         }],
     });
-    RelaySubscriptionDefinition::new(Arc::new(schema), ResolvedBranching::unbranched())
+    RelaySubscriptionDefinition::new(Arc::new(schema), ResolvedParametrization::unparametrized())
 }
 
 #[nervix_primitives::test]
@@ -293,7 +293,7 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
         domain: target.clone(),
         relay: relay.clone(),
         unit: Unit::SINGLE,
-        key: nervix_models::RemoteBranchKey::Unbranched,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: batch_ipc.clone(),
         metadata: Vec::new(),
         acks: Vec::new(),

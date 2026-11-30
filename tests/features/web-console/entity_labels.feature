@@ -78,9 +78,9 @@ Feature: Web console entity labels
         'team' = 'orders',
         'kept' = 'as is'
       };
-      CREATE RELAY labelled_input SCHEMA readings UNBRANCHED;
-      CREATE RELAY labelled_output SCHEMA readings UNBRANCHED;
-      CREATE JUNCTION labelled_junction FROM labelled_input UNBRANCHED
+      CREATE RELAY labelled_input SCHEMA readings UNPARAMETRIZED;
+      CREATE RELAY labelled_output SCHEMA readings UNPARAMETRIZED;
+      CREATE JUNCTION labelled_junction FROM labelled_input UNPARAMETRIZED
         TO labelled_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         LABELS { 'stage' = 'one' };
       """

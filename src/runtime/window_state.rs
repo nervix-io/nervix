@@ -1448,7 +1448,7 @@ mod tests {
                 .assured("the generated row has its declared schema")
         }
 
-        /// A window of `rows` unbranched rows sharing one input and one argument batch, admitted at
+        /// A window of `rows` unparametrized rows sharing one input and one argument batch, admitted at
         /// consecutive sequences from 100 in branch lifetime `incarnation`.
         fn window_of(&self, rows: usize, incarnation: u64) -> WindowProcessorStateSnapshot {
             use meticulous::ResultExt as _;
@@ -1918,7 +1918,7 @@ mod tests {
         use nervix_arbitrary::{Arbitrary, Domain};
 
         let fixture = WindowSnapshotFixture::checkpoint();
-        for branched in [false, true] {
+        for parametrized in [false, true] {
             nervix_primitives::task::consume_budget().await;
             let mut identity_groups = None;
             let mut column_groups = None;
@@ -1932,7 +1932,7 @@ mod tests {
                     192,
                     96,
                     u8::from(padded),
-                    u8::from(branched),
+                    u8::from(parametrized),
                 ];
                 let mut arbitrary = Arbitrary::new(&seed, Domain::Vocabulary);
                 let case = WindowCheckpointCase::generated(arbitrary.entropy());

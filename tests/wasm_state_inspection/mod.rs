@@ -263,13 +263,13 @@ fn branch_entries(document: &Value) -> Vec<Value> {
     entries
 }
 
-/// The identity of each entry: its branch fingerprint, or `unbranched`.
+/// The identity of each entry: its branch fingerprint, or `unparametrized`.
 fn branch_identities(document: &Value) -> BTreeSet<String> {
     let mut identities = BTreeSet::new();
     for entry in branch_entries(document) {
         let identity = match &entry["branch"] {
             Value::String(fingerprint) => fingerprint.clone(),
-            Value::Null => "unbranched".to_string(),
+            Value::Null => "unparametrized".to_string(),
             other => panic!("a branch entry names a fingerprint or null: {other}"),
         };
         assert!(
@@ -427,7 +427,7 @@ fn reset_scope_names_the_entry(world: &mut ScenarioWorld) {
         .filter_map(|unit| unit["wasm"]["reset"]["scope"]["branch"].as_str())
         .collect::<Vec<_>>();
     assert!(
-        scopes.contains(&entry["branch"].as_str().assured("a branched entry")),
+        scopes.contains(&entry["branch"].as_str().assured("a parametrized entry")),
         "the reset scope names the selected branch: {document}"
     );
 }

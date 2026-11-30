@@ -61,7 +61,7 @@ pub(super) struct GeneratorTaskSpec {
     pub(super) unit: Unit,
     pub(super) each: nervix_models::DomainClockPeriod,
     pub(super) source_relay: RelayName,
-    pub(super) source_branching: ResolvedBranching,
+    pub(super) source_parametrization: ResolvedParametrization,
     pub(super) context_projection: GeneratorContextProjection,
     pub(super) routes: Vec<GeneratorTaskRouteSpec>,
 }
@@ -74,8 +74,8 @@ impl GeneratorTaskSpec {
     ) -> Self {
         let source_relay = plan.source_relay.clone();
         let source_schema = &plan.source_schema;
-        let source_branching = plan.source_branching.clone();
-        let source_branch_schema = RuntimeVmSchema::from_branching(&source_branching);
+        let source_parametrization = plan.source_parametrization.clone();
+        let source_branch_schema = RuntimeVmSchema::from_parametrization(&source_parametrization);
         let context_projection = GeneratorContextProjection::new(
             &source_relay,
             source_schema.arrow_schema().as_ref(),
@@ -88,7 +88,7 @@ impl GeneratorTaskSpec {
             unit,
             each: plan.each,
             source_relay,
-            source_branching,
+            source_parametrization,
             context_projection,
             routes,
         }
@@ -106,7 +106,8 @@ impl GeneratorTaskSpec {
             domain: domain.clone(),
             generator: plan.name.clone(),
         };
-        let source_branch_schema = RuntimeVmSchema::from_branching(&plan.source_branching);
+        let source_branch_schema =
+            RuntimeVmSchema::from_parametrization(&plan.source_parametrization);
         let mut routes = Vec::with_capacity(plan.routes.len());
         for route in &plan.routes {
             let Some(output_services) = services.get(&route.relay).cloned() else {
@@ -572,7 +573,7 @@ impl Runtime {
             unit,
             each,
             source_relay,
-            source_branching,
+            source_parametrization,
             context_projection,
             routes,
         } = spec;
@@ -838,7 +839,7 @@ impl Runtime {
                             }
                         }
                         for (branch_key, row) in latest_state {
-                            let branch_key = if source_branching.is_unbranched() {
+                            let branch_key = if source_parametrization.is_unparametrized() {
                                 None
                             } else {
                                 branch_key
@@ -1362,7 +1363,7 @@ mod tests {
                 max_batch_size: "1MiB".to_string(),
             }),
             message_error_policy: MessageErrorPolicy::Log,
-            branch: None,
+            parametrization: None,
         };
         let route = planned_route(output, output_schema.clone());
 
@@ -1487,7 +1488,7 @@ mod tests {
             construction: construction("SET tenant = branch.tenant"),
             flush_policy: Some(FlushPolicy::Immediate),
             message_error_policy: MessageErrorPolicy::Log,
-            branch: None,
+            parametrization: None,
         };
         let route = planned_route(output, output_schema.clone());
 
@@ -1542,7 +1543,7 @@ mod tests {
             name: named("synth_notifications"),
             each: "1s".parse().assured("one second is a valid cadence"),
             source_relay: named("notifications"),
-            source_branching: ResolvedBranching::unbranched(),
+            source_parametrization: ResolvedParametrization::unparametrized(),
             context_projection: GeneratorContextProjection {
                 source_namespace: "relay_state.notifications".to_string(),
                 schema: source_schema.arrow_schema(),

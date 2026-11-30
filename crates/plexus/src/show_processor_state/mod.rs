@@ -153,7 +153,7 @@ mod tests {
         ] {
             for selector in [
                 "FOR ALL BRANCHES",
-                "FOR UNBRANCHED",
+                "FOR UNPARAMETRIZED",
                 "FOR BRANCH KEY { tenant = 'alpha', shard = -7 }",
             ] {
                 let text = format!(
@@ -196,9 +196,9 @@ mod tests {
                 );
             }
         }
-        let show = parse_show_processor_state("show correlator settle state for unbranched;")
+        let show = parse_show_processor_state("show correlator settle state for unparametrized;")
             .assured("keywords are case insensitive");
-        assert_eq!(show.selection, Some(StateBranchSelection::Unbranched));
+        assert_eq!(show.selection, Some(StateBranchSelection::Unparametrized));
         assert_eq!(show.format, InspectionFormat::Text);
         assert!(show.page.is_none());
     }
@@ -219,7 +219,7 @@ mod tests {
             "SHOW REORDERER held STATE LIMIT 1 AFTER 3;",
             "SHOW REORDERER held STATE FOR BRANCH KEY {};",
             "SHOW REORDERER held STATE FORMAT JSON LIMIT 1;",
-            "SHOW REORDERER held STATE FOR UNBRANCHED FOR ALL BRANCHES;",
+            "SHOW REORDERER held STATE FOR UNPARAMETRIZED FOR ALL BRANCHES;",
             "SHOW REORDERER held STATE FORMAT XML;",
             "SHOW JUNCTION held STATE;",
             "SHOW WINDOW held STATE;",
@@ -314,7 +314,7 @@ mod wasm_state_tests {
     fn wasm_processor_state_reads_take_every_shared_clause() {
         for selector in [
             "FOR ALL BRANCHES",
-            "FOR UNBRANCHED",
+            "FOR UNPARAMETRIZED",
             "FOR BRANCH KEY { tenant = 'alpha', shard = -7 }",
         ] {
             let text = format!(
@@ -346,10 +346,10 @@ mod wasm_state_tests {
         assert_eq!(show.page, None);
         assert_eq!(show.format, WasmStateInspectionFormat::Text);
         let show = parse_show_wasm_processor_state(
-            "SHOW WASM PROCESSOR counting_guest STATE FOR UNBRANCHED FORMAT TEXT;",
+            "SHOW WASM PROCESSOR counting_guest STATE FOR UNPARAMETRIZED FORMAT TEXT;",
         )
-        .assured("an unbranched selection with an explicit text format");
-        assert_eq!(show.selection, Some(StateBranchSelection::Unbranched));
+        .assured("an unparametrized selection with an explicit text format");
+        assert_eq!(show.selection, Some(StateBranchSelection::Unparametrized));
         assert_eq!(show.format, WasmStateInspectionFormat::Text);
     }
 
@@ -362,7 +362,7 @@ mod wasm_state_tests {
             "LIMIT 1 AFTER 3",
             "FOR BRANCH KEY {}",
             "FORMAT JSONL LIMIT 1",
-            "FOR UNBRANCHED FOR ALL BRANCHES",
+            "FOR UNPARAMETRIZED FOR ALL BRANCHES",
             "FORMAT XML",
         ] {
             assert!(

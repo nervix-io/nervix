@@ -81,8 +81,8 @@ fn displayed_rows(section: &StateInspectionSection) -> Vec<DisplayedRow> {
             .assured("verified cells conform to their section schema")
         {
             let (branch, payload) = match line.strip_prefix("key=") {
-                Some(branched) => {
-                    let (branch, payload) = branched
+                Some(parametrized) => {
+                    let (branch, payload) = parametrized
                         .split_once(" payload=")
                         .assured("the shared Row presentation separates key and fields");
                     (
@@ -217,7 +217,7 @@ fn section_times(state: &StateInspection, name: &str, column: &str) -> Vec<(Stri
                         panic!("{column:?} keeps its datetime type");
                     };
                     let key = match line.strip_prefix("key=") {
-                        Some(branched) => branched
+                        Some(parametrized) => parametrized
                             .split_once(" payload=")
                             .assured("the shared Row presentation separates key and fields")
                             .0
@@ -473,7 +473,7 @@ fn redacted(world: &mut ScenarioWorld, first: String, second: String, third: Str
                             .schema
                             .branch
                             .as_ref()
-                            .assured("a keyed frame belongs to a branched section")
+                            .assured("a keyed frame belongs to a parametrized section")
                             .fields()[index]
                             .clone();
                         if branch_field.sensitive {

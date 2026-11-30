@@ -4,14 +4,14 @@ use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
     AlterRelay, AlterRelayOperation, CreateRelay, CreateStatement, MaterializedRelayState,
-    RelayBranching, default_relay_buffer,
+    RelayParametrization, default_relay_buffer,
 };
 
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, alter_op_separator, if_not_exists_clause,
-        into_parse_error, kw, kw_phrase2, lex_input, parametrizer_ref, relay_name, relay_ref,
+        into_parse_error, kw, lex_input, named_parametrizer_clause, relay_name, relay_ref,
         schema_ref, suggest_from, tok, word_raw,
     },
 };
@@ -46,16 +46,17 @@ pub fn create_relay_parser<'src>()
 
         let capacity = kw(Identifier::Capacity).ignore_then(relay_capacity());
 
-        let branched_tail = kw_phrase2(Identifier::Branched, Identifier::By)
-            .ignore_then(parametrizer_ref())
+        let parametrized_tail = named_parametrizer_clause()
             .then(capacity.clone().or_not())
-            .map(|(branch, buffer)| (RelayBranching::branched_by(branch), buffer));
+            .map(|(parametrizer, buffer)| {
+                (RelayParametrization::parametrized_by(parametrizer), buffer)
+            });
 
-        let unbranched_tail = kw(Identifier::Unbranched)
+        let unparametrized_tail = kw(Identifier::Unparametrized)
             .ignore_then(capacity.clone().or_not())
-            .map(|buffer| (RelayBranching::unbranched(), buffer));
+            .map(|buffer| (RelayParametrization::unparametrized(), buffer));
 
-        let tail = choice((branched_tail, unbranched_tail));
+        let tail = choice((parametrized_tail, unparametrized_tail));
 
         kw(Identifier::Create)
             .ignore_then(if_not_exists_clause())
@@ -66,14 +67,17 @@ pub fn create_relay_parser<'src>()
             .then(tail)
             .then(materialized_state.or_not())
             .map(
-                |((((if_not_exists, name), schema), (branching, buffer)), materialized_state)| {
+                |(
+                    (((if_not_exists, name), schema), (parametrization, buffer)),
+                    materialized_state,
+                )| {
                     CreateStatement::new(
                         CreateRelay {
                             labels: Default::default(),
                             name,
                             schema,
                             buffer: buffer.unwrap_or_else(default_relay_buffer),
-                            branching,
+                            parametrization,
                             materialized_state,
                         },
                         if_not_exists,
@@ -95,15 +99,14 @@ pub fn alter_relay_parser<'src>()
             .ignore_then(schema_ref())
             .map(|schema| AlterRelayOperation::SetSchema { schema }),
         kw(Identifier::Set)
-            .ignore_then(kw_phrase2(Identifier::Branched, Identifier::By))
-            .ignore_then(parametrizer_ref())
-            .map(|branch| AlterRelayOperation::SetBranching {
-                branching: RelayBranching::branched_by(branch),
+            .ignore_then(named_parametrizer_clause())
+            .map(|parametrizer| AlterRelayOperation::SetParametrization {
+                parametrization: RelayParametrization::parametrized_by(parametrizer),
             }),
         kw(Identifier::Set)
-            .ignore_then(kw(Identifier::Unbranched))
-            .to(AlterRelayOperation::SetBranching {
-                branching: RelayBranching::unbranched(),
+            .ignore_then(kw(Identifier::Unparametrized))
+            .to(AlterRelayOperation::SetParametrization {
+                parametrization: RelayParametrization::unparametrized(),
             }),
         kw(Identifier::Set)
             .ignore_then(kw(Identifier::Materialized))
@@ -203,25 +206,28 @@ mod tests {
 
     #[test]
     fn parses_create_stream() {
-        let tokens = to_tokens("CREATE RELAY notifications SCHEMA event_schema UNBRANCHED;");
+        let tokens = to_tokens("CREATE RELAY notifications SCHEMA event_schema UNPARAMETRIZED;");
         let parsed = parse_create_stream_tokens(&tokens).expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "notifications");
         assert_eq!(parsed.schema.as_str(), "event_schema");
         assert_eq!(parsed.buffer, nonzero!(1usize));
-        assert_eq!(parsed.branching, RelayBranching::unbranched());
+        assert_eq!(
+            parsed.parametrization,
+            RelayParametrization::unparametrized()
+        );
         assert_eq!(parsed.materialized_state, None);
     }
 
     #[test]
-    fn parses_create_branched_stream() {
+    fn parses_create_parametrized_stream() {
         let tokens =
-            to_tokens("CREATE RELAY notifications SCHEMA event_schema BRANCHED BY by_tenant;");
+            to_tokens("CREATE RELAY notifications SCHEMA event_schema PARAMETRIZED BY by_tenant;");
         let parsed = parse_create_stream_tokens(&tokens).expect("parse should succeed");
 
         assert_eq!(
-            parsed.branching,
-            RelayBranching::branched_by(
+            parsed.parametrization,
+            RelayParametrization::parametrized_by(
                 nervix_models::ParametrizerName::parse("by_tenant").expect("valid branch name"),
             )
         );
@@ -242,7 +248,7 @@ mod tests {
     #[test]
     fn rejects_stream_without_branch_mode() {
         let error = parse_create_stream("CREATE RELAY notifications SCHEMA event_schema;")
-            .expect_err("relay must declare UNBRANCHED or BRANCHED BY");
+            .expect_err("relay must declare UNPARAMETRIZED or PARAMETRIZED BY");
 
         let ParseFromSourceError::Parse { diagnostics, .. } = error.current_context() else {
             panic!("expected parse error");
@@ -253,7 +259,7 @@ mod tests {
     #[test]
     fn parses_create_stream_with_explicit_capacity() {
         let tokens =
-            to_tokens("CREATE RELAY notifications SCHEMA event_schema UNBRANCHED CAPACITY 32;");
+            to_tokens("CREATE RELAY notifications SCHEMA event_schema UNPARAMETRIZED CAPACITY 32;");
         let parsed = parse_create_stream_tokens(&tokens).expect("parse should succeed");
 
         assert_eq!(parsed.buffer, nonzero!(32usize));
@@ -276,8 +282,8 @@ mod tests {
     #[test]
     fn parses_full_alter_relay_operation_list_in_written_order() {
         let parsed = parse_alter_relay(
-            "ALTER RELAY notifications SET CAPACITY 8, SET SCHEMA event_v2, SET BRANCHED BY \
-             by_tenant, SET UNBRANCHED, SET MATERIALIZED STATE LAST BY TIMESTAMP, DROP \
+            "ALTER RELAY notifications SET CAPACITY 8, SET SCHEMA event_v2, SET PARAMETRIZED BY \
+             by_tenant, SET UNPARAMETRIZED, SET MATERIALIZED STATE LAST BY TIMESTAMP, DROP \
              MATERIALIZED STATE;",
         )
         .expect("full relay alter should parse");
@@ -292,14 +298,14 @@ mod tests {
                     schema: nervix_models::SchemaName::try_from("event_v2")
                         .expect("valid identifier"),
                 },
-                AlterRelayOperation::SetBranching {
-                    branching: RelayBranching::branched_by(
+                AlterRelayOperation::SetParametrization {
+                    parametrization: RelayParametrization::parametrized_by(
                         nervix_models::ParametrizerName::try_from("by_tenant")
                             .expect("valid branch name"),
                     ),
                 },
-                AlterRelayOperation::SetBranching {
-                    branching: RelayBranching::unbranched(),
+                AlterRelayOperation::SetParametrization {
+                    parametrization: RelayParametrization::unparametrized(),
                 },
                 AlterRelayOperation::SetMaterializedState,
                 AlterRelayOperation::DropMaterializedState,
@@ -321,8 +327,8 @@ mod tests {
     #[test]
     fn parses_create_stream_with_materialized_state() {
         let tokens = to_tokens(
-            "CREATE RELAY notifications SCHEMA event_schema UNBRANCHED WITH MATERIALIZED STATE \
-             LAST BY TIMESTAMP;",
+            "CREATE RELAY notifications SCHEMA event_schema UNPARAMETRIZED WITH MATERIALIZED \
+             STATE LAST BY TIMESTAMP;",
         );
         let parsed = parse_create_stream_tokens(&tokens).expect("parse should succeed");
 
@@ -335,7 +341,7 @@ mod tests {
     #[test]
     fn rejects_zero_capacity() {
         let error = parse_create_stream(
-            "CREATE RELAY notifications SCHEMA event_schema UNBRANCHED CAPACITY 0;",
+            "CREATE RELAY notifications SCHEMA event_schema UNPARAMETRIZED CAPACITY 0;",
         )
         .expect_err("parse should fail");
 
@@ -346,16 +352,16 @@ mod tests {
     }
 
     #[test]
-    fn parses_unbranched_without_ttl() {
-        let tokens = to_tokens("CREATE RELAY notifications SCHEMA event_schema UNBRANCHED;");
+    fn parses_unparametrized_without_ttl() {
+        let tokens = to_tokens("CREATE RELAY notifications SCHEMA event_schema UNPARAMETRIZED;");
         let parsed = parse_create_stream_tokens(&tokens).expect("parse should succeed");
 
-        assert!(parsed.branching.is_unbranched());
+        assert!(parsed.parametrization.is_unparametrized());
     }
 
     #[test]
     fn rejects_branch_as_relay_name() {
-        let error = parse_create_stream("CREATE RELAY branch SCHEMA event_schema UNBRANCHED;")
+        let error = parse_create_stream("CREATE RELAY branch SCHEMA event_schema UNPARAMETRIZED;")
             .expect_err("reserved branch namespace must not be accepted as relay name");
 
         let ParseFromSourceError::Parse { diagnostics, .. } = error.current_context() else {
@@ -368,7 +374,7 @@ mod tests {
     fn rejects_branch_as_relay_reference() {
         let error = crate::statement::parse_statement(
             "CREATE REINGESTOR fw FROM branch TO projected FLUSH IMMEDIATE ON MESSAGE ERROR LOG \
-             BRANCHED BY tenant_branch VALUES { tenant = projected.tenant };",
+             PARAMETRIZED BY tenant_branch VALUES { tenant = projected.tenant };",
         )
         .expect_err("reserved branch namespace must not be accepted as relay reference");
 
@@ -379,9 +385,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unbranched_with_ttl() {
+    fn rejects_unparametrized_with_ttl() {
         let error = parse_create_stream(
-            "CREATE RELAY notifications SCHEMA event_schema UNBRANCHED TTL 5m;",
+            "CREATE RELAY notifications SCHEMA event_schema UNPARAMETRIZED TTL 5m;",
         )
         .expect_err("parse should fail");
 
@@ -402,14 +408,14 @@ mod tests {
     fn suggests_branch_mode_after_schema_reference_without_bare_by() {
         let input = "CREATE RELAY notifications SCHEMA event_schema ";
         let suggestions = suggest_create_stream(input, input.len());
-        assert!(suggestions.contains(&"BRANCHED BY".to_string()));
-        assert!(suggestions.contains(&"UNBRANCHED".to_string()));
+        assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
+        assert!(suggestions.contains(&"UNPARAMETRIZED".to_string()));
         assert!(!suggestions.contains(&"BY".to_string()));
     }
 
     #[test]
     fn suggests_relay_capacity_after_capacity_keyword_without_keyword_leakage() {
-        let input = "CREATE RELAY notifications SCHEMA event_schema UNBRANCHED CAPACITY ";
+        let input = "CREATE RELAY notifications SCHEMA event_schema UNPARAMETRIZED CAPACITY ";
         let suggestions = suggest_create_stream(input, input.len());
         assert!(suggestions.contains(&"relay_capacity".to_string()));
         assert!(!suggestions.contains(&"JSON".to_string()));
@@ -427,14 +433,14 @@ mod tests {
 
     #[test]
     fn does_not_suggest_ttl_after_capacity_value() {
-        let input = "CREATE RELAY notifications SCHEMA event_schema UNBRANCHED CAPACITY 32 ";
+        let input = "CREATE RELAY notifications SCHEMA event_schema UNPARAMETRIZED CAPACITY 32 ";
         let suggestions = suggest_create_stream(input, input.len());
         assert!(!suggestions.contains(&"TTL".to_string()));
     }
 
     #[test]
     fn rejects_relay_ttl() {
-        let input = "CREATE RELAY notifications SCHEMA event_schema UNBRANCHED TTL ";
+        let input = "CREATE RELAY notifications SCHEMA event_schema UNPARAMETRIZED TTL ";
         let error = parse_create_stream(input).expect_err("parse should fail");
 
         let ParseFromSourceError::Parse { diagnostics, .. } = error.current_context() else {
@@ -445,14 +451,14 @@ mod tests {
 
     #[test]
     fn suggests_materialized_after_with() {
-        let input = "CREATE RELAY notifications SCHEMA event_schema UNBRANCHED WITH ";
+        let input = "CREATE RELAY notifications SCHEMA event_schema UNPARAMETRIZED WITH ";
         let suggestions = suggest_create_stream(input, input.len());
         assert!(suggestions.contains(&"MATERIALIZED".to_string()));
     }
 
     #[test]
-    fn does_not_suggest_ttl_after_unbranched() {
-        let input = "CREATE RELAY notifications SCHEMA event_schema UNBRANCHED ";
+    fn does_not_suggest_ttl_after_unparametrized() {
+        let input = "CREATE RELAY notifications SCHEMA event_schema UNPARAMETRIZED ";
         let suggestions = suggest_create_stream(input, input.len());
         assert!(!suggestions.contains(&"TTL".to_string()));
     }

@@ -251,7 +251,7 @@ fn assert_canonical_placement_key(key: &[u8], namespace: StateNamespace, stored:
     let domain =
         std::str::from_utf8(&key[..domain_end]).assured("an accepted key holds its domain as text");
     let domain = DomainName::decode(domain).assured("an accepted key holds a canonical domain");
-    let unbranched = RuntimeStatePlacement {
+    let unparametrized = RuntimeStatePlacement {
         domain,
         state: stored.state,
         kind: stored.kind,
@@ -259,21 +259,21 @@ fn assert_canonical_placement_key(key: &[u8], namespace: StateNamespace, stored:
         unit: stored.unit,
         branch_key: None,
     };
-    let unbranched = namespace
-        .key(&unbranched)
+    let unparametrized = namespace
+        .key(&unparametrized)
         .assured("a decoded placement stays inside the key bound");
     let Some(fingerprint) = stored.branch else {
-        assert_eq!(key, unbranched);
+        assert_eq!(key, unparametrized);
         return;
     };
-    let scope = unbranched
+    let scope = unparametrized
         .len()
         .checked_sub(1)
-        .verified("an unbranched key ends with its scope byte");
-    assert_eq!(key[..scope], unbranched[..scope]);
+        .verified("an unparametrized key ends with its scope byte");
+    assert_eq!(key[..scope], unparametrized[..scope]);
     assert_eq!(key[scope], 1);
     let text = std::str::from_utf8(&key[scope + 1..])
-        .assured("an accepted branched key holds its branch as text");
+        .assured("an accepted parametrized key holds its branch as text");
     assert_eq!(fingerprint, BranchKeyFingerprint::of_canonical_text(text));
 }
 
@@ -360,7 +360,7 @@ fn bolero_malformed_chunk_keys_fail_typed_or_decode_canonically() {
         });
 }
 
-/// The physical key of the unbranched branch-aggregated state of relay `events` in domain
+/// The physical key of the unparametrized branch-aggregated state of relay `events` in domain
 /// `readings`, in the initial namespace.
 fn fixture_key() -> Vec<u8> {
     let placement = RuntimeStatePlacement {

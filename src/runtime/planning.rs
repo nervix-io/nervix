@@ -95,8 +95,8 @@ pub(in crate::runtime) enum PlanningError {
     PrepareWasmProcessor { node: ModelName },
     #[error("failed to prepare inferencer '{node}'")]
     PrepareInferencer { node: ModelName },
-    #[error("{kind:?} '{node}' input relay '{relay}' has no resolved branching")]
-    MissingInputBranching {
+    #[error("{kind:?} '{node}' input relay '{relay}' has no resolved parametrization")]
+    MissingInputParametrization {
         kind: ModelKind,
         node: ModelName,
         relay: RelayName,
@@ -130,7 +130,7 @@ fn parse_optional_window_duration(
 pub(in crate::runtime) fn materialize_output(
     kind: ModelKind,
     processor: &ModelName,
-    output: &BranchedProcessorOutputSpec,
+    output: &ParametrizedProcessorOutputSpec,
     requirement: FlushPolicyRequirement,
     immediate_minimum: Duration,
 ) -> error_stack::Result<RelayProcessorOutputTemplate, PlanningError> {
@@ -163,7 +163,7 @@ pub(in crate::runtime) fn materialize_output(
 fn materialize_outputs(
     kind: ModelKind,
     processor: &ModelName,
-    outputs: &BranchedProcessorOutputsSpec,
+    outputs: &ParametrizedProcessorOutputsSpec,
     requirement: FlushPolicyRequirement,
     immediate_minimum: Duration,
 ) -> error_stack::Result<RelayProcessorOutputsTemplate, PlanningError> {
@@ -261,7 +261,7 @@ fn parse_max_time(
 }
 
 fn materialize_nodes(
-    nodes: &[BranchedProcessorSpec],
+    nodes: &[ParametrizedProcessorSpec],
     relay_schemas: &HashMap<RelayName, Arc<CompiledSchema>>,
     udfs: Option<&UdfExecutor>,
     vm_settings: nervix_vm::VmSettings,
@@ -286,7 +286,7 @@ fn materialize_nodes(
             compiled_filter_where: HashMap::default(),
             materialized_state: node.materialized_state.clone(),
             operation: match &node.operation {
-                BranchedProcessorOperationSpec::Deduplicator {
+                ParametrizedProcessorOperationSpec::Deduplicator {
                     output_routes,
                     deduplicate_on,
                     max_time,
@@ -302,7 +302,7 @@ fn materialize_nodes(
                     max_time: parse_max_time(node.kind, &node.processor, max_time)?,
                     compiled_key_program: None,
                 },
-                BranchedProcessorOperationSpec::WindowProcessor {
+                ParametrizedProcessorOperationSpec::WindowProcessor {
                     output_routes,
                     width,
                     step,
@@ -429,7 +429,7 @@ fn materialize_nodes(
                         compiled_aggregates,
                     }
                 }
-                BranchedProcessorOperationSpec::Reorderer {
+                ParametrizedProcessorOperationSpec::Reorderer {
                     output_routes,
                     order_by,
                     max_time,
@@ -445,7 +445,7 @@ fn materialize_nodes(
                     max_time: parse_max_time(node.kind, &node.processor, max_time)?,
                     compiled_program: None,
                 },
-                BranchedProcessorOperationSpec::Correlator {
+                ParametrizedProcessorOperationSpec::Correlator {
                     output_routes,
                     left_relays,
                     right_relays,
@@ -472,7 +472,7 @@ fn materialize_nodes(
                         .map(|_| None)
                         .collect(),
                 },
-                BranchedProcessorOperationSpec::Junction { output_routes } => {
+                ParametrizedProcessorOperationSpec::Junction { output_routes } => {
                     RelayProcessorOperationTemplate::Junction {
                         output_routes: materialize_outputs(
                             node.kind,
@@ -483,7 +483,7 @@ fn materialize_nodes(
                         )?,
                     }
                 }
-                BranchedProcessorOperationSpec::Inferencer {
+                ParametrizedProcessorOperationSpec::Inferencer {
                     output_routes,
                     resource,
                     resource_version,
@@ -540,7 +540,7 @@ fn materialize_nodes(
                         prepared: None,
                     }
                 }
-                BranchedProcessorOperationSpec::WasmProcessor {
+                ParametrizedProcessorOperationSpec::WasmProcessor {
                     output_routes,
                     resource,
                     resource_version,
@@ -604,7 +604,7 @@ fn resolve_branch_relay_templates(
     Ok(templates)
 }
 
-/// The template of the branched entrypoint one planned route of the ingestor or reingestor `kind`
+/// The template of the parametrized entrypoint one planned route of the ingestor or reingestor `kind`
 /// `identifier` feeds, bound to the services of the relay its records publish through.
 pub(in crate::runtime) fn materialize_ingestor_route_template(
     kind: ModelKind,
@@ -646,7 +646,7 @@ pub(in crate::runtime) fn materialize_ingestor_route_template(
         wasm_state_reset: None,
         partition_transition: None,
     };
-    if let Some(retention) = route.branch.retention() {
+    if let Some(retention) = route.parametrization.retention() {
         branch.parametrizer = Some(retention.parametrizer.clone());
         branch.branch_ttl = Some(retention.ttl);
         branch.branch_max_branches = retention.max_branches;
@@ -666,7 +666,7 @@ pub(in crate::runtime) struct ProcessorTemplateSettings {
 }
 
 pub(in crate::runtime) fn materialize_processor_instance_template(
-    node: &BranchedProcessorNodeSpec,
+    node: &ParametrizedProcessorNodeSpec,
     unit: Unit,
     unit_revision: &ProcessorUnitRevision,
     relay_schemas: &HashMap<RelayName, Arc<CompiledSchema>>,
@@ -726,7 +726,7 @@ pub(in crate::runtime) fn materialize_processor_instance_template(
 #[cfg(any(test, feature = "benchmarks"))]
 pub(in crate::runtime) async fn bound_test_template(
     runtime: &Runtime,
-    node: &BranchedProcessorNodeSpec,
+    node: &ParametrizedProcessorNodeSpec,
     relay_schemas: &HashMap<RelayName, Arc<CompiledSchema>>,
     relay_services: &HashMap<RelayName, Arc<RelayBoundaryServices>>,
 ) -> error_stack::Result<BranchTemplate, PlanningError> {
@@ -742,15 +742,15 @@ pub(in crate::runtime) async fn bound_test_template(
             immediate_flush_minimum: Duration::ZERO,
         },
     )?;
-    // The fixture graph declares every relay unbranched.
-    let mut relay_branchings = HashMap::default();
+    // The fixture graph declares every relay unparametrized.
+    let mut relay_parametrizations = HashMap::default();
     for relay in relay_schemas.keys() {
-        relay_branchings.insert(relay.clone(), ResolvedBranching::Unbranched);
+        relay_parametrizations.insert(relay.clone(), ResolvedParametrization::Unparametrized);
     }
     bind_processor_template_programs(
         &mut template,
         relay_schemas,
-        &relay_branchings,
+        &relay_parametrizations,
         &HashMap::default(),
         &HashMap::default(),
         None,
@@ -765,7 +765,7 @@ pub(in crate::runtime) async fn bound_test_template(
 fn bind_processor_template_programs(
     template: &mut BranchTemplate,
     relay_schemas: &HashMap<RelayName, Arc<CompiledSchema>>,
-    relay_branchings: &HashMap<RelayName, ResolvedBranching>,
+    relay_parametrizations: &HashMap<RelayName, ResolvedParametrization>,
     materialized_stream_specs: &HashMap<RelayName, RuntimeMaterializedRelaySpec>,
     lookups: &HashMap<LookupName, Arc<LookupRuntime>>,
     udfs: Option<&UdfExecutor>,
@@ -789,13 +789,14 @@ fn bind_processor_template_programs(
                 relay: primary_input.clone(),
             })
         })?;
-        let primary_branching = relay_branchings.get(primary_input).ok_or_else(|| {
-            Report::new(PlanningError::MissingInputBranching {
-                kind: processor.kind,
-                node: processor.processor.clone(),
-                relay: primary_input.clone(),
-            })
-        })?;
+        let primary_parametrization =
+            relay_parametrizations.get(primary_input).ok_or_else(|| {
+                Report::new(PlanningError::MissingInputParametrization {
+                    kind: processor.kind,
+                    node: processor.processor.clone(),
+                    relay: primary_input.clone(),
+                })
+            })?;
 
         processor.compiled_from_where.clear();
         processor.compiled_filter_where.clear();
@@ -807,13 +808,14 @@ fn bind_processor_template_programs(
                     relay: input_relay.clone(),
                 })
             })?;
-            let input_branching = relay_branchings.get(input_relay).ok_or_else(|| {
-                Report::new(PlanningError::MissingInputBranching {
-                    kind: processor.kind,
-                    node: processor.processor.clone(),
-                    relay: input_relay.clone(),
-                })
-            })?;
+            let input_parametrization =
+                relay_parametrizations.get(input_relay).ok_or_else(|| {
+                    Report::new(PlanningError::MissingInputParametrization {
+                        kind: processor.kind,
+                        node: processor.processor.clone(),
+                        relay: input_relay.clone(),
+                    })
+                })?;
             let source_scope = match &processor.operation {
                 RelayProcessorOperationTemplate::Correlator {
                     left_relays,
@@ -843,7 +845,7 @@ fn bind_processor_template_programs(
                 settings: vm_settings,
                 available_materialized_streams: materialized_stream_specs,
                 available_lookups: lookups,
-                current_branching: input_branching,
+                current_parametrization: input_parametrization,
                 udfs,
             };
             if let Some(expression) = processor.from_where.get(input_relay)
@@ -892,7 +894,7 @@ fn bind_processor_template_programs(
             settings: vm_settings,
             available_materialized_streams: materialized_stream_specs,
             available_lookups: lookups,
-            current_branching: primary_branching,
+            current_parametrization: primary_parametrization,
             udfs,
         };
         match &mut processor.operation {
@@ -1193,7 +1195,7 @@ pub(in crate::runtime) struct ProcessorPlanBindingContext<'a> {
     pub local_node_id: Option<&'a ClusterNodeName>,
     pub relay_schemas: &'a HashMap<RelayName, Arc<CompiledSchema>>,
     pub relay_services: &'a HashMap<RelayName, Arc<RelayBoundaryServices>>,
-    pub relay_branchings: &'a HashMap<RelayName, ResolvedBranching>,
+    pub relay_parametrizations: &'a HashMap<RelayName, ResolvedParametrization>,
     pub materialized_stream_specs: &'a HashMap<RelayName, RuntimeMaterializedRelaySpec>,
     pub lookups: &'a HashMap<LookupName, Arc<LookupRuntime>>,
     pub udfs: Option<&'a UdfExecutor>,
@@ -1206,7 +1208,7 @@ pub(in crate::runtime) struct ProcessorPlanBindingContext<'a> {
 /// is published. An unchanged specification reuses the exact published allocation, including all
 /// prepared VM and WASM artifacts it owns.
 pub(in crate::runtime) async fn bind_published_processor_plans(
-    specs: &[Arc<BranchedProcessorNodeSpec>],
+    specs: &[Arc<ParametrizedProcessorNodeSpec>],
     context: ProcessorPlanBindingContext<'_>,
 ) -> error_stack::Result<HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>, PlanningError> {
     let ProcessorPlanBindingContext {
@@ -1215,7 +1217,7 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
         local_node_id,
         relay_schemas,
         relay_services,
-        relay_branchings,
+        relay_parametrizations,
         materialized_stream_specs,
         lookups,
         udfs,
@@ -1281,7 +1283,7 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
                 bind_processor_template_programs(
                     &mut template,
                     relay_schemas,
-                    relay_branchings,
+                    relay_parametrizations,
                     materialized_stream_specs,
                     lookups,
                     udfs,

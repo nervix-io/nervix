@@ -1117,7 +1117,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unbranched_guest_failure_diagnostic_renders_every_cause_once() {
+    fn an_unparametrized_guest_failure_diagnostic_renders_every_cause_once() {
         let exhausted = Report::new(nervix_wasm::WasmGuestCallError::FuelExhausted {
             limit: nonzero!(1_000u64),
             export: Some("nervix_process_batch"),
@@ -1130,7 +1130,7 @@ mod tests {
 
         assert_eq!(
             format!("{failure:#}"),
-            "wasm processor 'sessionizer' batch processing failed (unbranched, resource \
+            "wasm processor 'sessionizer' batch processing failed (unparametrized, resource \
              'sessionizer' version 3 file 'sessionizer.wasm', export 'nervix_process_batch'): \
              wasm guest batch processing failed: wasm guest exhausted MAX FUEL 1000"
         );
@@ -1434,7 +1434,7 @@ mod tests {
                 output_routes: nervix_models::ProcessorOutputs::single(
                     RelayName::parse("sessions").expect("valid identifier"),
                 ),
-                branched_by: nervix_models::BranchSelection::unbranched(),
+                parametrized_by: nervix_models::NodeParametrization::unparametrized(),
                 resource: resource.clone(),
                 resource_version: 3,
                 file: "sessionizer.wasm".to_string(),
@@ -1471,7 +1471,7 @@ mod tests {
                 name: RelayName::parse(name).expect("valid relay name"),
                 schema: schema.clone(),
                 buffer: nonzero!(2usize),
-                branching: nervix_models::RelayBranching::unbranched(),
+                parametrization: nervix_models::RelayParametrization::unparametrized(),
                 materialized_state: None,
             }))
         };

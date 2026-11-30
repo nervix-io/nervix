@@ -8,13 +8,13 @@ Feature: Transaction actual quiescence
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA actual_gate_event ( key I64, alternate I64 );
-      CREATE RELAY actual_gate_incoming SCHEMA actual_gate_event UNBRANCHED;
-      CREATE RELAY actual_gate_outgoing SCHEMA actual_gate_event UNBRANCHED;
+      CREATE RELAY actual_gate_incoming SCHEMA actual_gate_event UNPARAMETRIZED;
+      CREATE RELAY actual_gate_outgoing SCHEMA actual_gate_event UNPARAMETRIZED;
       CREATE DEDUPLICATOR actual_gate_dedup
         FROM actual_gate_incoming
         DEDUPLICATE ON input.key
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO actual_gate_outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """
@@ -51,7 +51,7 @@ Feature: Transaction actual quiescence
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA actual_domain_event ( key I64 );
-      CREATE RELAY actual_domain_incoming SCHEMA actual_domain_event UNBRANCHED;
+      CREATE RELAY actual_domain_incoming SCHEMA actual_domain_event UNPARAMETRIZED;
       START;
       """
     Given client "owner" is connected to the leader node
@@ -86,13 +86,13 @@ Feature: Transaction actual quiescence
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA actual_entity_event ( key I64, alternate I64 );
-      CREATE RELAY actual_entity_incoming SCHEMA actual_entity_event UNBRANCHED;
-      CREATE RELAY actual_entity_outgoing SCHEMA actual_entity_event UNBRANCHED;
+      CREATE RELAY actual_entity_incoming SCHEMA actual_entity_event UNPARAMETRIZED;
+      CREATE RELAY actual_entity_outgoing SCHEMA actual_entity_event UNPARAMETRIZED;
       CREATE DEDUPLICATOR actual_entity_dedup
         FROM actual_entity_incoming
         DEDUPLICATE ON input.key
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO actual_entity_outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """
@@ -132,13 +132,13 @@ Feature: Transaction actual quiescence
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA actual_remote_event ( key I64, alternate I64 );
-      CREATE RELAY actual_remote_incoming SCHEMA actual_remote_event UNBRANCHED;
-      CREATE RELAY actual_remote_outgoing SCHEMA actual_remote_event UNBRANCHED;
+      CREATE RELAY actual_remote_incoming SCHEMA actual_remote_event UNPARAMETRIZED;
+      CREATE RELAY actual_remote_outgoing SCHEMA actual_remote_event UNPARAMETRIZED;
       CREATE DEDUPLICATOR actual_remote_dedup
         FROM actual_remote_incoming
         DEDUPLICATE ON input.key
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO actual_remote_outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """
@@ -173,7 +173,7 @@ Feature: Transaction actual quiescence
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA actual_failover_event ( key I64 );
-      CREATE RELAY actual_failover_incoming SCHEMA actual_failover_event UNBRANCHED;
+      CREATE RELAY actual_failover_incoming SCHEMA actual_failover_event UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "old_leader"
@@ -206,13 +206,13 @@ Feature: Transaction actual quiescence
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA actual_partial_event ( key I64, alternate I64 );
-      CREATE RELAY actual_partial_incoming SCHEMA actual_partial_event UNBRANCHED;
-      CREATE RELAY actual_partial_outgoing SCHEMA actual_partial_event UNBRANCHED;
+      CREATE RELAY actual_partial_incoming SCHEMA actual_partial_event UNPARAMETRIZED;
+      CREATE RELAY actual_partial_outgoing SCHEMA actual_partial_event UNPARAMETRIZED;
       CREATE DEDUPLICATOR actual_partial_dedup
         FROM actual_partial_incoming
         DEDUPLICATE ON input.key
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO actual_partial_outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """

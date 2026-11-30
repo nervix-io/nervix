@@ -144,9 +144,9 @@ pub(super) fn holder_rank(
 ) -> RestoredHolderRank {
     let own = node.unit_of_key(Some(key), origin) == Some(unit);
     let direct = node
-        .resolved_branching
+        .resolved_parametrization
         .as_ref()
-        .and_then(|branching| branching.partitions())
+        .and_then(|parametrization| parametrization.partitions())
         .is_none_or(|partitions| !partitions.is_inherited());
     RestoredHolderRank {
         direct_owner: direct && own,
@@ -410,8 +410,8 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_backup::{BranchLifecycleEntry, StateField, StateValue};
     use nervix_models::{
-        CreateRelay, CreateSchema, DomainName, Model, ModelName, ParametrizerName, RelayBranching,
-        RelayName, ResolvedBranching, SchemaName, Timestamp,
+        CreateRelay, CreateSchema, DomainName, Model, ModelName, ParametrizerName, RelayName,
+        RelayParametrization, ResolvedParametrization, SchemaName, Timestamp,
     };
 
     use super::*;
@@ -427,7 +427,7 @@ mod tests {
             name: RelayName::parse("events").assured("the test relay name is valid"),
             schema: SchemaName::parse("event").assured("the test schema name is valid"),
             buffer: NonZeroUsize::MIN,
-            branching: RelayBranching::branched_by(parametrizer()),
+            parametrization: RelayParametrization::parametrized_by(parametrizer()),
             materialized_state: None,
         };
         let key_schema = CreateSchema {
@@ -439,7 +439,7 @@ mod tests {
             NonZeroU16::new(count).assured("test counts are positive"),
         );
         ScheduledNode::new(Model::Relay(relay), SchemaFingerprint::from_digest([3; 32]))
-            .with_resolved_branching(Some(ResolvedBranching::branched(
+            .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
                 parametrizer(),
                 key_schema,
                 partitions,

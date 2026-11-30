@@ -93,7 +93,7 @@ fn generated_lifecycle(arbitrary: &mut Arbitrary<'_>) -> Vec<BackupBranchLifecyc
                 .into(),
             )
         } else {
-            nervix_models::RemoteBranchKey::Unbranched
+            nervix_models::RemoteBranchKey::Unparametrized
         };
         entries.push(BackupBranchLifecycleEntry {
             key,

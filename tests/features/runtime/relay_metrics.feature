@@ -23,7 +23,7 @@ Feature: Relay metrics
         ENCODE occurred_at AS RFC3339;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_relay_metrics_source SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_relay_metrics_source;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_metrics_source;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT relay_metrics_ingress ON edge PATH '/relay-metrics';
         CREATE HTTP ENDPOINT INGESTOR relay_metrics_ingestor
@@ -32,7 +32,7 @@ Feature: Relay metrics
         TIMESTAMP AT occurred_at
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_relay_metrics_source
+        PARAMETRIZED BY by_relay_metrics_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -154,8 +154,8 @@ Feature: Relay metrics
       CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
 
       CREATE IF NOT EXISTS PARAMETRIZER by_relay_buffer_source SCHEMA user_id_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_relay_buffer_source CAPACITY 3;
-      CREATE RELAY forwarded_notifications SCHEMA notification BRANCHED BY by_relay_buffer_source;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_buffer_source CAPACITY 3;
+      CREATE RELAY forwarded_notifications SCHEMA notification PARAMETRIZED BY by_relay_buffer_source;
 
       CREATE VHOST edge http-{{test_id}}-buffer.example.com;
       CREATE HTTP ENDPOINT relay_buffer_ingress ON edge PATH '/relay-buffer'; CREATE HTTP ENDPOINT INGESTOR relay_buffer_ingestor
@@ -163,7 +163,7 @@ Feature: Relay metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_relay_buffer_source
+        PARAMETRIZED BY by_relay_buffer_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -172,7 +172,7 @@ Feature: Relay metrics
       CREATE DEDUPLICATOR relay_buffer_forwarder FROM notifications
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        BRANCHED BY by_relay_buffer_source
+        PARAMETRIZED BY by_relay_buffer_source
         TO forwarded_notifications
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -226,7 +226,7 @@ Feature: Relay metrics
         ENCODE occurred_at AS RFC3339;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_relay_metrics_drain_source SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_relay_metrics_drain_source;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_metrics_drain_source;
         CREATE VHOST edge http-{{test_id}}-drain.example.com;
         CREATE HTTP ENDPOINT relay_metrics_drain_ingress ON edge PATH '/relay-metrics-drain';
         CREATE HTTP ENDPOINT INGESTOR relay_metrics_drain_ingestor
@@ -235,7 +235,7 @@ Feature: Relay metrics
         TIMESTAMP AT occurred_at
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_relay_metrics_drain_source
+        PARAMETRIZED BY by_relay_metrics_drain_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -300,7 +300,7 @@ Feature: Relay metrics
         ENCODE occurred_at AS RFC3339;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_relay_metrics_restart_source SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_relay_metrics_restart_source;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_metrics_restart_source;
         CREATE VHOST edge http-{{test_id}}-restart.example.com;
         CREATE HTTP ENDPOINT relay_metrics_restart_ingress ON edge PATH '/relay-metrics-restart';
         CREATE HTTP ENDPOINT INGESTOR relay_metrics_restart_ingestor
@@ -309,7 +309,7 @@ Feature: Relay metrics
         TIMESTAMP AT occurred_at
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_relay_metrics_restart_source
+        PARAMETRIZED BY by_relay_metrics_restart_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG

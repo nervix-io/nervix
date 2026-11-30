@@ -10,7 +10,7 @@ Feature: Restarted voter observation before automatic failover
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA restart_event ( id I64 );
-      CREATE RELAY restart_events SCHEMA restart_event UNBRANCHED;
+      CREATE RELAY restart_events SCHEMA restart_event UNPARAMETRIZED;
       START;
       RELOCATE RELAY restart_events ONTO NODE node-3 IGNORE PREFERENCES;
       SHOW CLUSTER STATUS;

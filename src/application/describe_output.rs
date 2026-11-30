@@ -26,11 +26,11 @@ use nervix_interconnect::{
     IngestorDescribeEnvelope, LookupDescribeEnvelope, TransportPositionEnvelope,
 };
 use nervix_models::{
-    BranchSelection, CanonicalPlexusError, ClusterNodeName, CreateCorrelator, CreateDeduplicator,
-    CreateEmitter, CreateEndpoint, CreateIngestor, CreateJunction, CreateReingestor,
-    CreateReorderer, CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, FieldPath,
-    HeaderModel, IcebergTableEmitter, IngestTimestampSource, IngestorEntity, IngestorInput,
-    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName, NodeRef,
+    CanonicalPlexusError, ClusterNodeName, CreateCorrelator, CreateDeduplicator, CreateEmitter,
+    CreateEndpoint, CreateIngestor, CreateJunction, CreateReingestor, CreateReorderer,
+    CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, FieldPath, HeaderModel,
+    IcebergTableEmitter, IngestTimestampSource, IngestorEntity, IngestorInput, KafkaIngestor,
+    KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName, NodeParametrization, NodeRef,
     NodeUnitRef, PlacementName, PlacementPolicy, ProcessorInputs, ProcessorOutputs,
     RequestedResourceVersion, ResourceDescription, ResourceEntryContent, ResourceManifestEntry,
     ResourceUsage, ResourceVersionEntries, ScheduledNode, Unit, UnitKind, WasmUnitStateInspection,
@@ -665,17 +665,21 @@ fn format_client_producer_lines(summary: &RuntimeIngestorDescribe) -> Vec<String
     ]
 }
 
-fn format_branch_selection(branched_by: &BranchSelection) -> &str {
-    match branched_by.parametrizer() {
+fn format_node_parametrization(parametrized_by: &NodeParametrization) -> &str {
+    match parametrized_by.parametrizer() {
         Some(name) => name.as_str(),
-        None => "UNBRANCHED",
+        None => "UNPARAMETRIZED",
     }
 }
 
-fn format_output_branch(branch: Option<&nervix_models::OutputBranch>) -> &str {
-    match branch {
-        Some(nervix_models::OutputBranch::BranchedBy { parametrizer, .. }) => parametrizer.as_str(),
-        Some(nervix_models::OutputBranch::Unbranched) => "UNBRANCHED",
+fn format_route_parametrization(
+    parametrization: Option<&nervix_models::RouteParametrization>,
+) -> &str {
+    match parametrization {
+        Some(nervix_models::RouteParametrization::ParametrizedBy { parametrizer, .. }) => {
+            parametrizer.as_str()
+        }
+        Some(nervix_models::RouteParametrization::Unparametrized) => "UNPARAMETRIZED",
         None => "NODE-WIDE",
     }
 }
@@ -694,7 +698,7 @@ pub(in crate::application) fn append_metrics_lines(
 
 pub(in crate::application) fn format_relay_describe_output(
     relay: &nervix_models::CreateRelay,
-    branching: &nervix_models::ResolvedBranching,
+    parametrization: &nervix_models::ResolvedParametrization,
     scheduled_node: Option<&ScheduledNode>,
 ) -> String {
     let mut lines = vec![
@@ -704,21 +708,21 @@ pub(in crate::application) fn format_relay_describe_output(
     lines.extend(format_schedule_placement_lines(scheduled_node));
     lines.extend([
         format!("schema: {}", relay.schema.as_str()),
-        format!("branched by: {}", {
-            if let Some(branch) = relay.branching.parametrizer() {
+        format!("parametrized by: {}", {
+            if let Some(branch) = relay.parametrization.parametrizer() {
                 branch.as_str()
-            } else if relay.branching.is_unbranched() {
-                "UNBRANCHED"
+            } else if relay.parametrization.is_unparametrized() {
+                "UNPARAMETRIZED"
             } else {
                 "-"
             }
         }),
         format!(
             "branch fields: {}",
-            if branching.is_unbranched() {
+            if parametrization.is_unparametrized() {
                 "-".to_string()
             } else {
-                branching
+                parametrization
                     .field_names()
                     .map(|name| name.as_str())
                     .collect::<Vec<_>>()
@@ -735,7 +739,7 @@ pub(in crate::application) fn format_relay_describe_output(
             }
         ),
     ]);
-    if !branching.is_unbranched() {
+    if !parametrization.is_unparametrized() {
         lines.push("branch-local describe: use WHERE bindings".to_string());
     }
     append_entity_label_lines(&mut lines, &relay.labels);
@@ -814,14 +818,14 @@ fn format_processor_output_lines(outputs: &ProcessorOutputs) -> Vec<String> {
             None => "none".to_string(),
         };
         lines.push(format!(
-            "output {index}: into={} construction={} branch={} flush={flush}",
+            "output {index}: into={} construction={} parametrized_by={} flush={flush}",
             output.relay.as_str(),
             if !output.construction.is_empty() {
                 "present"
             } else {
                 "none"
             },
-            format_output_branch(output.branch.as_ref())
+            format_route_parametrization(output.parametrization.as_ref())
         ));
     }
 
@@ -931,7 +935,10 @@ pub(in crate::application) fn format_junction_describe_output(
     lines.extend(format_schedule_placement_lines(scheduled_node));
     lines.extend([
         format!("from: {}", processor_input_names(&junction.from)),
-        format!("branch: {}", format_branch_selection(&junction.branched_by)),
+        format!(
+            "parametrized by: {}",
+            format_node_parametrization(&junction.parametrized_by)
+        ),
         format!("mode: {}", junction.mode.as_ref()),
         format!(
             "filter-where: {}",
@@ -991,8 +998,8 @@ pub(in crate::application) fn format_correlator_describe_output(
         format!("left: {}", processor_input_names(&correlator.left)),
         format!("right: {}", processor_input_names(&correlator.right)),
         format!(
-            "branch: {}",
-            format_branch_selection(&correlator.branched_by)
+            "parametrized by: {}",
+            format_node_parametrization(&correlator.parametrized_by)
         ),
         format!("mode: {}", correlator.mode.as_ref()),
         format!("match: {}", correlator.match_policy.as_ref()),

@@ -122,7 +122,7 @@ materialized state. A bodyless route has `input` and source-valued `message`, bu
 and source-envelope header reads are unavailable. A route may consume multiple source relays
 with the same payload schema, keeping each relay and branch's collection separate.
 Materialized dependencies and message-error targets must be compatible with every source's exact
-branch declaration.
+parametrization.
 
 For an admitted batch, the host resolves materialized dependencies and takes one domain execution
 snapshot. Each eligible record then passes through this sequence:

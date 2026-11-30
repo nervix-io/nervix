@@ -18,7 +18,7 @@ fn published_section(
     let limits = SessionLimits::DEFAULT;
     let (fields, mut encoder) = (
         kind.metadata_fields(),
-        StateRowsEncoder::unbranched(&limits),
+        StateRowsEncoder::unparametrized(&limits),
     );
     let fields = match kind {
         ProcessorStateSection::Header => {
@@ -152,7 +152,7 @@ pub(crate) fn inference_sections(value: u64, bits: [u32; 2], sensitive: bool) ->
         name::<nervix_models::InferencerName>("running"),
     )
     .into();
-    let mut header = StateRowsEncoder::unbranched(&limits);
+    let mut header = StateRowsEncoder::unparametrized(&limits);
     header
         .push_row(|row| {
             row.push_null()?;
@@ -165,7 +165,7 @@ pub(crate) fn inference_sections(value: u64, bits: [u32; 2], sensitive: bool) ->
             row.push_string("PERSISTED")
         })
         .assured("one inference header fits");
-    let mut tensor = StateRowsEncoder::unbranched(&limits);
+    let mut tensor = StateRowsEncoder::unparametrized(&limits);
     tensor
         .push_row(|row| {
             row.push_string("state_in")?;

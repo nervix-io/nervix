@@ -123,7 +123,7 @@ impl WindowRead {
 fn selected(selection: StateInspectionBranchSelection, key: &Option<BranchKey>) -> bool {
     match selection {
         StateInspectionBranchSelection::All => true,
-        StateInspectionBranchSelection::Unbranched => key.is_none(),
+        StateInspectionBranchSelection::Unparametrized => key.is_none(),
         StateInspectionBranchSelection::Branch(wanted) => {
             key.as_ref().is_some_and(|key| key.fingerprint() == wanted)
         }

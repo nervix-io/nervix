@@ -36,11 +36,11 @@ Calls always use the `udf::` qualifier and compose with builtins and route filte
 ([Calling UDFs](udfs.md#calling-udfs)):
 
 ```plexus
-CREATE RELAY banded_orders SCHEMA order_tiered UNBRANCHED;
+CREATE RELAY banded_orders SCHEMA order_tiered UNPARAMETRIZED;
 
 CREATE JUNCTION band_orders
   FROM orders
-  UNBRANCHED
+  UNPARAMETRIZED
   TO banded_orders
     INHERIT ALL
     SET tier = udf::amount_band(input.amount)

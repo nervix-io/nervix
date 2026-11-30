@@ -166,8 +166,8 @@ impl Generated {
             ""
         };
         format!(
-            "{}{}{decode} TO events UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL \
-             ERROR LOG;",
+            "{}{}{decode} TO events UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON \
+             GENERAL ERROR LOG;",
             self.through_quiesce(),
             self.quiesce
         )

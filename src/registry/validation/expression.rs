@@ -59,7 +59,7 @@ pub(in crate::registry) fn visit_model_expressions(
     }
     fn visit_outputs(outputs: &ProcessorOutputs, visitor: &mut impl FnMut(&Expression)) {
         for output in outputs.outputs() {
-            if let Some(branch) = &output.branch {
+            if let Some(branch) = &output.parametrization {
                 for assignment in branch.assignments() {
                     visitor(&assignment.value);
                 }
@@ -726,14 +726,14 @@ mod tests {
                       city STRING OPTIONAL
                     );
 
-                    CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-                    CREATE RELAY located_metrics SCHEMA located_metric UNBRANCHED;
+                    CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+                    CREATE RELAY located_metrics SCHEMA located_metric UNPARAMETRIZED;
 
                     CREATE DEDUPLICATOR locate_metrics
                       FROM raw_metrics
                       DEDUPLICATE ON input.source
                       MAX TIME 10m
-                      UNBRANCHED
+                      UNPARAMETRIZED
                       TO located_metrics
                         INHERIT ALL
                         SET city = {call}

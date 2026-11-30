@@ -20,12 +20,12 @@ use std::{collections::BTreeSet, num::NonZeroU64};
 
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
-    AckMode, BranchSelection, CorrelatorName, CreateCorrelator, CreateDeduplicator,
-    CreateGenerator, CreateInferencer, CreateJunction, CreateReingestor, CreateReorderer,
-    CreateWasmProcessor, CreateWindowProcessor, DeduplicatorName, Expression, FieldName,
-    FieldReference, FieldScope, GeneratorName, InferencerName, JunctionName,
-    MaterializedStateDependency, MaterializedStatePolicy, Model, ModelKind, NodeRef,
-    ParametrizerName, ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName, ReordererName,
+    AckMode, CorrelatorName, CreateCorrelator, CreateDeduplicator, CreateGenerator,
+    CreateInferencer, CreateJunction, CreateReingestor, CreateReorderer, CreateWasmProcessor,
+    CreateWindowProcessor, DeduplicatorName, Expression, FieldName, FieldReference, FieldScope,
+    GeneratorName, InferencerName, JunctionName, MaterializedStateDependency,
+    MaterializedStatePolicy, Model, ModelKind, NodeParametrization, NodeRef, ParametrizerName,
+    ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName, ReordererName,
     RequestedResourceVersion, WasmProcessorName, WindowProcessorName,
 };
 use nervix_plexus::parse_expression;
@@ -66,9 +66,9 @@ pub(super) enum ProcessorFamily {
 }
 
 impl ProcessorFamily {
-    /// Whether one node-wide `BRANCHED BY` or `UNBRANCHED` declaration governs every input and
-    /// route. Each reingestor route chooses an unbranched or named destination.
-    pub(super) fn declares_node_branch(self) -> bool {
+    /// Whether one node-wide `PARAMETRIZED BY` or `UNPARAMETRIZED` declaration governs every input and
+    /// route. Each reingestor route chooses an unparametrized or named destination.
+    pub(super) fn declares_node_parametrization(self) -> bool {
         match self {
             Self::Junction
             | Self::Deduplicator
@@ -149,17 +149,17 @@ impl ProcessorFamily {
     }
 
     /// The label of the node-wide branch choice, for the families that declare one.
-    pub(super) fn node_branch_label(self) -> Option<&'static str> {
+    pub(super) fn node_parametrization_label(self) -> Option<&'static str> {
         match self {
-            Self::Junction => Some("Junction branch"),
-            Self::Deduplicator => Some("Deduplicator branch"),
-            Self::Reorderer => Some("Reorderer branch"),
-            Self::Window => Some("Window processor branch"),
-            Self::Correlator => Some("Correlator branch"),
+            Self::Junction => Some("Junction parametrization"),
+            Self::Deduplicator => Some("Deduplicator parametrization"),
+            Self::Reorderer => Some("Reorderer parametrization"),
+            Self::Window => Some("Window processor parametrization"),
+            Self::Correlator => Some("Correlator parametrization"),
             Self::Reingestor => None,
-            Self::Generator => Some("Generator branch"),
-            Self::Inferencer => Some("Inferencer branch"),
-            Self::Wasm => Some("WASM processor branch"),
+            Self::Generator => Some("Generator parametrization"),
+            Self::Inferencer => Some("Inferencer parametrization"),
+            Self::Wasm => Some("WASM processor parametrization"),
         }
     }
 
@@ -393,27 +393,27 @@ impl ProcessorStage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) enum NodeBranchDraft {
+pub(super) enum NodeParametrizationDraft {
     #[default]
     Unselected,
-    Unbranched,
-    Branched(Option<SelectedReference<ParametrizerName>>),
+    Unparametrized,
+    Parametrized(Option<SelectedReference<ParametrizerName>>),
 }
 
-impl NodeBranchDraft {
-    pub(super) fn choose_unbranched(&mut self) {
-        *self = Self::Unbranched;
+impl NodeParametrizationDraft {
+    pub(super) fn choose_unparametrized(&mut self) {
+        *self = Self::Unparametrized;
     }
 
-    pub(super) fn choose_branched(&mut self) {
-        if !matches!(self, Self::Branched(_)) {
-            *self = Self::Branched(None);
+    pub(super) fn choose_parametrized(&mut self) {
+        if !matches!(self, Self::Parametrized(_)) {
+            *self = Self::Parametrized(None);
         }
     }
 
-    pub(super) fn select_branch(&mut self, node: &NodeRef) {
+    pub(super) fn select_parametrizer(&mut self, node: &NodeRef) {
         if node.kind == ModelKind::Parametrizer
-            && let Self::Branched(branch) = self
+            && let Self::Parametrized(branch) = self
         {
             *branch = Some(SelectedReference::chosen(ParametrizerName::from(
                 &node.identifier,
@@ -422,14 +422,14 @@ impl NodeBranchDraft {
     }
 
     pub(super) fn current_parametrizer(&self) -> Option<&ParametrizerName> {
-        let Self::Branched(Some(branch)) = self else {
+        let Self::Parametrized(Some(branch)) = self else {
             return None;
         };
         branch.current_name()
     }
 
     fn invalidate(&mut self) {
-        if let Self::Branched(Some(branch)) = self {
+        if let Self::Parametrized(Some(branch)) = self {
             branch.invalidate();
         }
     }
@@ -437,15 +437,17 @@ impl NodeBranchDraft {
     fn build(
         &self,
         family: ProcessorFamily,
-    ) -> error_stack::Result<BranchSelection, ProcessorDraftError> {
+    ) -> error_stack::Result<NodeParametrization, ProcessorDraftError> {
         match self {
-            Self::Unselected => Err(Report::new(ProcessorDraftError::Branching { family })),
-            Self::Unbranched => Ok(BranchSelection::Unbranched),
-            Self::Branched(None) => Err(Report::new(ProcessorDraftError::Branch { family })),
-            Self::Branched(Some(parametrizer)) => Ok(BranchSelection::BranchedBy {
+            Self::Unselected => Err(Report::new(ProcessorDraftError::Parametrization { family })),
+            Self::Unparametrized => Ok(NodeParametrization::Unparametrized),
+            Self::Parametrized(None) => {
+                Err(Report::new(ProcessorDraftError::Parametrizer { family }))
+            }
+            Self::Parametrized(Some(parametrizer)) => Ok(NodeParametrization::ParametrizedBy {
                 parametrizer: parametrizer
                     .current_name()
-                    .ok_or_else(|| Report::new(ProcessorDraftError::BranchChanged))?
+                    .ok_or_else(|| Report::new(ProcessorDraftError::ParametrizerChanged))?
                     .clone(),
             }),
         }
@@ -550,7 +552,7 @@ pub(super) struct ProcessorDraft {
     pub(super) mode: AckMode,
     pub(super) from: InputListDraft,
     pub(super) filter: String,
-    pub(super) branching: NodeBranchDraft,
+    pub(super) parametrization: NodeParametrizationDraft,
     pub(super) state: Vec<StateDependencyDraft>,
     pub(super) active_state: usize,
     pub(super) routes: Vec<IngestRouteDraft>,
@@ -566,7 +568,7 @@ impl ProcessorDraft {
             mode: AckMode::Attached,
             from: InputListDraft::default(),
             filter: String::new(),
-            branching: NodeBranchDraft::Unselected,
+            parametrization: NodeParametrizationDraft::Unselected,
             state: Vec::new(),
             active_state: 0,
             routes: vec![IngestRouteDraft::default()],
@@ -870,24 +872,27 @@ impl ProcessorDraft {
         }
     }
 
-    pub(super) fn select_branch(&mut self, node: &NodeRef) {
-        let previous = self.branching.current_parametrizer().cloned();
-        self.branching.select_branch(node);
-        if self.branching.current_parametrizer() != previous.as_ref() {
+    pub(super) fn select_parametrizer(&mut self, node: &NodeRef) {
+        let previous = self.parametrization.current_parametrizer().cloned();
+        self.parametrization.select_parametrizer(node);
+        if self.parametrization.current_parametrizer() != previous.as_ref() {
             self.invalidate_relays();
         }
     }
 
-    pub(super) fn choose_unbranched(&mut self) {
-        if self.branching != NodeBranchDraft::Unbranched {
-            self.branching.choose_unbranched();
+    pub(super) fn choose_unparametrized(&mut self) {
+        if self.parametrization != NodeParametrizationDraft::Unparametrized {
+            self.parametrization.choose_unparametrized();
             self.invalidate_relays();
         }
     }
 
-    pub(super) fn choose_branched(&mut self) {
-        if !matches!(self.branching, NodeBranchDraft::Branched(_)) {
-            self.branching.choose_branched();
+    pub(super) fn choose_parametrized(&mut self) {
+        if !matches!(
+            self.parametrization,
+            NodeParametrizationDraft::Parametrized(_)
+        ) {
+            self.parametrization.choose_parametrized();
             self.invalidate_relays();
         }
     }
@@ -911,7 +916,7 @@ impl ProcessorDraft {
     /// Requires every reference the draft selected again: the branch, the relays, and the
     /// resource and version an inferencer or WASM processor binds.
     pub(super) fn invalidate_references(&mut self) {
-        self.branching.invalidate();
+        self.parametrization.invalidate();
         self.invalidate_relays();
         if let Some(binding) = self.binding_mut() {
             binding.invalidate();
@@ -1022,7 +1027,7 @@ impl ProcessorDraft {
     fn build_junction(&self) -> error_stack::Result<CreateJunction, ProcessorDraftError> {
         let name = JunctionName::parse(self.name.trim())
             .map_err(|cause| cause.change_context(ProcessorDraftError::JunctionName))?;
-        let branching = self.branching.build(self.family())?;
+        let parametrization = self.parametrization.build(self.family())?;
         let input = self.build_input()?;
         let output = self.build_output()?;
         Ok(CreateJunction {
@@ -1030,7 +1035,7 @@ impl ProcessorDraft {
             name,
             from: input.inputs,
             output_routes: output.routes,
-            branched_by: branching,
+            parametrized_by: parametrization,
             mode: self.mode,
             filter_where: input.filter,
             materialized_state: output.state,
@@ -1043,7 +1048,7 @@ impl ProcessorDraft {
     ) -> error_stack::Result<CreateDeduplicator, ProcessorDraftError> {
         let name = DeduplicatorName::parse(self.name.trim())
             .map_err(|cause| cause.change_context(ProcessorDraftError::DeduplicatorName))?;
-        let branching = self.branching.build(self.family())?;
+        let parametrization = self.parametrization.build(self.family())?;
         let input = self.build_input()?;
         let keys = keyed.build(KeyClause::DeduplicateOn)?;
         let output = self.build_output()?;
@@ -1052,7 +1057,7 @@ impl ProcessorDraft {
             name,
             from: input.inputs,
             output_routes: output.routes,
-            branched_by: branching,
+            parametrized_by: parametrization,
             deduplicate_on: keys.expressions,
             max_time: keys.max_time,
             mode: self.mode,
@@ -1067,7 +1072,7 @@ impl ProcessorDraft {
     ) -> error_stack::Result<CreateReorderer, ProcessorDraftError> {
         let name = ReordererName::parse(self.name.trim())
             .map_err(|cause| cause.change_context(ProcessorDraftError::ReordererName))?;
-        let branching = self.branching.build(self.family())?;
+        let parametrization = self.parametrization.build(self.family())?;
         let input = self.build_input()?;
         let keys = keyed.build(KeyClause::By)?;
         let output = self.build_output()?;
@@ -1076,7 +1081,7 @@ impl ProcessorDraft {
             name,
             from: input.inputs,
             output_routes: output.routes,
-            branched_by: branching,
+            parametrized_by: parametrization,
             order_by: keys.expressions,
             max_time: keys.max_time,
             mode: self.mode,
@@ -1091,7 +1096,7 @@ impl ProcessorDraft {
     ) -> error_stack::Result<CreateWindowProcessor, ProcessorDraftError> {
         let name = WindowProcessorName::parse(self.name.trim())
             .map_err(|cause| cause.change_context(ProcessorDraftError::WindowProcessorName))?;
-        let branching = self.branching.build(self.family())?;
+        let parametrization = self.parametrization.build(self.family())?;
         let input = self.build_input()?;
         let cadence = window.build()?;
         let output = self.build_output()?;
@@ -1100,7 +1105,7 @@ impl ProcessorDraft {
             name,
             from: input.inputs,
             output_routes: output.routes,
-            branched_by: branching,
+            parametrized_by: parametrization,
             width: cadence.width,
             step: cadence.step,
             state_limit: cadence.state_limit,
@@ -1118,7 +1123,7 @@ impl ProcessorDraft {
     ) -> error_stack::Result<CreateCorrelator, ProcessorDraftError> {
         let name = CorrelatorName::parse(self.name.trim())
             .map_err(|cause| cause.change_context(ProcessorDraftError::CorrelatorName))?;
-        let branching = self.branching.build(self.family())?;
+        let parametrization = self.parametrization.build(self.family())?;
         let left = self.from.build(InputList::Left)?;
         let correlation = correlator.build()?;
         let output = self.build_output()?;
@@ -1128,7 +1133,7 @@ impl ProcessorDraft {
             left,
             right: correlation.right,
             output_routes: output.routes,
-            branched_by: branching,
+            parametrized_by: parametrization,
             correlate_where: correlation.correlate_where,
             match_policy: correlation.match_policy,
             max_time: correlation.max_time,
@@ -1163,14 +1168,14 @@ impl ProcessorDraft {
     ) -> error_stack::Result<CreateGenerator, ProcessorDraftError> {
         let name = GeneratorName::parse(self.name.trim())
             .map_err(|cause| cause.change_context(ProcessorDraftError::GeneratorName))?;
-        let branching = self.branching.build(self.family())?;
+        let parametrization = self.parametrization.build(self.family())?;
         let source = generator.build()?;
         let output = self.build_output()?;
         Ok(CreateGenerator {
             labels: Default::default(),
             name,
             materialized_relay: source.relay,
-            branched_by: branching,
+            parametrized_by: parametrization,
             each: source.each,
             output_routes: output.routes,
         })
@@ -1182,7 +1187,7 @@ impl ProcessorDraft {
     ) -> error_stack::Result<CreateInferencer<RequestedResourceVersion>, ProcessorDraftError> {
         let name = InferencerName::parse(self.name.trim())
             .map_err(|cause| cause.change_context(ProcessorDraftError::InferencerName))?;
-        let branching = self.branching.build(self.family())?;
+        let parametrization = self.parametrization.build(self.family())?;
         let input = self.build_input()?;
         let model = inferencer.build()?;
         let output = self.build_output()?;
@@ -1191,7 +1196,7 @@ impl ProcessorDraft {
             name,
             from: input.inputs,
             output_routes: output.routes,
-            branched_by: branching,
+            parametrized_by: parametrization,
             resource: model.binding.resource,
             resource_version: model.binding.version,
             file: model.binding.file,
@@ -1212,7 +1217,7 @@ impl ProcessorDraft {
     {
         let name = WasmProcessorName::parse(self.name.trim())
             .map_err(|cause| cause.change_context(ProcessorDraftError::WasmProcessorName))?;
-        let branching = self.branching.build(self.family())?;
+        let parametrization = self.parametrization.build(self.family())?;
         let input = self.build_input()?;
         let guest = wasm.build()?;
         let output = self.build_output()?;
@@ -1222,7 +1227,7 @@ impl ProcessorDraft {
             name,
             from: input.inputs,
             output_routes: output.routes,
-            branched_by: branching,
+            parametrized_by: parametrization,
             resource: guest.binding.resource,
             resource_version: guest.binding.version,
             file: guest.binding.file,
@@ -1266,7 +1271,7 @@ impl ProcessorDraft {
         let mut routes = Vec::new();
         for (index, route) in self.routes.iter().enumerate() {
             let built = match family.route_contract() {
-                RouteContract::Transforming if family.declares_node_branch() => {
+                RouteContract::Transforming if family.declares_node_parametrization() => {
                     route.build_preserving()
                 }
                 RouteContract::Transforming => route.build(),
@@ -1364,10 +1369,10 @@ pub(super) enum ProcessorDraftError {
     CollectFor { list: InputList },
     #[error("Enter a valid node FILTER WHERE expression")]
     Filter,
-    #[error("Choose UNBRANCHED or a parametrizer for this {family}")]
-    Branching { family: ProcessorFamily },
+    #[error("Choose UNPARAMETRIZED or a parametrizer for this {family}")]
+    Parametrization { family: ProcessorFamily },
     #[error("Choose the {family}'s parametrizer")]
-    Branch { family: ProcessorFamily },
+    Parametrizer { family: ProcessorFamily },
     #[error("Add at least one {clause} expression")]
     Keys { clause: KeyClause },
     #[error("{clause} expression {index}: enter a valid expression")]
@@ -1392,8 +1397,8 @@ pub(super) enum ProcessorDraftError {
     TimeoutRelay { side: CorrelationSide },
     #[error("The {side} timeout relay belongs to a changed context; select it again")]
     TimeoutRelayChanged { side: CorrelationSide },
-    #[error("The selected branch belongs to a changed context; select it again")]
-    BranchChanged,
+    #[error("The selected parametrizer belongs to a changed context; select it again")]
+    ParametrizerChanged,
     #[error("Choose the generator's materialized relay")]
     GeneratorRelay,
     #[error("The materialized relay belongs to a changed context; select it again")]
@@ -1467,13 +1472,15 @@ mod tests {
     use nervix_models::{
         BinaryOperator, CorrelatorMatchPolicy, CreateStatement, Expression, FieldName,
         FieldReference, FieldScope, InputCollectPolicy, Literal, MaterializedStatePolicy, Model,
-        ModelName, OutputBranch, ParametrizerName, RequestedResourceVersion, Statement,
+        ModelName, ParametrizerName, RequestedResourceVersion, RouteParametrization, Statement,
     };
     use nervix_plexus::statement::parse_statement;
 
     use super::*;
     use crate::create_dialog::{
-        ingestor_route_draft::{FlushDraft, InheritDraft, MessageErrorDraft, RouteBranchDraft},
+        ingestor_route_draft::{
+            FlushDraft, InheritDraft, MessageErrorDraft, RouteParametrizationDraft,
+        },
         processor_window_draft::WindowBoundDraft,
     };
 
@@ -1496,12 +1503,12 @@ mod tests {
         draft.routes[0].inherit = InheritDraft::All;
         draft.routes[0].flush = FlushDraft::Immediate;
         draft.routes[0].message_error = MessageErrorDraft::Log;
-        if family.declares_node_branch() {
-            draft.choose_unbranched();
+        if family.declares_node_parametrization() {
+            draft.choose_unparametrized();
             draft.select_input(&node(ModelKind::Relay, "incoming"));
             draft.routes[0].select_relay(&node(ModelKind::Relay, "outgoing"));
         } else {
-            draft.routes[0].branch.choose_unbranched();
+            draft.routes[0].parametrization.choose_unparametrized();
         }
         if let Some(keyed) = draft.keyed_mut() {
             keyed.expressions = vec!["input.message".into()];
@@ -1713,19 +1720,21 @@ mod tests {
     }
 
     #[test]
-    fn reingestor_routes_choose_unbranched_and_named_destinations_independently() {
+    fn reingestor_routes_choose_unparametrized_and_named_destinations_independently() {
         let mut draft = complete(ProcessorFamily::Reingestor);
         draft.add_route();
-        draft.routes[1].select_relay(&node(ModelKind::Relay, "branched"));
+        draft.routes[1].select_relay(&node(ModelKind::Relay, "parametrized"));
         draft.routes[1].inherit = InheritDraft::All;
-        draft.routes[1].branch.choose_branched();
+        draft.routes[1].parametrization.choose_parametrized();
         draft.routes[1]
-            .branch
-            .select_branch(&node(ModelKind::Parametrizer, "by_tenant"));
+            .parametrization
+            .select_parametrizer(&node(ModelKind::Parametrizer, "by_tenant"));
         draft.routes[1]
-            .branch
+            .parametrization
             .add_assignment(FieldName::parse("tenant").assured("field is valid"));
-        if let RouteBranchDraft::Branched { assignments, .. } = &mut draft.routes[1].branch {
+        if let RouteParametrizationDraft::Parametrized { assignments, .. } =
+            &mut draft.routes[1].parametrization
+        {
             assignments[0].expression = "input.tenant".into();
         }
         draft.routes[1].flush = FlushDraft::Immediate;
@@ -1734,11 +1743,11 @@ mod tests {
             .build_reingestor()
             .assured("complete reingestor builds");
         assert_eq!(
-            built.output_routes.routes[0].branch,
-            Some(OutputBranch::Unbranched)
+            built.output_routes.routes[0].parametrization,
+            Some(RouteParametrization::Unparametrized)
         );
         assert!(
-            matches!(&built.output_routes.routes[1].branch, Some(OutputBranch::BranchedBy { parametrizer, assignments }) if parametrizer == &ParametrizerName::parse("by_tenant").assured("valid branch") && assignments.len() == 1)
+            matches!(&built.output_routes.routes[1].parametrization, Some(RouteParametrization::ParametrizedBy { parametrizer, assignments }) if parametrizer == &ParametrizerName::parse("by_tenant").assured("valid branch") && assignments.len() == 1)
         );
         let statement = statement(&draft);
         let preview = statement
@@ -1797,18 +1806,18 @@ mod tests {
         draft.name = "route_events".into();
         assert_eq!(
             draft.build_junction().unwrap_err().current_context(),
-            &ProcessorDraftError::Branching {
+            &ProcessorDraftError::Parametrization {
                 family: ProcessorFamily::Junction
             }
         );
-        draft.choose_branched();
+        draft.choose_parametrized();
         assert_eq!(
             draft.build_junction().unwrap_err().current_context(),
-            &ProcessorDraftError::Branch {
+            &ProcessorDraftError::Parametrizer {
                 family: ProcessorFamily::Junction
             }
         );
-        draft.select_branch(&node(ModelKind::Parametrizer, "by_tenant"));
+        draft.select_parametrizer(&node(ModelKind::Parametrizer, "by_tenant"));
         assert!(matches!(
             draft.build_junction().unwrap_err().current_context(),
             ProcessorDraftError::Input {
@@ -1988,7 +1997,7 @@ mod tests {
                 .assured("keyed processors render");
             let keys = format!(
                 "\n  {clause} input.tenant, input.sequence, lower(input.message)\n  MAX TIME \
-                 30s\n  UNBRANCHED\n"
+                 30s\n  UNPARAMETRIZED\n"
             );
             assert!(canonical.contains(&keys), "{canonical}");
             assert_eq!(
@@ -2093,7 +2102,7 @@ mod tests {
     fn complete_window() -> ProcessorDraft {
         let mut draft = ProcessorDraft::new(ProcessorFamily::Window);
         draft.name = "latency_windows".into();
-        draft.choose_unbranched();
+        draft.choose_unparametrized();
         draft.select_input(&node(ModelKind::Relay, "incoming"));
         let window = draft
             .window_mut()
@@ -2112,7 +2121,7 @@ mod tests {
     fn complete_correlator() -> ProcessorDraft {
         let mut draft = ProcessorDraft::new(ProcessorFamily::Correlator);
         draft.name = "paid_orders".into();
-        draft.choose_unbranched();
+        draft.choose_unparametrized();
         draft.select_input(&node(ModelKind::Relay, "orders"));
         draft.select_right_input(&node(ModelKind::Relay, "payments"));
         let correlator = draft
@@ -2139,27 +2148,27 @@ mod tests {
                 window_bound("3", ""),
                 window_bound("3", ""),
                 None,
-                "\n  WIDTH 3 MESSAGES\n  STEP 3 MESSAGES\n  UNBRANCHED\n",
+                "\n  WIDTH 3 MESSAGES\n  STEP 3 MESSAGES\n  UNPARAMETRIZED\n",
             ),
             (
                 window_bound("", "5m"),
                 window_bound("", "1m"),
                 Some("1MiB"),
                 "\n  WIDTH 5m DURATION\n  STEP 1m DURATION\n  MAX STATE SIZE 1048576B\n  \
-                 UNBRANCHED\n",
+                 UNPARAMETRIZED\n",
             ),
             (
                 window_bound("100", "10s"),
                 window_bound("10", ""),
                 None,
-                "\n  WIDTH 100 MESSAGES 10s DURATION\n  STEP 10 MESSAGES\n  UNBRANCHED\n",
+                "\n  WIDTH 100 MESSAGES 10s DURATION\n  STEP 10 MESSAGES\n  UNPARAMETRIZED\n",
             ),
             (
                 window_bound("100", "10s"),
                 window_bound("10", "1s"),
                 Some("4096B"),
                 "\n  WIDTH 100 MESSAGES 10s DURATION\n  STEP 10 MESSAGES 1s DURATION\n  MAX STATE \
-                 SIZE 4096B\n  UNBRANCHED\n",
+                 SIZE 4096B\n  UNPARAMETRIZED\n",
             ),
         ] {
             let mut draft = complete_window();
@@ -2216,7 +2225,7 @@ mod tests {
         assert_eq!(built.output_routes.routes.len(), 2);
         for route in &built.output_routes.routes {
             assert_eq!(route.flush_policy, None);
-            assert_eq!(route.branch, None);
+            assert_eq!(route.parametrization, None);
             assert_eq!(route.construction.inherit, None);
             assert!(route.construction.invocations.is_empty());
         }
@@ -2458,21 +2467,21 @@ mod tests {
     #[test]
     fn processor_draft_errors_name_their_family_and_clause() {
         assert_eq!(
-            ProcessorDraftError::Branching {
+            ProcessorDraftError::Parametrization {
                 family: ProcessorFamily::Junction
             }
             .to_string(),
-            "Choose UNBRANCHED or a parametrizer for this junction"
+            "Choose UNPARAMETRIZED or a parametrizer for this junction"
         );
         assert_eq!(
-            ProcessorDraftError::Branching {
+            ProcessorDraftError::Parametrization {
                 family: ProcessorFamily::Deduplicator
             }
             .to_string(),
-            "Choose UNBRANCHED or a parametrizer for this deduplicator"
+            "Choose UNPARAMETRIZED or a parametrizer for this deduplicator"
         );
         assert_eq!(
-            ProcessorDraftError::Branch {
+            ProcessorDraftError::Parametrizer {
                 family: ProcessorFamily::Reorderer
             }
             .to_string(),

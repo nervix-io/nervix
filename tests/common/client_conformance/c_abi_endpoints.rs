@@ -1365,11 +1365,11 @@ impl DeliveryReference {
         // copied before the delivery can be released.
         let (relay, branch, members) = unsafe {
             nx_delivery_source_relay(self.0, &mut relay, &mut relay_len);
-            let branched =
+            let parametrized =
                 nx_delivery_branch_fingerprint(self.0, &mut fingerprint, &mut fingerprint_len);
             let relay = String::from_utf8(copied(relay, relay_len))
                 .map_err(|_| io::Error::other("a relay name is not UTF-8"))?;
-            let branch = if branched {
+            let branch = if parametrized {
                 fingerprint_len.to_string()
             } else {
                 "none".to_string()

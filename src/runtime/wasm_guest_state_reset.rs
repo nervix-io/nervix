@@ -119,7 +119,7 @@ impl GuestWasmStateResetRequest {
     /// processor, domain, or branch.
     pub(crate) fn target(&self) -> WasmStateResetTarget {
         let key = BranchKey::to_remote_key(&self.key);
-        if key.is_branched() {
+        if key.is_parametrized() {
             match self.branch.unit {
                 Some(unit) => WasmStateResetTarget::BranchInUnit {
                     unit,
@@ -128,7 +128,7 @@ impl GuestWasmStateResetRequest {
                 None => WasmStateResetTarget::Branch(key),
             }
         } else {
-            WasmStateResetTarget::Unbranched
+            WasmStateResetTarget::Unparametrized
         }
     }
 
@@ -428,10 +428,10 @@ mod tests {
     fn sibling_branches_of_one_processor_have_their_own_references() {
         let alpha = request(tenant("alpha"), WasmStateGeneration::FIRST);
         let beta = request(tenant("beta"), WasmStateGeneration::FIRST);
-        let unbranched = request(None, WasmStateGeneration::FIRST);
+        let unparametrized = request(None, WasmStateGeneration::FIRST);
 
         assert_ne!(alpha.reference(), beta.reference());
-        assert_ne!(alpha.reference(), unbranched.reference());
+        assert_ne!(alpha.reference(), unparametrized.reference());
     }
 
     /// A request selects the branch that asked and nothing else, so a guest can never name a
@@ -441,7 +441,7 @@ mod tests {
         let alpha = request(tenant("alpha"), WasmStateGeneration::FIRST);
 
         let WasmStateResetTarget::Branch(fields) = alpha.target() else {
-            panic!("a branched request must select its own branch");
+            panic!("a parametrized request must select its own branch");
         };
         assert_eq!(
             BranchKey::from_remote_key(fields).expect("the selected key must decode"),
@@ -449,7 +449,7 @@ mod tests {
         );
         assert_eq!(
             request(None, WasmStateGeneration::FIRST).target(),
-            WasmStateResetTarget::Unbranched
+            WasmStateResetTarget::Unparametrized
         );
     }
 
@@ -513,7 +513,7 @@ mod tests {
             ),
             "{logs}"
         );
-        assert!(lines[1].contains("scope=unbranched"), "{logs}");
+        assert!(lines[1].contains("scope=unparametrized"), "{logs}");
         assert!(!logs.contains("acme-secret"), "{logs}");
     }
 }

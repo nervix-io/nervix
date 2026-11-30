@@ -177,7 +177,7 @@ fn junction_and_reingestor_render_ordered_route_and_state_controls() {
             "global-create-button",
         );
         signals.junction.update(|draft| {
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             draft.select_input(&node(ModelKind::Relay, "incoming"));
             draft.from.add();
             draft.add_state();
@@ -197,7 +197,7 @@ fn junction_and_reingestor_render_ordered_route_and_state_controls() {
         });
         let junction = render();
         for control in [
-            "create-processor-branching",
+            "create-processor-parametrization",
             "create-processor-input-list",
             "create-processor-state-policy",
             "create-processor-state-default",
@@ -252,17 +252,17 @@ fn junction_and_reingestor_render_ordered_route_and_state_controls() {
         );
         signals.reingestor.update(|draft| {
             draft.select_input(&node(ModelKind::Relay, "incoming"));
-            draft.routes[0].branch.choose_branched();
+            draft.routes[0].parametrization.choose_parametrized();
             draft.routes[0]
-                .branch
-                .select_branch(&node(ModelKind::Parametrizer, "by_tenant"));
+                .parametrization
+                .select_parametrizer(&node(ModelKind::Parametrizer, "by_tenant"));
             draft.add_route();
-            draft.routes[1].branch.choose_unbranched();
+            draft.routes[1].parametrization.choose_unparametrized();
             draft.active_route = 0;
         });
         let reingestor = render();
         for control in [
-            "create-processor-route-branching",
+            "create-processor-route-parametrization",
             "create-processor-route-parametrizer",
             "create-processor-branch-fields",
             "create-processor-branch-assignments",
@@ -287,9 +287,9 @@ fn processor_choices_follow_branch_schema_and_incoming_state_context() {
             signals
                 .choice_query(ChoiceControl::ProcessorInputRelay)
                 .err(),
-            Some("Choose the junction branch before its input relays")
+            Some("Choose the junction’s parametrization before its input relays")
         );
-        signals.junction.update(|draft| draft.choose_branched());
+        signals.junction.update(|draft| draft.choose_parametrized());
         select_choice(
             signals,
             ChoiceControl::ProcessorParametrizer,
@@ -298,7 +298,7 @@ fn processor_choices_follow_branch_schema_and_incoming_state_context() {
         let input = signals
             .choice_query(ChoiceControl::ProcessorInputRelay)
             .assured("branch selected");
-        assert_eq!(input.target, ChoiceTarget::IngestBranchedRelay);
+        assert_eq!(input.target, ChoiceTarget::IngestParametrizedRelay);
         assert_eq!(
             input.dependencies[1].value,
             ChoiceValue::Model(node(ModelKind::Parametrizer, "by_tenant"))
@@ -350,7 +350,7 @@ fn processor_choices_follow_branch_schema_and_incoming_state_context() {
         );
         signals
             .reingestor
-            .update(|draft| draft.routes[0].branch.choose_branched());
+            .update(|draft| draft.routes[0].parametrization.choose_parametrized());
         let destination = ChoiceValue::Model(node(ModelKind::Parametrizer, "by_destination"));
         select_choice(
             signals,
@@ -360,17 +360,17 @@ fn processor_choices_follow_branch_schema_and_incoming_state_context() {
         let output = signals
             .choice_query(ChoiceControl::ProcessorRouteRelay)
             .assured("named route selected");
-        assert_eq!(output.target, ChoiceTarget::IngestBranchedRelay);
+        assert_eq!(output.target, ChoiceTarget::IngestParametrizedRelay);
         assert_eq!(output.dependencies[1].value, destination);
         signals
             .reingestor
-            .update(|draft| draft.routes[0].branch.choose_unbranched());
+            .update(|draft| draft.routes[0].parametrization.choose_unparametrized());
         assert_eq!(
             signals
                 .choice_query(ChoiceControl::ProcessorRouteRelay)
-                .assured("unbranched route")
+                .assured("unparametrized route")
                 .target,
-            ChoiceTarget::IngestUnbranchedRelay
+            ChoiceTarget::IngestUnparametrizedRelay
         );
     });
 }
@@ -386,7 +386,7 @@ fn processor_choices_update_each_selected_ordered_section() {
         let domain = DomainName::parse("orders").assured("valid domain");
         let signals = CreateSignals::new();
         signals.open(CreateKind::Model(ModelKind::Junction), Some(domain.clone()), "global-create-button");
-        signals.junction.update(|draft| draft.choose_branched());
+        signals.junction.update(|draft| draft.choose_parametrized());
         let junction_branch = ChoiceValue::Model(node(ModelKind::Parametrizer, "by_tenant"));
         select_choice(signals, ChoiceControl::ProcessorParametrizer, junction_branch.clone());
         assert!(selected_choice(signals, ChoiceControl::ProcessorParametrizer, &junction_branch));
@@ -404,7 +404,7 @@ fn processor_choices_update_each_selected_ordered_section() {
             draft.active_state_mut().assured("state exists").policy =
                 StatePolicyDraft::Default(Vec::new());
             let route = draft.active_route_mut().assured("route exists");
-            route.branch.choose_branched();
+            route.parametrization.choose_parametrized();
             route.inherit = InheritDraft::Fields(Vec::new());
             route.message_error = MessageErrorDraft::SendTo {
                 relay: None,
@@ -438,7 +438,7 @@ fn processor_choices_update_each_selected_ordered_section() {
                 .choice_query(ChoiceControl::ProcessorRouteRelay)
                 .assured("route branch selected")
                 .target,
-            ChoiceTarget::IngestBranchedRelay
+            ChoiceTarget::IngestParametrizedRelay
         );
         select_choice(
             signals,
@@ -491,7 +491,7 @@ fn processor_choices_update_each_selected_ordered_section() {
         assert!(matches!(draft.state[0].policy, StatePolicyDraft::Default(ref rows) if rows.len() == 1));
         let route = &draft.routes[0];
         assert!(matches!(route.inherit, InheritDraft::Fields(ref fields) if fields.len() == 1));
-        assert!(matches!(route.branch, super::ingestor_route_draft::RouteBranchDraft::Branched { ref assignments, .. } if assignments.len() == 1));
+        assert!(matches!(route.parametrization, super::ingestor_route_draft::RouteParametrizationDraft::Parametrized { ref assignments, .. } if assignments.len() == 1));
         assert_eq!(route.assignments.len(), 1);
         assert!(matches!(route.message_error, MessageErrorDraft::SendTo { ref assignments, .. } if assignments.len() == 1));
         assert!(open_form_controls(signals, CreateKind::Model(ModelKind::Reingestor))
@@ -606,7 +606,7 @@ fn ingestor_form_renders_every_source_and_keeps_its_typed_references_in_scope() 
         for control in [
             "create-ingestor-codec",
             "create-ingestor-routes",
-            "create-ingestor-branching",
+            "create-ingestor-parametrization",
             "create-ingestor-relay",
             "create-ingestor-flush",
             "create-ingestor-message-error",
@@ -634,24 +634,24 @@ fn ingestor_form_renders_every_source_and_keeps_its_typed_references_in_scope() 
             ChoiceTarget::IngestHttpEndpointSource,
         );
         signals.ingestor.update(|draft| {
-            draft.routes[0].branch.choose_branched();
+            draft.routes[0].parametrization.choose_parametrized();
             draft.routes[0]
-                .branch
-                .select_branch(&node(ModelKind::Parametrizer, "by_tenant"));
+                .parametrization
+                .select_parametrizer(&node(ModelKind::Parametrizer, "by_tenant"));
         });
         assert_eq!(
             signals
                 .choice_query(ChoiceControl::IngestRouteRelay)
                 .assured("the parametrizer limits the output relay")
                 .target,
-            ChoiceTarget::IngestBranchedRelay,
+            ChoiceTarget::IngestParametrizedRelay,
         );
         assert_eq!(
             signals
                 .choice_query(ChoiceControl::IngestErrorRelay)
-                .assured("ingestor errors remain unbranched")
+                .assured("ingestor errors remain unparametrized")
                 .target,
-            ChoiceTarget::IngestUnbranchedRelay,
+            ChoiceTarget::IngestUnparametrizedRelay,
         );
         signals.change_scope(Some(
             DomainName::parse("new_orders").assured("valid domain"),
@@ -716,9 +716,9 @@ fn ingestor_choices_follow_the_selected_source_codec_branch_and_relays() {
 
         assert_eq!(
             signals.choice_query(ChoiceControl::IngestRouteRelay).err(),
-            Some("Choose the route branch before its relay")
+            Some("Choose the route’s parametrization before its relay")
         );
-        signals.ingestor.update(|draft| draft.choose_route_branched());
+        signals.ingestor.update(|draft| draft.choose_route_parametrized());
         assert_eq!(
             signals.choice_query(ChoiceControl::IngestRouteRelay).err(),
             Some("Choose the parametrizer before its relay")
@@ -731,7 +731,7 @@ fn ingestor_choices_follow_the_selected_source_codec_branch_and_relays() {
             ChoiceTarget::BranchField
         );
         let route_query = signals.choice_query(ChoiceControl::IngestRouteRelay).assured("branch selected");
-        assert_eq!(route_query.target, ChoiceTarget::IngestBranchedRelay);
+        assert_eq!(route_query.target, ChoiceTarget::IngestParametrizedRelay);
         assert_eq!(route_query.dependencies[1].value, parametrizer);
         select_choice(
             signals,
@@ -759,7 +759,7 @@ fn ingestor_choices_follow_the_selected_source_codec_branch_and_relays() {
         });
         assert_eq!(
             signals.choice_query(ChoiceControl::IngestErrorRelay).assured("domain captured").target,
-            ChoiceTarget::IngestUnbranchedRelay
+            ChoiceTarget::IngestUnparametrizedRelay
         );
         let errors = ChoiceValue::Model(node(ModelKind::Relay, "errors"));
         select_choice(signals, ChoiceControl::IngestErrorRelay, errors.clone());
@@ -893,7 +893,7 @@ fn ingestor_editor_shows_source_specific_fields_and_route_construction_sections(
             draft.source.delivery = Some(nervix_models::IngestDeliveryKind::AckParallel);
             draft.source.quiesce = Some(nervix_models::IngestQuiesceKind::Buffer);
             let route = draft.active_route_mut().assured("first route exists");
-            route.branch.choose_branched();
+            route.parametrization.choose_parametrized();
             route.inherit.choose("fields");
             route.flush = super::ingestor_route_draft::FlushDraft::Each {
                 interval: "1s".into(),
@@ -1673,7 +1673,7 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
         prerequisite: &'static str,
         unnamed: &'static str,
         heading: &'static str,
-        branch_label: &'static str,
+        parametrization_label: &'static str,
         statement: &'static str,
         keys: &'static str,
     }
@@ -1718,28 +1718,28 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
             "global-create-button",
         );
         let junction = render();
-        assert!(junction.contains("Junction branch"));
+        assert!(junction.contains("Junction parametrization"));
         assert!(!junction.contains("create-processor-keys"));
 
         let forms = [
             KeyedForm {
                 kind: CreateKind::Model(ModelKind::Deduplicator),
-                prerequisite: "Choose the deduplicator branch before its input relays",
-                unnamed: "Choose the named deduplicator branch before its input relays",
+                prerequisite: "Choose the deduplicator’s parametrization before its input relays",
+                unnamed: "Choose the deduplicator’s parametrizer before its input relays",
                 heading: "Ordered DEDUPLICATE ON expressions",
-                branch_label: "Deduplicator branch",
+                parametrization_label: "Deduplicator parametrization",
                 statement: "CREATE DEDUPLICATOR keyed_orders",
-                keys: "DEDUPLICATE ON input.id, lower(input.note)\n  MAX TIME 10m\n  BRANCHED BY \
-                       by_tenant",
+                keys: "DEDUPLICATE ON input.id, lower(input.note)\n  MAX TIME 10m\n  PARAMETRIZED \
+                       BY by_tenant",
             },
             KeyedForm {
                 kind: CreateKind::Model(ModelKind::Reorderer),
-                prerequisite: "Choose the reorderer branch before its input relays",
-                unnamed: "Choose the named reorderer branch before its input relays",
+                prerequisite: "Choose the reorderer’s parametrization before its input relays",
+                unnamed: "Choose the reorderer’s parametrizer before its input relays",
                 heading: "Ordered BY expressions",
-                branch_label: "Reorderer branch",
+                parametrization_label: "Reorderer parametrization",
                 statement: "CREATE REORDERER keyed_orders",
-                keys: "BY input.id, lower(input.note)\n  MAX TIME 10m\n  BRANCHED BY by_tenant",
+                keys: "BY input.id, lower(input.note)\n  MAX TIME 10m\n  PARAMETRIZED BY by_tenant",
             },
         ];
         for form in forms {
@@ -1758,19 +1758,19 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
                 Some(form.prerequisite)
             );
 
-            draft.update(|state| state.choose_unbranched());
+            draft.update(|state| state.choose_unparametrized());
             assert_eq!(
                 signals
                     .choice_query(ChoiceControl::ProcessorInputRelay)
-                    .assured("an unbranched processor needs no branch choice")
+                    .assured("an unparametrized processor needs no branch choice")
                     .target,
-                ChoiceTarget::IngestUnbranchedRelay
+                ChoiceTarget::IngestUnparametrizedRelay
             );
             assert!(
                 !open_form_controls(signals, form.kind)
                     .contains(&ChoiceControl::ProcessorParametrizer)
             );
-            draft.update(|state| state.choose_branched());
+            draft.update(|state| state.choose_parametrized());
             assert_eq!(
                 signals
                     .choice_query(ChoiceControl::ProcessorInputRelay)
@@ -1790,7 +1790,7 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
             let input = signals
                 .choice_query(ChoiceControl::ProcessorInputRelay)
                 .assured("the node branch is selected");
-            assert_eq!(input.target, ChoiceTarget::IngestBranchedRelay);
+            assert_eq!(input.target, ChoiceTarget::IngestParametrizedRelay);
             assert_eq!(input.dependencies[1].value, parametrizer);
             select_choice(
                 signals,
@@ -1808,7 +1808,7 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
 
             let rendered = render();
             for control in [
-                "create-processor-branching",
+                "create-processor-parametrization",
                 "create-processor-keys",
                 "create-processor-key-list",
                 "create-processor-add-key",
@@ -1820,7 +1820,7 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
                 assert!(rendered.contains(control), "{control} must render");
             }
             assert!(rendered.contains(form.heading));
-            assert!(rendered.contains(form.branch_label));
+            assert!(rendered.contains(form.parametrization_label));
 
             draft.update(|state| {
                 state.name = "keyed_orders".to_string();

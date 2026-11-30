@@ -17,7 +17,7 @@ the same JSON as the Kafka path:
 ```plexus
 BEGIN;
 
-CREATE RELAY orders_http SCHEMA order_record UNBRANCHED;
+CREATE RELAY orders_http SCHEMA order_record UNPARAMETRIZED;
 
 CREATE VHOST edge orders.example.com;
 
@@ -30,7 +30,7 @@ CREATE HTTP ENDPOINT INGESTOR http_orders
   ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
   TO orders_http
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;

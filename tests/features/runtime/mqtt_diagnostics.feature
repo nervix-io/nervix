@@ -10,7 +10,7 @@ Feature: MQTT refusals identify the token and its legal session or QoS
       """
       CREATE MQTT TOPIC INGESTOR incoming FROM broker TOPIC 'events'
         SESSION PERSISTENT QOS <qos> MODE NO ACK ON QUIESCE DROP
-        DECODE USING event_codec TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
 
@@ -49,7 +49,7 @@ Feature: MQTT refusals identify the token and its legal session or QoS
       """
       CREATE MQTT TOPIC INGESTOR incoming FROM broker TOPIC 'events'
         SESSION <session> QOS <qos> MODE NO ACK ON QUIESCE SUSPEND
-        DECODE USING event_codec TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
 

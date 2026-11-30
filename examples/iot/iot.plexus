@@ -59,21 +59,21 @@ CREATE IF NOT EXISTS SCHEMA device_branch (
 
 CREATE PARAMETRIZER by_site SCHEMA site_branch TTL 5m;
 
-CREATE RELAY telemetry_by_site SCHEMA iot_telemetry BRANCHED BY by_site CAPACITY 2;
-CREATE RELAY telemetry_rejected SCHEMA iot_telemetry BRANCHED BY by_site CAPACITY 2;
-CREATE RELAY battery_alerts SCHEMA iot_telemetry BRANCHED BY by_site CAPACITY 2;
-CREATE RELAY telemetry_clean SCHEMA iot_telemetry BRANCHED BY by_site CAPACITY 2;
+CREATE RELAY telemetry_by_site SCHEMA iot_telemetry PARAMETRIZED BY by_site CAPACITY 2;
+CREATE RELAY telemetry_rejected SCHEMA iot_telemetry PARAMETRIZED BY by_site CAPACITY 2;
+CREATE RELAY battery_alerts SCHEMA iot_telemetry PARAMETRIZED BY by_site CAPACITY 2;
+CREATE RELAY telemetry_clean SCHEMA iot_telemetry PARAMETRIZED BY by_site CAPACITY 2;
 
 CREATE PARAMETRIZER by_device SCHEMA device_branch TTL 5m;
-CREATE RELAY telemetry_by_device SCHEMA iot_telemetry BRANCHED BY by_device CAPACITY 2;
-CREATE RELAY telemetry_ordered SCHEMA iot_telemetry BRANCHED BY by_device CAPACITY 2;
-CREATE RELAY critical_alerts SCHEMA iot_telemetry BRANCHED BY by_device CAPACITY 2;
-CREATE RELAY thermal_alerts SCHEMA iot_telemetry BRANCHED BY by_device CAPACITY 2;
-CREATE RELAY maintenance_alerts SCHEMA iot_telemetry BRANCHED BY by_device CAPACITY 2;
-CREATE RELAY normal_telemetry SCHEMA iot_telemetry BRANCHED BY by_device CAPACITY 2;
+CREATE RELAY telemetry_by_device SCHEMA iot_telemetry PARAMETRIZED BY by_device CAPACITY 2;
+CREATE RELAY telemetry_ordered SCHEMA iot_telemetry PARAMETRIZED BY by_device CAPACITY 2;
+CREATE RELAY critical_alerts SCHEMA iot_telemetry PARAMETRIZED BY by_device CAPACITY 2;
+CREATE RELAY thermal_alerts SCHEMA iot_telemetry PARAMETRIZED BY by_device CAPACITY 2;
+CREATE RELAY maintenance_alerts SCHEMA iot_telemetry PARAMETRIZED BY by_device CAPACITY 2;
+CREATE RELAY normal_telemetry SCHEMA iot_telemetry PARAMETRIZED BY by_device CAPACITY 2;
 
 CREATE PARAMETRIZER by_site_critical SCHEMA site_branch TTL 5m;
-CREATE RELAY site_critical_alerts SCHEMA iot_telemetry BRANCHED BY by_site_critical CAPACITY 2;
+CREATE RELAY site_critical_alerts SCHEMA iot_telemetry PARAMETRIZED BY by_site_critical CAPACITY 2;
 
 CREATE MQTT CLIENT mqtt_edge
   CONFIG {
@@ -96,7 +96,7 @@ CREATE MQTT TOPIC INGESTOR mqtt_telemetry
     SET status = lower(trim(message.status)),
         sensor = lower(trim(message.sensor)),
         unit = lower(trim(message.unit))
-    BRANCHED BY by_site SET site = message.site
+    PARAMETRIZED BY by_site SET site = message.site
     FLUSH EACH 250ms MAX BATCH SIZE 10kb
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -106,7 +106,7 @@ CREATE DEDUPLICATOR quality_gate
   ATTACHED
   DEDUPLICATE ON input.site, input.device_id, input.sensor, input.ts, input.seq
   MAX TIME 5m
-  BRANCHED BY by_site
+  PARAMETRIZED BY by_site
   TO telemetry_rejected
     INHERIT ALL
     WHERE device_id = '' OR sensor = '' OR status = 'offline'
@@ -127,7 +127,7 @@ CREATE REINGESTOR device_repartition
   ATTACHED
   TO telemetry_by_device
     INHERIT ALL
-    BRANCHED BY by_device SET site = message.site, line = message.line, device_id = message.device_id
+    PARAMETRIZED BY by_device SET site = message.site, line = message.line, device_id = message.device_id
     FLUSH EACH 250ms MAX BATCH SIZE 10kb
     ON MESSAGE ERROR LOG;
 
@@ -136,7 +136,7 @@ CREATE REORDERER device_event_reorderer
   ATTACHED
   BY input.ts, input.seq
   MAX TIME 5s
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO telemetry_ordered
     INHERIT ALL
     FLUSH EACH 500ms MAX BATCH SIZE 10kb
@@ -147,7 +147,7 @@ CREATE DEDUPLICATOR anomaly_splitter
   ATTACHED
   DEDUPLICATE ON input.site, input.line, input.device_id, input.sensor, input.ts, input.seq
   MAX TIME 5m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO critical_alerts
     INHERIT ALL
     WHERE status = 'fault' OR value >= critical_high
@@ -173,7 +173,7 @@ CREATE REINGESTOR site_alert_repartition
   ATTACHED
   TO site_critical_alerts
     INHERIT ALL
-    BRANCHED BY by_site_critical SET site = message.site
+    PARAMETRIZED BY by_site_critical SET site = message.site
     FLUSH EACH 250ms MAX BATCH SIZE 10kb
     ON MESSAGE ERROR LOG;
 

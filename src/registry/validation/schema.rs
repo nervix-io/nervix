@@ -289,8 +289,8 @@ mod tests {
         mutation::RegistryMutation,
         storage::Registry,
         test_fixtures::{
-            branch_for_relay, branch_schema, codec, explicitly_unbranched_relay, junction, named,
-            relay, schema, temp_db_path, unbranched_transforming_outputs, wire_schema,
+            branch_for_relay, branch_schema, codec, explicitly_unparametrized_relay, junction,
+            named, relay, schema, temp_db_path, unparametrized_transforming_outputs, wire_schema,
         },
     };
 
@@ -381,13 +381,13 @@ mod tests {
                             },
                         ],
                     }),
-                    explicitly_unbranched_relay("sensitive_events", "sensitive_event"),
-                    explicitly_unbranched_relay("public_events", "public_event"),
+                    explicitly_unparametrized_relay("sensitive_events", "sensitive_event"),
+                    explicitly_unparametrized_relay("public_events", "public_event"),
                     Model::Reingestor(CreateReingestor {
                         labels: Default::default(),
                         name: named("leak_events"),
                         from: ProcessorInputs::single(named("sensitive_events")),
-                        output_routes: unbranched_transforming_outputs("public_events"),
+                        output_routes: unparametrized_transforming_outputs("public_events"),
                         mode: AckMode::Attached,
                         filter_where: None,
                         materialized_state: Vec::new(),

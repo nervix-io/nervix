@@ -25,11 +25,11 @@ use nervix_consensus::{
 };
 use nervix_interconnect::{TlsConfigBundle, Transport, TransportClock};
 use nervix_models::{
-    AckMode, BranchSelection, ClusterNodeName, CommandExecutionReference, CreateDeduplicator,
-    CreateEmitter, CreateIngestor, CreateJunction, CreateSchema, CreateWasmProcessor, DomainConfig,
-    DomainName, DomainPace, DomainStartPoint, DomainState, DomainStatus, EmitterEntity,
-    IngestorEntity, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind,
-    ModelName, NodeEndpoint, NodeRef, NodeServiceUrl, PlacementGroupSchedule, ProcessorInputs,
+    AckMode, ClusterNodeName, CommandExecutionReference, CreateDeduplicator, CreateEmitter,
+    CreateIngestor, CreateJunction, CreateSchema, CreateWasmProcessor, DomainConfig, DomainName,
+    DomainPace, DomainStartPoint, DomainState, DomainStatus, EmitterEntity, IngestorEntity,
+    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName, NodeEndpoint,
+    NodeParametrization, NodeRef, NodeServiceUrl, PlacementGroupSchedule, ProcessorInputs,
     ProcessorOutputs, ScheduledNode, SchemaFingerprint, SyslogCollectorEmitter, SyslogEmitter,
     TransactionLifecycle, TransactionPosition, WasmProcessorLimits,
 };
@@ -529,7 +529,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -541,7 +541,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             output_routes: ProcessorOutputs::new(Vec::new()),
             deduplicate_on: Vec::new(),
             max_time: "1m".to_string(),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -551,7 +551,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             resource: named("guest_bundle"),
             resource_version: 1,
             file: "processors/guest.wasm".to_string(),

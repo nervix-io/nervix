@@ -24,16 +24,16 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY by_tenant;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge drop-report-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR counted FROM readings
-        WIDTH 3 MESSAGES STEP 3 MESSAGES BRANCHED BY by_tenant
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value)
         ON MESSAGE ERROR LOG;
       START;
@@ -119,10 +119,10 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( id STRING );
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY unique_events SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY unique_events SCHEMA event UNPARAMETRIZED;
       CREATE DEDUPLICATOR dedup_events FROM incoming
-        DEDUPLICATE ON input.id MAX TIME 10m UNBRANCHED
+        DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED
         TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """
@@ -157,9 +157,9 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( id STRING );
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY copied SCHEMA event UNBRANCHED;
-      CREATE JUNCTION copy FROM incoming UNBRANCHED
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY copied SCHEMA event UNPARAMETRIZED;
+      CREATE JUNCTION copy FROM incoming UNPARAMETRIZED
         TO copied INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """
@@ -208,12 +208,12 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY copied SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY kept SCHEMA event BRANCHED BY by_tenant;
-      CREATE JUNCTION copy FROM incoming BRANCHED BY by_tenant
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY copied SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY kept SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE JUNCTION copy FROM incoming PARAMETRIZED BY by_tenant
         TO copied INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION keep FROM incoming BRANCHED BY by_tenant
+      CREATE JUNCTION keep FROM incoming PARAMETRIZED BY by_tenant
         TO kept INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       """
@@ -282,16 +282,16 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY by_tenant;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge stop-report-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR collection_window FROM readings
-        WIDTH 3 MESSAGES STEP 3 MESSAGES BRANCHED BY by_tenant
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value)
         ON MESSAGE ERROR LOG;
       START;
@@ -378,12 +378,12 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY outgoing SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge enforced-report-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT stuck_api CONFIG {
         'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 600000

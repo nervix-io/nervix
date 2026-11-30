@@ -32,13 +32,13 @@ Feature: Wire schema list fields
       );
       CREATE WIRE AVRO CODEC measurement_codec FROM WIRE SCHEMA measurement_wire TO SCHEMA measurement
         ENCODE stamps AS RFC3339;
-      CREATE RELAY measurements SCHEMA measurement UNBRANCHED;
+      CREATE RELAY measurements SCHEMA measurement UNPARAMETRIZED;
       CREATE VHOST edge avro-lists-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/measurements';
       CREATE HTTP ENDPOINT INGESTOR measurement_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING measurement_codec
-        TO measurements INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO measurements INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT avro_lists CONFIG {
         'endpoint' = '{{http_receiver.avro_lists}}', 'timeout_ms' = 5000
@@ -102,13 +102,13 @@ Feature: Wire schema list fields
       CREATE WIRE JSON SCHEMA capture_wire MODE STRICT (chunks array, id string, stamps array);
       CREATE WIRE JSON CODEC capture_codec FROM WIRE SCHEMA capture_wire TO SCHEMA capture
         ENCODE chunks AS BASE64, stamps AS RFC3339;
-      CREATE RELAY captures SCHEMA capture UNBRANCHED;
+      CREATE RELAY captures SCHEMA capture UNPARAMETRIZED;
       CREATE VHOST edge json-lists-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/captures';
       CREATE HTTP ENDPOINT INGESTOR capture_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING capture_codec
-        TO captures INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO captures INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT json_lists CONFIG {
         'endpoint' = '{{http_receiver.json_lists}}', 'timeout_ms' = 5000
@@ -158,13 +158,13 @@ Feature: Wire schema list fields
       CREATE WIRE CBOR SCHEMA capture_wire MODE STRICT (chunks array, id text, stamps array);
       CREATE WIRE CBOR CODEC capture_codec FROM WIRE SCHEMA capture_wire TO SCHEMA capture
         ENCODE stamps AS RFC3339;
-      CREATE RELAY captures SCHEMA capture UNBRANCHED;
+      CREATE RELAY captures SCHEMA capture UNPARAMETRIZED;
       CREATE VHOST edge cbor-lists-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/captures';
       CREATE HTTP ENDPOINT INGESTOR capture_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING capture_codec
-        TO captures INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO captures INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT cbor_lists CONFIG {
         'endpoint' = '{{http_receiver.cbor_lists}}', 'timeout_ms' = 5000
