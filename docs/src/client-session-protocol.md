@@ -815,11 +815,11 @@ A node that has just become the leader applies everything its predecessors commi
 licensing command decides anything there. A command its client repeats, or the leader resumes, so
 finds its own earlier effects: a refresh asks from the decision the cluster holds, a release and a
 rotation find a rotation that already completed, and an activation finds that it is installed, also
-when a refresh replaced its decision since. A command whose admission or outcome is part of what the
-leader had not applied yet is answered from its record and changes nothing again. A refusal by the
-cluster is the command's outcome only while the node leads the tenure it read its state in. After
-that, another leader's change may be all it reports, and the command is recovered or repeated as
-after any other loss of leadership.
+when a refresh replaced its decision since. A command whose admission is part of what the leader had
+not applied yet is completed from its record, and one whose outcome is part of it is answered from
+the record and changes nothing. A refusal by the cluster is the command's outcome only while the
+node leads the tenure it read its state in. After that, another leader's change may be all it
+reports, and the command is recovered or repeated as after any other loss of leadership.
 
 `REFRESH LICENSE` is not recorded under its reference. A node that cannot write as the leader, or
 whose leadership ends while it catches up or waits for the licensing service, answers it with
@@ -828,8 +828,9 @@ service again, from the decision the cluster holds by then, and the decision it 
 any the service issued to the interrupted refresh. `ACTIVATE LICENSE`, `RELEASE LICENSE` and
 `ROTATE LICENSE CLUSTER KEY` are answered with `LeaderRedirect` the same way when the leadership
 ends while they are prepared: while the node catches up or, for an activation, waits for the
-licensing service. From then on their outcome is unknown until it is learned under their reference.
-A repeated `ACTIVATE LICENSE` under the same reference keeps its creation request identity.
+licensing service. That answer says nothing about an earlier attempt under the same reference. Once
+their admission is proposed, their outcome is unknown until it is learned under the reference. A
+repeated `ACTIVATE LICENSE` under the same reference keeps its creation request identity.
 
 For a WASM state reset, loss of Raft leadership during generation publication leaves the durable
 step applying under its original reference. The request can wait for recovery or answer

@@ -1155,8 +1155,8 @@ that tenure. An operator's statement, its preparation before admission, a resume
 coordinator's own attempts and the stream's connections take their basis the same way, so none
 repeats or contradicts what a predecessor already stored. A durable command's record is read after
 the wait too, when the command is admitted, resumed and decided, so one a predecessor already
-admitted or ended is answered from the record and changes nothing. The wait for a basis also ends
-with the node's stop.
+admitted is completed from its record, and one it ended is answered from the record and changes
+nothing. The wait for a basis also ends with the node's stop.
 
 An operator's release commits without the turn, so it never waits behind a request in flight. The
 commits that end or depend on the activation (the release, the start of a key rotation and a
