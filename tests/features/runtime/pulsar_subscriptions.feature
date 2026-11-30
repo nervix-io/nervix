@@ -184,7 +184,7 @@ Feature: Pulsar subscriptions belong to their declared owner
       CREATE HTTP ENDPOINT ingress ON edge PATH '/items';
       CREATE HTTP ENDPOINT INGESTOR posted FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING item_codec
-        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION moved_output TO output;
       """
@@ -222,7 +222,7 @@ Feature: Pulsar subscriptions belong to their declared owner
       CREATE RELAY spare_copy SCHEMA item UNPARAMETRIZED;
       CREATE JUNCTION copier FROM spare UNPARAMETRIZED
         TO spare_copy SET user_id = input.user_id
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       COMMIT;
       """
     And http payload is accepted within "30s" by node "node-1" with host "moved-{{test_id}}.example.com" path "/items"
@@ -297,7 +297,7 @@ Feature: Pulsar subscriptions belong to their declared owner
       CREATE RELAY spare_copy SCHEMA item UNPARAMETRIZED;
       CREATE JUNCTION copier FROM spare UNPARAMETRIZED
         TO spare_copy SET user_id = input.user_id
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       COMMIT;
       """
     Then within "60s" Pulsar topic "shared_{{test_id}}" has no durable subscription "shared_{{test_id}}"
