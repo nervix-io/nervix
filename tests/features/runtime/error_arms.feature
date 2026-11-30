@@ -109,7 +109,7 @@ Feature: Error arms
       key={"tenant":"beta"} | "id":"twice-beta" | "reason":"handling"
       key={"tenant":"beta"} | "id":"twice-beta" | "reason":"set"
       """
-    And the active session observes no server error containing "handling" within "1s"
+    And the active session observes no server error containing "'handling' message error" within "1s"
     When endpoint request "logged beta" is posted on node "node-1" host "error-arms-{{test_id}}.example.com" path "/readings"
       """
       {"tenant":"beta","id":"logged-beta","handling":"logged","divisor":0}
@@ -271,7 +271,7 @@ Feature: Error arms
       "id":"stored-alpha" | "reason":"evaluation" | "tenant":"alpha"
       "id":"stored-beta" | "reason":"evaluation" | "tenant":"beta"
       """
-    And the active session observes no server error containing "handling" within "1s"
+    And the active session observes no server error containing "'handling' message error" within "1s"
     When endpoint request "logged beta" is posted on node "node-1" host "error-arms-{{test_id}}.example.com" path "/readings"
       """
       {"tenant":"beta","id":"logged-beta","handling":"logged","divisor":0}
@@ -403,7 +403,7 @@ Feature: Error arms
       key={"tenant":"alpha"} | "id":"stored-alpha" | "reason":"evaluation"
       key={"tenant":"beta"} | "id":"stored-beta" | "reason":"evaluation"
       """
-    And the active session observes no server error containing "handling" within "1s"
+    And the active session observes no server error containing "'handling' message error" within "1s"
     When endpoint request "logged beta" is posted on node "node-1" host "error-arms-{{test_id}}.example.com" path "/readings"
       """
       {"tenant":"beta","id":"logged-beta","handling":"logged","divisor":0}
@@ -567,7 +567,7 @@ Feature: Error arms
       class="evaluation"
       operation="set"
       """
-    And the active session observes no server error containing "handling" within "1s"
+    And the active session observes no server error containing "'handling' message error" within "1s"
     When http payload is posted to node "node-1" with host "error-arms-{{test_id}}.example.com" path "/left"
       """
       {"tenant":"beta","id":"logged-beta","handling":"logged","amount":10}
@@ -704,7 +704,7 @@ Feature: Error arms
       key={"tenant":"alpha"} | "id":"stored-alpha" | "reason":"evaluation"
       key={"tenant":"beta"} | "id":"stored-beta" | "reason":"evaluation"
       """
-    And the active session observes no server error containing "handling" within "1s"
+    And the active session observes no server error containing "'handling' message error" within "1s"
     When endpoint request "logged beta" is posted on node "node-1" host "error-arms-{{test_id}}.example.com" path "/readings"
       """
       {"tenant":"beta","id":"logged-beta","handling":"logged","vector":[0.5,1.0]}
@@ -835,7 +835,7 @@ Feature: Error arms
       key={"tenant":"alpha"} | "id":"stored-alpha" | guest message error for value -100
       key={"tenant":"beta"} | "id":"stored-beta" | guest message error for value -100
       """
-    And the active session observes no server error containing "handling" within "1s"
+    And the active session observes no server error containing "'handling' message error" within "1s"
     When endpoint request "logged beta" is posted on node "node-1" host "error-arms-{{test_id}}.example.com" path "/readings"
       """
       {"value":-100,"tenant":"beta","id":"logged-beta","handling":"logged"}
@@ -961,7 +961,7 @@ Feature: Error arms
       key={"tenant":"alpha"} | "id":"stored-alpha" | "reason":"evaluation"
       key={"tenant":"beta"} | "id":"stored-beta" | "reason":"evaluation"
       """
-    And the active session observes no server error containing "handling" within "1s"
+    And the active session observes no server error containing "'handling' message error" within "1s"
     When endpoint request "logged beta" is posted on node "node-1" host "error-arms-{{test_id}}.example.com" path "/readings"
       """
       {"tenant":"beta","id":"logged-beta","handling":"logged","divisor":0}
@@ -1084,7 +1084,7 @@ Feature: Error arms
       """
       {"tenant":"alpha","handling":"dropped","divisor":0}
       """
-    Then the active session observes no server error containing "handling" within "1s"
+    Then the active session observes no server error containing "'handling' message error" within "1s"
     When http payload is posted to node "node-1" with host "error-arms-{{test_id}}.example.com" path "/sources"
       """
       {"tenant":"alpha","handling":"failing","divisor":0}

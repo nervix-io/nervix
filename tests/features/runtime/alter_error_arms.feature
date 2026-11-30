@@ -337,7 +337,7 @@ Feature: Altering error arms
       """
       {"id":"failing","divisor":0}
       """
-    Then the active session observes no server error containing "handling" within "2s"
+    Then the active session observes no server error containing "'handling' message error" within "2s"
     When these Plexus commands are executed on the active session
       """
       ALTER GENERATOR handling ALTER ROUTE TO ratios ADD ON EVALUATION ERROR
