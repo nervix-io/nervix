@@ -74,7 +74,7 @@ mod forced_recovery;
 mod handoff_gate_link;
 mod health_links;
 mod ingestor_fault;
-pub(crate) use ingestor_fault::IngestorCredentialsRefused;
+pub(crate) use ingestor_fault::IngestorResumeFault;
 mod interest_visibility;
 mod licensing;
 mod listener_accept;

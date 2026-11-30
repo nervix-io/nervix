@@ -47,12 +47,11 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 256] = [
+const SETTING_NAMES: [&str; 255] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
     "runtime-unacknowledged-poll-batch",
-    "runtime-ingestor-error-retry",
     "runtime-reconnect-initial",
     "runtime-reconnect-max",
     "runtime-branch-expiration-scan",

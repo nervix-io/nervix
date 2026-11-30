@@ -181,10 +181,9 @@ Feature: NATS ingestion
       """
       transient error: expected INFO, got nothing
       """
-    And within "60s" DESCRIBE INGESTOR "nats_notifications" on the leader node contains
-      """
-      reconnect backoff: 8s
-      """
+    # The wait only grows while the endpoint stays down, so an observer that misses one of its values
+    # still sees that it passed eight seconds.
+    And within "60s" DESCRIBE INGESTOR "nats_notifications" on the leader node reports a reconnect backoff of at least "8s"
     When the controlled NATS endpoint forwards everything
     Then within "30s" DESCRIBE INGESTOR "nats_notifications" on the leader node contains
       """

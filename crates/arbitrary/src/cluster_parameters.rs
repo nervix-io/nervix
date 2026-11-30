@@ -128,7 +128,6 @@ impl Arbitrary<'_> {
             ingest_group_max_rows: Some(count),
             ingest_group_idle_flush: Some(unit),
             unacknowledged_poll_batch: Some(count),
-            ingestor_error_retry: Some(unit),
             reconnect_initial: Some(unit),
             reconnect_max: Some(unit * 2),
             branch_expiration_scan: Some(unit),

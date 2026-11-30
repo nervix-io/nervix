@@ -370,9 +370,9 @@ A failure of the listener's own socket is that node's ingestor transient error, 
   again, and are delivered then. New connections are refused in between;
 - a failed UDP receive closes the socket, losing the datagrams its kernel buffer held.
 
-The listener binds again on the host's reconnect cadence: 250 ms after the first failure, doubling
-after each further one up to 30 seconds. A successful bind alone neither clears the failure nor
-resets the delay; the next frame the listener delivers does. A failure on one node does not stop
+The listener binds again on its [retry cadence](ingestors.md#retry-cadence), the node's reconnect
+policy. A successful bind alone neither clears the failure nor resets the wait; the next frame the
+listener delivers does. A failure on one node does not stop
 listeners on other nodes.
 
 A malformed message body is a codec decode failure and skips only that frame. A failed connection
@@ -463,6 +463,6 @@ payload values.
 | TCP/TLS intake queue | The node's `syslog-intake-queue-capacity` frames, shared by a listener's connections; a full queue holds the connections back |
 | TLS handshake of an accepted connection | `connect_timeout_ms`, default 30 seconds |
 | Accepted connection sending nothing | `idle_timeout_ms`; unbounded when omitted |
-| Listener rebind after a socket failure | 250 ms after the first failure, doubling up to 30 seconds |
+| Listener rebind after a socket failure | The ingestor's [retry cadence](ingestors.md#retry-cadence), the node's reconnect policy: 250 ms after the first failure, doubling up to 30 seconds by default |
 | Opening an emitter's sender, name resolution and TLS included | `connect_timeout_ms`, default 30 seconds |
 | Emitter frame write | `timeout_ms`; unbounded when omitted |

@@ -17784,6 +17784,16 @@ async fn when_ingestor_leaves_fault_mode(world: &mut ScenarioWorld, ingestor: St
     world.cluster().clear_ingestor_fault_on_all_nodes(&ingestor);
 }
 
+/// The test peer refuses the ingestor's connection at every resume, as a peer that is down does,
+/// until the ingestor leaves fault mode.
+#[when(expr = "ingestor {string} has its connection refused by the test peer")]
+async fn when_ingestor_connection_is_refused(world: &mut ScenarioWorld, ingestor: String) {
+    let ingestor = expand_placeholders(world, &ingestor);
+    world
+        .cluster()
+        .refuse_ingestor_connection_on_all_nodes(&ingestor);
+}
+
 #[when(expr = "ingestor {string} has its credentials refused by the test peer")]
 async fn when_ingestor_credentials_are_refused(world: &mut ScenarioWorld, ingestor: String) {
     let ingestor = expand_placeholders(world, &ingestor);
@@ -23411,7 +23421,7 @@ async fn then_every_node_reserves_only_held_bulk_memory(
 /// What DESCRIBE EMITTER reports while an Iceberg commit waits for room in the bulk memory class:
 /// the staged bytes the commit asked the class for.
 fn iceberg_commit_waiting_for_bulk_memory(output: &str) -> Option<u64> {
-    let error = DescribedEmitterRetry::from_describe_output(output).transient_error?;
+    let error = DescribedRetry::from_describe_output(output).transient_error?;
     let request =
         error.strip_prefix("Iceberg commit waits for room in the bulk memory class for ")?;
     let bytes = request.strip_suffix(" staged bytes")?;
@@ -29099,7 +29109,7 @@ async fn then_describe_emitter_on_leader_reports_no_transient_error_for(
                 .await
                 .expect("describe emitter command must succeed");
         world.last_command_output = Some(output.clone());
-        if let Some(error) = DescribedEmitterRetry::from_describe_output(&output).transient_error {
+        if let Some(error) = DescribedRetry::from_describe_output(&output).transient_error {
             panic!(
                 "DESCRIBE EMITTER {emitter} reported a transient error while its work waited for \
                  a place: {error}"
@@ -29112,15 +29122,15 @@ async fn then_describe_emitter_on_leader_reports_no_transient_error_for(
     }
 }
 
-/// What DESCRIBE EMITTER reports about an emitter's failed attempt and its next one.
-struct DescribedEmitterRetry {
+/// What `DESCRIBE INGESTOR` or `DESCRIBE EMITTER` reports about a failed attempt and the next one.
+struct DescribedRetry {
     /// The failure DESCRIBE reports, absent while there is none.
     transient_error: Option<String>,
-    /// How long the emitter waits before its next attempt, absent while none is scheduled.
+    /// How long remains before the next attempt, absent while none is scheduled.
     reconnect_wait: Option<Duration>,
 }
 
-impl DescribedEmitterRetry {
+impl DescribedRetry {
     fn from_describe_output(output: &str) -> Self {
         let mut described = Self {
             transient_error: None,
@@ -29137,21 +29147,20 @@ impl DescribedEmitterRetry {
             let Some(wait) = line.strip_prefix("reconnect wait: ") else {
                 continue;
             };
-            let Some(millis) = wait.strip_suffix("ms") else {
+            if wait == "-" {
                 continue;
-            };
-            let millis = millis
-                .parse::<u64>()
-                .expect("DESCRIBE EMITTER reports the reconnect wait in whole milliseconds");
-            described.reconnect_wait = Some(Duration::from_millis(millis));
+            }
+            let wait = humantime::parse_duration(wait)
+                .expect("DESCRIBE reports the reconnect wait as a duration");
+            described.reconnect_wait = Some(wait);
         }
         described
     }
 
-    /// Whether the emitter failed and its next attempt, which has not started yet, is at most
-    /// `wait` away.
+    /// Whether an attempt failed and the next one, which has not started yet, is at most `wait`
+    /// away.
     ///
-    /// DESCRIBE keeps reporting a failure until a publish succeeds, so once the next attempt is
+    /// DESCRIBE keeps reporting a failure until work succeeds again, so once the next attempt is
     /// due it reports a wait of zero while that attempt runs.
     fn retries_within(&self, wait: Duration) -> bool {
         if self.transient_error.is_none() {
@@ -29190,12 +29199,50 @@ async fn then_within_duration_describe_emitter_reports_transient_error_with_next
                 .await
                 .expect("describe emitter command must succeed");
         world.last_command_output = Some(output.clone());
-        if DescribedEmitterRetry::from_describe_output(&output).retries_within(wait) {
+        if DescribedRetry::from_describe_output(&output).retries_within(wait) {
             return;
         }
         assert!(
             Instant::now() < deadline,
             "timed out waiting for DESCRIBE EMITTER {emitter} to report a transient error with \
+             its next attempt at most {wait:?} away. last output: {output}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits until DESCRIBE INGESTOR reports a transient error with the ingestor's next attempt at most
+/// `wait` away, so a scenario observes the wait while it runs.
+#[then(
+    expr = "within {string} DESCRIBE INGESTOR {string} on the leader node reports a transient \
+            error with its next attempt at most {string} away"
+)]
+async fn then_within_duration_describe_ingestor_reports_transient_error_with_next_attempt_within(
+    world: &mut ScenarioWorld,
+    duration: String,
+    ingestor: String,
+    wait: String,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let wait =
+        parse_duration_text(&wait).expect("the next attempt's wait must be a valid duration");
+    let ingestor = expand_placeholders(world, &ingestor);
+    let deadline = Instant::now() + duration;
+
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let leader = current_leader_node(world).await;
+        let output =
+            run_plexus_commands_on_node(world, &leader, &format!("DESCRIBE INGESTOR {ingestor};"))
+                .await
+                .expect("describe ingestor command must succeed");
+        world.last_command_output = Some(output.clone());
+        if DescribedRetry::from_describe_output(&output).retries_within(wait) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for DESCRIBE INGESTOR {ingestor} to report a transient error with \
              its next attempt at most {wait:?} away. last output: {output}"
         );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
