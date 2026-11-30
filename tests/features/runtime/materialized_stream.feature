@@ -1,5 +1,5 @@
 Feature: Materialized relay state
-  Scenario Outline: Unbranched materialized reports render the root branch locally and remotely
+  Scenario Outline: Unparametrized materialized reports render the root branch locally and remotely
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -23,7 +23,7 @@ Feature: Materialized relay state
 
       CREATE RELAY root_state
         SCHEMA root_event
-        UNBRANCHED
+        UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE VHOST edge root-state-{{test_id}}.example.com;
@@ -36,7 +36,7 @@ Feature: Materialized relay state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING root_event_codec
         TO root_state
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -74,14 +74,14 @@ Feature: Materialized relay state
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA reading_tenant ( tenant STRING );
       CREATE PARAMETRIZER by_reading_tenant SCHEMA reading_tenant TTL 5m;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_reading_tenant
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_reading_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge readings-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT readings_ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
         FROM readings_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL BRANCHED BY by_reading_tenant
+        TO readings INHERIT ALL PARAMETRIZED BY by_reading_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
@@ -144,10 +144,10 @@ Feature: Materialized relay state
         CREATE IF NOT EXISTS PARAMETRIZER by_state_notifications SCHEMA tenant_branch TTL 5m;
         CREATE RELAY tenant_state
         SCHEMA notification
-        BRANCHED BY by_state_notifications
+        PARAMETRIZED BY by_state_notifications
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-        CREATE RELAY incoming_notifications SCHEMA notification BRANCHED BY by_state_notifications;
-        CREATE RELAY enriched_notifications SCHEMA notification BRANCHED BY by_state_notifications;
+        CREATE RELAY incoming_notifications SCHEMA notification PARAMETRIZED BY by_state_notifications;
+        CREATE RELAY enriched_notifications SCHEMA notification PARAMETRIZED BY by_state_notifications;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT state_ingress
         ON edge
@@ -160,7 +160,7 @@ Feature: Materialized relay state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO tenant_state
         INHERIT ALL
-        BRANCHED BY by_state_notifications
+        PARAMETRIZED BY by_state_notifications
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -170,7 +170,7 @@ Feature: Materialized relay state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming_notifications
         INHERIT ALL
-        BRANCHED BY by_state_notifications
+        PARAMETRIZED BY by_state_notifications
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -178,7 +178,7 @@ Feature: Materialized relay state
         CREATE DEDUPLICATOR enrich_notifications FROM incoming_notifications
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        BRANCHED BY by_state_notifications
+        PARAMETRIZED BY by_state_notifications
         USING MATERIALIZED STATE tenant_state REQUIRED WAIT
         TO enriched_notifications
         INHERIT ALL
@@ -267,18 +267,18 @@ Feature: Materialized relay state
       CREATE PARAMETRIZER by_dependency_tenant SCHEMA dependency_tenant TTL 5m;
       CREATE RELAY first_dependency_state
         SCHEMA dependency_event
-        BRANCHED BY by_dependency_tenant
+        PARAMETRIZED BY by_dependency_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY second_dependency_state
         SCHEMA dependency_event
-        BRANCHED BY by_dependency_tenant
+        PARAMETRIZED BY by_dependency_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY dependency_input
         SCHEMA dependency_event
-        BRANCHED BY by_dependency_tenant;
+        PARAMETRIZED BY by_dependency_tenant;
       CREATE RELAY dependency_output
         SCHEMA dependency_event
-        BRANCHED BY by_dependency_tenant;
+        PARAMETRIZED BY by_dependency_tenant;
       CREATE VHOST edge http-materialized-order-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT first_state_ingress ON edge PATH '/first-state';
       CREATE HTTP ENDPOINT second_state_ingress ON edge PATH '/second-state';
@@ -288,7 +288,7 @@ Feature: Materialized relay state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING dependency_event_codec
         TO first_dependency_state
           INHERIT ALL
-          BRANCHED BY by_dependency_tenant
+          PARAMETRIZED BY by_dependency_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -298,7 +298,7 @@ Feature: Materialized relay state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING dependency_event_codec
         TO second_dependency_state
           INHERIT ALL
-          BRANCHED BY by_dependency_tenant
+          PARAMETRIZED BY by_dependency_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -308,7 +308,7 @@ Feature: Materialized relay state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING dependency_event_codec
         TO dependency_input
           INHERIT ALL
-          BRANCHED BY by_dependency_tenant
+          PARAMETRIZED BY by_dependency_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -319,14 +319,14 @@ Feature: Materialized relay state
           ON QUIESCE SUSPEND
         TO dependency_input
           INHERIT ALL
-          BRANCHED BY by_dependency_tenant
+          PARAMETRIZED BY by_dependency_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION resolve_dependencies
         FROM dependency_input
-        BRANCHED BY by_dependency_tenant
+        PARAMETRIZED BY by_dependency_tenant
         USING MATERIALIZED STATE first_dependency_state REQUIRED WAIT
         USING MATERIALIZED STATE second_dependency_state REQUIRED SKIP
         TO dependency_output
@@ -420,7 +420,7 @@ Feature: Materialized relay state
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 5m;
         CREATE RELAY notifications
-        SCHEMA notification BRANCHED BY by_http_notifications
+        SCHEMA notification PARAMETRIZED BY by_http_notifications
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT http_notifications_endpoint
@@ -431,7 +431,7 @@ Feature: Materialized relay state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -496,7 +496,7 @@ Feature: Materialized relay state
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 5m;
         CREATE RELAY notifications
-        SCHEMA notification BRANCHED BY by_http_notifications
+        SCHEMA notification PARAMETRIZED BY by_http_notifications
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT http_notifications_endpoint
@@ -508,7 +508,7 @@ Feature: Materialized relay state
         TIMESTAMP NOW
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -540,7 +540,7 @@ Feature: Materialized relay state
       | 3            | 1             |
 
   Scenario Outline: Expiration and recreation publish isolated materialized branch lifetimes
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -564,7 +564,7 @@ Feature: Materialized relay state
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 30s;
         CREATE RELAY notifications
-        SCHEMA notification BRANCHED BY by_http_notifications
+        SCHEMA notification PARAMETRIZED BY by_http_notifications
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT http_notifications_endpoint
@@ -575,7 +575,7 @@ Feature: Materialized relay state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -645,7 +645,7 @@ Feature: Materialized relay state
         CREATE IF NOT EXISTS PARAMETRIZER by_tenant_notifications SCHEMA tenant_branch TTL 5m;
         CREATE RELAY tenant_state
         SCHEMA notification
-        BRANCHED BY by_tenant_notifications
+        PARAMETRIZED BY by_tenant_notifications
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT state_ingress
@@ -656,7 +656,7 @@ Feature: Materialized relay state
         ON QUIESCE BUFFER MAX SIZE 32MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO tenant_state
         INHERIT ALL
-        BRANCHED BY by_tenant_notifications
+        PARAMETRIZED BY by_tenant_notifications
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG

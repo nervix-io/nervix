@@ -39,8 +39,8 @@ Feature: WASM processor runtime behavior
         ENCODE occurred_at AS RFC3339;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY raw_events SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY enriched_events SCHEMA enriched_event BRANCHED BY by_tenant;
+      CREATE RELAY raw_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY enriched_events SCHEMA enriched_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge wasm-reference-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -48,7 +48,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO raw_events
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -59,7 +59,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO enriched_events
         SET value = value, tenant = tenant, message = message, occurred_at = occurred_at, bucket = bucket
         ON MESSAGE ERROR LOG
@@ -123,8 +123,8 @@ Feature: WASM processor runtime behavior
       CREATE WIRE JSON CODEC wasm_input_codec
         FROM WIRE SCHEMA wasm_input_wire
         TO SCHEMA wasm_input_event;
-      CREATE RELAY wasm_input_events SCHEMA wasm_input_event UNBRANCHED;
-      CREATE RELAY wasm_output_events SCHEMA wasm_output_event UNBRANCHED;
+      CREATE RELAY wasm_input_events SCHEMA wasm_input_event UNPARAMETRIZED;
+      CREATE RELAY wasm_output_events SCHEMA wasm_output_event UNPARAMETRIZED;
       CREATE VHOST edge wasm-uninitialized-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR wasm_input_ingestor
@@ -132,7 +132,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wasm_input_codec
         TO wasm_input_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -142,7 +142,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO wasm_output_events
         SET value = value,
             note = note,
@@ -196,8 +196,8 @@ Feature: WASM processor runtime behavior
       CREATE WIRE JSON CODEC required_event_codec
         FROM WIRE SCHEMA required_event_wire
         TO SCHEMA required_event;
-      CREATE RELAY required_input SCHEMA required_event UNBRANCHED;
-      CREATE RELAY required_output SCHEMA required_event UNBRANCHED;
+      CREATE RELAY required_input SCHEMA required_event UNPARAMETRIZED;
+      CREATE RELAY required_output SCHEMA required_event UNPARAMETRIZED;
       CREATE VHOST edge wasm-required-uninitialized-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR required_ingestor
@@ -205,7 +205,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING required_event_codec
         TO required_input
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -215,7 +215,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO required_output
         SET value = value
         ON MESSAGE ERROR LOG
@@ -230,7 +230,7 @@ Feature: WASM processor runtime behavior
     Then within "60s" the active session observes a server error
     And the last server error contains
       """
-      wasm_processor 'emit_uninitialized_required' general error in domain '{{domain}}': wasm processor 'emit_uninitialized_required' output emission failed (unbranched, resource 'wasm_uninitialized_required_guest' version 1 file 'processors/filter_even.wasm', export 'nervix_read_emit'): failed to build WASM output batch for relay 'required_output': Invalid argument error: Column 'value' is declared as non-nullable but contains null values
+      wasm_processor 'emit_uninitialized_required' general error in domain '{{domain}}': wasm processor 'emit_uninitialized_required' output emission failed (unparametrized, resource 'wasm_uninitialized_required_guest' version 1 file 'processors/filter_even.wasm', export 'nervix_read_emit'): failed to build WASM output batch for relay 'required_output': Invalid argument error: Column 'value' is declared as non-nullable but contains null values
       """
 
     Examples:
@@ -267,8 +267,8 @@ Feature: WASM processor runtime behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
 
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -281,7 +281,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -292,7 +292,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -381,8 +381,8 @@ Feature: WASM processor runtime behavior
       CREATE WIRE JSON CODEC buffered_metric_codec
         FROM WIRE SCHEMA buffered_metric_wire
         TO SCHEMA buffered_metric;
-      CREATE RELAY raw_buffered_metrics SCHEMA buffered_metric UNBRANCHED;
-      CREATE RELAY filtered_buffered_metrics SCHEMA buffered_metric UNBRANCHED;
+      CREATE RELAY raw_buffered_metrics SCHEMA buffered_metric UNPARAMETRIZED;
+      CREATE RELAY filtered_buffered_metrics SCHEMA buffered_metric UNPARAMETRIZED;
       CREATE VHOST edge wasm-buffer-growth-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR buffered_metric_ingestor
@@ -390,7 +390,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING buffered_metric_codec
         TO raw_buffered_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -400,7 +400,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_buffered_metrics
         SET value = value, message = message
         ON MESSAGE ERROR LOG
@@ -453,8 +453,8 @@ Feature: WASM processor runtime behavior
         TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-limits-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -462,7 +462,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -473,7 +473,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL <max_fuel>
         MAX MEMORY <max_memory>
         MAX TABLE ELEMENTS <max_table_elements>
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
@@ -537,8 +537,8 @@ Feature: WASM processor runtime behavior
       CREATE WIRE JSON CODEC limited_input_codec FROM WIRE SCHEMA limited_input_wire TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-restore-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -546,7 +546,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -557,7 +557,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 100000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
@@ -635,8 +635,8 @@ Feature: WASM processor runtime behavior
       CREATE WIRE JSON CODEC limited_input_codec FROM WIRE SCHEMA limited_input_wire TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-init-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -644,7 +644,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -655,7 +655,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
@@ -717,8 +717,8 @@ Feature: WASM processor runtime behavior
       CREATE WIRE JSON CODEC secret_input_codec FROM WIRE SCHEMA secret_input_wire TO SCHEMA secret_input_event;
       CREATE SCHEMA secret_branch_key ( tenant STRING SENSITIVE );
       CREATE PARAMETRIZER by_secret_tenant SCHEMA secret_branch_key TTL 5m;
-      CREATE RELAY secret_input_events SCHEMA secret_input_event BRANCHED BY by_secret_tenant;
-      CREATE RELAY secret_events SCHEMA secret_output_event BRANCHED BY by_secret_tenant;
+      CREATE RELAY secret_input_events SCHEMA secret_input_event PARAMETRIZED BY by_secret_tenant;
+      CREATE RELAY secret_events SCHEMA secret_output_event PARAMETRIZED BY by_secret_tenant;
       CREATE VHOST edge wasm-secret-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR secret_ingestor
@@ -726,7 +726,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING secret_input_codec
         TO secret_input_events
         INHERIT ALL
-        BRANCHED BY by_secret_tenant
+        PARAMETRIZED BY by_secret_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -737,7 +737,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_secret_tenant
+        PARAMETRIZED BY by_secret_tenant
         TO secret_events
         SET note = coalesce(note, "ok")
         ON MESSAGE ERROR LOG
@@ -784,8 +784,8 @@ Feature: WASM processor runtime behavior
       CREATE WIRE JSON CODEC limited_input_codec FROM WIRE SCHEMA limited_input_wire TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-callback-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -793,7 +793,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -804,7 +804,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
@@ -846,7 +846,7 @@ Feature: WASM processor runtime behavior
       | 1            | 0             | state snapshot | state snapshot   | nervix_dump_state | guest cannot serialize its state |
       | 3            | 0             | state snapshot | state snapshot   | nervix_dump_state | guest cannot serialize its state |
 
-  Scenario Outline: WASM processor shares one generated column across branched output routes
+  Scenario Outline: WASM processor shares one generated column across parametrized output routes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"
@@ -890,9 +890,9 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
 
-      CREATE RELAY raw_metrics SCHEMA metric_input BRANCHED BY by_tenant;
-      CREATE RELAY enriched_metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY audited_metrics SCHEMA audited_metric BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric_input PARAMETRIZED BY by_tenant;
+      CREATE RELAY enriched_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY audited_metrics SCHEMA audited_metric PARAMETRIZED BY by_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -905,7 +905,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -917,7 +917,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO enriched_metrics
         SET value = value, tenant = tenant, bucket = bucket
         ON MESSAGE ERROR LOG
@@ -991,9 +991,9 @@ Feature: WASM processor runtime behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
 
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY selected_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY routed_metrics SCHEMA routed_metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY selected_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY routed_metrics SCHEMA routed_metric UNPARAMETRIZED;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -1006,7 +1006,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1017,7 +1017,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO selected_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -1122,8 +1122,8 @@ Feature: WASM processor runtime behavior
 
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY raw_metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY filtered_metrics SCHEMA metric BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -1136,7 +1136,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -1148,7 +1148,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET value = value, tenant = tenant
         ON MESSAGE ERROR LOG
@@ -1224,8 +1224,8 @@ Feature: WASM processor runtime behavior
       CREATE WIRE JSON CODEC counted_input_codec FROM WIRE SCHEMA counted_input_wire TO SCHEMA counted_input_event;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY counted_input_events SCHEMA counted_input_event BRANCHED BY by_tenant;
-      CREATE RELAY counted_events SCHEMA counted_output_event BRANCHED BY by_tenant;
+      CREATE RELAY counted_input_events SCHEMA counted_input_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY counted_events SCHEMA counted_output_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR counted_ingestor
@@ -1233,7 +1233,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING counted_input_codec
         TO counted_input_events
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -1244,7 +1244,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO counted_events
         SET tenant = branch.tenant,
             note = coalesce(note, "even")
@@ -1370,8 +1370,8 @@ Feature: WASM processor runtime behavior
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY raw_metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY filtered_metrics SCHEMA metric BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -1379,7 +1379,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -1390,7 +1390,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET value = value, tenant = tenant
         ON MESSAGE ERROR LOG
@@ -1492,8 +1492,8 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -1501,7 +1501,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1511,7 +1511,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -1556,8 +1556,8 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -1565,7 +1565,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1575,7 +1575,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -1622,9 +1622,9 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY rust_filtered_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY go_filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY rust_filtered_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY go_filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -1632,7 +1632,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1642,7 +1642,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO rust_filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -1653,7 +1653,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO go_filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -1719,9 +1719,9 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY rust_filtered_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY go_filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY rust_filtered_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY go_filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -1729,7 +1729,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1739,7 +1739,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO rust_filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -1750,7 +1750,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO go_filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -1804,8 +1804,8 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY rust_filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY rust_filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -1813,7 +1813,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 2s MAX BATCH SIZE 100kb
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1823,7 +1823,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO rust_filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -1868,9 +1868,9 @@ Feature: WASM processor runtime behavior
       );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY error_stream SCHEMA error_record UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY error_stream SCHEMA error_record UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -1878,7 +1878,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1889,7 +1889,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR SEND TO error_stream
@@ -1938,8 +1938,8 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -1947,7 +1947,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1957,7 +1957,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -1972,7 +1972,7 @@ Feature: WASM processor runtime behavior
     Then within "60s" the active session observes a server error
     And the last server error contains
       """
-      wasm processor 'filter_even_rows' batch processing failed (unbranched, resource 'wasm_filter_global_error' version 1 file 'processors/filter_even.wasm', export 'nervix_process_batch'): wasm guest batch processing failed: wasm guest reported global error: guest global error for value -200
+      wasm processor 'filter_even_rows' batch processing failed (unparametrized, resource 'wasm_filter_global_error' version 1 file 'processors/filter_even.wasm', export 'nervix_process_batch'): wasm guest batch processing failed: wasm guest reported global error: guest global error for value -200
       """
 
     Examples:
@@ -1998,8 +1998,8 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -2007,7 +2007,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -2017,7 +2017,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -2032,7 +2032,7 @@ Feature: WASM processor runtime behavior
     Then within "60s" the active session observes a server error
     And the last server error contains
       """
-      wasm processor 'filter_even_rows' batch processing failed (unbranched, resource 'wasm_filter_error_state' version 1 file 'processors/filter_even.wasm', export 'nervix_process_batch'): wasm guest batch processing failed: wasm guest reported global error: guest error state for value -300
+      wasm processor 'filter_even_rows' batch processing failed (unparametrized, resource 'wasm_filter_error_state' version 1 file 'processors/filter_even.wasm', export 'nervix_process_batch'): wasm guest batch processing failed: wasm guest reported global error: guest error state for value -300
       """
 
     Examples:
@@ -2058,8 +2058,8 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -2067,7 +2067,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -2077,7 +2077,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -2092,7 +2092,7 @@ Feature: WASM processor runtime behavior
     Then within "60s" the active session observes a server error
     And the last server error contains
       """
-      wasm processor 'filter_even_rows' batch processing failed (unbranched, resource 'wasm_trapping_filter' version 1 file 'processors/filter_even.wasm', export 'nervix_process_batch'): wasm guest batch processing failed: wasm export 'nervix_process_batch' trapped: wasm trap: wasm `unreachable` instruction executed
+      wasm processor 'filter_even_rows' batch processing failed (unparametrized, resource 'wasm_trapping_filter' version 1 file 'processors/filter_even.wasm', export 'nervix_process_batch'): wasm guest batch processing failed: wasm export 'nervix_process_batch' trapped: wasm trap: wasm `unreachable` instruction executed
       """
     And the last server error reports the class "internal" of the wasm_processor "filter_even_rows"
 
@@ -2121,8 +2121,8 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -2130,7 +2130,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -2140,7 +2140,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -2172,8 +2172,8 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge two-objects-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -2181,7 +2181,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -2191,7 +2191,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -2224,8 +2224,8 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge refused-proposal-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -2233,7 +2233,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -2243,7 +2243,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -2276,8 +2276,8 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I64 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY generated_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY generated_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -2285,7 +2285,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -2295,7 +2295,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO generated_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -2343,8 +2343,8 @@ Feature: WASM processor runtime behavior
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -2352,7 +2352,7 @@ Feature: WASM processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -2362,7 +2362,7 @@ Feature: WASM processor runtime behavior
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -2377,7 +2377,7 @@ Feature: WASM processor runtime behavior
     Then within "60s" the active session observes a server error
     And the last server error contains
       """
-      wasm processor 'filter_even_rows' output emission failed (unbranched, resource 'wasm_malformed_filter' version 1 file 'processors/filter_even.wasm', export 'nervix_read_emit'): wasm guest batch processing failed: wasm guest emitted an output envelope the host cannot decode
+      wasm processor 'filter_even_rows' output emission failed (unparametrized, resource 'wasm_malformed_filter' version 1 file 'processors/filter_even.wasm', export 'nervix_read_emit'): wasm guest batch processing failed: wasm guest emitted an output envelope the host cannot decode
       """
 
     Examples:

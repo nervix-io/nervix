@@ -84,10 +84,10 @@ Relays are the named streams that connect runtime nodes. Each relay carries reco
 schema. See [Streams And State](relay.md).
 
 ```plexus
-CREATE RELAY orders SCHEMA order_record UNBRANCHED;
+CREATE RELAY orders SCHEMA order_record UNPARAMETRIZED;
 ```
 
-`UNBRANCHED` means one shared stream. [Branched Processing](./quickstart-branched-processing.md)
+`UNPARAMETRIZED` means one shared stream. [Parametrized Processing](./quickstart-branched-processing.md)
 introduces the alternative.
 
 ## Declare The External Connections
@@ -123,7 +123,7 @@ CREATE KAFKA TOPIC INGESTOR kafka_orders
   ON QUIESCE SUSPEND DECODE USING order_codec
   TO orders
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -209,7 +209,7 @@ CREATE WIRE JSON CODEC order_codec
   FROM WIRE SCHEMA order_wire
   TO SCHEMA order_record;
 
-CREATE RELAY orders SCHEMA order_record UNBRANCHED;
+CREATE RELAY orders SCHEMA order_record UNPARAMETRIZED;
 
 CREATE KAFKA CLIENT kafka_local
   CONFIG {
@@ -230,7 +230,7 @@ CREATE KAFKA TOPIC INGESTOR kafka_orders
   ON QUIESCE SUSPEND DECODE USING order_codec
   TO orders
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;

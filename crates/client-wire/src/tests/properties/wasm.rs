@@ -29,7 +29,7 @@ impl WireValues<'_> {
     fn wasm_scope(&mut self) -> WasmStateResetScope {
         let fingerprint = BranchKeyFingerprint::new(self.digest());
         self.arbitrary.entropy().pick([
-            WasmStateResetScope::Unbranched,
+            WasmStateResetScope::Unparametrized,
             WasmStateResetScope::Branch(fingerprint),
             WasmStateResetScope::AllBranches,
         ])

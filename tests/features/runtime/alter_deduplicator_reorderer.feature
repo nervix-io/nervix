@@ -10,16 +10,16 @@ Feature: Altering deduplicators and reorderers
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( key I64, alternate I64 );
-      CREATE RELAY incoming_a SCHEMA event UNBRANCHED;
-      CREATE RELAY incoming_b SCHEMA event UNBRANCHED;
-      CREATE RELAY state_events SCHEMA event UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
-      CREATE RELAY audit SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming_a SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY incoming_b SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY state_events SCHEMA event UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY audit SCHEMA event UNPARAMETRIZED;
       CREATE DEDUPLICATOR dedup_events
         FROM incoming_a
         DEDUPLICATE ON input.key
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
 
       ALTER DEDUPLICATOR dedup_events
@@ -41,7 +41,7 @@ Feature: Altering deduplicators and reorderers
         FILTER WHERE input.alternate > 0
         DEDUPLICATE ON input.alternate, input.key
         MAX TIME 20m
-        UNBRANCHED
+        UNPARAMETRIZED
         USING MATERIALIZED STATE state_events REQUIRED SKIP
         TO outgoing
           INHERIT ALL
@@ -69,16 +69,16 @@ Feature: Altering deduplicators and reorderers
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( primary_key I64, secondary_key I64 );
-      CREATE RELAY incoming_a SCHEMA event UNBRANCHED;
-      CREATE RELAY incoming_b SCHEMA event UNBRANCHED;
-      CREATE RELAY state_events SCHEMA event UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
-      CREATE RELAY audit SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming_a SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY incoming_b SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY state_events SCHEMA event UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY audit SCHEMA event UNPARAMETRIZED;
       CREATE REORDERER order_events
         FROM incoming_a
         BY input.primary_key
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
 
       ALTER REORDERER order_events
@@ -100,7 +100,7 @@ Feature: Altering deduplicators and reorderers
         FILTER WHERE input.secondary_key > 0
         BY input.secondary_key, input.primary_key
         MAX TIME 20m
-        UNBRANCHED
+        UNPARAMETRIZED
         USING MATERIALIZED STATE state_events REQUIRED SKIP
         TO outgoing
           INHERIT ALL
@@ -130,20 +130,20 @@ Feature: Altering deduplicators and reorderers
       CREATE SCHEMA event ( key I64, alternate I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( key integer, alternate integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-dedup-dynamic.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL UNBRANCHED
+        TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_events
         FROM incoming
         DEDUPLICATE ON input.key
         MAX TIME 1h
-        UNBRANCHED
+        UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
@@ -193,20 +193,20 @@ Feature: Altering deduplicators and reorderers
       CREATE SCHEMA event ( key I64, alternate I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( key integer, alternate integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-dedup-key.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL UNBRANCHED
+        TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_events
         FROM incoming
         DEDUPLICATE ON input.key
         MAX TIME 1h
-        UNBRANCHED
+        UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
@@ -259,20 +259,20 @@ Feature: Altering deduplicators and reorderers
       CREATE SCHEMA event ( primary_key I64, secondary_key I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( primary_key integer, secondary_key integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-reorder-dynamic.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL UNBRANCHED
+        TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE REORDERER order_events
         FROM incoming
         BY input.primary_key
         MAX TIME 1h
-        UNBRANCHED
+        UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
@@ -314,20 +314,20 @@ Feature: Altering deduplicators and reorderers
       CREATE SCHEMA event ( primary_key I64, secondary_key I64 );
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-reorder-key.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL UNBRANCHED
+        TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE REORDERER order_events
         FROM incoming
         BY input.primary_key
         MAX TIME 1s
-        UNBRANCHED
+        UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;

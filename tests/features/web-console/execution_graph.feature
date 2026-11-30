@@ -1,5 +1,5 @@
 Feature: Web console execution graph
-  Scenario: Execution graph draws an unbranched pipeline as a single straight line
+  Scenario: Execution graph draws an unparametrized pipeline as a single straight line
     Given a 1 node nervix cluster is started
     When these Plexus commands are executed on the leader node
       """
@@ -13,7 +13,7 @@ Feature: Web console execution graph
         amount integer
       );
       CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_record;
-      CREATE RELAY orders SCHEMA order_record UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_record UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_in CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA CLIENT kafka_out CONFIG { 'bootstrap.servers' = '127.0.0.1:9093' };
       CREATE KAFKA TOPIC INGESTOR orders_in
@@ -21,7 +21,7 @@ Feature: Web console execution graph
         ON QUIESCE SUSPEND DECODE USING order_codec
         TO orders
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 250ms MAX BATCH SIZE 512kb
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -59,9 +59,9 @@ Feature: Web console execution graph
         amount integer
       );
       CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_record;
-      CREATE RELAY orders SCHEMA order_record UNBRANCHED;
-      CREATE RELAY high_value_orders SCHEMA order_record UNBRANCHED;
-      CREATE RELAY routine_orders SCHEMA order_record UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_record UNPARAMETRIZED;
+      CREATE RELAY high_value_orders SCHEMA order_record UNPARAMETRIZED;
+      CREATE RELAY routine_orders SCHEMA order_record UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_in CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA CLIENT kafka_out CONFIG { 'bootstrap.servers' = '127.0.0.1:9093' };
       CREATE KAFKA TOPIC INGESTOR orders_in
@@ -69,12 +69,12 @@ Feature: Web console execution graph
         ON QUIESCE SUSPEND DECODE USING order_codec
         TO orders
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 250ms MAX BATCH SIZE 512kb
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_orders FROM orders
-        UNBRANCHED
+        UNPARAMETRIZED
         TO high_value_orders
         INHERIT ALL
         WHERE input.amount > 1000
@@ -113,12 +113,12 @@ Feature: Web console execution graph
       );
       CREATE RELAY readings
         SCHEMA reading_record
-        UNBRANCHED
+        UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY enriched_readings SCHEMA reading_record UNBRANCHED;
+      CREATE RELAY enriched_readings SCHEMA reading_record UNPARAMETRIZED;
       CREATE JUNCTION enrich_readings
         FROM readings
-        UNBRANCHED
+        UNPARAMETRIZED
         USING MATERIALIZED STATE readings REQUIRED SKIP
         TO enriched_readings
           INHERIT ALL
@@ -151,8 +151,8 @@ Feature: Web console execution graph
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_user_key ( tenant STRING, user_id I64 );
       CREATE PARAMETRIZER by_tenant_user SCHEMA tenant_user_key TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_tenant_user;
-      CREATE RELAY validated_notifications SCHEMA notification BRANCHED BY by_tenant_user;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_tenant_user;
+      CREATE RELAY validated_notifications SCHEMA notification PARAMETRIZED BY by_tenant_user;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notifications_ingestor
@@ -160,7 +160,7 @@ Feature: Web console execution graph
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant_user
+        PARAMETRIZED BY by_tenant_user
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -168,7 +168,7 @@ Feature: Web console execution graph
       CREATE DEDUPLICATOR notification_forwarder FROM notifications
         DEDUPLICATE ON input.tenant, input.user_id
         MAX TIME 10m
-        BRANCHED BY by_tenant_user
+        PARAMETRIZED BY by_tenant_user
         TO validated_notifications
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -198,14 +198,14 @@ Feature: Web console execution graph
         amount integer
       );
       CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_record;
-      CREATE RELAY orders SCHEMA order_record UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_record UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_in CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC INGESTOR orders_in
         FROM kafka_in TOPIC 'orders_topic' OFFSET BY CONSUMER GROUP 'orders_group' START AT LATEST INSTANCES 1 MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING order_codec
         TO orders
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 250ms MAX BATCH SIZE 512kb
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -235,7 +235,7 @@ Feature: Web console execution graph
         order_id STRING,
         amount I64
       );
-      CREATE RELAY orders SCHEMA order_record UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_record UNPARAMETRIZED;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"

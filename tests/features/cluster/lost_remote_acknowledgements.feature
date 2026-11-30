@@ -25,7 +25,7 @@ Feature: Remote record acknowledgements returned between nodes
         FROM WIRE SCHEMA lost_ack_wire TO SCHEMA lost_ack_event;
       CREATE SCHEMA lost_ack_key ( branch_name STRING );
       CREATE PARAMETRIZER lost_ack_branch SCHEMA lost_ack_key TTL 5m;
-      CREATE RELAY lost_ack_records SCHEMA lost_ack_event BRANCHED BY lost_ack_branch;
+      CREATE RELAY lost_ack_records SCHEMA lost_ack_event PARAMETRIZED BY lost_ack_branch;
       CREATE KAFKA CLIENT lost_ack_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -35,7 +35,7 @@ Feature: Remote record acknowledgements returned between nodes
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING lost_ack_codec
         TO lost_ack_records INHERIT ALL
-          BRANCHED BY lost_ack_branch SET branch_name = message.branch_name
+          PARAMETRIZED BY lost_ack_branch SET branch_name = message.branch_name
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER lost_ack_emitter

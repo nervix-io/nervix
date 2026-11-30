@@ -116,8 +116,8 @@ fn measure(
     let input = schedule
         .configured::<CreateSchema>(&relay.schema)
         .ok_or(StateInspectionRejection::NotReady)?;
-    let (branch, moving_partitions) = match &inferencer.node.resolved_branching {
-        Some(ResolvedBranching::Branched {
+    let (branch, moving_partitions) = match &inferencer.node.resolved_parametrization {
+        Some(ResolvedParametrization::Parametrized {
             parametrizer,
             partitions,
             schema,
@@ -130,10 +130,10 @@ fn measure(
         ),
         // An inherited branch whose external topology is not yet committed has its key fields
         // but no partitions, so no partition of it is moving.
-        Some(ResolvedBranching::AwaitingTopology { schema, .. }) => {
+        Some(ResolvedParametrization::AwaitingTopology { schema, .. }) => {
             (schema.fields.as_slice(), None)
         }
-        Some(ResolvedBranching::Unbranched) | None => (&[][..], None),
+        Some(ResolvedParametrization::Unparametrized) | None => (&[][..], None),
     };
     let mut sensitive = false;
     for field in input.fields.iter().chain(branch) {

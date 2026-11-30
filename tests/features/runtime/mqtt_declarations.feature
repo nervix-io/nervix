@@ -12,7 +12,7 @@ Feature: MQTT TOPIC declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
       """
     When these Plexus commands are executed on the leader node
@@ -20,7 +20,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC INGESTOR intake
         FROM mqtt_main TOPIC '<filter>' INSTANCES 2 <subscription>
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR intake;
       """
@@ -68,7 +68,7 @@ Feature: MQTT TOPIC declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -76,7 +76,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC INGESTOR refused
         FROM mqtt_main TOPIC 'devices/+' <subscription>
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -134,7 +134,7 @@ Feature: MQTT TOPIC declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -142,7 +142,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC INGESTOR refused
         FROM mqtt_main TOPIC 'devices/+' <subscription>
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -169,13 +169,13 @@ Feature: MQTT TOPIC declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
       CREATE MQTT TOPIC INGESTOR acknowledged
         FROM mqtt_main TOPIC 'devices/+' SESSION PERSISTENT QOS 2
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail
@@ -214,7 +214,7 @@ Feature: MQTT TOPIC declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -222,7 +222,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC INGESTOR refused
         FROM mqtt_main TOPIC '<filter>' SESSION CLEAN QOS 0 MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -249,7 +249,7 @@ Feature: MQTT TOPIC declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -280,7 +280,7 @@ Feature: MQTT TOPIC declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -315,7 +315,7 @@ Feature: MQTT TOPIC declarations
       CREATE SCHEMA event (value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1' };
       CREATE MQTT TOPIC EMITTER publishing FROM events TO mqtt_main TOPIC 'devices/orders'
         QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s

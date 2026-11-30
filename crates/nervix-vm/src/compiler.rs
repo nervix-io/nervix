@@ -291,7 +291,7 @@ enum FoldedValue {
 
 /// What constant folding decides about one CASE branch before any row is seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BranchSelection {
+enum NodeParametrization {
     /// The condition is statically false, so the branch never contributes a result.
     NeverTaken,
     /// The condition is statically true, so the branch answers every row that reaches it.
@@ -300,7 +300,7 @@ enum BranchSelection {
     RowDependent,
 }
 
-impl BranchSelection {
+impl NodeParametrization {
     /// Decide one `CASE <operand> WHEN <value>` branch, which matches when the WHEN value equals
     /// the operand.
     fn for_simple_branch(operand: &FoldedValue, folded_when: Option<FoldedValue>) -> Self {
@@ -2387,10 +2387,10 @@ impl Compiler {
                 match &folded_operand {
                     Some(folded_operand) => {
                         let folded_when = fold_constant_expr(&branch.when)?;
-                        BranchSelection::for_simple_branch(folded_operand, folded_when)
+                        NodeParametrization::for_simple_branch(folded_operand, folded_when)
                     }
                     // A non-constant operand decides nothing, so no WHEN value is folded.
-                    None => BranchSelection::RowDependent,
+                    None => NodeParametrization::RowDependent,
                 }
             } else {
                 // Written Boolean and NULL literals are selected directly. Folding them here
@@ -2399,16 +2399,16 @@ impl Compiler {
                     Expr::Literal(Literal::Bool(_) | Literal::Null) => None,
                     _ => fold_constant_expr(&branch.when)?,
                 };
-                BranchSelection::for_searched_branch(&branch.when, folded_when)
+                NodeParametrization::for_searched_branch(&branch.when, folded_when)
             };
 
             match selection {
-                BranchSelection::NeverTaken => {}
-                BranchSelection::AlwaysTaken => {
+                NodeParametrization::NeverTaken => {}
+                NodeParametrization::AlwaysTaken => {
                     otherwise_result = Some(&branch.result);
                     break;
                 }
-                BranchSelection::RowDependent => row_dependent.push(branch),
+                NodeParametrization::RowDependent => row_dependent.push(branch),
             }
         }
 

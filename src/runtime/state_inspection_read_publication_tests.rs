@@ -13,7 +13,7 @@
 use ahash::HashMap;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AckMode, ModelKind, RelayName, ResolvedBranching, SchemaFingerprint,
+    AckMode, ModelKind, RelayName, ResolvedParametrization, SchemaFingerprint,
     StateInspectionBranchSelection, Timestamp, Unit,
 };
 use nervix_primitives::{
@@ -88,7 +88,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
             RuntimeMaterializedRelaySpec::new(
                 schema.arrow_schema(),
                 VmSchemaSensitivity::default(),
-                ResolvedBranching::unbranched(),
+                ResolvedParametrization::unparametrized(),
             ),
         )]
         .into_iter()
@@ -307,7 +307,7 @@ async fn tenant_relay(tenants: i64, payload: usize) -> TenantRelay {
         RuntimeMaterializedRelaySpec::new(
             schema.arrow_schema(),
             VmSchemaSensitivity::default(),
-            ResolvedBranching::unbranched(),
+            ResolvedParametrization::unparametrized(),
         ),
     )]
     .into_iter()

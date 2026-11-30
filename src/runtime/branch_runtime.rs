@@ -35,7 +35,7 @@ use super::*;
 )]
 const BRANCH_HANDOFF_CAPACITY: usize = 1;
 
-/// How a branched route of an ingestor or a reingestor ends when its owner stops it.
+/// How a parametrized route of an ingestor or a reingestor ends when its owner stops it.
 ///
 /// A route has no time limit of its own: only the operation that stops it does. A planned stop
 /// finishes the work in the route's hands however long that takes, and only an enforced operation
@@ -51,11 +51,11 @@ pub(in crate::runtime) enum RouteStop {
     Now,
 }
 
-/// Why an enforced stop refuses a batch its branched route held or had not taken yet.
+/// Why an enforced stop refuses a batch its parametrized route held or had not taken yet.
 pub(super) const ENFORCED_ROUTE_STOP: &str =
-    "an enforced stop ended the branched route before it delivered this batch";
+    "an enforced stop ended the parametrized route before it delivered this batch";
 
-/// Every way a branched entrypoint fails to take one input into the branch it belongs to,
+/// Every way a parametrized entrypoint fails to take one input into the branch it belongs to,
 /// before the input's routes buffer it. The ingestor or reingestor names itself when it reports
 /// the failure, and the acknowledgements of the input fail with it.
 #[derive(Debug, thiserror::Error)]
@@ -214,7 +214,7 @@ pub(super) fn internal_processor_error_policies(general: GeneralErrorPolicy) -> 
 pub(super) struct BranchExecutionRuntime {
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
-    pub(super) sender: mpsc::Sender<BranchedEntrypointInput>,
+    pub(super) sender: mpsc::Sender<EntrypointInput>,
     pub(super) checkpoints:
         mpsc::Sender<oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>>,
     /// How the branch lifecycle task is asked to end; `None` while it runs.
@@ -223,7 +223,7 @@ pub(super) struct BranchExecutionRuntime {
 }
 
 pub(super) struct IngestorRouteRuntime {
-    pub(super) sender: mpsc::Sender<BranchedEntrypointInput>,
+    pub(super) sender: mpsc::Sender<EntrypointInput>,
     /// How the route task is asked to end; `None` while it runs.
     stop: watch::Sender<Option<RouteStop>>,
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<JoinHandle<()>>>,
@@ -241,7 +241,7 @@ pub(super) struct IngestorRouteTask {
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     pub(super) template: IngestorRouteTemplate,
-    pub(super) branch_sender: mpsc::Sender<BranchedEntrypointInput>,
+    pub(super) branch_sender: mpsc::Sender<EntrypointInput>,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -276,7 +276,7 @@ struct BranchDispatchCompletion {
 type PendingBranchDispatch = BoxFuture<'static, BranchDispatchCompletion>;
 
 struct QueuedBranchDispatch {
-    batch: BranchedEntrypointInput,
+    batch: EntrypointInput,
 }
 
 #[derive(Default)]
@@ -967,11 +967,8 @@ impl IngestorRouteTask {
         }
     }
 
-    pub(super) async fn prepare_input(
-        &self,
-        input: BranchedEntrypointInput,
-    ) -> Vec<RelayRecordBatch> {
-        let branches = match prepare_branched_entrypoint_input(
+    pub(super) async fn prepare_input(&self, input: EntrypointInput) -> Vec<RelayRecordBatch> {
+        let branches = match prepare_parametrized_entrypoint_input(
             self.runtime_handle.executor(),
             &self.remote_ack_timing,
             input,
@@ -1039,11 +1036,7 @@ impl IngestorRouteTask {
         }
     }
 
-    pub(super) async fn accept(
-        &mut self,
-        input: BranchedEntrypointInput,
-        domain_clock: &DomainClock,
-    ) {
+    pub(super) async fn accept(&mut self, input: EntrypointInput, domain_clock: &DomainClock) {
         for batch in self.prepare_input(input).await {
             nervix_primitives::task::consume_budget().await;
             let key = batch.key.clone();
@@ -1161,7 +1154,7 @@ impl IngestorRouteTask {
     /// flush indefinitely.
     async fn force_flush(
         &mut self,
-        input: &mut mpsc::Receiver<BranchedEntrypointInput>,
+        input: &mut mpsc::Receiver<EntrypointInput>,
         domain_clock: &DomainClock,
     ) {
         let ready = input.len();
@@ -1182,7 +1175,7 @@ impl IngestorRouteTask {
     /// adding to a buffer that nothing will publish.
     async fn drain_and_flush(
         &mut self,
-        input: &mut mpsc::Receiver<BranchedEntrypointInput>,
+        input: &mut mpsc::Receiver<EntrypointInput>,
         domain_clock: &DomainClock,
     ) {
         input.close();
@@ -1195,7 +1188,7 @@ impl IngestorRouteTask {
 
     /// Refuses, for an enforced stop, every batch this route buffered and every one it has not
     /// taken yet, so nothing it held reaches a branch.
-    async fn refuse_held(&mut self, input: &mut mpsc::Receiver<BranchedEntrypointInput>) {
+    async fn refuse_held(&mut self, input: &mut mpsc::Receiver<EntrypointInput>) {
         input.close();
         while let Some(message) = input.recv().await {
             nervix_primitives::task::consume_budget().await;
@@ -1218,7 +1211,7 @@ impl IngestorRouteTask {
     async fn end(
         &mut self,
         stop: RouteStop,
-        input: &mut mpsc::Receiver<BranchedEntrypointInput>,
+        input: &mut mpsc::Receiver<EntrypointInput>,
         domain_clock: &DomainClock,
     ) {
         match stop {
@@ -1244,7 +1237,7 @@ impl IngestorRouteTask {
 
     pub(super) async fn run(
         mut self,
-        mut input: mpsc::Receiver<BranchedEntrypointInput>,
+        mut input: mpsc::Receiver<EntrypointInput>,
         mut stop_rx: watch::Receiver<Option<RouteStop>>,
         mut force_flush: DomainForceFlushParticipant,
     ) {
@@ -1395,7 +1388,7 @@ impl IngestorRouteRuntime {
         runtime
     }
 
-    pub(super) fn sender(&self) -> mpsc::Sender<BranchedEntrypointInput> {
+    pub(super) fn sender(&self) -> mpsc::Sender<EntrypointInput> {
         self.sender.clone()
     }
 
@@ -1432,7 +1425,7 @@ impl BranchExecutionRuntime {
     async fn enqueue_prepared_inputs(
         context: BranchExecutionDispatchContext<'_>,
         instances: &mut EntrypointBranches,
-        inputs: Vec<BranchedEntrypointInput>,
+        inputs: Vec<EntrypointInput>,
         lanes: &mut BranchDispatchLanes,
     ) {
         let BranchExecutionDispatchContext {
@@ -1638,7 +1631,7 @@ impl BranchExecutionRuntime {
     async fn end_route(
         context: BranchExecutionDispatchContext<'_>,
         stop: RouteStop,
-        input: &mut mpsc::Receiver<BranchedEntrypointInput>,
+        input: &mut mpsc::Receiver<EntrypointInput>,
         instances: &mut EntrypointBranches,
         lanes: &mut BranchDispatchLanes,
         next_deadline: &mut Option<Timestamp>,
@@ -1737,7 +1730,7 @@ impl BranchExecutionRuntime {
     pub(super) async fn dispatch_prepared_inputs(
         context: BranchExecutionDispatchContext<'_>,
         instances: &mut EntrypointBranches,
-        inputs: Vec<BranchedEntrypointInput>,
+        inputs: Vec<EntrypointInput>,
     ) -> Option<Timestamp> {
         let BranchExecutionDispatchContext {
             runtime_handle,
@@ -2183,7 +2176,7 @@ impl BranchExecutionRuntime {
         })?
     }
 
-    pub(super) fn sender(&self) -> mpsc::Sender<BranchedEntrypointInput> {
+    pub(super) fn sender(&self) -> mpsc::Sender<EntrypointInput> {
         self.sender.clone()
     }
 
@@ -2215,7 +2208,7 @@ impl BranchExecutionRuntime {
                 warn!(
                     domain = self.domain.as_str(),
                     ingestor = self.ingestor.as_str(),
-                    "branched ingestor task was cancelled"
+                    "parametrized ingestor task was cancelled"
                 );
             }
             Err(error) => {
@@ -2223,7 +2216,7 @@ impl BranchExecutionRuntime {
                     domain = self.domain.as_str(),
                     ingestor = self.ingestor.as_str(),
                     error = %error,
-                    "branched ingestor task join failed"
+                    "parametrized ingestor task join failed"
                 );
             }
         }
@@ -2302,7 +2295,7 @@ pub(super) async fn expire_branch_instance_instances(
             domain = domain.as_str(),
             ingestor = ingestor.as_str(),
             scope = %BranchScope::from(&key),
-            "expired branched processor root"
+            "expired parametrized processor root"
         );
         expired_keys.push(key);
     }

@@ -17,7 +17,7 @@ Feature: Remote relay delivery held back while the relay memory budget is full
       CREATE WIRE JSON SCHEMA remote_hold_wire MODE STRICT ( event_id string );
       CREATE WIRE JSON CODEC remote_hold_codec
         FROM WIRE SCHEMA remote_hold_wire TO SCHEMA remote_hold_event;
-      CREATE RELAY remote_hold_records SCHEMA remote_hold_event UNBRANCHED;
+      CREATE RELAY remote_hold_records SCHEMA remote_hold_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT remote_hold_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -27,7 +27,7 @@ Feature: Remote relay delivery held back while the relay memory budget is full
           INSTANCES 1
           MODE NO ACK
           ON QUIESCE SUSPEND DECODE USING remote_hold_codec
-        TO remote_hold_records INHERIT ALL UNBRANCHED
+        TO remote_hold_records INHERIT ALL UNPARAMETRIZED
           FLUSH EACH 1s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER remote_hold_emitter
@@ -110,8 +110,8 @@ Feature: Remote relay delivery held back while the relay memory budget is full
       CREATE WIRE JSON SCHEMA full_hold_wire MODE STRICT ( event_id string );
       CREATE WIRE JSON CODEC full_hold_codec
         FROM WIRE SCHEMA full_hold_wire TO SCHEMA full_hold_event;
-      CREATE RELAY full_hold_first SCHEMA full_hold_event UNBRANCHED;
-      CREATE RELAY full_hold_second SCHEMA full_hold_event UNBRANCHED;
+      CREATE RELAY full_hold_first SCHEMA full_hold_event UNPARAMETRIZED;
+      CREATE RELAY full_hold_second SCHEMA full_hold_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT full_hold_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -121,7 +121,7 @@ Feature: Remote relay delivery held back while the relay memory budget is full
           INSTANCES 1
           MODE NO ACK
           ON QUIESCE SUSPEND DECODE USING full_hold_codec
-        TO full_hold_first INHERIT ALL UNBRANCHED
+        TO full_hold_first INHERIT ALL UNPARAMETRIZED
           FLUSH EACH 1s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR full_hold_second_ingestor
@@ -130,7 +130,7 @@ Feature: Remote relay delivery held back while the relay memory budget is full
           INSTANCES 1
           MODE NO ACK
           ON QUIESCE SUSPEND DECODE USING full_hold_codec
-        TO full_hold_second INHERIT ALL UNBRANCHED
+        TO full_hold_second INHERIT ALL UNPARAMETRIZED
           FLUSH EACH 1s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER full_hold_first_emitter

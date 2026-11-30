@@ -21,7 +21,7 @@ Feature: MQTT emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -32,7 +32,7 @@ Feature: MQTT emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -103,8 +103,8 @@ Feature: MQTT emission
       );
       CREATE SCHEMA user_id_branch ( user_id I64 );
       CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
-      CREATE RELAY emitter_errors SCHEMA emitter_error BRANCHED BY by_kafka_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
+      CREATE RELAY emitter_errors SCHEMA emitter_error PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -116,7 +116,7 @@ Feature: MQTT emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_kafka_notifications
+          PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -190,7 +190,7 @@ Feature: MQTT emission
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -202,7 +202,7 @@ Feature: MQTT emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -264,7 +264,7 @@ Feature: MQTT emission
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-pairing-ingress-{{test_id}}'
@@ -274,7 +274,7 @@ Feature: MQTT emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -343,7 +343,7 @@ Feature: MQTT emission
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-window-ingress-{{test_id}}'
@@ -353,7 +353,7 @@ Feature: MQTT emission
         ON QUIESCE DROP DECODE USING notification_batch_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -429,7 +429,7 @@ Feature: MQTT emission
       CREATE SCHEMA held_event ( sequence I64 );
       CREATE WIRE JSON SCHEMA held_wire MODE STRICT ( sequence integer );
       CREATE WIRE JSON CODEC held_codec FROM WIRE SCHEMA held_wire TO SCHEMA held_event;
-      CREATE RELAY held_events SCHEMA held_event UNBRANCHED;
+      CREATE RELAY held_events SCHEMA held_event UNPARAMETRIZED;
       CREATE VHOST edge mqtt-held-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT held_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR held_ingestor
@@ -438,7 +438,7 @@ Feature: MQTT emission
         TIMESTAMP NOW
         TO held_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -504,8 +504,8 @@ Feature: MQTT emission
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge mqtt-refusal-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -513,7 +513,7 @@ Feature: MQTT emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

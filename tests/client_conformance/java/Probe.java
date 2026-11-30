@@ -1231,7 +1231,7 @@ public final class Probe {
         }
         Nervix.Inspection inspection;
         try (var outcome = session.handle.command(
-                "SHOW RELAY events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;", null)) {
+                "SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;", null)) {
             inspection = outcome.stateInspection();
         }
         require(inspection.domain().equals(System.getenv("NERVIX_PROBE_DOMAIN")), "inspection domain");
@@ -1282,7 +1282,7 @@ public final class Probe {
             }
         }
         first.close(); unit.close(); section.close(); frame.close();
-        report("INSPECTION branched rows=2 pages=2");
+        report("INSPECTION parametrized rows=2 pages=2");
         session.close();
         System.gc();
         require(!inspection.json().isEmpty(), "retained inspection");

@@ -22,21 +22,21 @@ Feature: Diagnostic nodes track their blocking locks for active deadlocks
       CREATE SCHEMA event_error ( seq I64, operation STRING );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
-      CREATE RELAY event_errors SCHEMA event_error UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY event_errors SCHEMA event_error UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-deadlock-diagnostics.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL UNBRANCHED
+        TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events
         FROM incoming
-        UNBRANCHED
+        UNPARAMETRIZED
         TO outgoing INHERIT ALL
           WHERE input.seq / (input.seq - 2) >= -100
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -96,7 +96,7 @@ Feature: Diagnostic nodes track their blocking locks for active deadlocks
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       START;
       """
     Then the server process cluster has schema "event"

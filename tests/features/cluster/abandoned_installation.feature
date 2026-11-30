@@ -29,12 +29,12 @@ Feature: An installation a node began finishes when the request that began it en
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
-      CREATE RELAY state SCHEMA event BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY state SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge abandoned-installation-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/state';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO state INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO state INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT stopping_api CONFIG {
@@ -66,14 +66,14 @@ Feature: An installation a node began finishes when the request that began it en
       CREATE SCHEMA event ( id STRING );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SCHEMA marker ( id STRING );
-      CREATE RELAY markers SCHEMA marker UNBRANCHED;
+      CREATE RELAY markers SCHEMA marker UNPARAMETRIZED;
       CREATE VHOST edge abandoned-installation-paused-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED
+        TO events INHERIT ALL UNPARAMETRIZED
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT pausing_api CONFIG {

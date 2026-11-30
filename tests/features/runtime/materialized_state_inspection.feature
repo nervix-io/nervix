@@ -9,13 +9,13 @@ Feature: Bounded typed materialized relay inspection
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
       """
-      SHOW RELAY events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;
       """
     Then the last command output is a JSON document where
       """
@@ -25,7 +25,7 @@ Feature: Bounded typed materialized relay inspection
     And the last typed state inspection is empty
     When the CLI successfully executes this JSON inspection
       """
-      SHOW RELAY events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;
       """
     Then the last command output is a JSON document where
       """
@@ -64,19 +64,19 @@ Feature: Bounded typed materialized relay inspection
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING SENSITIVE );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY plain SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY root_events SCHEMA event UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY plain SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY root_events SCHEMA event UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge typed-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT root_ingress ON edge PATH '/root';
       CREATE HTTP ENDPOINT INGESTOR root_ingestor FROM root_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO root_events INHERIT ALL UNBRANCHED
+        TO root_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION evidence TO events;
       START;
@@ -196,7 +196,7 @@ Feature: Bounded typed materialized relay inspection
       """
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY root_events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;
+      SHOW RELAY root_events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection has 1 returned rows and 1 complete rows
     And the last inspection JSON is the complete typed envelope
@@ -236,12 +236,12 @@ Feature: Bounded typed materialized relay inspection
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge partition-counts-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -269,7 +269,7 @@ Feature: Bounded typed materialized relay inspection
       """
       STOP;
       BEGIN;
-      CREATE RELAY unavailable SCHEMA event UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY unavailable SCHEMA event UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE PLACEMENT unreachable FOR unavailable REQUIRE NODES WHERE tag('zone') = 'inspect-unavailable';
       COMMIT;
       """
@@ -308,7 +308,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE SCHEMA event ( seq I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       START;
       RELOCATE RELAY events PARTITION 0 ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE RELAY events PARTITION 1 ONTO NODE node-2 IGNORE PREFERENCES;
@@ -355,12 +355,12 @@ Feature: Bounded typed materialized relay inspection
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge waiting-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -410,12 +410,12 @@ Feature: Bounded typed materialized relay inspection
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge first-row-relay-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingest FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -459,12 +459,12 @@ Feature: Bounded typed materialized relay inspection
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge paged-relay-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingest FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """

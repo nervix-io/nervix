@@ -17,13 +17,13 @@ Feature: Kafka emission
       CREATE WIRE JSON CODEC queue_codec FROM WIRE SCHEMA queue_wire TO SCHEMA queue_event;
       CREATE JAQ JSON CODEC queue_ingest_codec TO SCHEMA queue_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY queue_events SCHEMA queue_event UNBRANCHED;
+      CREATE RELAY queue_events SCHEMA queue_event UNPARAMETRIZED;
       CREATE VHOST edge small-queue-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT queue_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR queue_ingestor
         FROM queue_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING queue_ingest_codec
-        TO queue_events INHERIT ALL UNBRANCHED
+        TO queue_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT small_queue CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
@@ -105,13 +105,13 @@ Feature: Kafka emission
       );
       CREATE WIRE JSON CODEC outgoing_codec FROM WIRE SCHEMA outgoing_wire TO SCHEMA outgoing_event
         ENCODE occurred_at AS RFC3339, blob AS BASE64;
-      CREATE RELAY events SCHEMA incoming_event UNBRANCHED;
+      CREATE RELAY events SCHEMA incoming_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING incoming_codec
-        TO events INHERIT ALL UNBRANCHED
+        TO events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER kafka_events FROM events
@@ -189,7 +189,7 @@ Feature: Kafka emission
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
       CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
 
       CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -203,7 +203,7 @@ Feature: Kafka emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_mqtt_notifications
+          PARAMETRIZED BY by_mqtt_notifications
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
@@ -272,7 +272,7 @@ Feature: Kafka emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -283,7 +283,7 @@ Feature: Kafka emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -344,7 +344,7 @@ Feature: Kafka emission
         TO SCHEMA notification;
       CREATE SCHEMA user_id_branch ( user_id I64 );
       CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -361,7 +361,7 @@ Feature: Kafka emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_kafka_notifications
+          PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -410,7 +410,7 @@ Feature: Kafka emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -421,7 +421,7 @@ Feature: Kafka emission
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -480,7 +480,7 @@ Feature: Kafka emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -495,7 +495,7 @@ Feature: Kafka emission
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -561,7 +561,7 @@ Feature: Kafka emission
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge given-up-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -569,7 +569,7 @@ Feature: Kafka emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -632,7 +632,7 @@ Feature: Kafka emission
       CREATE SCHEMA held_event ( sequence I64 );
       CREATE WIRE JSON SCHEMA held_event_wire MODE STRICT ( sequence integer );
       CREATE WIRE JSON CODEC held_event_codec FROM WIRE SCHEMA held_event_wire TO SCHEMA held_event;
-      CREATE RELAY held_events SCHEMA held_event UNBRANCHED;
+      CREATE RELAY held_events SCHEMA held_event UNPARAMETRIZED;
       CREATE VHOST edge held-stop-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT held_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR held_ingestor
@@ -641,7 +641,7 @@ Feature: Kafka emission
         TIMESTAMP NOW
         TO held_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -718,7 +718,7 @@ Feature: Kafka emission
       CREATE SCHEMA unsent_event ( sequence I64 );
       CREATE WIRE JSON SCHEMA unsent_event_wire MODE STRICT ( sequence integer );
       CREATE WIRE JSON CODEC unsent_event_codec FROM WIRE SCHEMA unsent_event_wire TO SCHEMA unsent_event;
-      CREATE RELAY unsent_events SCHEMA unsent_event UNBRANCHED;
+      CREATE RELAY unsent_events SCHEMA unsent_event UNPARAMETRIZED;
       CREATE VHOST edge unsent-stop-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT unsent_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR unsent_ingestor
@@ -727,7 +727,7 @@ Feature: Kafka emission
         TIMESTAMP NOW
         TO unsent_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -814,14 +814,14 @@ Feature: Kafka emission
       CREATE SCHEMA swap_event ( sequence I64 );
       CREATE WIRE JSON SCHEMA swap_wire MODE STRICT ( sequence integer );
       CREATE WIRE JSON CODEC swap_codec FROM WIRE SCHEMA swap_wire TO SCHEMA swap_event;
-      CREATE RELAY swap_events SCHEMA swap_event UNBRANCHED;
+      CREATE RELAY swap_events SCHEMA swap_event UNPARAMETRIZED;
       CREATE VHOST edge swap-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT swap_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR swap_ingestor
         FROM swap_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING swap_codec
         TIMESTAMP NOW
-        TO swap_events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO swap_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT refusing_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}'
@@ -896,12 +896,12 @@ Feature: Kafka emission
       CREATE WIRE JSON SCHEMA retired_event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC retired_event_codec
         FROM WIRE SCHEMA retired_event_wire TO SCHEMA retired_event;
-      CREATE RELAY retired_events SCHEMA retired_event UNBRANCHED;
+      CREATE RELAY retired_events SCHEMA retired_event UNPARAMETRIZED;
       CREATE VHOST edge retire-out-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR healthy_ingestor
         FROM intake MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retired_event_codec
-        TO retired_events INHERIT ALL UNBRANCHED
+        TO retired_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT retiring_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}'
@@ -994,8 +994,8 @@ Feature: Kafka emission
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer, event_at string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event
         ENCODE event_at AS RFC3339;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge timestamped-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -1003,7 +1003,7 @@ Feature: Kafka emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1093,7 +1093,7 @@ Feature: Kafka emission
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer, event_at string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event
         ENCODE event_at AS RFC3339;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge timestamp-retry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -1101,7 +1101,7 @@ Feature: Kafka emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1160,7 +1160,7 @@ Feature: Kafka emission
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer, event_at string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event
         ENCODE event_at AS RFC3339;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge timestamp-altered-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -1168,7 +1168,7 @@ Feature: Kafka emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1241,8 +1241,8 @@ Feature: Kafka emission
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge kafka-refusal-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -1250,7 +1250,7 @@ Feature: Kafka emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

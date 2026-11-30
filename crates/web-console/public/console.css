@@ -3252,7 +3252,7 @@ button {
 .create-ingestor-overflow,
 .create-ingestor-timestamp,
 .create-ingestor-general-error,
-.create-ingestor-branching,
+.create-ingestor-parametrization,
 .create-ingestor-inherit,
 .create-ingestor-flush,
 .create-ingestor-message-error {
@@ -3275,7 +3275,7 @@ button {
 .create-ingestor-overflow legend,
 .create-ingestor-timestamp legend,
 .create-ingestor-general-error legend,
-.create-ingestor-branching legend,
+.create-ingestor-parametrization legend,
 .create-ingestor-inherit legend,
 .create-ingestor-flush legend,
 .create-ingestor-message-error legend {
@@ -3295,7 +3295,7 @@ button {
 .create-ingestor-general-error button,
 .create-ingestor-route-list button,
 .create-ingestor-route-actions button,
-.create-ingestor-branching button,
+.create-ingestor-parametrization button,
 .create-ingestor-inherit button,
 .create-ingestor-flush button,
 .create-ingestor-message-error button,
@@ -3322,7 +3322,7 @@ button {
 .create-ingestor-timestamp button.active,
 .create-ingestor-general-error button.active,
 .create-ingestor-route-list button.active,
-.create-ingestor-branching button.active,
+.create-ingestor-parametrization button.active,
 .create-ingestor-inherit button.active,
 .create-ingestor-flush button.active,
 .create-ingestor-message-error button.active {
@@ -3384,8 +3384,8 @@ button {
 }
 
 .create-processor-mode,
-.create-processor-branching,
-.create-processor-route-branching,
+.create-processor-parametrization,
+.create-processor-route-parametrization,
 .create-processor-state-policy,
 .create-processor-inherit,
 .create-processor-flush,
@@ -3409,8 +3409,8 @@ button {
 }
 
 .create-processor-mode legend,
-.create-processor-branching legend,
-.create-processor-route-branching legend,
+.create-processor-parametrization legend,
+.create-processor-route-parametrization legend,
 .create-processor-state-policy legend,
 .create-processor-inherit legend,
 .create-processor-flush legend,

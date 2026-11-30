@@ -16,7 +16,7 @@ Feature: Application progress by request
       """
     When these Plexus statements are executed on the leader node
       """
-      CREATE RELAY progress_events SCHEMA progress_event UNBRANCHED;
+      CREATE RELAY progress_events SCHEMA progress_event UNPARAMETRIZED;
       """
     Then the last command request succeeded
     And within "20s" node "<node>" answers node "node-1" the revisions node "node-1" made ready
@@ -52,7 +52,7 @@ Feature: Application progress by request
     And application revision responses from node "node-3" pause before responding
     When client "progress" begins executing these Plexus commands in the background
       """
-      CREATE RELAY held_progress_events SCHEMA progress_event UNBRANCHED;
+      CREATE RELAY held_progress_events SCHEMA progress_event UNPARAMETRIZED;
       """
     Then within "30s" the application progress report pause on node "node-2" is reached
     And within "30s" the application progress report pause on node "node-3" is reached

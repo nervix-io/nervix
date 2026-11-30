@@ -79,7 +79,7 @@ impl Default for EmitterBufferedMessages {
 
 #[derive(Clone)]
 pub(super) struct EmitterPublishBatch {
-    /// A relay has one fixed named branch declaration, so this name and `batch.key` together
+    /// A relay has one fixed named parametrization, so this name and `batch.key` together
     /// identify the exact source branch even when another relay has an equal concrete key.
     source_relay: RelayName,
     batch: RelayRecordBatch,

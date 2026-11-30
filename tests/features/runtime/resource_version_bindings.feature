@@ -37,7 +37,7 @@ Feature: Resource version bindings
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { "score" <tensor_type>[1] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored
         SET score = score
         FLUSH IMMEDIATE
@@ -51,7 +51,7 @@ Feature: Resource version bindings
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -147,28 +147,28 @@ Feature: Resource version bindings
         TIMEOUT 5s;
       CREATE SCHEMA features ( vector <vector_type> );
       CREATE SCHEMA scored ( score <score_type> );
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       CREATE INFERENCER score_model FROM features
         USING RESOURCE fraud_model VERSION LATEST
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { "score" <tensor_type>[1] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored
         SET score = score
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG;
       CREATE SCHEMA metric ( value I32 );
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter VERSION LATEST
         FILE 'processors/filter_even.wasm'
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -406,15 +406,15 @@ Feature: Resource version bindings
         WAIT JAQ '.id == 1'
         TIMEOUT 5s;
       CREATE SCHEMA metric ( value I32 );
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED CAPACITY 16;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED CAPACITY 16;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_bundle VERSION 1
         FILE 'processors/filter_even.wasm'
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -838,14 +838,14 @@ Feature: Resource version bindings
       UPLOAD RESOURCE shared_bundle VERSION '{{shared_v1}}';
       CREATE SCHEMA features (vector <vector_type>);
       CREATE SCHEMA scored (score <score_type>);
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       CREATE INFERENCER score_model FROM features
         USING RESOURCE shared_bundle VERSION 1
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { "score" <tensor_type>[1] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored
         SET score = score
         FLUSH IMMEDIATE
@@ -920,8 +920,8 @@ Feature: Resource version bindings
       CREATE SCHEMA scored ( score <score_type> );
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED CAPACITY 16;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED CAPACITY 16;
       CREATE VHOST edge drift-{{test_id}}.example.com WITH TLS tls_bundle VERSION LATEST;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
@@ -929,7 +929,7 @@ Feature: Resource version bindings
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -938,7 +938,7 @@ Feature: Resource version bindings
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { "score" <tensor_type>[1] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored
         SET score = score
         FLUSH IMMEDIATE

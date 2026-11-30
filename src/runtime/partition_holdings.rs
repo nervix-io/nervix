@@ -278,7 +278,7 @@ impl Runtime {
             .map(super::RemoteDispatcher::local_node_id);
         let mut branches = std::collections::BTreeSet::new();
         for relay in revision.activation.relays.values() {
-            if let Some(branch) = relay.branching.parametrizer() {
+            if let Some(branch) = relay.parametrization.parametrizer() {
                 branches.insert(branch);
             }
         }

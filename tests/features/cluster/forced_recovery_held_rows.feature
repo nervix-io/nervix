@@ -33,9 +33,9 @@ Feature: Rows a route holds on a live node survive a forced recovery elsewhere i
         TO SCHEMA routed_event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY incoming_events SCHEMA routed_event BRANCHED BY by_tenant;
-      CREATE RELAY immediate_events SCHEMA routed_event BRANCHED BY by_tenant;
-      CREATE RELAY delayed_events SCHEMA routed_event BRANCHED BY by_tenant;
+      CREATE RELAY incoming_events SCHEMA routed_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY immediate_events SCHEMA routed_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY delayed_events SCHEMA routed_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge held-route-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT unacknowledged_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT acknowledged_ingress ON edge PATH '/acknowledged-events';
@@ -44,7 +44,7 @@ Feature: Rows a route holds on a live node survive a forced recovery elsewhere i
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routed_event_codec
         TO incoming_events
         INHERIT ALL
-        BRANCHED BY by_tenant SET tenant = message.tenant
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -53,13 +53,13 @@ Feature: Rows a route holds on a live node survive a forced recovery elsewhere i
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING routed_event_codec
         TO incoming_events
         INHERIT ALL
-        BRANCHED BY by_tenant SET tenant = message.tenant
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events
         FROM incoming_events
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO immediate_events
           INHERIT ALL
           SET route = "immediate"

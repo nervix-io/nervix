@@ -67,8 +67,8 @@ pub enum ChoiceTarget {
     IngestWebsocketsEndpointSource,
     IngestSyslogSource,
     IngestCodec,
-    IngestUnbranchedRelay,
-    IngestBranchedRelay,
+    IngestUnparametrizedRelay,
+    IngestParametrizedRelay,
     BranchField,
     ProcessorCompatibleInputRelay,
     ProcessorInputBranchRelay,
@@ -101,7 +101,7 @@ pub enum ChoiceTarget {
     EmitterErrorRelay,
     SchemaField,
     /// Relays with materialized state on exactly a generator's branch, asked with the domain
-    /// alone for an unbranched generator, or with the domain and then its named branch.
+    /// alone for an unparametrized generator, or with the domain and then its named branch.
     GeneratorMaterializedRelay,
     /// The runtime nodes of a domain a placement rule may name as a `FROM` or `TO` member: the
     /// placement-eligible kinds, except ingestors that execute on every cluster node and names
@@ -141,8 +141,8 @@ wire_enum!(ALL_CHOICE_TARGETS: ChoiceTarget => wire::ChoiceTarget {
     IngestWebsocketsEndpointSource,
     IngestSyslogSource,
     IngestCodec,
-    IngestUnbranchedRelay,
-    IngestBranchedRelay,
+    IngestUnparametrizedRelay,
+    IngestParametrizedRelay,
     BranchField,
     ProcessorCompatibleInputRelay,
     ProcessorInputBranchRelay,
@@ -427,8 +427,8 @@ impl ChoiceTarget {
             | Self::Codec
             | Self::CodecField
             | Self::IngestCodec
-            | Self::IngestUnbranchedRelay
-            | Self::IngestBranchedRelay
+            | Self::IngestUnparametrizedRelay
+            | Self::IngestParametrizedRelay
             | Self::BranchField
             | Self::ProcessorCompatibleInputRelay
             | Self::ProcessorInputBranchRelay

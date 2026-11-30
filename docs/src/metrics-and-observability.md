@@ -28,7 +28,7 @@ curl http://127.0.0.1:<observability-port>/metrics
 
 Prometheus metrics are intentionally branch-aggregated. They aggregate across concrete relay
 branches and do not include a branch key label. This keeps Prometheus cardinality bounded when a
-relay is branched by high-cardinality values such as tenant, user, account, or device id. Branch
+relay is parametrized by high-cardinality values such as tenant, user, account, or device id. Branch
 lifecycle metrics identify the parametrizer, not the concrete key. A partitioned relay or processor's series
 carry its partition, whose cardinality is bounded by the partition count its parametrizer declares.
 
@@ -967,7 +967,7 @@ Graph-edge histogram `DESCRIBE` lines do not include raw `count` / `sum` values 
 
 Relay buffer summaries use `relay_buffer_len`. The percentile values are queued batch slots
 observed in the single buffer on the relay owner, and `capacity=<n>` shows that buffer's declared
-bound. A branched relay can hold interleaved branches in the same owner buffer, so
+bound. A parametrized relay can hold interleaved branches in the same owner buffer, so
 `DESCRIBE RELAY` reports observed lengths as percentiles instead of rendering a separate current
 depth per branch. The fixed one-batch producer and consumer-node dispatch slots are not additional
 relay-buffer metric series.
@@ -1037,7 +1037,7 @@ Prometheus state and are not persisted or replicated.
 Branch-local inspection remains available through `DESCRIBE RELAY <relay> WHERE (...)`.
 `DESCRIBE` does not provide a common branch inventory or eviction history. Prometheus deliberately
 has no branch-key label. See
-[Capacity Planning For Branched Graphs](capacity-planning.md) for the cost model.
+[Capacity Planning For Parametrized Graphs](capacity-planning.md) for the cost model.
 
 ## Wall Clock And Domain Clock
 

@@ -17,7 +17,7 @@ use error_stack::{Report, ResultExt as _};
 use nervix_models::{
     ClusterNodeName, CodecName, CreateUdf, CreateWasmProcessor, DomainClockPeriod, DomainName,
     FieldName, FlushPolicy, GeneratorName, LookupName, MessageErrorPolicy, Model, ModelKind,
-    ModelName, RelayName, ResolvedBranching, ResourceId, ScheduledNode, ScheduledNodes, Unit,
+    ModelName, RelayName, ResolvedParametrization, ResourceId, ScheduledNode, ScheduledNodes, Unit,
 };
 use nervix_primitives::sync::Arc;
 use nervix_roto::UdfProgram;
@@ -60,7 +60,7 @@ pub(crate) enum ResourcePlanError {
         generator: GeneratorName,
         relay: RelayName,
     },
-    #[error("generator '{generator}' route to '{relay}' has a different branch declaration")]
+    #[error("generator '{generator}' route to '{relay}' has a different parametrization")]
     GeneratorBranch {
         generator: GeneratorName,
         relay: RelayName,
@@ -173,7 +173,7 @@ pub(crate) struct GeneratorExecutionPlan {
     pub(crate) name: GeneratorName,
     pub(crate) each: DomainClockPeriod,
     pub(crate) source_relay: RelayName,
-    pub(crate) source_branching: ResolvedBranching,
+    pub(crate) source_parametrization: ResolvedParametrization,
     pub(crate) source_schema: Arc<CompiledSchema>,
     pub(crate) routes: Vec<GeneratorRoutePlan>,
     pub(crate) assignment: PlannedNodeAssignment,
@@ -308,7 +308,7 @@ impl ResourceExecutionPlans {
                                 relay: output.relay.clone(),
                             }));
                         };
-                        if relay.branching != source.branching {
+                        if relay.parametrization != source.parametrization {
                             return Err(Report::new(ResourcePlanError::GeneratorBranch {
                                 generator: generator.name.clone(),
                                 relay: relay.name.clone(),
@@ -344,7 +344,7 @@ impl ResourceExecutionPlans {
                             name: generator.name.clone(),
                             each: generator.each,
                             source_relay: source.name.clone(),
-                            source_branching: source.branching.clone(),
+                            source_parametrization: source.parametrization.clone(),
                             source_schema: source.schema.clone(),
                             routes,
                             assignment: PlannedNodeAssignment::from_scheduled(node),
@@ -400,9 +400,9 @@ impl ResourceExecutionPlans {
 mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
-        BranchSelection, CreateGenerator, CreateLookup, CreateUdf, MaterializedRelayState,
-        ParseAsType, ProcessorOutput, ProcessorOutputs, RelayBranching, UdfArgument, UdfLanguage,
-        UdfReturn,
+        CreateGenerator, CreateLookup, CreateUdf, MaterializedRelayState, NodeParametrization,
+        ParseAsType, ProcessorOutput, ProcessorOutputs, RelayParametrization, UdfArgument,
+        UdfLanguage, UdfReturn,
     };
 
     use super::*;
@@ -438,7 +438,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("refresh"),
                 materialized_relay: named("latest"),
-                branched_by: BranchSelection::unbranched(),
+                parametrized_by: NodeParametrization::unparametrized(),
                 each: "100ms".parse().assured("the cadence is positive"),
                 output_routes: ProcessorOutputs::new(vec![ProcessorOutput {
                     relay: named("generated"),
@@ -448,7 +448,7 @@ mod tests {
                     .assured("the route is valid Plexus"),
                     flush_policy: Some(FlushPolicy::Immediate),
                     message_error_policy: MessageErrorPolicy::Log,
-                    branch: None,
+                    parametrization: None,
                 }]),
             }),
         ]
@@ -501,7 +501,10 @@ mod tests {
             .get("refresh")
             .assured("the installed generator has a plan");
         assert_eq!(generator.source_relay, named("latest"));
-        assert_eq!(generator.source_branching, ResolvedBranching::unbranched());
+        assert_eq!(
+            generator.source_parametrization,
+            ResolvedParametrization::unparametrized()
+        );
         assert_eq!(generator.routes.len(), 1);
         assert_eq!(generator.routes[0].relay, named("generated"));
         assert_eq!(generator.routes[0].program.inner.set.len(), 1);
@@ -549,7 +552,7 @@ mod tests {
         let Model::Relay(output) = &mut mismatched_branch[2] else {
             unreachable!("the third fixture model is the output relay");
         };
-        output.branching = RelayBranching::branched_by(named("by_tenant"));
+        output.parametrization = RelayParametrization::parametrized_by(named("by_tenant"));
         let error = plan_result(mismatched_branch)
             .expect_err("a generator route must preserve the source branch");
         assert!(matches!(

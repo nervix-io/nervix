@@ -1,4 +1,4 @@
-Feature: Branched branch behavior
+Feature: Keyed branch behavior
   @json_branch_key
   Scenario Outline: Branch keys are rendered as JSON instead of delimiter encoded text
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -32,7 +32,7 @@ Feature: Branched branch behavior
 
       CREATE IF NOT EXISTS PARAMETRIZER by_source_notifications SCHEMA tenant_user_branch TTL 5m;
 
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_source_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_source_notifications;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -43,7 +43,7 @@ Feature: Branched branch behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_source_notifications
+        PARAMETRIZED BY by_source_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -91,8 +91,8 @@ Feature: Branched branch behavior
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY ss1 SCHEMA transaction BRANCHED BY by_source_txns;
-        CREATE RELAY ss2 SCHEMA transaction BRANCHED BY by_source_txns;
+        CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
+        CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -102,7 +102,7 @@ Feature: Branched branch behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -110,7 +110,7 @@ Feature: Branched branch behavior
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         TO ss2
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -174,8 +174,8 @@ Feature: Branched branch behavior
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -185,7 +185,7 @@ Feature: Branched branch behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -193,7 +193,7 @@ Feature: Branched branch behavior
         CREATE WINDOW PROCESSOR latency_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency)
         ON MESSAGE ERROR LOG;
@@ -226,7 +226,7 @@ Feature: Branched branch behavior
       | 3            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: Junction preserves aligned branched relays without mixing them
+  Scenario Outline: Junction preserves aligned parametrized relays without mixing them
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -248,9 +248,9 @@ Feature: Branched branch behavior
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_source_one SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY ss1 SCHEMA notification BRANCHED BY by_source_one;
-        CREATE RELAY ss2 SCHEMA notification BRANCHED BY by_source_one;
-        CREATE RELAY ss10 SCHEMA notification BRANCHED BY by_source_one;
+        CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_source_one;
+        CREATE RELAY ss2 SCHEMA notification PARAMETRIZED BY by_source_one;
+        CREATE RELAY ss10 SCHEMA notification PARAMETRIZED BY by_source_one;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress_one
         ON edge
@@ -263,7 +263,7 @@ Feature: Branched branch behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_source_one
+        PARAMETRIZED BY by_source_one
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -273,13 +273,13 @@ Feature: Branched branch behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO ss2
         INHERIT ALL
-        BRANCHED BY by_source_one
+        PARAMETRIZED BY by_source_one
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE JUNCTION join_streams FROM ss1, ss2
-        BRANCHED BY by_source_one
+        PARAMETRIZED BY by_source_one
         TO ss10
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -308,7 +308,7 @@ Feature: Branched branch behavior
       | 3            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: Reingestor is the node that changes branch branching
+  Scenario Outline: Reingestor changes the parametrization of its output
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -332,10 +332,10 @@ Feature: Branched branch behavior
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY tenant_notifications SCHEMA notification BRANCHED BY by_tenant_partition;
+        CREATE RELAY tenant_notifications SCHEMA notification PARAMETRIZED BY by_tenant_partition;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -345,7 +345,7 @@ Feature: Branched branch behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -353,7 +353,7 @@ Feature: Branched branch behavior
         CREATE REINGESTOR tenant_partition FROM notifications
         TO tenant_notifications
         INHERIT ALL
-        BRANCHED BY by_tenant_partition
+        PARAMETRIZED BY by_tenant_partition
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG;

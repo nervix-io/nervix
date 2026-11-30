@@ -29,7 +29,7 @@ use nervix_primitives::{
 
 use super::{BranchKey, branch_key::BranchKeyPageBudget};
 
-/// The entries of one catalog, by branch. Unbranched work is the absent key. A persistent map shares
+/// The entries of one catalog, by branch. Unparametrized work is the absent key. A persistent map shares
 /// its structure with the catalog it was derived from, so a change copies only the path to the
 /// branch it changes.
 type Entries =

@@ -91,7 +91,7 @@ fn publication_headers(world: &mut ScenarioWorld) {
                 let fields = &row.fields;
                 let fingerprint = fields["branch_fingerprint"]
                     .as_str()
-                    .assured("a branched header names its fingerprint");
+                    .assured("a parametrized header names its fingerprint");
                 assert_eq!(fingerprint.len(), 64);
                 assert!(fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()));
                 assert!(fields["incarnation"].as_u64().assured("typed incarnation") > 0);

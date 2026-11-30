@@ -2307,7 +2307,7 @@ mod tests {
             key.clone(),
             IngestorRuntime {
                 shutdown: shutdown_tx,
-                branched: Vec::new(),
+                parametrized: Vec::new(),
                 tasks: vec![task],
                 domain_offsets: None,
             },

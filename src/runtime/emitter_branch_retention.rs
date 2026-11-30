@@ -41,7 +41,7 @@ pub(super) enum EmitterBranchRetentionError {
     Clock,
     #[error("the emitter branch maintenance deadline is outside the monotonic clock range")]
     ScanDeadline,
-    #[error("branched emitter input '{relay}' has no branch key")]
+    #[error("parametrized emitter input '{relay}' has no branch key")]
     MissingBranch { relay: RelayName },
 }
 
@@ -394,7 +394,7 @@ impl EmitterTaskLoop<'_> {
     ) -> Option<EmitterPublishBatch> {
         self.maintain_branches().await;
         let key = batch.key.clone();
-        // Unbranched inputs add neither a retention clock read nor cloned ACK handles.
+        // Unparametrized inputs add neither a retention clock read nor cloned ACK handles.
         let admission = if self.retention.tracks(source) {
             match self.retention.admit(source, &key, &self.context.clock) {
                 Ok(admission) => Some(admission),
@@ -733,30 +733,30 @@ mod tests {
     }
 
     #[test]
-    fn an_unbranched_input_needs_neither_a_key_nor_retention_metadata() {
+    fn an_unparametrized_input_needs_neither_a_key_nor_retention_metadata() {
         let mut retention =
             EmitterBranchRetention::new(&[input("plain", None)], Duration::from_secs(30));
         let admission = retention
             .record_activity(&named("plain"), &None, Timestamp::from_unix_nanos(0))
-            .assured("unbranched input");
+            .assured("unparametrized input");
         assert!(!admission.created);
         assert!(admission.retired.is_empty());
         assert!(!retention.has_work());
         assert!(retention.next_scan.is_none());
 
-        let mut branched = EmitterBranchRetention::new(
+        let mut parametrized = EmitterBranchRetention::new(
             &[input("events", Some(ResolvedParametrizerPartitions::ONE))],
             Duration::from_secs(30),
         );
-        let error = branched
+        let error = parametrized
             .record_activity(&named("events"), &None, Timestamp::from_unix_nanos(0))
             .err()
-            .assured("a branched source requires its concrete key");
+            .assured("a parametrized source requires its concrete key");
         assert!(matches!(
             error.current_context(),
             EmitterBranchRetentionError::MissingBranch { .. }
         ));
-        assert!(!branched.has_work());
+        assert!(!parametrized.has_work());
     }
 
     #[nervix_primitives::test]

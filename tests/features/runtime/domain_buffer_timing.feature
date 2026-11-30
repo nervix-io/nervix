@@ -25,8 +25,8 @@ Feature: Domain-paced branch buffering
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5h;
       CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5h;
-      CREATE RELAY fast_ingested SCHEMA timed_event BRANCHED BY by_tenant;
-      CREATE RELAY observed SCHEMA timed_event BRANCHED BY observed_by_tenant;
+      CREATE RELAY fast_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY observed SCHEMA timed_event PARAMETRIZED BY observed_by_tenant;
       CREATE VHOST edge fast-buffering-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT fast_buffering_endpoint
         ON edge
@@ -37,7 +37,7 @@ Feature: Domain-paced branch buffering
         TIMESTAMP NOW
         TO fast_ingested
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 1m MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
@@ -47,7 +47,7 @@ Feature: Domain-paced branch buffering
         COLLECT FOR 1m MAX BATCH SIZE 1MiB
         TO observed
           INHERIT ALL
-          BRANCHED BY observed_by_tenant
+          PARAMETRIZED BY observed_by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG;
@@ -114,8 +114,8 @@ Feature: Domain-paced branch buffering
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5h;
       CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5h;
-      CREATE RELAY fast_ingested SCHEMA timed_event BRANCHED BY by_tenant;
-      CREATE RELAY observed SCHEMA timed_event BRANCHED BY observed_by_tenant;
+      CREATE RELAY fast_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY observed SCHEMA timed_event PARAMETRIZED BY observed_by_tenant;
       CREATE VHOST edge fast-buffering-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT fast_buffering_endpoint
         ON edge
@@ -126,7 +126,7 @@ Feature: Domain-paced branch buffering
         TIMESTAMP NOW
         TO fast_ingested
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 1m MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
@@ -136,7 +136,7 @@ Feature: Domain-paced branch buffering
         COLLECT FOR 1m MAX BATCH SIZE 1MiB
         TO observed
           INHERIT ALL
-          BRANCHED BY observed_by_tenant
+          PARAMETRIZED BY observed_by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG;
@@ -200,8 +200,8 @@ Feature: Domain-paced branch buffering
         TO SCHEMA timed_event;
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY immediate_ingested SCHEMA timed_event BRANCHED BY by_tenant;
-      CREATE RELAY observed SCHEMA timed_event BRANCHED BY by_tenant;
+      CREATE RELAY immediate_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY observed SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge immediate-buffering-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT immediate_buffering_endpoint
         ON edge
@@ -212,14 +212,14 @@ Feature: Domain-paced branch buffering
         TIMESTAMP NOW
         TO immediate_ingested
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION immediate_buffering_junction
         FROM immediate_ingested
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO observed
           INHERIT ALL
           FLUSH IMMEDIATE
@@ -277,8 +277,8 @@ Feature: Domain-paced branch buffering
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
       CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY collect_ingested SCHEMA timed_event BRANCHED BY by_tenant;
-      CREATE RELAY observed SCHEMA timed_event BRANCHED BY observed_by_tenant;
+      CREATE RELAY collect_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY observed SCHEMA timed_event PARAMETRIZED BY observed_by_tenant;
       CREATE VHOST edge collect-buffering-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT collect_buffering_endpoint
         ON edge
@@ -289,7 +289,7 @@ Feature: Domain-paced branch buffering
         TIMESTAMP NOW
         TO collect_ingested
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -299,7 +299,7 @@ Feature: Domain-paced branch buffering
         COLLECT FOR 100us MAX BATCH SIZE 1MiB
         TO observed
           INHERIT ALL
-          BRANCHED BY observed_by_tenant
+          PARAMETRIZED BY observed_by_tenant
           SET tenant = message.tenant
           FLUSH EACH 1h MAX BATCH SIZE 1B
           ON MESSAGE ERROR LOG;
@@ -353,8 +353,8 @@ Feature: Domain-paced branch buffering
         TO SCHEMA timed_event;
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY held_ingested SCHEMA timed_event BRANCHED BY by_tenant;
-      CREATE RELAY gate_ingested SCHEMA timed_event BRANCHED BY by_tenant;
+      CREATE RELAY held_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY gate_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge held-buffering-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT held_buffering_endpoint
         ON edge
@@ -368,7 +368,7 @@ Feature: Domain-paced branch buffering
         TIMESTAMP NOW
         TO held_ingested
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 1h MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
@@ -379,7 +379,7 @@ Feature: Domain-paced branch buffering
         TIMESTAMP NOW
         TO gate_ingested
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG

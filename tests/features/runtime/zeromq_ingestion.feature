@@ -19,7 +19,7 @@ Feature: ZeroMQ ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_zeromq_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
@@ -31,7 +31,7 @@ Feature: ZeroMQ ingestion
         FILTER WHERE payload.bytes > (0 AS U64)
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_zeromq_notifications
+        PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -76,7 +76,7 @@ Feature: ZeroMQ ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_zeromq_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
@@ -87,7 +87,7 @@ Feature: ZeroMQ ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_zeromq_notifications
+        PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -155,7 +155,7 @@ Feature: ZeroMQ ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_zeromq_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         MOUNT zeromq_feed VERSION 1
         CONFIG {
@@ -167,7 +167,7 @@ Feature: ZeroMQ ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_zeromq_notifications
+        PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -227,7 +227,7 @@ Feature: ZeroMQ ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_zeromq_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
@@ -238,7 +238,7 @@ Feature: ZeroMQ ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_zeromq_notifications
+        PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG

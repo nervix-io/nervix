@@ -922,14 +922,14 @@ mod tests {
     }
 
     /// Branch `index` of a lifecycle whose first branches carry the `keyed` keys and whose others
-    /// are unbranched, the smallest entry a lifecycle record holds.
+    /// are unparametrized, the smallest entry a lifecycle record holds.
     fn filling_branch(
         index: usize,
         keyed: &[nervix_models::BranchKeyFields<StateField>],
     ) -> BranchLifecycleEntry {
         let key = match keyed.get(index) {
             Some(key) => key.clone(),
-            None => nervix_models::BranchKeyFields::Unbranched,
+            None => nervix_models::BranchKeyFields::Unparametrized,
         };
         let incarnation = u64::try_from(index).assured("a record's branch index fits 64 bits");
         BranchLifecycleEntry {
@@ -939,7 +939,7 @@ mod tests {
         }
     }
 
-    /// The keys that take the most nested scratch, ahead of the unbranched branches.
+    /// The keys that take the most nested scratch, ahead of the unparametrized branches.
     fn scratch_heavy_keys() -> Vec<nervix_models::BranchKeyFields<StateField>> {
         vec![
             nervix_models::BranchKeyFields::Direct(widest_key().into()),
@@ -947,7 +947,7 @@ mod tests {
         ]
     }
 
-    /// A lifecycle record of `branches` branches: the widest and the deepest keys, then unbranched
+    /// A lifecycle record of `branches` branches: the widest and the deepest keys, then unparametrized
     /// branches.
     fn filled_lifecycle(
         branches: usize,
@@ -972,11 +972,11 @@ mod tests {
         let keyed = scratch_heavy_keys().len();
         let one = filled_lifecycle(keyed + 1)
             .encode()
-            .assured("one unbranched branch beside the keys encodes")
+            .assured("one unparametrized branch beside the keys encodes")
             .len();
         let two = filled_lifecycle(keyed + 2)
             .encode()
-            .assured("two unbranched branches beside the keys encode")
+            .assured("two unparametrized branches beside the keys encode")
             .len();
         let entry = two - one;
         let branches = (record_limit() - one) / entry + keyed + 1;

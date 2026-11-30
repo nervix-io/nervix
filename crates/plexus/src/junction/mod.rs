@@ -18,10 +18,9 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, ack_mode, alter_op_separator,
-        alter_processor_operation, branch_selection, filter_where_clause,
-        flushed_processor_outputs, from_relay_clauses, if_not_exists_clause, into_parse_error,
-        junction_name, junction_ref, kw, lex_input, materialized_state_dependencies, suggest_from,
-        tok,
+        alter_processor_operation, filter_where_clause, flushed_processor_outputs,
+        from_relay_clauses, if_not_exists_clause, into_parse_error, junction_name, junction_ref,
+        kw, lex_input, materialized_state_dependencies, node_parametrization, suggest_from, tok,
     },
 };
 
@@ -38,13 +37,16 @@ pub fn create_junction_parser<'src>()
             .then(ack_mode().or_not())
             .then(filter_where_clause().or_not())
             .boxed()
-            .then(branch_selection())
+            .then(node_parametrization())
             .then(materialized_state_dependencies())
             .then(flushed_processor_outputs())
             .map(
                 |(
                     (
-                        (((((if_not_exists, name), from_inputs), mode), filter_where), branched_by),
+                        (
+                            ((((if_not_exists, name), from_inputs), mode), filter_where),
+                            parametrized_by,
+                        ),
                         materialized_state,
                     ),
                     outputs,
@@ -55,7 +57,7 @@ pub fn create_junction_parser<'src>()
                             name,
                             from: from_inputs,
                             output_routes: outputs,
-                            branched_by,
+                            parametrized_by,
                             mode: mode.unwrap_or_default(),
                             filter_where,
                             materialized_state,
@@ -155,7 +157,7 @@ mod tests {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE IF NOT EXISTS JUNCTION tested FROM incoming WHERE input.value > 0, other \
              WHERE input.value < 100",
-            "UNBRANCHED TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG",
+            "UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG",
         );
     }
 
@@ -163,11 +165,11 @@ mod tests {
     fn input_acknowledgement_clause() {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE JUNCTION tested FROM incoming",
-            "UNBRANCHED TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG",
+            "UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG",
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE JUNCTION tested FROM incoming DETACHED ",
-            &["FILTER WHERE", "BRANCHED BY", "UNBRANCHED"],
+            &["FILTER WHERE", "PARAMETRIZED BY", "UNPARAMETRIZED"],
         );
     }
 
@@ -184,7 +186,7 @@ mod tests {
         let input = r#"
             CREATE JUNCTION project_events
             FROM incoming_events
-            UNBRANCHED
+            UNPARAMETRIZED
             TO projected_events
             INHERIT ALL EXCEPT raw
             SET normalized = lower(input.raw),
@@ -299,8 +301,8 @@ mod tests {
     fn names_spelled_like_keywords_read_in_every_junction_region() {
         let parsed = parse_create_junction(
             "CREATE JUNCTION route_trips FROM trips WHERE to > on AND input.end > 0, stops WHERE \
-             by(input.to) > 0 FILTER WHERE output.to != max UNBRANCHED USING MATERIALIZED STATE \
-             limits DEFAULT { to = 1, `end` = 2 } TO routed INHERIT to, on SET flush = \
+             by(input.to) > 0 FILTER WHERE output.to != max UNPARAMETRIZED USING MATERIALIZED \
+             STATE limits DEFAULT { to = 1, `end` = 2 } TO routed INHERIT to, on SET flush = \
              input.flush, `from` = input.from WHERE flush > 0 FLUSH IMMEDIATE ON MESSAGE ERROR \
              LOG;",
         )
@@ -336,12 +338,12 @@ mod tests {
     #[test]
     fn a_reserved_word_standing_bare_in_a_junction_is_rejected() {
         for source in [
-            "CREATE JUNCTION j FROM trips WHERE end > 0 UNBRANCHED TO routed INHERIT ALL FLUSH \
+            "CREATE JUNCTION j FROM trips WHERE end > 0 UNPARAMETRIZED TO routed INHERIT ALL \
+             FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+            "CREATE JUNCTION j FROM trips UNPARAMETRIZED TO routed SET from = input.from FLUSH \
              IMMEDIATE ON MESSAGE ERROR LOG;",
-            "CREATE JUNCTION j FROM trips UNBRANCHED TO routed SET from = input.from FLUSH \
+            "CREATE JUNCTION j FROM trips UNPARAMETRIZED TO routed INHERIT all, to FLUSH \
              IMMEDIATE ON MESSAGE ERROR LOG;",
-            "CREATE JUNCTION j FROM trips UNBRANCHED TO routed INHERIT all, to FLUSH IMMEDIATE ON \
-             MESSAGE ERROR LOG;",
         ] {
             assert!(
                 parse_create_junction(source).is_err(),
@@ -354,14 +356,14 @@ mod tests {
     fn completion_after_a_keyword_named_field_offers_the_clauses_that_follow() {
         let input = "CREATE JUNCTION route_trips FROM trips WHERE input.total > to ";
         let suggestions = suggest_create_junction(input, input.len());
-        for expected in ["FILTER", "UNBRANCHED", "BRANCHED BY", ","] {
+        for expected in ["FILTER", "UNPARAMETRIZED", "PARAMETRIZED BY", ","] {
             assert!(
                 suggestions.contains(&expected.to_string()),
                 "{expected} missing from {suggestions:?}"
             );
         }
 
-        let input = "CREATE JUNCTION route_trips FROM trips UNBRANCHED TO routed SET to = on ";
+        let input = "CREATE JUNCTION route_trips FROM trips UNPARAMETRIZED TO routed SET to = on ";
         let suggestions = suggest_create_junction(input, input.len());
         for expected in ["FLUSH EACH", "FLUSH IMMEDIATE"] {
             assert!(
@@ -437,7 +439,7 @@ mod tests {
         let input = r#"
             CREATE JUNCTION apply_udf
             FROM incoming
-            UNBRANCHED
+            UNPARAMETRIZED
             TO outgoing
             SET result = udf::add_one(abs(input.value))
             WHERE udf::add_one(input.value) > 0
@@ -462,7 +464,7 @@ mod tests {
         let input = r#"
             CREATE JUNCTION apply_udf
             FROM incoming
-            UNBRANCHED
+            UNPARAMETRIZED
             TO outgoing
             SET result = udf : : add_one(input.value)
             FLUSH IMMEDIATE
@@ -477,7 +479,7 @@ mod tests {
         let input = r#"
             CREATE JUNCTION join_streams
                 FROM ss1, ss2, ss3
-                BRANCHED BY tenant
+                PARAMETRIZED BY tenant
                 TO ss10 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB
                 ON MESSAGE ERROR LOG;
         "#;
@@ -511,7 +513,7 @@ mod tests {
     fn parses_optional_input_collection_after_source_list() {
         let parsed = parse_create_junction(
             "CREATE JUNCTION join_streams FROM ss1, ss2 COLLECT FOR 1s MAX BATCH SIZE 10mb \
-             UNBRANCHED TO ss10 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED TO ss10 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
         )
         .expect("input collection must parse");
         let policy = parsed
@@ -526,8 +528,8 @@ mod tests {
     #[test]
     fn parses_input_collection_without_size_boundary() {
         let parsed = parse_create_junction(
-            "CREATE JUNCTION join_streams FROM ss1 COLLECT FOR 1s UNBRANCHED TO ss10 INHERIT ALL \
-             FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+            "CREATE JUNCTION join_streams FROM ss1 COLLECT FOR 1s UNPARAMETRIZED TO ss10 INHERIT \
+             ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
         )
         .expect("timer-only input collection must parse");
         assert_eq!(
@@ -545,8 +547,8 @@ mod tests {
     fn rejects_input_collection_without_duration() {
         assert!(
             parse_create_junction(
-                "CREATE JUNCTION join_streams FROM ss1 COLLECT FOR UNBRANCHED TO ss10 INHERIT ALL \
-                 FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+                "CREATE JUNCTION join_streams FROM ss1 COLLECT FOR UNPARAMETRIZED TO ss10 INHERIT \
+                 ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
             )
             .is_err(),
             "input collection requires a duration"
@@ -557,8 +559,8 @@ mod tests {
     fn parses_source_filters_whose_sets_and_calls_hold_commas() {
         let parsed = parse_create_junction(
             "CREATE JUNCTION route_parcels FROM parcels WHERE input.status NOT IN ('void', \
-             'test'), archive WHERE greatest(input.weight, 1.0) BETWEEN 1.0 AND 5.0 UNBRANCHED TO \
-             routed INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             'test'), archive WHERE greatest(input.weight, 1.0) BETWEEN 1.0 AND 5.0 \
+             UNPARAMETRIZED TO routed INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
         )
         .expect("commas inside a set and a call belong to the source filter");
         assert_eq!(
@@ -589,14 +591,14 @@ mod tests {
         let input = "CREATE JUNCTION route_parcels FROM parcels WHERE input.status IN ('void', ";
         let suggestions = suggest_create_junction(input, input.len());
         assert!(!suggestions.contains(&"ref:input_relay".to_string()));
-        assert!(!suggestions.contains(&"UNBRANCHED".to_string()));
+        assert!(!suggestions.contains(&"UNPARAMETRIZED".to_string()));
         assert!(!suggestions.contains(&"COLLECT FOR".to_string()));
 
         let input = "CREATE JUNCTION route_parcels FROM parcels WHERE input.status NOT IN \
                      ('void', 'test') AND input.weight NOT BETWEEN 1.0 AND 2.0 ";
         let suggestions = suggest_create_junction(input, input.len());
         assert!(
-            suggestions.contains(&"UNBRANCHED".to_string()),
+            suggestions.contains(&"UNPARAMETRIZED".to_string()),
             "unexpected suggestions: {suggestions:?}"
         );
         assert!(suggestions.contains(&",".to_string()));
@@ -628,7 +630,7 @@ mod tests {
         let input = r#"
             CREATE JUNCTION route_messages
                 FROM incoming
-                UNBRANCHED
+                UNPARAMETRIZED
                 TO accepted INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR IGNORE
                 TO rejected FLUSH EACH 100ms MAX BATCH SIZE 1MiB
                     ON MESSAGE ERROR SEND TO errors
@@ -651,7 +653,7 @@ mod tests {
         let input = r#"
             CREATE JUNCTION route_messages
                 FROM incoming
-                UNBRANCHED
+                UNPARAMETRIZED
                 TO accepted FLUSH IMMEDIATE ON MESSAGE ERROR IGNORE
                 TO rejected FLUSH IMMEDIATE;
         "#;
@@ -661,8 +663,8 @@ mod tests {
 
     #[test]
     fn completion_does_not_leak_branch_clause_before_output_message_policy() {
-        let input = "CREATE JUNCTION route_messages FROM incoming UNBRANCHED TO accepted FLUSH \
-                     IMMEDIATE ON ";
+        let input = "CREATE JUNCTION route_messages FROM incoming UNPARAMETRIZED TO accepted \
+                     FLUSH IMMEDIATE ON ";
         let suggestions = suggest_create_junction(input, input.len());
 
         assert!(suggestions.iter().any(|suggestion| suggestion == "MESSAGE"));
@@ -670,19 +672,19 @@ mod tests {
         assert!(
             !suggestions
                 .iter()
-                .any(|suggestion| suggestion == "UNBRANCHED")
+                .any(|suggestion| suggestion == "UNPARAMETRIZED")
         );
         assert!(
             !suggestions
                 .iter()
-                .any(|suggestion| suggestion == "BRANCHED BY")
+                .any(|suggestion| suggestion == "PARAMETRIZED BY")
         );
     }
 
     #[test]
     fn parses_create_detached_junction() {
         let tokens = to_tokens(
-            "CREATE JUNCTION join_streams FROM ss1, ss2 DETACHED BRANCHED BY tenant TO ss10 \
+            "CREATE JUNCTION join_streams FROM ss1, ss2 DETACHED PARAMETRIZED BY tenant TO ss10 \
              INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
         );
         let parsed = parse_create_junction_tokens(&tokens).expect("parse should succeed");
@@ -692,8 +694,8 @@ mod tests {
     #[test]
     fn parses_junction_flush_each() {
         let tokens = to_tokens(
-            "CREATE JUNCTION join_streams FROM ss1, ss2 BRANCHED BY tenant TO ss10 INHERIT ALL \
-             FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+            "CREATE JUNCTION join_streams FROM ss1, ss2 PARAMETRIZED BY tenant TO ss10 INHERIT \
+             ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
         );
         let parsed = parse_create_junction_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
@@ -711,8 +713,8 @@ mod tests {
     #[test]
     fn parses_junction_flush_immediate() {
         let tokens = to_tokens(
-            "CREATE JUNCTION join_streams FROM ss1, ss2 BRANCHED BY tenant TO ss10 INHERIT ALL \
-             FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+            "CREATE JUNCTION join_streams FROM ss1, ss2 PARAMETRIZED BY tenant TO ss10 INHERIT \
+             ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
         );
         let parsed = parse_create_junction_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
@@ -727,7 +729,7 @@ mod tests {
     #[test]
     fn parses_distinct_flush_policy_for_each_output() {
         let tokens = to_tokens(
-            "CREATE JUNCTION join_streams FROM ss1, ss2 UNBRANCHED TO fast INHERIT ALL FLUSH \
+            "CREATE JUNCTION join_streams FROM ss1, ss2 UNPARAMETRIZED TO fast INHERIT ALL FLUSH \
              IMMEDIATE ON MESSAGE ERROR LOG TO slow INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB \
              ON MESSAGE ERROR LOG;",
         );
@@ -755,7 +757,7 @@ mod tests {
     #[test]
     fn rejects_output_without_flush_policy() {
         let tokens = to_tokens(
-            "CREATE JUNCTION join_streams FROM ss1, ss2 UNBRANCHED TO fast INHERIT ALL FLUSH \
+            "CREATE JUNCTION join_streams FROM ss1, ss2 UNPARAMETRIZED TO fast INHERIT ALL FLUSH \
              IMMEDIATE ON MESSAGE ERROR LOG TO slow INHERIT ALL ON MESSAGE ERROR LOG;",
         );
         parse_create_junction_tokens(&tokens)
@@ -764,20 +766,20 @@ mod tests {
 
     #[test]
     fn suggests_flush_for_each_output_without_branch_leakage() {
-        let input = "CREATE JUNCTION join_streams FROM ss1, ss2 UNBRANCHED TO fast INHERIT ALL \
-                     FLUSH IMMEDIATE ON MESSAGE ERROR LOG TO slow FL";
+        let input = "CREATE JUNCTION join_streams FROM ss1, ss2 UNPARAMETRIZED TO fast INHERIT \
+                     ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG TO slow FL";
         let suggestions = suggest_create_junction(input, input.len());
         assert!(suggestions.contains(&"FLUSH EACH".to_string()));
         assert!(suggestions.contains(&"FLUSH IMMEDIATE".to_string()));
-        assert!(!suggestions.contains(&"BRANCHED BY".to_string()));
-        assert!(!suggestions.contains(&"UNBRANCHED".to_string()));
+        assert!(!suggestions.contains(&"PARAMETRIZED BY".to_string()));
+        assert!(!suggestions.contains(&"UNPARAMETRIZED".to_string()));
     }
 
     #[test]
     fn parses_single_source_junction() {
         let tokens = to_tokens(
-            "CREATE JUNCTION join_streams FROM ss1 UNBRANCHED TO ss10 INHERIT ALL FLUSH IMMEDIATE \
-             ON MESSAGE ERROR LOG;",
+            "CREATE JUNCTION join_streams FROM ss1 UNPARAMETRIZED TO ss10 INHERIT ALL FLUSH \
+             IMMEDIATE ON MESSAGE ERROR LOG;",
         );
         let parsed = parse_create_junction_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.from.from.len(), 1);
@@ -796,15 +798,15 @@ mod tests {
     fn suggests_branch_after_source_list_without_schema_keyword_leakage() {
         let input = "CREATE JUNCTION join_streams FROM ss1, ss2 ";
         let suggestions = suggest_create_junction(input, input.len());
-        assert!(suggestions.contains(&"BRANCHED BY".to_string()));
-        assert!(suggestions.contains(&"UNBRANCHED".to_string()));
+        assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
+        assert!(suggestions.contains(&"UNPARAMETRIZED".to_string()));
         assert!(!suggestions.contains(&"JSON".to_string()));
         assert!(!suggestions.contains(&"AVRO".to_string()));
     }
 
     #[test]
     fn suggests_flush_after_target_without_schema_leakage() {
-        let input = "CREATE JUNCTION join_streams FROM ss1, ss2 UNBRANCHED TO ss10 FL";
+        let input = "CREATE JUNCTION join_streams FROM ss1, ss2 UNPARAMETRIZED TO ss10 FL";
         let suggestions = suggest_create_junction(input, input.len());
         assert!(suggestions.contains(&"FLUSH EACH".to_string()));
         assert!(!suggestions.contains(&"JSON".to_string()));

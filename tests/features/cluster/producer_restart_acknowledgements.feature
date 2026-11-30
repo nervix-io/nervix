@@ -24,9 +24,9 @@ Feature: Remote acknowledgements across a producer restart
       CREATE SCHEMA restart_ack_key ( branch_name STRING );
       CREATE PARAMETRIZER restart_ack_branch SCHEMA restart_ack_key TTL 5m;
       CREATE RELAY restart_ack_before_records SCHEMA restart_ack_event
-        BRANCHED BY restart_ack_branch;
+        PARAMETRIZED BY restart_ack_branch;
       CREATE RELAY restart_ack_after_records SCHEMA restart_ack_event
-        BRANCHED BY restart_ack_branch;
+        PARAMETRIZED BY restart_ack_branch;
       CREATE KAFKA CLIENT restart_ack_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -36,7 +36,7 @@ Feature: Remote acknowledgements across a producer restart
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING restart_ack_codec
         TO restart_ack_before_records INHERIT ALL
-          BRANCHED BY restart_ack_branch SET branch_name = message.branch_name
+          PARAMETRIZED BY restart_ack_branch SET branch_name = message.branch_name
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR restart_ack_after_ingestor
@@ -45,7 +45,7 @@ Feature: Remote acknowledgements across a producer restart
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING restart_ack_codec
         TO restart_ack_after_records INHERIT ALL
-          BRANCHED BY restart_ack_branch SET branch_name = message.branch_name
+          PARAMETRIZED BY restart_ack_branch SET branch_name = message.branch_name
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER restart_ack_before_emitter

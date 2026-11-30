@@ -76,7 +76,7 @@ pub struct WasmCheckpointState {
 }
 
 /// One branch's checkpoint progress as its owning runtime samples it. A fingerprint is a
-/// fixed-size opaque identity, never a branch value; `None` is the unbranched execution.
+/// fixed-size opaque identity, never a branch value; `None` is the unparametrized execution.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -227,7 +227,7 @@ pub struct WasmStateResetInspection {
     pub readiness: WasmStateResetReadiness,
 }
 
-/// The identity a branch entry is ordered and resumed by. `None` is the unbranched execution,
+/// The identity a branch entry is ordered and resumed by. `None` is the unparametrized execution,
 /// which orders before every branch fingerprint.
 #[derive(
     Debug,
@@ -495,7 +495,7 @@ impl WasmUnitStateSelection {
         let mut recovery_counts = WasmRecoveryCounts::default();
         for (scope, recovery) in recorded.iter() {
             let branch = match scope {
-                WasmStateResetScope::Unbranched => None,
+                WasmStateResetScope::Unparametrized => None,
                 WasmStateResetScope::Branch(branch) => Some(*branch),
                 WasmStateResetScope::AllBranches => {
                     return Err(WasmStateInspectionError::AllBranchesRecovery);

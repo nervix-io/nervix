@@ -85,7 +85,7 @@ fn window_and_correlator_forms_render_their_own_sections_and_omit_what_their_rou
             "global-create-button",
         );
         signals.window.update(|draft| {
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             if let Some(window) = draft.window_mut() {
                 window.state_size = Some("1MiB".into());
             }
@@ -130,7 +130,7 @@ fn window_and_correlator_forms_render_their_own_sections_and_omit_what_their_rou
             "global-create-button",
         );
         signals.correlator.update(|draft| {
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             if let Some(correlator) = draft.correlator_mut() {
                 correlator.left_timeout.choose_send();
                 correlator.right_timeout.choose_send();
@@ -186,9 +186,11 @@ fn correlator_choices_ask_for_each_side_and_its_timeout_by_that_side_s_first_rel
         );
         assert_eq!(
             missing(signals, ChoiceControl::ProcessorRightInputRelay),
-            "Choose the correlator branch before its left and right relays"
+            "Choose the correlator’s parametrization before its left and right relays"
         );
-        signals.correlator.update(|draft| draft.choose_branched());
+        signals
+            .correlator
+            .update(|draft| draft.choose_parametrized());
         select_choice(
             signals,
             ChoiceControl::ProcessorParametrizer,
@@ -201,7 +203,7 @@ fn correlator_choices_ask_for_each_side_and_its_timeout_by_that_side_s_first_rel
             assert_eq!(
                 question(signals, control),
                 (
-                    ChoiceTarget::IngestBranchedRelay,
+                    ChoiceTarget::IngestParametrizedRelay,
                     ChoiceValue::Model(node(ModelKind::Parametrizer, "by_tenant"))
                 ),
                 "{control:?}"
@@ -298,7 +300,9 @@ fn relay_pickers_hold_the_right_input_and_each_side_s_timeout_relay_they_selecte
             Some(orders()),
             "global-create-button",
         );
-        signals.correlator.update(|draft| draft.choose_unbranched());
+        signals
+            .correlator
+            .update(|draft| draft.choose_unparametrized());
         let payments = ChoiceValue::Model(node(ModelKind::Relay, "payments"));
         let unpaid = ChoiceValue::Model(node(ModelKind::Relay, "unpaid"));
         let unclaimed = ChoiceValue::Model(node(ModelKind::Relay, "unclaimed"));
@@ -380,7 +384,9 @@ fn scoped_pickers_insert_their_references_where_the_operator_writes() {
             Some(orders()),
             "global-create-button",
         );
-        signals.correlator.update(|draft| draft.choose_unbranched());
+        signals
+            .correlator
+            .update(|draft| draft.choose_unparametrized());
         select_choice(
             signals,
             ChoiceControl::ProcessorInputRelay,
@@ -434,7 +440,7 @@ fn scoped_pickers_insert_their_references_where_the_operator_writes() {
             Some(orders()),
             "global-create-button",
         );
-        signals.window.update(|draft| draft.choose_unbranched());
+        signals.window.update(|draft| draft.choose_unparametrized());
         select_choice(
             signals,
             ChoiceControl::ProcessorInputRelay,
@@ -507,7 +513,7 @@ fn window_and_correlator_submissions_render_their_canonical_statements() {
         );
         signals.window.update(|draft| {
             draft.name = "latency_windows".into();
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             draft.select_input(&node(ModelKind::Relay, "latencies"));
             if let Some(window) = draft.window_mut() {
                 window.width.duration = "5m".into();
@@ -529,7 +535,7 @@ fn window_and_correlator_submissions_render_their_canonical_statements() {
         assert!(
             submission.presentation.contains(
                 "CREATE WINDOW PROCESSOR latency_windows\n  FROM latencies\n  ATTACHED\n  WIDTH \
-                 5m DURATION\n  STEP 1m DURATION\n  MAX STATE SIZE 1048576B\n  UNBRANCHED\n  TO \
+                 5m DURATION\n  STEP 1m DURATION\n  MAX STATE SIZE 1048576B\n  UNPARAMETRIZED\n  TO \
                  latency_summary\n    SET samples = count(input.latency) + 1\n    WHERE \
                  output.samples > 0\n    ON MESSAGE ERROR LOG;"
             ),
@@ -548,7 +554,7 @@ fn window_and_correlator_submissions_render_their_canonical_statements() {
         );
         signals.correlator.update(|draft| {
             draft.name = "paid_orders".into();
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             draft.select_input(&node(ModelKind::Relay, "orders"));
             if let Some(correlator) = draft.correlator_mut() {
                 correlator.select_right_input(&node(ModelKind::Relay, "payments"));
@@ -577,7 +583,7 @@ fn window_and_correlator_submissions_render_their_canonical_statements() {
                 "CREATE CORRELATOR paid_orders\n  LEFT FROM orders\n  RIGHT FROM payments\n  \
                  ATTACHED\n  CORRELATE WHERE left.order_id = right.order_id\n  MATCH LATEST\n  \
                  MAX TIME 30s\n  ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP\n  \
-                 UNBRANCHED\n  TO paid\n    SET amount = right.amount\n    FLUSH IMMEDIATE\n    \
+                 UNPARAMETRIZED\n  TO paid\n    SET amount = right.amount\n    FLUSH IMMEDIATE\n    \
                  ON MESSAGE ERROR LOG;"
             ),
             "{}",
@@ -596,7 +602,7 @@ fn a_changed_domain_requires_right_inputs_and_timeout_relays_again() {
             "global-create-button",
         );
         signals.correlator.update(|draft| {
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             draft.select_input(&node(ModelKind::Relay, "orders"));
             if let Some(correlator) = draft.correlator_mut() {
                 correlator.select_right_input(&node(ModelKind::Relay, "payments"));

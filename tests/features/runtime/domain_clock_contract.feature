@@ -22,7 +22,7 @@ Feature: Domain clock contract regressions
         FROM WIRE SCHEMA http2_clock_request_wire
         TO SCHEMA http2_clock_request;
       CREATE RELAY http2_clock_observations
-        SCHEMA http2_clock_observation UNBRANCHED;
+        SCHEMA http2_clock_observation UNPARAMETRIZED;
       CREATE VHOST edge http2-clock-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT http2_clock_endpoint
         ON edge
@@ -34,7 +34,7 @@ Feature: Domain clock contract regressions
         TO http2_clock_observations
           SET sequence = message.sequence,
               observed_at = now()
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -116,7 +116,7 @@ Feature: Domain clock contract regressions
         FROM WIRE SCHEMA authority_clock_request_wire
         TO SCHEMA authority_clock_request;
       CREATE RELAY authority_clock_observations
-        SCHEMA authority_clock_observation UNBRANCHED;
+        SCHEMA authority_clock_observation UNPARAMETRIZED;
       CREATE VHOST edge authority-clock-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT authority_clock_endpoint
         ON edge
@@ -128,7 +128,7 @@ Feature: Domain clock contract regressions
         TO authority_clock_observations
           SET sequence = message.sequence,
               observed_at = now()
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -365,7 +365,7 @@ Feature: Domain clock contract regressions
         FROM WIRE SCHEMA joined_clock_request_wire
         TO SCHEMA joined_clock_request;
       CREATE RELAY joined_clock_observations
-        SCHEMA joined_clock_observation UNBRANCHED;
+        SCHEMA joined_clock_observation UNPARAMETRIZED;
       CREATE VHOST edge joined-clock-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT joined_clock_endpoint
         ON edge
@@ -377,7 +377,7 @@ Feature: Domain clock contract regressions
         TO joined_clock_observations
           SET sequence = message.sequence,
               observed_at = now()
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -414,7 +414,7 @@ Feature: Domain clock contract regressions
       CREATE WIRE JSON CODEC clock_source_codec
         FROM WIRE SCHEMA clock_source_wire
         TO SCHEMA clock_source_record;
-      CREATE RELAY clock_source_records SCHEMA clock_source_record UNBRANCHED;
+      CREATE RELAY clock_source_records SCHEMA clock_source_record UNPARAMETRIZED;
       CREATE HTTP CLIENT clock_source
         CONFIG {
           'endpoint' = '{{mock_http_addr}}/clock-source/{{test_id}}?fixture=domain-clock&delay_ms=25',
@@ -426,7 +426,7 @@ Feature: Domain clock contract regressions
         TIMESTAMP NOW
         TO clock_source_records
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -465,7 +465,7 @@ Feature: Domain clock contract regressions
       CREATE WIRE JSON CODEC cadence_source_codec
         FROM WIRE SCHEMA cadence_source_wire
         TO SCHEMA cadence_source_record;
-      CREATE RELAY cadence_source_records SCHEMA cadence_source_record UNBRANCHED;
+      CREATE RELAY cadence_source_records SCHEMA cadence_source_record UNPARAMETRIZED;
       CREATE HTTP CLIENT cadence_source
         CONFIG {
           'endpoint' = '{{mock_http_addr}}/clock-source/{{test_id}}?fixture=http-cadence&delay_ms=25',
@@ -477,7 +477,7 @@ Feature: Domain clock contract regressions
         TIMESTAMP NOW
         TO cadence_source_records
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -517,7 +517,7 @@ Feature: Domain clock contract regressions
         due STRING,
         executed_at DATETIME
       );
-      CREATE RELAY cadence_observations SCHEMA cadence_observation UNBRANCHED;
+      CREATE RELAY cadence_observations SCHEMA cadence_observation UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT cadence_prometheus
         CONFIG {
           'addr' = '{{mock_http_addr}}/prometheus-clock-source/{{test_id}}/350',
@@ -530,7 +530,7 @@ Feature: Domain clock contract regressions
         TO cadence_observations
           SET due = message.due,
               executed_at = now()
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -569,7 +569,7 @@ Feature: Domain clock contract regressions
         due STRING,
         executed_at DATETIME
       );
-      CREATE RELAY rebound_observations SCHEMA rebound_observation UNBRANCHED;
+      CREATE RELAY rebound_observations SCHEMA rebound_observation UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT rebound_prometheus
         CONFIG {
           'addr' = '{{mock_http_addr}}/prometheus-clock-source/{{test_id}}/10',
@@ -582,7 +582,7 @@ Feature: Domain clock contract regressions
         TO rebound_observations
           SET due = message.due,
               executed_at = now()
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -627,7 +627,7 @@ Feature: Domain clock contract regressions
       CREATE WIRE JSON CODEC clock_request_codec
         FROM WIRE SCHEMA clock_request_wire
         TO SCHEMA clock_request;
-      CREATE RELAY clock_observations SCHEMA clock_observation UNBRANCHED;
+      CREATE RELAY clock_observations SCHEMA clock_observation UNPARAMETRIZED;
       CREATE VHOST edge clock-contract-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT clock_request_endpoint
         ON edge
@@ -639,7 +639,7 @@ Feature: Domain clock contract regressions
         TO clock_observations
           SET sequence = message.sequence,
               observed_at = now()
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -693,7 +693,7 @@ Feature: Domain clock contract regressions
       CREATE SCHEMA clock_diagnostic (
         sequence I64
       );
-      CREATE RELAY clock_diagnostics SCHEMA clock_diagnostic UNBRANCHED;
+      CREATE RELAY clock_diagnostics SCHEMA clock_diagnostic UNPARAMETRIZED;
       CREATE SUBSCRIPTION clock_diagnostics_subscription TO clock_diagnostics;
       """
     And these Plexus commands are executed on the leader node
@@ -743,7 +743,7 @@ Feature: Domain clock contract regressions
         FROM WIRE SCHEMA historical_event_wire
         TO SCHEMA historical_event
         ENCODE occurred_at AS RFC3339;
-      CREATE RELAY historical_events SCHEMA historical_event UNBRANCHED;
+      CREATE RELAY historical_events SCHEMA historical_event UNPARAMETRIZED;
       CREATE VHOST edge historical-clock-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT historical_event_endpoint
         ON edge
@@ -754,7 +754,7 @@ Feature: Domain clock contract regressions
         TIMESTAMP AT occurred_at
         TO historical_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -805,9 +805,9 @@ Feature: Domain clock contract regressions
       CREATE WIRE JSON CODEC stamp_request_codec
         FROM WIRE SCHEMA stamp_request_wire
         TO SCHEMA stamp_request;
-      CREATE RELAY stamp_requests SCHEMA stamp_request UNBRANCHED;
-      CREATE RELAY stamped_requests SCHEMA stamped_request UNBRANCHED;
-      CREATE RELAY stamp_errors SCHEMA stamp_error UNBRANCHED;
+      CREATE RELAY stamp_requests SCHEMA stamp_request UNPARAMETRIZED;
+      CREATE RELAY stamped_requests SCHEMA stamped_request UNPARAMETRIZED;
+      CREATE RELAY stamp_errors SCHEMA stamp_error UNPARAMETRIZED;
       CREATE VHOST edge uuid-clock-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT stamp_endpoint
         ON edge
@@ -818,13 +818,13 @@ Feature: Domain clock contract regressions
         TIMESTAMP NOW
         TO stamp_requests
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION stamp
         FROM stamp_requests
-        UNBRANCHED
+        UNPARAMETRIZED
         TO stamped_requests
           SET sequence = input.sequence,
               id = uuid_v7()

@@ -20,7 +20,7 @@ CREATE IF NOT EXISTS KAFKA TOPIC INGESTOR kafka_notifications
   TIMESTAMP NOW
   TO notifications
     INHERIT ALL
-    BRANCHED BY by_user
+    PARAMETRIZED BY by_user
     SET user_id = message.user_id
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
     ON MESSAGE ERROR LOG
@@ -71,7 +71,7 @@ Every ingestor defines:
 - the destination relay or relays
 - the codec used for decoding, or for a [client ingestor](#client-ingestors) the schema its
   batches carry
-- a route-local outgoing branch declaration
+- a route-local outgoing parametrization
 - a flush policy for every destination relay
 - a message error policy for every destination relay
 - the timestamp source
@@ -224,7 +224,7 @@ CREATE KAFKA TOPIC INGESTOR orders FROM broker TOPIC 'orders' OFFSET BY DOMAIN
     RATE LIMIT 16MiB OF payload.bytes PER 1s BURST 64MiB
     ON QUIESCE SUSPEND
     DECODE USING orders_codec
-    TO order_events UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+    TO order_events UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
     ON GENERAL ERROR LOG;
 ```
 
@@ -675,14 +675,14 @@ have room.
 ## Branch Semantics
 
 Ingestors are where external mixed flows enter branch-isolated processing. Every route independently
-constructs a branch or becomes unbranched. The parametrizer owns the key schema, TTL, and
+constructs a branch or becomes unparametrized. The parametrizer owns the key schema, TTL, and
 optional LRU eviction policy:
 
 - `CREATE PARAMETRIZER <parametrizer> SCHEMA <schema> TTL <duration>` declares the branch key schema and lifetime
-- `BRANCHED BY <parametrizer> SET field = expression, ...` constructs the route's key after output
+- `PARAMETRIZED BY <parametrizer> SET field = expression, ...` constructs the route's key after output
   finalization and route filtering
 - `MAX BRANCHES <n> EVICT LRU` may be added to cap active branches and evict the least recently used branch when capacity is reached
-- `UNBRANCHED` produces an absent branch key; it is not encoded as an empty string or synthetic
+- `UNPARAMETRIZED` produces an absent branch key; it is not encoded as an empty string or synthetic
   root identifier
 - the parametrizer defines both the branch identity and its key shape; downstream relays and branch-preserving processors must reference that same parametrizer
 - decoded rows are appended to matching destination relays inside that group's branch
@@ -693,7 +693,7 @@ Per-group behavior such as downstream deduplication, reordering, and window aggr
 Batching follows that same rule:
 
 - an ingestor buffers independently per branch group
-- `UNBRANCHED` produces one root branch and one batcher
+- `UNPARAMETRIZED` produces one root branch and one batcher
 
 Client-backed ingestors can use resource-mounted client config values for TLS material and other file-based settings. See [Resources](resources.md#client-config-mounts).
 
@@ -714,7 +714,7 @@ CREATE IF NOT EXISTS HTTP ENDPOINT INGESTOR notifications_in
     SET amount = message.amount + 1,
         normalized = lower(input.raw)
     WHERE output.tenant = 'acme'
-    BRANCHED BY by_tenant SET tenant = message.tenant
+    PARAMETRIZED BY by_tenant SET tenant = message.tenant
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -821,7 +821,7 @@ body to measure it. For example:
 ```plexus,ignore
 FILTER WHERE payload.bytes > (1024 AS U64)
 TO measured INHERIT ALL SET size = payload.bytes
-  UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
 ```
 
 `CREATE` and `ALTER` refuse an undeclared payload field, naming the entity and its declared fields.
@@ -1048,7 +1048,7 @@ CREATE CLIENT PRODUCER INGESTOR orders_in
   TO orders_by_region
     INHERIT region, order_id, card
     SET amount_cents = input.amount * 100
-    BRANCHED BY by_region SET region = message.region
+    PARAMETRIZED BY by_region SET region = message.region
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -1060,7 +1060,7 @@ CREATE CLIENT PRODUCER INGESTOR <name>
   FROM SCHEMA <schema>
   MODE <mode>
   ON QUIESCE <quiesce>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -1199,7 +1199,7 @@ outcomes.
 
 A producer stays attached while the ingestor's endpoint contract holds. The contract is the
 ingestor as producers see it — its input schema, mode, timestamp, filter, routes, error policies,
-and the branch declarations its routes construct — without the routes' `FLUSH` cadence. The server
+and the parametrizations its routes construct — without the routes' `FLUSH` cadence. The server
 ends a producer, as the last event about it, with one of these reasons:
 
 | Reason | When |
@@ -1309,7 +1309,7 @@ CREATE HTTP REQUEST INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -1358,7 +1358,7 @@ CREATE SCHEMA polled_order_status (
 );
 CREATE WIRE JSON SCHEMA order_status_wire MODE STRICT ( order_id integer, state string );
 CREATE WIRE JSON CODEC order_status_codec FROM WIRE SCHEMA order_status_wire TO SCHEMA order_status;
-CREATE RELAY order_statuses SCHEMA polled_order_status UNBRANCHED;
+CREATE RELAY order_statuses SCHEMA polled_order_status UNPARAMETRIZED;
 
 CREATE HTTP CLIENT orders_api CONFIG {
   'endpoint' = 'https://api.example.com/orders/latest',
@@ -1380,7 +1380,7 @@ CREATE HTTP REQUEST INGESTOR order_status_poll
     SET http_status = metadata.status,
         polled_at = metadata.polled_at,
         request_id = read_header('x-request-id')
-  UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -1590,7 +1590,7 @@ CREATE KAFKA TOPIC INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -1837,7 +1837,7 @@ CREATE PULSAR TOPIC INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2114,7 +2114,7 @@ CREATE RABBITMQ QUEUE INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2287,7 +2287,7 @@ CREATE REDIS PUBSUB INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2426,7 +2426,7 @@ CREATE MQTT TOPIC INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2717,7 +2717,7 @@ CREATE NATS SUBJECT INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2806,7 +2806,7 @@ CREATE NATS STREAM INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2909,7 +2909,7 @@ CREATE ZEROMQ PULL INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2997,7 +2997,7 @@ CREATE SYSLOG LISTENER INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3056,7 +3056,7 @@ CREATE SQS QUEUE INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3211,7 +3211,7 @@ CREATE PROMETHEUS QUERY INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3259,7 +3259,7 @@ CREATE SCHEMA evaluated_sample (
 );
 CREATE JAQ JSON CODEC sample_codec TO SCHEMA sample
   WITH JAQ TRANSFORMATIONS ON INGESTION '{job: .metric.job, value, timestamp}';
-CREATE RELAY samples SCHEMA evaluated_sample UNBRANCHED;
+CREATE RELAY samples SCHEMA evaluated_sample UNPARAMETRIZED;
 
 CREATE PROMETHEUS CLIENT prom_main
   CONFIG {
@@ -3276,7 +3276,7 @@ CREATE PROMETHEUS QUERY INGESTOR node_up
   DECODE USING sample_codec
   TIMESTAMP AT metadata.evaluated_at
   TO samples INHERIT ALL SET evaluated_at = metadata.evaluated_at
-  UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3461,7 +3461,7 @@ CREATE HTTP ENDPOINT INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3503,7 +3503,7 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3596,7 +3596,7 @@ CREATE HTTP ENDPOINT INGESTOR tenant_requests
     INHERIT ALL
     SET peer = metadata.remote_addr, query = metadata.query
     WHERE metadata.query = 'tenant=acme'
-    UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+    UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3616,7 +3616,7 @@ CREATE HTTP ENDPOINT INGESTOR acknowledged
   FROM intake MODE ACK MAX 8 ACK TIMEOUT 5s
   ON QUIESCE REJECT RETRY AFTER 1s
   DECODE USING event_codec
-  TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+  TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
   ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
 ```
 
@@ -3736,7 +3736,7 @@ CREATE WEBSOCKETS CONNECTION INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3826,7 +3826,7 @@ CREATE WEBSOCKETS CONNECTION INGESTOR market_trades
     INHERIT ALL
     SET protocol = read_header('sec-websocket-protocol'),
         frame_type = metadata.frame_type
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -4170,7 +4170,7 @@ own subscription and delivery guarantees.
 routes construct, and deals the transport's partitions among them: transport partition `k` is read
 by instance `k mod n`. Every constructing route must target the same ordered key-field contract and
 partition count. Branch names and retention settings may differ. At least one route must construct
-a branch; additional unbranched routes do not define its partition structure. Instance `p` is
+a branch; additional unparametrized routes do not define its partition structure. Instance `p` is
 colocated with partition `p` of every constructed relay. A branch with one partition places
 instance `0` with the relay's `Single` unit and deals it every transport partition. Into an
 [inherited branch](partitioning.md), instance `p` reads exactly the transport partitions of branch

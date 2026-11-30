@@ -115,7 +115,7 @@ mod processor_invocation_editor;
 mod processor_key_editor;
 #[cfg(test)]
 mod processor_model_tests;
-mod processor_node_branch_editor;
+mod processor_node_parametrization_editor;
 mod processor_route_editor;
 mod processor_route_references;
 mod processor_state_editor;
@@ -170,7 +170,7 @@ use hash_map_draft::{HashMapDraft, HashMapDraftError};
 use hash_map_editor::HashMapEditor;
 use ingestor_draft::{IngestorDraft, IngestorDraftError, TimestampDraft};
 use ingestor_editor::IngestorEditor;
-use ingestor_route_draft::{InheritDraft, MessageErrorDraft, RouteBranchDraft};
+use ingestor_route_draft::{InheritDraft, MessageErrorDraft, RouteParametrizationDraft};
 use ingestor_source_draft::IngestorEntityDraftError;
 use labels_draft::{CreationLabelsDraft, LabelEditDraft, LabelsDraftError};
 pub(crate) use labels_draft::{LabelTarget, LabelTargetKind};
@@ -1843,10 +1843,10 @@ impl CreateSignals {
             }
             ChoiceControl::IngestRouteParametrizer => self.domain_question(
                 ChoiceTarget::Parametrizer,
-                "Select a domain before choosing a route branch",
+                "Select a domain before choosing a route parametrizer",
             ),
             ChoiceControl::IngestErrorRelay => self.domain_question(
-                ChoiceTarget::IngestUnbranchedRelay,
+                ChoiceTarget::IngestUnparametrizedRelay,
                 "Select a domain before choosing an ingestor error relay",
             ),
             ChoiceControl::IngestRouteRelay => {
@@ -1860,13 +1860,15 @@ impl CreateSignals {
                 let mut dependencies = vec![ChoiceSelection {
                     value: ChoiceValue::Domain(domain),
                 }];
-                let target = match &route.branch {
-                    RouteBranchDraft::Unselected => {
-                        return Err("Choose the route branch before its relay");
+                let target = match &route.parametrization {
+                    RouteParametrizationDraft::Unselected => {
+                        return Err("Choose the route’s parametrization before its relay");
                     }
-                    RouteBranchDraft::Unbranched => ChoiceTarget::IngestUnbranchedRelay,
-                    RouteBranchDraft::Branched { .. } => {
-                        let Some(branch) = route.branch.current_parametrizer() else {
+                    RouteParametrizationDraft::Unparametrized => {
+                        ChoiceTarget::IngestUnparametrizedRelay
+                    }
+                    RouteParametrizationDraft::Parametrized { .. } => {
+                        let Some(branch) = route.parametrization.current_parametrizer() else {
                             return Err("Choose the parametrizer before its relay");
                         };
                         dependencies.push(ChoiceSelection {
@@ -1875,7 +1877,7 @@ impl CreateSignals {
                                 branch,
                             )),
                         });
-                        ChoiceTarget::IngestBranchedRelay
+                        ChoiceTarget::IngestParametrizedRelay
                     }
                 };
                 Ok(ChoiceQuery {
@@ -1923,7 +1925,7 @@ impl CreateSignals {
                 let draft = self.ingestor.get_untracked();
                 let Some(branch) = draft
                     .active_route()
-                    .and_then(|route| route.branch.current_parametrizer())
+                    .and_then(|route| route.parametrization.current_parametrizer())
                 else {
                     return Err("Choose a parametrizer before its key fields");
                 };
@@ -2386,7 +2388,12 @@ fn open_form_controls(signals: CreateSignals, kind: CreateKind) -> Vec<ChoiceCon
         CreateKind::Model(ModelKind::Parametrizer) => vec![ChoiceControl::BranchSchema],
         CreateKind::Model(ModelKind::Relay) => {
             let mut controls = vec![ChoiceControl::RelaySchema];
-            if signals.relay.get_untracked().branching.is_branched() {
+            if signals
+                .relay
+                .get_untracked()
+                .parametrization
+                .is_parametrized()
+            {
                 controls.push(ChoiceControl::RelayParametrizer);
             }
             controls
@@ -2472,7 +2479,10 @@ fn open_form_controls(signals: CreateSignals, kind: CreateKind) -> Vec<ChoiceCon
                 ) {
                     controls.push(ChoiceControl::IngestInputField);
                 }
-                if matches!(route.branch, RouteBranchDraft::Branched { .. }) {
+                if matches!(
+                    route.parametrization,
+                    RouteParametrizationDraft::Parametrized { .. }
+                ) {
                     controls.push(ChoiceControl::IngestRouteParametrizer);
                     controls.push(ChoiceControl::IngestBranchField);
                 }

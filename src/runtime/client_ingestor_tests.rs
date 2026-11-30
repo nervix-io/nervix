@@ -59,7 +59,7 @@ async fn runtime_report_chain_admitted_client_batch_log() {
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &ResolvedBranching::unbranched(),
+            current_parametrization: &ResolvedParametrization::unparametrized(),
             udfs: None,
         },
     )
@@ -83,13 +83,13 @@ async fn runtime_report_chain_admitted_client_batch_log() {
             routes: vec![BoundEntryRoute {
                 relay: named("orders"),
                 program: route,
-                branch: BoundRouteBranch::Unbranched,
+                parametrization: BoundRouteParametrization::Unparametrized,
                 message_error_policy: MessageErrorPolicy::Log,
             }],
             metadata: IngestMetadataProjection::none(),
         }),
         filter_where: None,
-        branched_senders: HashMap::default(),
+        parametrized_senders: HashMap::default(),
         metrics: metrics.resolve_global_node_message_metrics(
             &domain,
             ModelKind::Ingestor,

@@ -1,5 +1,5 @@
 //! Steps that copy an archive with altered branch keys, to probe how a restore checks each archived
-//! key against the branching its restored entity declares.
+//! key against the parametrization its restored entity declares.
 //!
 //! Layer: test harness.
 //! - **Owns.** Copies of an archive whose branch lifecycle entries, branch state descriptors or
@@ -30,13 +30,13 @@ enum KeyAlteration {
     Add { field: String },
     /// The field holds a string in place of its archived value.
     Retype { field: String },
-    /// The key is taken away, so the state reads as unbranched.
+    /// The key is taken away, so the state reads as unparametrized.
     Unbranch,
 }
 
 impl KeyAlteration {
     fn alter(&self, key: &mut BranchKeyFields<StateField>) {
-        let (fields, origin) = std::mem::replace(key, BranchKeyFields::Unbranched)
+        let (fields, origin) = std::mem::replace(key, BranchKeyFields::Unparametrized)
             .into_parts()
             .assured("every key a scenario alters names a branch");
         let mut fields = fields.into_vec();
@@ -59,9 +59,9 @@ impl KeyAlteration {
             }
         }
         // An archived key lists its fields in name order, which the archive reader requires of
-        // every key, so only the restore's check against the branch declaration can refuse it.
+        // every key, so only the restore's check against the parametrization can refuse it.
         fields.sort_by(|left, right| left.name.cmp(&right.name));
-        *key = BranchKeyFields::branched(fields.into_boxed_slice(), origin);
+        *key = BranchKeyFields::parametrized(fields.into_boxed_slice(), origin);
     }
 
     /// The field of `fields` named `field`. A scenario's branch keys hold a few fields each, which
@@ -239,9 +239,9 @@ async fn given_branch_key_field_retyped(
 
 #[given(
     expr = "backup archive {string} is copied to {string} with every branch key under {string} \
-            unbranched"
+            unparametrized"
 )]
-async fn given_branch_keys_unbranched(
+async fn given_branch_keys_unparametrized(
     world: &mut ScenarioWorld,
     source: String,
     target: String,

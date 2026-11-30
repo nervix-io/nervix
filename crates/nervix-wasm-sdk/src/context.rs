@@ -73,7 +73,7 @@ impl BranchContext {
     }
 
     /// The branch key of this instance as its canonical JSON text, or `None` for the
-    /// explicit unbranched instance of an unbranched processor.
+    /// explicit unparametrized instance of an unparametrized processor.
     pub fn branch_key(&self) -> Option<&[u8]> {
         self.init.branch_key.as_deref()
     }

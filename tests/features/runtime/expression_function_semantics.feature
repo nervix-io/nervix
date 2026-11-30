@@ -29,8 +29,8 @@ Feature: Expression function semantics
       CREATE WIRE JSON CODEC greeting_codec
         FROM WIRE SCHEMA greeting_wire
         TO SCHEMA greeting;
-      CREATE RELAY greetings SCHEMA greeting UNBRANCHED;
-      CREATE RELAY normalized_greetings SCHEMA normalized_greeting UNBRANCHED;
+      CREATE RELAY greetings SCHEMA greeting UNPARAMETRIZED;
+      CREATE RELAY normalized_greetings SCHEMA normalized_greeting UNPARAMETRIZED;
       CREATE VHOST edge case-mapping-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/greetings';
       CREATE HTTP ENDPOINT INGESTOR greeting_ingestor
@@ -38,13 +38,13 @@ Feature: Expression function semantics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING greeting_codec
         TO greetings
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION normalize_greetings
         FROM greetings
-        UNBRANCHED
+        UNPARAMETRIZED
         TO normalized_greetings
           INHERIT ALL
           SET uppered = upper(input.raw),
@@ -103,8 +103,8 @@ Feature: Expression function semantics
       CREATE WIRE JSON CODEC measurement_codec
         FROM WIRE SCHEMA measurement_wire
         TO SCHEMA measurement;
-      CREATE RELAY measurements SCHEMA measurement UNBRANCHED;
-      CREATE RELAY compared_measurements SCHEMA compared_measurement UNBRANCHED;
+      CREATE RELAY measurements SCHEMA measurement UNPARAMETRIZED;
+      CREATE RELAY compared_measurements SCHEMA compared_measurement UNPARAMETRIZED;
       CREATE VHOST edge nullif-equality-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/measurements';
       CREATE HTTP ENDPOINT INGESTOR measurement_ingestor
@@ -112,13 +112,13 @@ Feature: Expression function semantics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING measurement_codec
         TO measurements
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION compare_measurements
         FROM measurements
-        UNBRANCHED
+        UNPARAMETRIZED
         TO compared_measurements
           INHERIT ALL
           SET equal = (input.left_text AS F64) = (input.right_text AS F64),
@@ -190,9 +190,9 @@ Feature: Expression function semantics
       CREATE WIRE JSON CODEC note_codec
         FROM WIRE SCHEMA note_wire
         TO SCHEMA note;
-      CREATE RELAY notes SCHEMA note UNBRANCHED;
-      CREATE RELAY matched_notes SCHEMA matched_note UNBRANCHED;
-      CREATE RELAY note_errors SCHEMA note_error UNBRANCHED;
+      CREATE RELAY notes SCHEMA note UNPARAMETRIZED;
+      CREATE RELAY matched_notes SCHEMA matched_note UNPARAMETRIZED;
+      CREATE RELAY note_errors SCHEMA note_error UNPARAMETRIZED;
       CREATE VHOST edge regexp-patterns-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notes';
       CREATE HTTP ENDPOINT INGESTOR note_ingestor
@@ -200,13 +200,13 @@ Feature: Expression function semantics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING note_codec
         TO notes
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION match_notes
         FROM notes
-        UNBRANCHED
+        UNPARAMETRIZED
         TO matched_notes
           INHERIT ALL
           SET literal_match = regexp_like(input.raw, 'h[a-z]+'),
@@ -291,9 +291,9 @@ Feature: Expression function semantics
       CREATE WIRE JSON CODEC growth_codec
         FROM WIRE SCHEMA growth_wire
         TO SCHEMA growth;
-      CREATE RELAY growths SCHEMA growth UNBRANCHED;
-      CREATE RELAY grown_values SCHEMA grown_value UNBRANCHED;
-      CREATE RELAY growth_errors SCHEMA growth_error UNBRANCHED;
+      CREATE RELAY growths SCHEMA growth UNPARAMETRIZED;
+      CREATE RELAY grown_values SCHEMA grown_value UNPARAMETRIZED;
+      CREATE RELAY growth_errors SCHEMA growth_error UNPARAMETRIZED;
       CREATE VHOST edge unselected-arm-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/growths';
       CREATE HTTP ENDPOINT INGESTOR growth_ingestor
@@ -301,13 +301,13 @@ Feature: Expression function semantics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING growth_codec
         TO growths
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION grow
         FROM growths
-        UNBRANCHED
+        UNPARAMETRIZED
         TO grown_values
           INHERIT ALL
           SET result = CASE
@@ -371,9 +371,9 @@ Feature: Expression function semantics
       CREATE WIRE JSON CODEC reading_codec
         FROM WIRE SCHEMA reading_wire
         TO SCHEMA reading;
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY reading_totals SCHEMA reading_total UNBRANCHED;
-      CREATE RELAY reading_errors SCHEMA reading_error UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY reading_totals SCHEMA reading_total UNPARAMETRIZED;
+      CREATE RELAY reading_errors SCHEMA reading_error UNPARAMETRIZED;
       CREATE VHOST edge list-sum-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -381,13 +381,13 @@ Feature: Expression function semantics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION total_readings
         FROM readings
-        UNBRANCHED
+        UNPARAMETRIZED
         TO reading_totals
           INHERIT ALL
           SET total = sum(input.samples)
@@ -452,9 +452,9 @@ Feature: Expression function semantics
       CREATE JAQ JSON CODEC sizing_batch_codec
         TO SCHEMA sizing
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY sizings SCHEMA sizing UNBRANCHED;
-      CREATE RELAY sized_texts SCHEMA sized_text UNBRANCHED;
-      CREATE RELAY sizing_errors SCHEMA sizing_error UNBRANCHED;
+      CREATE RELAY sizings SCHEMA sizing UNPARAMETRIZED;
+      CREATE RELAY sized_texts SCHEMA sized_text UNPARAMETRIZED;
+      CREATE RELAY sizing_errors SCHEMA sizing_error UNPARAMETRIZED;
       CREATE VHOST edge text-sizing-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT sizing_ingress ON edge PATH '/sizings';
       CREATE HTTP ENDPOINT INGESTOR sizing_ingestor
@@ -462,13 +462,13 @@ Feature: Expression function semantics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sizing_batch_codec
         TO sizings
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION size_texts
         FROM sizings
-        UNBRANCHED
+        UNPARAMETRIZED
         TO sized_texts
           SET id = input.id,
               lefted = left(input.text, input.position),

@@ -17,7 +17,7 @@ Feature: Interconnect relay admission
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY input SCHEMA event UNBRANCHED;
+      CREATE RELAY input SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -28,7 +28,7 @@ Feature: Interconnect relay admission
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP NOW
-        TO input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -42,7 +42,7 @@ Feature: Interconnect relay admission
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY input SCHEMA event UNBRANCHED;
+      CREATE RELAY input SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -53,7 +53,7 @@ Feature: Interconnect relay admission
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP NOW
-        TO input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -111,7 +111,7 @@ Feature: Interconnect relay admission
         seq integer
       );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY input SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY input SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -122,14 +122,14 @@ Feature: Interconnect relay admission
       CREATE HTTP ENDPOINT INGESTOR blocked_ingestor
         FROM blocked_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO input INHERIT ALL BRANCHED BY by_tenant
+        TO input INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR runnable_ingestor
         FROM runnable_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO input INHERIT ALL BRANCHED BY by_tenant
+        TO input INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
@@ -189,7 +189,7 @@ Feature: Interconnect relay admission
         seq integer
       );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY input SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY input SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -199,7 +199,7 @@ Feature: Interconnect relay admission
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO input INHERIT ALL BRANCHED BY by_tenant
+        TO input INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
@@ -241,7 +241,7 @@ Feature: Interconnect relay admission
   # belongs to the idle relay alone, so the admission the active relay's branch is still waiting
   # for must survive it.
   Scenario: An idle branch that expires leaves another relay's waiting admission for the same key
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
@@ -266,8 +266,8 @@ Feature: Interconnect relay admission
         seq integer
       );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY active_events SCHEMA event BRANCHED BY by_active_tenant;
-      CREATE RELAY idle_events SCHEMA event BRANCHED BY by_idle_tenant;
+      CREATE RELAY active_events SCHEMA event PARAMETRIZED BY by_active_tenant;
+      CREATE RELAY idle_events SCHEMA event PARAMETRIZED BY by_idle_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -278,14 +278,14 @@ Feature: Interconnect relay admission
       CREATE HTTP ENDPOINT INGESTOR active_ingestor
         FROM active_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO active_events INHERIT ALL BRANCHED BY by_active_tenant
+        TO active_events INHERIT ALL PARAMETRIZED BY by_active_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR idle_ingestor
         FROM idle_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO idle_events INHERIT ALL BRANCHED BY by_idle_tenant
+        TO idle_events INHERIT ALL PARAMETRIZED BY by_idle_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
@@ -333,7 +333,7 @@ Feature: Interconnect relay admission
     And the background http publish succeeds
 
   Scenario: An idle producer expires while another producer delivers the same relay branch
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
@@ -357,7 +357,7 @@ Feature: Interconnect relay admission
         seq integer
       );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -368,14 +368,14 @@ Feature: Interconnect relay admission
       CREATE HTTP ENDPOINT INGESTOR active_ingestor
         FROM active_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR idle_ingestor
         FROM idle_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
@@ -434,7 +434,7 @@ Feature: Interconnect relay admission
   # independently of the active work the receiver admits.
   @relay_channel_turnover @long_running
   Scenario: A node keeps delivering to another node's relay owner after more than 1,024 of its branch channels turn over
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
@@ -458,7 +458,7 @@ Feature: Interconnect relay admission
         seq integer
       );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -468,7 +468,7 @@ Feature: Interconnect relay admission
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE ACK MAX 1 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
@@ -538,7 +538,7 @@ Feature: Interconnect relay admission
         seq integer
       );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -548,7 +548,7 @@ Feature: Interconnect relay admission
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE ACK MAX 1 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
@@ -609,7 +609,7 @@ Feature: Interconnect relay admission
         seq integer
       );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -619,7 +619,7 @@ Feature: Interconnect relay admission
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE ACK MAX 1 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
@@ -681,7 +681,7 @@ Feature: Interconnect relay admission
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -690,7 +690,7 @@ Feature: Interconnect relay admission
           OFFSET BY CONSUMER GROUP 'held_admission_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 500ms RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications
@@ -748,7 +748,7 @@ Feature: Interconnect relay admission
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY input SCHEMA event UNBRANCHED;
+      CREATE RELAY input SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -758,7 +758,7 @@ Feature: Interconnect relay admission
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s

@@ -185,7 +185,7 @@ async fn an_unfinished_model_run_reads_as_an_incomplete_open_report() {
     run(
         &service,
         &mut subscriptions,
-        "CREATE RELAY inspected_relay SCHEMA inspected_missing UNBRANCHED;",
+        "CREATE RELAY inspected_relay SCHEMA inspected_missing UNPARAMETRIZED;",
         Some(0),
     )
     .await;

@@ -38,7 +38,7 @@ use nervix_primitives::sync::Arc;
 use super::{
     materialized::ArchivedMaterializedUnit,
     partitions::{RegroupedLifecycle, RestoredPartitions},
-    prepare::{RestoredBranchDeclarations, VerifiedArchive, create_statements},
+    prepare::{RestoredParametrizations, VerifiedArchive, create_statements},
     runner::{RestoreSteps, StepFailure},
 };
 use crate::{
@@ -308,7 +308,7 @@ impl SessionServiceImpl {
                             unit: lifecycle.unit,
                             schema: lifecycle.schema,
                             branch_fingerprint: None,
-                            branch_key: nervix_models::RemoteBranchKey::Unbranched,
+                            branch_key: nervix_models::RemoteBranchKey::Unparametrized,
                             runtime_state: RuntimeState::BranchLru {
                                 schema: lifecycle.schema,
                             },
@@ -324,7 +324,7 @@ impl SessionServiceImpl {
                             unit: offsets.unit,
                             schema: offsets.schema,
                             branch_fingerprint: None,
-                            branch_key: nervix_models::RemoteBranchKey::Unbranched,
+                            branch_key: nervix_models::RemoteBranchKey::Unparametrized,
                             runtime_state: RuntimeState::KafkaOffset,
                             revision: offsets.revision,
                         }
@@ -336,7 +336,7 @@ impl SessionServiceImpl {
                             unit: descriptor.unit,
                             schema: descriptor.schema,
                             branch_fingerprint: None,
-                            branch_key: nervix_models::RemoteBranchKey::Unbranched,
+                            branch_key: nervix_models::RemoteBranchKey::Unparametrized,
                             runtime_state: RuntimeState::MaterializedRelay {
                                 schema: descriptor
                                     .schema
@@ -484,7 +484,7 @@ impl SessionServiceImpl {
                         let Some(scheduled) = scheduled else {
                             continue;
                         };
-                        let declarations = RestoredBranchDeclarations::of(scheduled, &reference)
+                        let declarations = RestoredParametrizations::of(scheduled, &reference)
                             .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
                         let artifact = Arc::new(
                             super::materialized::convert_materialized_checkpoint(
@@ -741,7 +741,7 @@ impl SessionServiceImpl {
                         kind: reference.kind,
                         identifier: reference.identifier.clone(),
                         unit: lifecycle.unit,
-                        branch_key: nervix_models::RemoteBranchKey::Unbranched,
+                        branch_key: nervix_models::RemoteBranchKey::Unparametrized,
                     },
                     branch_fingerprint: None,
                     revision: lifecycle.revision,
@@ -788,7 +788,7 @@ impl SessionServiceImpl {
                 continue;
             };
             let declarations = Arc::new(
-                RestoredBranchDeclarations::of(regrouped.scheduled, &reference)
+                RestoredParametrizations::of(regrouped.scheduled, &reference)
                     .map_err(|error| StepFailure::Failed(format!("{error:#}")))?,
             );
             let mut revision = 0_u64;
@@ -829,7 +829,7 @@ impl SessionServiceImpl {
                         kind: reference.kind,
                         identifier: reference.identifier.clone(),
                         unit: *unit,
-                        branch_key: nervix_models::RemoteBranchKey::Unbranched,
+                        branch_key: nervix_models::RemoteBranchKey::Unparametrized,
                     },
                     branch_fingerprint: None,
                     revision,

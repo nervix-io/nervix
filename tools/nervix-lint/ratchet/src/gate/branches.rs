@@ -47,7 +47,7 @@ pub(super) fn collect(report: &MatrixReport) -> Result<BTreeMap<String, Site>> {
                     Entry::Occupied(entry) => {
                         ensure!(
                             entry.get() == &(violation.span.site.clone(), site.clone()),
-                            "branch declarations share the same identity: {} and {}",
+                            "parametrizations share the same identity: {} and {}",
                             entry.get().1.render(),
                             site.render()
                         );

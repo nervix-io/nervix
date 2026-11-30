@@ -45,7 +45,7 @@ CREATE PARAMETRIZER chaos_life_expiring SCHEMA chaos_branch_key TTL 20s;
 
 CREATE PARAMETRIZER chaos_life_rotation SCHEMA chaos_branch_key TTL 10m MAX BRANCHES 2 EVICT LRU;
 
-CREATE RELAY chaos_life_profiles SCHEMA chaos_life_profile BRANCHED BY chaos_life_branch CAPACITY 1 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY chaos_life_profiles SCHEMA chaos_life_profile PARAMETRIZED BY chaos_life_branch CAPACITY 1 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
 CREATE KAFKA TOPIC INGESTOR chaos_life_profile_ingestor
   FROM chaos_kafka TOPIC 'chaos_life_profile_input' OFFSET BY CONSUMER GROUP 'chaos_life_profiles' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
@@ -53,19 +53,19 @@ CREATE KAFKA TOPIC INGESTOR chaos_life_profile_ingestor
   TIMESTAMP AT updated_at
   TO chaos_life_profiles
     INHERIT ALL
-    BRANCHED BY chaos_life_branch SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_life_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
-CREATE RELAY chaos_life_records SCHEMA chaos_life_record BRANCHED BY chaos_life_branch CAPACITY 1;
+CREATE RELAY chaos_life_records SCHEMA chaos_life_record PARAMETRIZED BY chaos_life_branch CAPACITY 1;
 
 CREATE KAFKA TOPIC INGESTOR chaos_life_ingestor
   FROM chaos_kafka TOPIC 'chaos_life_input' OFFSET BY CONSUMER GROUP 'chaos_life' START AT EARLIEST MODE ACK PARALLEL MAX 32 BATCH TIMEOUT 100ms ACK TIMEOUT 120s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
   DECODE USING chaos_life_json
   TO chaos_life_records
     INHERIT ALL
-    BRANCHED BY chaos_life_branch SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_life_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -94,12 +94,12 @@ CREATE WIRE JSON CODEC chaos_life_enriched_json
   FROM WIRE SCHEMA chaos_life_enriched_wire
   TO SCHEMA chaos_life_enriched_record;
 
-CREATE RELAY chaos_life_enriched SCHEMA chaos_life_enriched_record BRANCHED BY chaos_life_branch CAPACITY 1;
+CREATE RELAY chaos_life_enriched SCHEMA chaos_life_enriched_record PARAMETRIZED BY chaos_life_branch CAPACITY 1;
 
 CREATE JUNCTION chaos_life_enrich
   FROM chaos_life_records
   ATTACHED
-  BRANCHED BY chaos_life_branch
+  PARAMETRIZED BY chaos_life_branch
   USING MATERIALIZED STATE chaos_life_profiles REQUIRED WAIT
   TO chaos_life_enriched
     INHERIT ALL
@@ -135,12 +135,12 @@ CREATE WIRE JSON CODEC chaos_life_generated_json
   FROM WIRE SCHEMA chaos_life_generated_wire
   TO SCHEMA chaos_life_generated_record;
 
-CREATE RELAY chaos_life_generated SCHEMA chaos_life_generated_record BRANCHED BY chaos_life_branch CAPACITY 1;
+CREATE RELAY chaos_life_generated SCHEMA chaos_life_generated_record PARAMETRIZED BY chaos_life_branch CAPACITY 1;
 
 CREATE GENERATOR chaos_life_generator
   USING MATERIALIZED STATE chaos_life_profiles
   EACH 1s
-  BRANCHED BY chaos_life_branch
+  PARAMETRIZED BY chaos_life_branch
   TO chaos_life_generated
     SET branch_name = relay_state.chaos_life_profiles.branch_name,
         profile_version = relay_state.chaos_life_profiles.profile_version,
@@ -183,7 +183,7 @@ CREATE WIRE JSON CODEC chaos_life_window_json
   FROM WIRE SCHEMA chaos_life_window_wire
   TO SCHEMA chaos_life_window_summary;
 
-CREATE RELAY chaos_life_windows SCHEMA chaos_life_window_summary BRANCHED BY chaos_life_branch CAPACITY 1;
+CREATE RELAY chaos_life_windows SCHEMA chaos_life_window_summary PARAMETRIZED BY chaos_life_branch CAPACITY 1;
 
 CREATE WINDOW PROCESSOR chaos_life_window
   FROM chaos_life_records
@@ -191,7 +191,7 @@ CREATE WINDOW PROCESSOR chaos_life_window
   WIDTH 6s DURATION
   STEP 6s DURATION
   MAX STATE SIZE 1048576B
-  BRANCHED BY chaos_life_branch
+  PARAMETRIZED BY chaos_life_branch
   TO chaos_life_windows
     SET branch_name = first(input.branch_name),
         records = count(input.branch_index),
@@ -213,25 +213,25 @@ CREATE KAFKA TOPIC EMITTER chaos_life_window_emitter
   ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
-CREATE RELAY chaos_life_rotating SCHEMA chaos_life_record BRANCHED BY chaos_life_rotation CAPACITY 1;
+CREATE RELAY chaos_life_rotating SCHEMA chaos_life_record PARAMETRIZED BY chaos_life_rotation CAPACITY 1;
 
 CREATE REINGESTOR chaos_life_rotate
   FROM chaos_life_records
   ATTACHED
   TO chaos_life_rotating
     INHERIT ALL
-    BRANCHED BY chaos_life_rotation SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_life_rotation SET branch_name = message.branch_name
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG;
 
-CREATE RELAY chaos_life_rotation_delivery SCHEMA chaos_life_record BRANCHED BY chaos_life_branch CAPACITY 1;
+CREATE RELAY chaos_life_rotation_delivery SCHEMA chaos_life_record PARAMETRIZED BY chaos_life_branch CAPACITY 1;
 
 CREATE REINGESTOR chaos_life_deliver_rotation
   FROM chaos_life_rotating
   ATTACHED
   TO chaos_life_rotation_delivery
     INHERIT ALL
-    BRANCHED BY chaos_life_branch SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_life_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG;
 
@@ -246,14 +246,14 @@ CREATE KAFKA TOPIC EMITTER chaos_life_rotating_emitter
   ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
-CREATE RELAY chaos_life_buffered SCHEMA chaos_life_record UNBRANCHED CAPACITY 1;
+CREATE RELAY chaos_life_buffered SCHEMA chaos_life_record UNPARAMETRIZED CAPACITY 1;
 
 CREATE KAFKA TOPIC INGESTOR chaos_life_flush_ingestor
   FROM chaos_kafka TOPIC 'chaos_life_flush_input' OFFSET BY CONSUMER GROUP 'chaos_life_flush' START AT EARLIEST MODE ACK PARALLEL MAX 64 BATCH TIMEOUT 100ms ACK TIMEOUT 600s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
   DECODE USING chaos_life_json
   TO chaos_life_buffered
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH EACH 300s MAX BATCH SIZE 1MiB
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -269,7 +269,7 @@ CREATE KAFKA TOPIC EMITTER chaos_life_buffered_emitter
   ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
-CREATE RELAY chaos_life_expiring_profiles SCHEMA chaos_life_profile BRANCHED BY chaos_life_expiring CAPACITY 1 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY chaos_life_expiring_profiles SCHEMA chaos_life_profile PARAMETRIZED BY chaos_life_expiring CAPACITY 1 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
 CREATE KAFKA TOPIC INGESTOR chaos_life_expiring_profile_ingestor
   FROM chaos_kafka TOPIC 'chaos_life_expiring_profile_input' OFFSET BY CONSUMER GROUP 'chaos_life_expiring_profiles' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
@@ -277,29 +277,29 @@ CREATE KAFKA TOPIC INGESTOR chaos_life_expiring_profile_ingestor
   TIMESTAMP AT updated_at
   TO chaos_life_expiring_profiles
     INHERIT ALL
-    BRANCHED BY chaos_life_expiring SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_life_expiring SET branch_name = message.branch_name
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
-CREATE RELAY chaos_life_expiring_records SCHEMA chaos_life_record BRANCHED BY chaos_life_expiring CAPACITY 1;
+CREATE RELAY chaos_life_expiring_records SCHEMA chaos_life_record PARAMETRIZED BY chaos_life_expiring CAPACITY 1;
 
 CREATE KAFKA TOPIC INGESTOR chaos_life_expiring_ingestor
   FROM chaos_kafka TOPIC 'chaos_life_expiring_input' OFFSET BY CONSUMER GROUP 'chaos_life_expiring' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
   DECODE USING chaos_life_json
   TO chaos_life_expiring_records
     INHERIT ALL
-    BRANCHED BY chaos_life_expiring SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_life_expiring SET branch_name = message.branch_name
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
-CREATE RELAY chaos_life_expiring_enriched SCHEMA chaos_life_enriched_record BRANCHED BY chaos_life_expiring CAPACITY 1;
+CREATE RELAY chaos_life_expiring_enriched SCHEMA chaos_life_enriched_record PARAMETRIZED BY chaos_life_expiring CAPACITY 1;
 
 CREATE JUNCTION chaos_life_expiring_enrich
   FROM chaos_life_expiring_records
   ATTACHED
-  BRANCHED BY chaos_life_expiring
+  PARAMETRIZED BY chaos_life_expiring
   USING MATERIALIZED STATE chaos_life_expiring_profiles REQUIRED WAIT
   TO chaos_life_expiring_enriched
     INHERIT ALL
@@ -319,14 +319,14 @@ CREATE KAFKA TOPIC EMITTER chaos_life_expiring_emitter
   ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
-CREATE RELAY chaos_life_late SCHEMA chaos_life_record UNBRANCHED CAPACITY 1;
+CREATE RELAY chaos_life_late SCHEMA chaos_life_record UNPARAMETRIZED CAPACITY 1;
 
 CREATE KAFKA TOPIC INGESTOR chaos_life_late_ingestor
   FROM chaos_kafka TOPIC 'chaos_life_late_input' OFFSET BY CONSUMER GROUP 'chaos_life_late' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
   DECODE USING chaos_life_json
   TO chaos_life_late
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -348,14 +348,14 @@ CREATE POSTGRES CLIENT chaos_life_pg
     'addr' = 'postgresql://postgres:nervix@postgres:5432/postgres?sslmode=disable&application_name=chaos_life_pool'
   };
 
-CREATE RELAY chaos_life_pooled SCHEMA chaos_life_record UNBRANCHED CAPACITY 1;
+CREATE RELAY chaos_life_pooled SCHEMA chaos_life_record UNPARAMETRIZED CAPACITY 1;
 
 CREATE KAFKA TOPIC INGESTOR chaos_life_pool_ingestor
   FROM chaos_kafka TOPIC 'chaos_life_pool_input' OFFSET BY CONSUMER GROUP 'chaos_life_pool' START AT EARLIEST MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 900s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
   DECODE USING chaos_life_json
   TO chaos_life_pooled
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH IMMEDIATE
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;

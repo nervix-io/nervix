@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    AckMode, BranchSelection, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateJunction,
-    CreateRelay, DomainSchedule, EmitterEntity, EmitterName, ErrorPolicies, IngestQuiesceMode,
-    IngestorName, ModelKind, ModelName, NodeRef, ProcessorInputWhere, ProcessorInputs,
-    ProcessorOutputs, RelayBranching, RelayName, RetryPolicy, ZeroMqEmitter, ZeroMqPushEmitter,
+    AckMode, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateJunction, CreateRelay,
+    DomainSchedule, EmitterEntity, EmitterName, ErrorPolicies, IngestQuiesceMode, IngestorName,
+    ModelKind, ModelName, NodeParametrization, NodeRef, ProcessorInputWhere, ProcessorInputs,
+    ProcessorOutputs, RelayName, RelayParametrization, RetryPolicy, ZeroMqEmitter,
+    ZeroMqPushEmitter,
 };
 use nervix_primitives::{
     sync::{
@@ -281,7 +282,7 @@ async fn entity_gate_hold_quiesces_an_ingestor_without_stopping_it() {
         key.clone(),
         IngestorRuntime {
             shutdown: shutdown_tx,
-            branched: Vec::new(),
+            parametrized: Vec::new(),
             tasks: vec![task],
             domain_offsets: None,
         },
@@ -415,7 +416,7 @@ async fn runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop() {
         key.clone(),
         IngestorRuntime {
             shutdown: shutdown_tx,
-            branched: Vec::new(),
+            parametrized: Vec::new(),
             tasks: vec![task],
             domain_offsets: None,
         },
@@ -1015,7 +1016,7 @@ fn emitter_entity_pause_gates_every_input_relay() {
             name: named(name),
             schema: named("event"),
             buffer: nonzero!(2usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: None,
         }))
     };
@@ -1118,7 +1119,7 @@ fn ownership_handoff_keeps_internal_moved_group_relays_open() {
             from: ProcessorInputs::single(named(input)),
             output_routes: (ProcessorOutputs::single(named(output)))
                 .with_flush_policy(FlushPolicy::Immediate),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),

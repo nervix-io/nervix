@@ -53,7 +53,7 @@ SHOW INFERENCER <inferencer> STATE <clauses>
 SHOW WASM PROCESSOR <wasm_processor> STATE <wasm_clauses>
 
 <clauses> :=
-  [ FOR ALL BRANCHES | FOR UNBRANCHED | FOR BRANCH KEY { <field> = <literal>, ... } ]
+  [ FOR ALL BRANCHES | FOR UNPARAMETRIZED | FOR BRANCH KEY { <field> = <literal>, ... } ]
   [ LIMIT <n> [ AFTER '<continuation>' ] ]
   [ FORMAT TEXT | FORMAT JSON ]
 
@@ -87,9 +87,9 @@ column per fact.
 
 ### Selecting branches
 
-An omitted selector reads every branch, and the unbranched execution when the entity has one.
-`FOR UNBRANCHED` is valid only for unbranched state, and `FOR ALL BRANCHES` and `FOR BRANCH KEY`
-only for branched state. `FOR BRANCH KEY` names one complete key: it supplies every field of the
+An omitted selector reads every branch, and the unparametrized execution when the entity has one.
+`FOR UNPARAMETRIZED` is valid only for unparametrized state, and `FOR ALL BRANCHES` and `FOR BRANCH KEY`
+only for parametrized state. `FOR BRANCH KEY` names one complete key: it supplies every field of the
 parametrizer's key schema exactly once, each with a literal of the field's exact declared type, a
 string, a boolean, a signed 64-bit integer, a finite 64-bit float or a `DURATION` such as `30s`,
 with no conversion between them. Any other selector is refused as `invalid_selection`. The selector
@@ -113,8 +113,8 @@ A read passes through the same stages for every kind.
 1. **Parse.** The statement becomes its Model, with the selector, page request and format.
 2. **Plan.** The coordinator takes one committed runtime state, the domain's schedule and its
    control revision, and checks the read against it: the entity exists with the inspected kind,
-   it has the state the statement reads, its schema and branching are resolved, the selector fits
-   its branching, the limit fits the bounds, and a continuation decodes and names this very read.
+   it has the state the statement reads, its schema and parametrization are resolved, the selector fits
+   its parametrization, the limit fits the bounds, and a continuation decodes and names this very read.
 3. **Route.** The entity's execution units are read in unit order. Each unit's owner is the node
    the schedule runs it on, or the coordinator itself for a unit that runs on every node; a unit no
    live node runs has no owner to ask. The coordinator reads a unit it owns itself in place, and
@@ -192,7 +192,7 @@ refusal.
   fingerprint of the exact cut the owner captured (every branch-local source and captured row
   watermark), the generation and revision high-watermarks of that cut, and its stage: `live` for
   running state, `stored` for state read from storage.
-- **Counts.** `branches` counts branch keys, so unbranched state counts none even when
+- **Counts.** `branches` counts branch keys, so unparametrized state counts none even when
   it has a row; `rows` counts the rows `LIMIT` counts; `bytes` is the owner's byte charge for the
   selected state. Counts always describe the complete selection, never only the returned page.
 - **Section.** A name, the shared `RowSchema`, the Row frames that carry its rows, the count of
@@ -245,11 +245,11 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | --- | --- | --- |
 | `unknown_entity` | The domain or the entity of that kind is not in the committed schedule | Check the name and the active domain |
 | `not_materialized` | The relay has no materialized state, or the inferencer declares no `STATE` | Read a stateful entity |
-| `invalid_selection` | The selector does not fit the entity's branching, or a branch key is incomplete or mistyped | Write a selector its key schema admits |
+| `invalid_selection` | The selector does not fit the entity's parametrization, or a branch key is incomplete or mistyped | Write a selector its key schema admits |
 | `invalid_limit` | `LIMIT` exceeds the serving node's row bound or the session's collection bound | Ask for fewer rows |
 | `stale_continuation` | The continuation is malformed or any of its fences changed, or a change committed between planning the read and the owner's answer | Start a new read |
 | `owner_unavailable` | A unit has no running owner, as a stopped domain's reorderer or correlator has none, its owner or branch is stopping, or the owner's page could not be opened before the read's deadline or before liveness ended the owner | Read again once the unit runs |
-| `not_ready` | The owner cannot answer yet: a unit still restores its branches, a partition census raced a branch's installation or removal, the entity's schema or branching is not resolved, or the owner admits no more work | Read again |
+| `not_ready` | The owner cannot answer yet: a unit still restores its branches, a partition census raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work | Read again |
 | `deadline` | The whole read passed `inspection-read-timeout`, or a receiver found no memory for a page before it | Read again, or with a smaller `LIMIT` |
 | `reply_too_large` | A page, or a single row, could never fit the owner's or receiver's memory class or the snapshot section bound, or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |
 

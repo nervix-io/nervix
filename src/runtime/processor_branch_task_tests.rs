@@ -29,7 +29,7 @@ use crate::{
     runtime_schema::{RuntimeValue, compile_schema, test_runtime_row},
 };
 
-fn reset_target_template(entity_kind: ModelKind, branched: bool) -> BranchTemplate {
+fn reset_target_template(entity_kind: ModelKind, parametrized: bool) -> BranchTemplate {
     BranchTemplate {
         revision: ProcessorPlanRevision::new(),
         owner: NodeUnitRef::new(
@@ -37,7 +37,7 @@ fn reset_target_template(entity_kind: ModelKind, branched: bool) -> BranchTempla
             Unit::SINGLE,
         ),
         root_relay: named("counted_input_events"),
-        parametrizer: branched.then(|| named("by_tenant")),
+        parametrizer: parametrized.then(|| named("by_tenant")),
         branch_ttl: None,
         branch_max_branches: None,
         error_policies: ErrorPolicies::handled_by_log(),
@@ -49,7 +49,7 @@ fn reset_target_template(entity_kind: ModelKind, branched: bool) -> BranchTempla
 }
 
 #[test]
-fn reset_target_keys_enforce_processor_kind_branching_and_fingerprint() {
+fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     let processor = named::<ModelName>("counting_guest");
     let instances = BranchRegistry::new();
     let alpha =
@@ -61,7 +61,7 @@ fn reset_target_keys_enforce_processor_kind_branching_and_fingerprint() {
         &processor,
         &not_wasm,
         &instances,
-        WasmStateResetScope::Unbranched,
+        WasmStateResetScope::Unparametrized,
         None,
     )
     .expect_err("a non-WASM processor cannot accept a WASM state reset");
@@ -70,26 +70,32 @@ fn reset_target_keys_enforce_processor_kind_branching_and_fingerprint() {
         WasmStateResetRuntimeError::NotWasmProcessor { .. }
     ));
 
-    let unbranched = reset_target_template(ModelKind::WasmProcessor, false);
+    let unparametrized = reset_target_template(ModelKind::WasmProcessor, false);
     let targets = processor_reset_target_keys(
         &processor,
-        &unbranched,
+        &unparametrized,
         &instances,
-        WasmStateResetScope::Unbranched,
+        WasmStateResetScope::Unparametrized,
         None,
     )
-    .expect("an unbranched reset must select the singleton instance");
+    .expect("an unparametrized reset must select the singleton instance");
     assert_eq!(targets, vec![None]);
 
-    let branched = reset_target_template(ModelKind::WasmProcessor, true);
-    let targets = processor_reset_target_keys(&processor, &branched, &instances, alpha_scope, None)
-        .expect("a published branch scope may recover without its original branch key fields");
+    let parametrized = reset_target_template(ModelKind::WasmProcessor, true);
+    let targets =
+        processor_reset_target_keys(&processor, &parametrized, &instances, alpha_scope, None)
+            .expect("a published branch scope may recover without its original branch key fields");
     assert!(targets.is_empty());
 
     let beta = string_branch_key("tenant", "beta").expect("the fixture branch key must be present");
-    let error =
-        processor_reset_target_keys(&processor, &branched, &instances, alpha_scope, Some(beta))
-            .expect_err("branch key fields must match the selected branch fingerprint");
+    let error = processor_reset_target_keys(
+        &processor,
+        &parametrized,
+        &instances,
+        alpha_scope,
+        Some(beta),
+    )
+    .expect_err("branch key fields must match the selected branch fingerprint");
     assert!(matches!(
         error.current_context(),
         WasmStateResetRuntimeError::InvalidScope { .. }
@@ -105,14 +111,14 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
         .expect("the fixture reset reference must be valid");
     let mut ready = nervix_models::WasmStateReset::publishing(
         request.clone(),
-        WasmStateResetScope::Unbranched,
+        WasmStateResetScope::Unparametrized,
         nervix_models::WasmStateResetReason::Operator,
     );
     ready.mark_ready();
 
     let mut fence = Some(nervix_models::WasmStateReset::publishing(
         other.clone(),
-        WasmStateResetScope::Unbranched,
+        WasmStateResetScope::Unparametrized,
         nervix_models::WasmStateResetReason::Operator,
     ));
     let mut prepared = None;
@@ -125,12 +131,12 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
 
     fence = Some(nervix_models::WasmStateReset::publishing(
         request.clone(),
-        WasmStateResetScope::Unbranched,
+        WasmStateResetScope::Unparametrized,
         nervix_models::WasmStateResetReason::Operator,
     ));
     prepared = Some(PreparedWasmStateReset {
         request: other,
-        scope: WasmStateResetScope::Unbranched,
+        scope: WasmStateResetScope::Unparametrized,
         published: true,
         branches: Vec::new(),
     });
@@ -681,7 +687,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             recorded = Some(entry.last_ingestion);
         }
     }
-    let recorded = recorded.expect("the unbranched instance stays registered");
+    let recorded = recorded.expect("the unparametrized instance stays registered");
     assert!(
         recorded >= before,
         "accepted input must record activity at or after the acceptance, got {recorded:?}"

@@ -28,7 +28,7 @@ Feature: Prometheus TLS resource mounts
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: .metric.source, value, timestamp}';
         CREATE IF NOT EXISTS SCHEMA source_branch ( source STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_prom_samples SCHEMA source_branch TTL 5m;
-        CREATE RELAY samples SCHEMA sample BRANCHED BY by_prom_samples;
+        CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_prom_samples;
         CREATE PROMETHEUS CLIENT prom_tls
         MOUNT dev_tls VERSION 1
         CONFIG {
@@ -41,7 +41,7 @@ Feature: Prometheus TLS resource mounts
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples
         INHERIT ALL
-        BRANCHED BY by_prom_samples
+        PARAMETRIZED BY by_prom_samples
         SET source = message.source
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG

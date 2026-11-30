@@ -1732,10 +1732,10 @@ void Endpoints::run() {
     const uint8_t *fingerprint = nullptr;
     size_t fingerprint_len = 0;
     nx_delivery_source_relay(delivery.get(), &relay, &relay_len);
-    bool branched = nx_delivery_branch_fingerprint(delivery.get(), &fingerprint, &fingerprint_len);
+    bool parametrized = nx_delivery_branch_fingerprint(delivery.get(), &fingerprint, &fingerprint_len);
     std::cout << "DELIVERY relay=" << borrowed(relay, relay_len)
               << " members=" << nx_delivery_members(delivery.get())
-              << " branch=" << (branched ? std::to_string(fingerprint_len) : "none")
+              << " branch=" << (parametrized ? std::to_string(fingerprint_len) : "none")
               << " identity=" << identity(delivery.get()).size()
               << " reference=" << reference(delivery.get()).size() << std::endl;
     uint64_t pending_ids[4] = {0};

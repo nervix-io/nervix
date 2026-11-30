@@ -16,10 +16,10 @@ use std::collections::BTreeMap;
 
 use nervix_interconnect::domain_stop::StopReportAnswer;
 use nervix_models::{
-    AckMode, BranchSelection, ClusterNodeName, ClusterSchedule, CommandExecutionReference,
-    CreateJunction, CreateRelay, CreateSchema, DomainSchedule, DomainStatus, DomainStop,
-    DomainStopCause, DomainStopEnding, DomainStopping, OperatorStopRequest, ParseAsType,
-    ProcessorInputs, ProcessorOutputs, RelayBranching, RelayName, SchemaField, SchemaName,
+    AckMode, ClusterNodeName, ClusterSchedule, CommandExecutionReference, CreateJunction,
+    CreateRelay, CreateSchema, DomainSchedule, DomainStatus, DomainStop, DomainStopCause,
+    DomainStopEnding, DomainStopping, NodeParametrization, OperatorStopRequest, ParseAsType,
+    ProcessorInputs, ProcessorOutputs, RelayName, RelayParametrization, SchemaField, SchemaName,
     StopEnding, StopRequestId, Timestamp,
 };
 use nonzero_ext::nonzero;
@@ -42,7 +42,7 @@ fn relay(name: &str, schema: &SchemaName) -> nervix_models::ScheduledNode {
         name: named::<RelayName>(name),
         schema: schema.clone(),
         buffer: nonzero!(2usize),
-        branching: RelayBranching::unbranched(),
+        parametrization: RelayParametrization::unparametrized(),
         materialized_state: None,
     }))
 }
@@ -77,7 +77,7 @@ fn schedule() -> ClusterSchedule {
                 name: named("forward"),
                 from: ProcessorInputs::single(named("events")),
                 output_routes: routes,
-                branched_by: BranchSelection::unbranched(),
+                parametrized_by: NodeParametrization::unparametrized(),
                 mode: AckMode::Attached,
                 filter_where: None,
                 materialized_state: Vec::new(),

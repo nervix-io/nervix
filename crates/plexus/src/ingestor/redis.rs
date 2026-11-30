@@ -86,8 +86,8 @@ mod tests {
     fn created_source(locator: &str) -> RedisPubSubIngestor {
         let statement = format!(
             "CREATE REDIS PUBSUB INGESTOR intake FROM redis_main {locator} MODE NO ACK ON QUIESCE \
-             DROP DECODE USING event_codec TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON \
-             MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE \
+             ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
         );
         let Some(Model::Ingestor(ingestor)) = created_model(&statement) else {
             panic!("the composed grammar accepts the locator: {statement}");
@@ -165,8 +165,8 @@ mod tests {
         for name in [String::new(), "é".repeat(513)] {
             let statement = format!(
                 "CREATE REDIS PUBSUB INGESTOR intake FROM redis_main {keywords} '{name}' MODE NO \
-                 ACK ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNBRANCHED \
-                 FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+                 ACK ON QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL \
+                 UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
             );
             assert!(
                 refused(&statement),
@@ -182,7 +182,7 @@ mod tests {
     fn a_body_subscribes_by_exactly_one_locator(#[case] locators: &str) {
         let statement = format!(
             "CREATE REDIS PUBSUB INGESTOR intake FROM redis_main {locators} MODE NO ACK ON \
-             QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNBRANCHED FLUSH \
+             QUIESCE DROP DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH \
              IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
         );
         assert!(

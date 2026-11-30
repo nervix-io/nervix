@@ -174,7 +174,7 @@ mod tests {
             ),
             ("CREATE KAFKA TOPIC EMITTER sink FROM ", "ref:input_relay"),
             (
-                "CREATE JUNCTION copy FROM readings UNBRANCHED USING MATERIALIZED STATE ",
+                "CREATE JUNCTION copy FROM readings UNPARAMETRIZED USING MATERIALIZED STATE ",
                 "ref:state_relay",
             ),
             (
@@ -182,11 +182,11 @@ mod tests {
                 "ref:state_relay",
             ),
             (
-                "CREATE JUNCTION copy FROM readings UNBRANCHED TO ",
+                "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO ",
                 "ref:output_relay",
             ),
             (
-                "CREATE JUNCTION copy FROM readings UNBRANCHED TO more INHERIT ALL FLUSH \
+                "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO more INHERIT ALL FLUSH \
                  IMMEDIATE ON MESSAGE ERROR SEND TO ",
                 "ref:error_relay",
             ),

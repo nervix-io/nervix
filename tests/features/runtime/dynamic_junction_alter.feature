@@ -12,16 +12,16 @@ Feature: Dynamically applying junction ALTER operations
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-dynamic-filter.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL UNBRANCHED
+        TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION route_events FROM incoming UNBRANCHED
+      CREATE JUNCTION route_events FROM incoming UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
@@ -75,16 +75,16 @@ Feature: Dynamically applying junction ALTER operations
       CREATE SCHEMA output_event ( seq I64, label STRING );
       CREATE WIRE JSON SCHEMA input_event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC input_event_codec FROM WIRE SCHEMA input_event_wire TO SCHEMA input_event;
-      CREATE RELAY incoming SCHEMA input_event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA output_event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA input_event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA output_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-dynamic-construction.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING input_event_codec
-        TO incoming INHERIT ALL UNBRANCHED
+        TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION route_events FROM incoming UNBRANCHED
+      CREATE JUNCTION route_events FROM incoming UNPARAMETRIZED
         TO outgoing SET seq = input.seq, label = 'old'
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
@@ -135,16 +135,16 @@ Feature: Dynamically applying junction ALTER operations
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-dynamic-flush.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL UNBRANCHED
+        TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION route_events FROM incoming UNBRANCHED
+      CREATE JUNCTION route_events FROM incoming UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH EACH 30s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
@@ -173,7 +173,7 @@ Feature: Dynamically applying junction ALTER operations
       | 1            |
       | 3            |
 
-  @dynamic_branched_junction_revision
+  @dynamic_parametrized_junction_revision
   Scenario Outline: A dynamic junction revision reaches existing and newly appearing branches
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -189,16 +189,16 @@ Feature: Dynamically applying junction ALTER operations
       CREATE PARAMETRIZER by_event_source SCHEMA tenant_branch TTL 5m;
       CREATE WIRE JSON SCHEMA input_event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC input_event_codec FROM WIRE SCHEMA input_event_wire TO SCHEMA input_event;
-      CREATE RELAY incoming SCHEMA input_event BRANCHED BY by_event_source;
-      CREATE RELAY outgoing SCHEMA output_event BRANCHED BY by_event_source;
+      CREATE RELAY incoming SCHEMA input_event PARAMETRIZED BY by_event_source;
+      CREATE RELAY outgoing SCHEMA output_event PARAMETRIZED BY by_event_source;
       CREATE VHOST edge http-{{test_id}}-dynamic-branch-revision.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING input_event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_event_source SET tenant = message.tenant
+        TO incoming INHERIT ALL PARAMETRIZED BY by_event_source SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION route_events FROM incoming BRANCHED BY by_event_source
+      CREATE JUNCTION route_events FROM incoming PARAMETRIZED BY by_event_source
         TO outgoing SET tenant = input.tenant, seq = input.seq, label = 'before'
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;

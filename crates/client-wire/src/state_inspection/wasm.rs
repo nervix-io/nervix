@@ -139,11 +139,13 @@ fn encode_scope(
     encoder: &mut Encoder<'_>,
 ) -> Result<EncodedUnion<wire::WasmStateScope>, Report<WireEncodeError>> {
     match scope {
-        WasmStateResetScope::Unbranched => {
-            let table =
-                wire::WasmUnbranchedScope::create(encoder.fbb(), &wire::WasmUnbranchedScopeArgs {});
+        WasmStateResetScope::Unparametrized => {
+            let table = wire::WasmUnparametrizedScope::create(
+                encoder.fbb(),
+                &wire::WasmUnparametrizedScopeArgs {},
+            );
             Ok(EncodedUnion::new(
-                wire::WasmStateScope::WasmUnbranchedScope,
+                wire::WasmStateScope::WasmUnparametrizedScope,
                 table,
             ))
         }
@@ -178,7 +180,7 @@ fn decode_scope(
     reset: wire::WasmResetFacts<'_>,
 ) -> Result<WasmStateResetScope, Report<WireDecodeError>> {
     match reset.scope_type() {
-        wire::WasmStateScope::WasmUnbranchedScope => Ok(WasmStateResetScope::Unbranched),
+        wire::WasmStateScope::WasmUnparametrizedScope => Ok(WasmStateResetScope::Unparametrized),
         wire::WasmStateScope::WasmBranchScope => {
             let scope = reset.scope_as_wasm_branch_scope().ok_or_else(|| {
                 Report::new(WireDecodeError::MissingField {
@@ -755,7 +757,7 @@ pub(super) fn entry_lines(state: &WasmUnitStateInspection) -> Vec<String> {
     for entry in &state.branches {
         let branch = match &entry.branch {
             Some(fingerprint) => fingerprint.to_string(),
-            None => "unbranched".to_string(),
+            None => "unparametrized".to_string(),
         };
         if let Some(checkpoint) = &entry.checkpoint {
             lines.push(format!(
@@ -915,7 +917,9 @@ impl Serialize for ScopeJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut output = serializer.serialize_map(None)?;
         match self.0 {
-            WasmStateResetScope::Unbranched => output.serialize_entry("kind", "unbranched")?,
+            WasmStateResetScope::Unparametrized => {
+                output.serialize_entry("kind", "unparametrized")?
+            }
             WasmStateResetScope::Branch(branch) => {
                 output.serialize_entry("kind", "branch")?;
                 output.serialize_entry("branch", branch)?;

@@ -11,12 +11,12 @@ Feature: Local engine and client capabilities
       CREATE SCHEMA event ( value I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge engine-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_intake FROM intake
         MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events SET value = input.value + 1 UNBRANCHED
+        TO events SET value = input.value + 1 UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observed TO events;
       START;
@@ -73,15 +73,15 @@ Feature: Local engine and client capabilities
       CREATE SCHEMA event ( id STRING, value I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id string, value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY accepted SCHEMA event UNBRANCHED;
-      CREATE RELAY delivered SCHEMA event UNBRANCHED;
+      CREATE RELAY accepted SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY delivered SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge watchdog-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO accepted INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION copy_slowly FROM accepted UNBRANCHED
+      CREATE JUNCTION copy_slowly FROM accepted UNPARAMETRIZED
         TO delivered SET id = input.id, value = udf::slow_copy(input.value)
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION output TO delivered;
@@ -163,13 +163,13 @@ Feature: Local engine and client capabilities
       CREATE SCHEMA wasm_output_event ( value I32, note STRING OPTIONAL, untouched STRING OPTIONAL );
       CREATE WIRE JSON SCHEMA wasm_input_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC wasm_input_codec FROM WIRE SCHEMA wasm_input_wire TO SCHEMA wasm_input_event;
-      CREATE RELAY wasm_input_events SCHEMA wasm_input_event UNBRANCHED;
-      CREATE RELAY wasm_output_events SCHEMA wasm_output_event UNBRANCHED;
+      CREATE RELAY wasm_input_events SCHEMA wasm_input_event UNPARAMETRIZED;
+      CREATE RELAY wasm_output_events SCHEMA wasm_output_event UNPARAMETRIZED;
       CREATE VHOST edge wasm-stack-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR wasm_input_ingestor FROM ingress
         MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wasm_input_codec
-        TO wasm_input_events INHERIT ALL UNBRANCHED
+        TO wasm_input_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR stack_guest FROM wasm_input_events
         USING RESOURCE wasm_stack_guest VERSION 1
@@ -177,7 +177,7 @@ Feature: Local engine and client capabilities
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO wasm_output_events
         SET value = value, note = note, untouched = untouched, note = coalesce(note, "fallback")
         ON MESSAGE ERROR LOG
@@ -240,13 +240,13 @@ Feature: Local engine and client capabilities
       CREATE SCHEMA wasm_output_event ( value I32, note STRING OPTIONAL, untouched STRING OPTIONAL );
       CREATE WIRE JSON SCHEMA wasm_input_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC wasm_input_codec FROM WIRE SCHEMA wasm_input_wire TO SCHEMA wasm_input_event;
-      CREATE RELAY wasm_input_events SCHEMA wasm_input_event UNBRANCHED;
-      CREATE RELAY wasm_output_events SCHEMA wasm_output_event UNBRANCHED;
+      CREATE RELAY wasm_input_events SCHEMA wasm_input_event UNPARAMETRIZED;
+      CREATE RELAY wasm_output_events SCHEMA wasm_output_event UNPARAMETRIZED;
       CREATE VHOST edge wasm-reserve-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR wasm_input_ingestor FROM ingress
         MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wasm_input_codec
-        TO wasm_input_events INHERIT ALL UNBRANCHED
+        TO wasm_input_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR reserve_guest FROM wasm_input_events
         USING RESOURCE wasm_reserve_guest VERSION 1
@@ -254,7 +254,7 @@ Feature: Local engine and client capabilities
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO wasm_output_events
         SET value = value, note = note, untouched = untouched, note = coalesce(note, "fallback")
         ON MESSAGE ERROR LOG

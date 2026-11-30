@@ -53,7 +53,7 @@ Feature: Pulsar subscriptions belong to their declared owner
     When these Plexus statements are executed
       """
       ALTER PULSAR TOPIC INGESTOR events REPLACE ROUTE TO output
-        INHERIT ALL UNBRANCHED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
       """
     Then within "30s" Pulsar subscription "retained_{{test_id}}" of topic "retained_{{test_id}}" holds 1 unacknowledged message
     When these Plexus statements are executed

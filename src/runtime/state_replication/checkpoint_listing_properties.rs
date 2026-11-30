@@ -271,7 +271,7 @@ fn owner_listing_value_and_cursor_boundaries() {
                 epoch: u64::MAX,
                 sequence: u64::MAX,
             },
-            removed: vec![nervix_models::RemoteBranchKey::Unbranched, key.clone()],
+            removed: vec![nervix_models::RemoteBranchKey::Unparametrized, key.clone()],
             revised: vec![
                 BranchCheckpointRevision {
                     branch_key: key.clone(),
@@ -283,7 +283,7 @@ fn owner_listing_value_and_cursor_boundaries() {
                     lsm: u64::MAX,
                 },
                 BranchCheckpointRevision {
-                    branch_key: nervix_models::RemoteBranchKey::Unbranched,
+                    branch_key: nervix_models::RemoteBranchKey::Unparametrized,
                     state: RuntimeState::WindowProcessor {
                         schema: SchemaFingerprint::from_digest([0; 32]),
                     },

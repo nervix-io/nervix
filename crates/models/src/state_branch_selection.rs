@@ -2,7 +2,7 @@
 //!
 //! Layer: vocabulary.
 //! - **Owns.** Explicit branch selectors, their literal fields and exact schema resolution.
-//! - **Depends on.** Schema field names, scalar literals, fingerprints and branch declarations.
+//! - **Depends on.** Schema field names, scalar literals, fingerprints and parametrizations.
 //! - **Must not know.** Parsing, branches, coordination, or checkpoint storage.
 
 #![cfg_attr(
@@ -20,14 +20,14 @@ use thiserror::Error;
 
 use crate::{
     BranchKeyFingerprint, FieldName, Literal, ParseAsType, RemoteRuntimeField, RemoteRuntimeValue,
-    ResolvedBranching,
+    ResolvedParametrization,
 };
 
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum StateBranchSelection {
-    Unbranched,
+    Unparametrized,
     AllBranches,
     Branch(Vec<StateBranchField>),
 }
@@ -43,7 +43,7 @@ pub struct StateBranchField {
 /// A branch selection resolved against the exact scheduled schema.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResolvedStateBranchSelection {
-    Unbranched,
+    Unparametrized,
     AllBranches,
     Branch {
         fingerprint: BranchKeyFingerprint,
@@ -53,7 +53,7 @@ pub enum ResolvedStateBranchSelection {
 
 #[derive(Debug, Error)]
 pub enum StateBranchSelectionError {
-    #[error("state selection does not match the entity's branch declaration")]
+    #[error("state selection does not match the entity's parametrization")]
     InvalidScope,
     #[error("state branch key fields do not match the declared branch schema")]
     InvalidFields,
@@ -72,18 +72,18 @@ impl StateBranchSelection {
     /// keys, while the field values themselves stay out of impact reports.
     pub fn resolve(
         &self,
-        branching: &ResolvedBranching,
+        parametrization: &ResolvedParametrization,
     ) -> error_stack::Result<ResolvedStateBranchSelection, StateBranchSelectionError> {
-        match (self, branching) {
-            (Self::Unbranched, ResolvedBranching::Unbranched) => {
-                Ok(ResolvedStateBranchSelection::Unbranched)
+        match (self, parametrization) {
+            (Self::Unparametrized, ResolvedParametrization::Unparametrized) => {
+                Ok(ResolvedStateBranchSelection::Unparametrized)
             }
-            (Self::AllBranches, ResolvedBranching::Branched { schema, .. })
+            (Self::AllBranches, ResolvedParametrization::Parametrized { schema, .. })
                 if !schema.fields.is_empty() =>
             {
                 Ok(ResolvedStateBranchSelection::AllBranches)
             }
-            (Self::Branch(fields), ResolvedBranching::Branched { schema, .. })
+            (Self::Branch(fields), ResolvedParametrization::Parametrized { schema, .. })
                 if !schema.fields.is_empty() =>
             {
                 let declared_fields = schema
@@ -177,8 +177,8 @@ mod tests {
         WasmStateResetScope,
     };
 
-    fn tenant_branch() -> ResolvedBranching {
-        ResolvedBranching::branched(
+    fn tenant_branch() -> ResolvedParametrization {
+        ResolvedParametrization::parametrized(
             ParametrizerName::parse("by_tenant")
                 .assured("the test name satisfies the branch name grammar"),
             CreateSchema {
@@ -228,13 +228,13 @@ mod tests {
         let tenant =
             FieldName::parse("tenant").assured("the test name satisfies the field name grammar");
         assert!(
-            StateBranchSelection::Unbranched
+            StateBranchSelection::Unparametrized
                 .resolve(&tenant_branch())
                 .is_err()
         );
         assert!(
             StateBranchSelection::AllBranches
-                .resolve(&ResolvedBranching::Unbranched)
+                .resolve(&ResolvedParametrization::Unparametrized)
                 .is_err()
         );
         assert!(
@@ -286,8 +286,8 @@ mod tests {
             ),
         ];
         for (literal, ty, expected) in cases {
-            let mut branching = tenant_branch();
-            let ResolvedBranching::Branched { schema, .. } = &mut branching else {
+            let mut parametrization = tenant_branch();
+            let ResolvedParametrization::Parametrized { schema, .. } = &mut parametrization else {
                 panic!("the fixture declares a branch schema");
             };
             schema.fields[0].ty = ty;
@@ -296,7 +296,7 @@ mod tests {
                     .assured("the test name satisfies the field name grammar"),
                 value: literal,
             }])
-            .resolve(&branching)
+            .resolve(&parametrization)
             .assured("the literal exactly matches the declared field type");
             let ResolvedStateBranchSelection::Branch { fields, .. } = selected else {
                 panic!("the selected scope remains a branch");
@@ -311,7 +311,7 @@ mod tests {
             FieldName::parse("tenant").assured("the test name satisfies the field name grammar");
         let ninety_seconds = Literal::Duration(DurationValue::from_nanoseconds(90_000_000_000));
         let mut durations = tenant_branch();
-        let ResolvedBranching::Branched { schema, .. } = &mut durations else {
+        let ResolvedParametrization::Parametrized { schema, .. } = &mut durations else {
             panic!("the fixture declares a branch schema");
         };
         schema.fields[0].ty = ParseAsType::Duration;
@@ -349,7 +349,7 @@ mod tests {
             );
         }
         let mut integers = tenant_branch();
-        let ResolvedBranching::Branched { schema, .. } = &mut integers else {
+        let ResolvedParametrization::Parametrized { schema, .. } = &mut integers else {
             panic!("the fixture declares a branch schema");
         };
         schema.fields[0].ty = ParseAsType::I64;
@@ -374,8 +374,8 @@ mod tests {
 
     #[test]
     fn non_finite_floating_branch_values_are_invalid() {
-        let mut branching = tenant_branch();
-        let ResolvedBranching::Branched { schema, .. } = &mut branching else {
+        let mut parametrization = tenant_branch();
+        let ResolvedParametrization::Parametrized { schema, .. } = &mut parametrization else {
             panic!("the fixture declares a branch schema");
         };
         schema.fields[0].ty = ParseAsType::F64;
@@ -385,7 +385,7 @@ mod tests {
             value: Literal::F64(Float64Literal::new(f64::INFINITY)),
         }]);
         let error = selection
-            .resolve(&branching)
+            .resolve(&parametrization)
             .expect_err("a non-finite value has no canonical JSON branch key");
         assert!(matches!(
             error.current_context(),

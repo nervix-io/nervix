@@ -18,7 +18,7 @@ use super::{
     event_target_textarea_value, event_target_value,
     ingestor_route_draft::{
         AssignmentDraft, FlushDraft, InheritDraft, InvocationDraft, MessageErrorDraft,
-        RouteBranchDraft,
+        RouteParametrizationDraft,
     },
 };
 
@@ -55,8 +55,8 @@ impl AssignmentArea {
         };
         match self {
             Self::Output => route.assignments.clone(),
-            Self::Branch => match &route.branch {
-                RouteBranchDraft::Branched { assignments, .. } => assignments.clone(),
+            Self::Branch => match &route.parametrization {
+                RouteParametrizationDraft::Parametrized { assignments, .. } => assignments.clone(),
                 _ => Vec::new(),
             },
             Self::Error => match &route.message_error {
@@ -74,7 +74,9 @@ impl AssignmentArea {
             match self {
                 Self::Output => action(&mut route.assignments),
                 Self::Branch => {
-                    if let RouteBranchDraft::Branched { assignments, .. } = &mut route.branch {
+                    if let RouteParametrizationDraft::Parametrized { assignments, .. } =
+                        &mut route.parametrization
+                    {
                         action(assignments);
                     }
                 }
@@ -312,7 +314,7 @@ pub(super) fn IngestorRouteEditor(
                     <button type="button" class="create-ingestor-remove-route" disabled=move || pending() || signals.ingestor.get().routes.len() == 1
                         on:click=move |_| { signals.ingestor.update(|draft| draft.remove_route()); signals.edit(); }>"Remove route"</button>
                 </div>
-                <IngestorRouteBranchEditor signals=signals request_tx=request_tx session_generation=session_generation />
+                <IngestorRouteParametrizeditor signals=signals request_tx=request_tx session_generation=session_generation />
                 <ChoiceGroup class_name="create-ingestor-relay" label="Output relay"
                     control=ChoiceControl::IngestRouteRelay signals=signals request_tx=request_tx session_generation=session_generation show_detail=true />
                 <IngestorRouteInheritanceEditor signals=signals request_tx=request_tx session_generation=session_generation />
@@ -327,23 +329,23 @@ pub(super) fn IngestorRouteEditor(
 
 /// The active route's output branch and its branch key assignments.
 #[component]
-fn IngestorRouteBranchEditor(
+fn IngestorRouteParametrizeditor(
     signals: CreateSignals,
     request_tx: RwSignal<Option<RequestSender>>,
     session_generation: RwSignal<u64>,
 ) -> impl IntoView {
     let pending = move || signals.progress.get().is_pending();
     view! {
-        <fieldset class="create-field create-ingestor-branching">
-            <legend>"Output branch"</legend>
-            <button type="button" data-branch="unbranched"
-                class:active=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.branch, RouteBranchDraft::Unbranched))
-                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| draft.choose_route_unbranched()); signals.edit(); }>"UNBRANCHED"</button>
-            <button type="button" data-branch="named"
-                class:active=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.branch, RouteBranchDraft::Branched { .. }))
-                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| draft.choose_route_branched()); signals.edit(); }>"Parametrizer"</button>
+        <fieldset class="create-field create-ingestor-parametrization">
+            <legend>"Output parametrization"</legend>
+            <button type="button" data-parametrization="unparametrized"
+                class:active=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.parametrization, RouteParametrizationDraft::Unparametrized))
+                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| draft.choose_route_unparametrized()); signals.edit(); }>"UNPARAMETRIZED"</button>
+            <button type="button" data-parametrization="parametrized"
+                class:active=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.parametrization, RouteParametrizationDraft::Parametrized { .. }))
+                disabled=pending on:click=move |_| { signals.ingestor.update(|draft| draft.choose_route_parametrized()); signals.edit(); }>"PARAMETRIZED BY"</button>
         </fieldset>
-        <Show when=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.branch, RouteBranchDraft::Branched { .. })) fallback=|| ()>
+        <Show when=move || signals.ingestor.get().active_route().is_some_and(|route| matches!(route.parametrization, RouteParametrizationDraft::Parametrized { .. })) fallback=|| ()>
             <ChoiceGroup class_name="create-ingestor-parametrizer" label="Parametrizer"
                 control=ChoiceControl::IngestRouteParametrizer signals=signals request_tx=request_tx session_generation=session_generation show_detail=true />
             <div class="create-ingestor-branch-assignments">
@@ -554,8 +556,8 @@ mod tests {
             );
             signals.ingestor.update(|draft| {
                 let route = draft.active_route_mut().assured("first route exists");
-                route.branch.choose_branched();
-                route.branch.add_assignment(field("tenant"));
+                route.parametrization.choose_parametrized();
+                route.parametrization.add_assignment(field("tenant"));
                 route.add_assignment(field("message"));
                 route.message_error = MessageErrorDraft::SendTo {
                     relay: None,

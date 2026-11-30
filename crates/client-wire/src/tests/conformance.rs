@@ -1513,7 +1513,7 @@ fn submission_line(id: u64, outcome: &SubmissionOutcome) -> String {
 }
 
 /// A row schema: a FIELD line per field, then the branch and a KEY line per key field when the
-/// relay is branched.
+/// relay is parametrized.
 fn schema_lines(schema: &RowSchema, lines: &mut Vec<String>) {
     for field in &schema.fields {
         lines.push(field_line("FIELD", field));
@@ -2704,7 +2704,7 @@ fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines:
     ));
     if let Some(reset) = &state.reset {
         let scope = match reset.reset.scope() {
-            nervix_models::WasmStateResetScope::Unbranched => "unbranched".to_string(),
+            nervix_models::WasmStateResetScope::Unparametrized => "unparametrized".to_string(),
             nervix_models::WasmStateResetScope::Branch(branch) => format!("branch:{branch}"),
             nervix_models::WasmStateResetScope::AllBranches => "all_branches".to_string(),
         };
@@ -2723,7 +2723,7 @@ fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines:
 fn render_wasm_branch(entry: &nervix_models::WasmBranchStateInspection, lines: &mut Vec<String>) {
     let branch = match &entry.branch {
         Some(branch) => branch.to_string(),
-        None => "unbranched".to_string(),
+        None => "unparametrized".to_string(),
     };
     if let Some(checkpoint) = &entry.checkpoint {
         lines.push(format!(

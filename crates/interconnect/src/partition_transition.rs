@@ -240,7 +240,7 @@ mod properties {
                     epoch: self.subject().epoch,
                     unit: self.subject().holder,
                 });
-            nervix_models::RemoteBranchKey::branched(fields, origin)
+            nervix_models::RemoteBranchKey::parametrized(fields, origin)
         }
 
         fn requests(&self) -> Vec<PartitionTransitionRequest> {

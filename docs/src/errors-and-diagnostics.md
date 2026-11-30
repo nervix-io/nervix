@@ -165,7 +165,7 @@ typed path/location context over the original parse cause; rendering includes th
 Emitter branch TTL/LRU retirement is a normal lifetime outcome. It NoACKs only unresolved
 host-owned rows, releases their prepared content and parked materialized-state wait, and
 preserves acknowledgements transferred to a connector. `EmitterBranchRetentionError` retains
-typed domain-clock and physical-deadline causes; a branched input without its concrete key has
+typed domain-clock and physical-deadline causes; a parametrized input without its concrete key has
 a distinct failure. An unavailable clock postpones a maintenance scan and records a transient
 failure; it never turns held rows into decode rejections or blocks a physical retry or stop
 deadline. New input whose retention activity cannot be established follows the emitter's
@@ -539,7 +539,7 @@ generation as committed. Successful replies build no failure context.
 | Registry, placement, and planning | Invalid domain models, references, capabilities, branch relationships, flush contracts, schedules, and placements | Reject the command before activating an invalid graph or refuse a relocation plan. |
 | Runtime installation | A committed revision this node cannot plan or apply, a domain execution it cannot build or change (`RuntimeError::BuildDomainExecution` above the `ExecutionBuildError` step that failed), and ingestors that do not start once their revision is prepared | Plan the retry of each domain from the schedule its execution runs, and report the whole chain with the failed command, the domain's instantiation error and the runtime event. |
 | Backup archive format | Records that do not encode or exceed their size limit, and archives whose structure, record headers, record values, section lengths or digests do not match what the manifest declares | Refuse to write an archive, or refuse a whole archive naming the section and the check that failed. |
-| Restore planning | Archives a restore cannot apply to the cluster: the wrong scope, a domain the archive lacks or the cluster has, an archived user the cluster has under `ON EXISTING USER FAIL`, resource versions the archive does not hold consistently, models that bind no restored version, and archived branch keys that are not keys of the branching their restored entity declares | Refuse the restore before it changes anything, naming the domain, user, resource, version, or model, or the archive section, entry, entity, branch and field of the key. |
+| Restore planning | Archives a restore cannot apply to the cluster: the wrong scope, a domain the archive lacks or the cluster has, an archived user the cluster has under `ON EXISTING USER FAIL`, resource versions the archive does not hold consistently, models that bind no restored version, and archived branch keys that are not keys of the parametrization their restored entity declares | Refuse the restore before it changes anything, naming the domain, user, resource, version, or model, or the archive section, entry, entity, branch and field of the key. |
 | Interconnect | Authentication, framing, limits, transport, and the class and subject of a remote operation failure | Distinguish a transport failure from a peer's rejection, absence, unreadiness, or executed failure. |
 | Deadlock detector and diagnostic run | A detector that cannot be installed or is installed twice (`InstallError`), a diagnostic run that cannot install it or record its starting evidence (`DiagnosticError`), and evidence that does not encode, decode, fit its bounds, write or read (`EvidenceError`) | Refuse to start a diagnostic process, or refuse a whole evidence file naming the check that failed. A deadlock finding is not one of these errors: it is a diagnostic result that ends the process with its own status. |
 | Native client and its edges | A call that could not connect, was refused or cancelled, was answered outside the protocol, or lost its session (`ClientError`), above the transport status, the codec's report, a local archive's I/O error, or the failure that left a command or upload uncertain | Retry, recover the session, recover an uncertain command or upload by its reference or identity, or display the whole chain; the CLI and the C binding classify from the current context. |
@@ -1586,8 +1586,8 @@ reports them with relay and placement context, and the branch-local processor th
 dependency names its branch. Branch-local processor and relay failures name their branch
 the same way, so another branch cannot be mistaken for the failed one. A failure names a branch
 by the fingerprint of its key, as described under
-[Sensitive Data And Observability](#sensitive-data-and-observability), and unbranched work as
-`unbranched`. [Data Plane](./data-plane.md) owns branch execution and
+[Sensitive Data And Observability](#sensitive-data-and-observability), and unparametrized work as
+`unparametrized`. [Data Plane](./data-plane.md) owns branch execution and
 [Cluster Interconnect](./interconnect.md) owns snapshot exchange.
 
 The materialized installation owner refuses a lower snapshot revision with
@@ -1677,7 +1677,7 @@ reviewed context.
 Registry validation and planning refuse invalid models before graph activation. Validation names the
 owning node, the route when the rule is route-local, the operation, and relevant fields or
 references. A branch mismatch in an error route, for example, identifies the source route, error
-relay, and both branch declarations. A flush-based route without `FLUSH EACH` or `FLUSH IMMEDIATE`
+relay, and both parametrizations. A flush-based route without `FLUSH EACH` or `FLUSH IMMEDIATE`
 fails validation; the registry does not supply a cadence. The current registry reports this as an
 invalid-model failure naming the node and output in its diagnostic. An ingestor whose body names a
 client of another connector, or an endpoint of another kind, than its head's entity reads is
@@ -1791,7 +1791,7 @@ under `PlacementDraftError` and preserves the editable draft. The server decides
 against the graph and reports a refused rule inline.
 
 Visual schema, branch, relay, and subscription editors report incomplete names, fields, types,
-modes, references, branching, capacities, instance limits, filters and sample rates before
+modes, references, parametrization, capacities, instance limits, filters and sample rates before
 submitting, while retaining the editable draft. Once a completed branch command reaches the
 registry, the registry remains the owner of branch key validation: a schema containing `BYTES`,
 even under a collection type, returns the branch, domain and field in its diagnostic. The console
@@ -2016,7 +2016,7 @@ class, while the node stops, fails the commit: the typed `AdmissionError` stays 
 
 Starting an emitter on a node returns an `EmitterStartError` report. `EmitterStartError::Start`
 names the emitter and its domain, and the step that failed stays beneath it: an input relay the
-node has no schema or resolved branching for, a client whose configuration does not resolve, a
+node has no schema or resolved parametrization for, a client whose configuration does not resolve, a
 codec the node has not instantiated or that cannot hold a batch, a route, HTTP request fields,
 ordering group, envelope or `FROM WHERE` that does not compile, with the compile failure beneath
 it, and an invalid emitter client configuration or input collection policy. Starting a generator
@@ -2297,7 +2297,7 @@ its message-error policy. Accepted rows from the same decoded group continue thr
 routes.
 
 Before a domain execution or replacement becomes active, the registry selects each DLQ route and
-resolves its source, partial-output and destination schemas, branch declarations and flush
+resolves its source, partial-output and destination schemas, parametrizations and flush
 contract, then lowers its ordered SET assignments. The runtime binds that program, lookups, state
 and UDFs once for that installed revision. Missing inputs, codecs or relays fail planning;
 missing runtime relay services, invalid flush settings or a failed VM compilation fail binding
@@ -2313,7 +2313,7 @@ Changing to immediate delivery or withdrawing the route also retires its buffere
 `ON GENERAL ERROR` handles node-wide ingestor and emitter failures, and an ingestor's also reports the
 [decode rejections](#decode-rejections) of payloads that never reached a route. A WASM processor's node-wide `ON
 GLOBAL ERROR` handles guest failures outside an individual message route. Error delivery preserves
-the branch in which the operation failed; ingestor errors are unbranched. See [Runtime Node Error
+the branch in which the operation failed; ingestor errors are unparametrized. See [Runtime Node Error
 Policies](./plexus-overview.md#runtime-node-error-policies), [Message
 Errors](./processors.md#message-errors), and [Error Routes](./quickstart-error-routes.md) for the
 public behavior and syntax.
@@ -2556,7 +2556,7 @@ Each failure reports its owner's typed context above the cause it kept:
   output under its flush policy and releasing it: a domain clock that cannot be read while output
   is buffered or released, a flush deadline that cannot be started, inspected or waited for, a
   route without a flush policy, buffered output that does not concatenate, a relay without a
-  branched entrypoint on the node, and a relay that refused the forwarded output. A clock that
+  parametrized entrypoint on the node, and a relay that refused the forwarded output. A clock that
   cannot be read while output is released fails the output of every route the node holds, as one
   report.
 - `RelayProcessorError` for a relay processor's input and its own operation: collected input that
@@ -2579,7 +2579,7 @@ Each failure reports its owner's typed context above the cause it kept:
   so it does not itself classify the window as failed; constant overflow-scale runs keep zero
   centered moments. [SIMD Kernels](./simd-kernels.md) owns that numerical path and its reference bounds.
 - `ProcessorBranchTaskError`, `BranchEntrypointError` and `ReingestorError` for the branch
-  work of a processor, a branched entrypoint and a reingestor: the domain time of accepted input
+  work of a processor, a parametrized entrypoint and a reingestor: the domain time of accepted input
   that cannot be read, a branch that cannot be instantiated, a branch task that is gone or whose
   dispatch task failed, and input a processor receives before it has restored its branches.
 - `EmitterRuntimeError` for an emitter's own processing: a publish batch whose rows stopped
@@ -2778,7 +2778,7 @@ registrations on a subscription fan-out, a branch key that does not decode, a ke
 another partition than the one the payload names (`RemoteRelayDecodeError::Unit`, naming the
 addressed unit), or rows that do not assemble into a relay batch. A batch of a partitioned relay that
 names no concrete key has no partition: the producer refuses it with
-`RelayPartitionError::UnbranchedBatchOfPartitionedRelay` and fails its record acknowledgements. The Arrow body, `BranchKeyError` or relay batch failure stays beneath
+`RelayPartitionError::UnparametrizedBatchOfPartitionedRelay` and fails its record acknowledgements. The Arrow body, `BranchKeyError` or relay batch failure stays beneath
 that. An Arrow body that is not one canonical IPC stream framed within its own bytes is
 `ArrowBodyError::Framing`, naming the `IpcFramingDefect`: a message without its continuation
 marker, a stream cut inside a message, a negative length, metadata that is not an Arrow message, a
@@ -3462,14 +3462,14 @@ cannot apply to this cluster, and a domain whose models do not form a valid conf
 transaction planner's report beneath it.
 
 `BranchKey` names the archive section, the lifecycle entry or descriptor, the entity and the domain
-of an archived branch key that is not a key of the branching its restored entity declares, with
+of an archived branch key that is not a key of the parametrization its restored entity declares, with
 `ArchivedBranchKeyError` beneath it: a key that is no typed branch key, with the runtime's
-`BranchKeyError` naming the field beneath that, a key that is unbranched where the entity runs in a
-branch or concrete where it runs unbranched, a key of none of the branches an ingestor's or
+`BranchKeyError` naming the field beneath that, a key that is unparametrized where the entity runs in a
+branch or concrete where it runs unparametrized, a key of none of the branches an ingestor's or
 reingestor's routes write, or a key that is not a key of the entity's one branch, with
 `BranchKeyShapeError` naming the missing, undeclared or mistyped field and `RuntimeValueTypeError`
-the declared and found types beneath it. `UndeclaredBranching` names an entity for which the
-restored schedule resolves no branching, with `RestoredBranchDeclarationError` beneath it.
+the declared and found types beneath it. `UndeclaredParametrization` names an entity for which the
+restored schedule resolves no parametrization, with `RestoredBranchDeclarationError` beneath it.
 Installation repeats both checks before it stages any state and keeps the same chain beneath the
 failed step.
 
@@ -3486,7 +3486,7 @@ watermark order and supported record headers before runtime installation. `Resto
 refuses a paced `RESUME` without its committed mapping. `RestoreRefusal::MaterializedState` names
 the domain and relay when preflight conversion fails; `MaterializedRestoreError` distinguishes
 invalid section lengths, identities, a record identity whose branch key is not a key of the
-relay's branching (`BranchKey`, naming the section and the identity), Arrow schema or row counts,
+relay's parametrization (`BranchKey`, naming the section and the identity), Arrow schema or row counts,
 metadata limits, admission, cancellation, framing and staging. A preflight admission refusal records no restore progress and
 can be presented again; it is reported as preparation refusal without judging the archive invalid.
 Native `MaterializedSnapshotError` checks framing, metadata bounds, unique keys,
@@ -3636,7 +3636,7 @@ ordinary sensitivity rules, never as text in the error.
 
 A branch schema may declare key fields `SENSITIVE`, so nothing that names a branch in
 text renders its key's field values. Errors, runtime events, negative acknowledgement reasons and
-logs name the execution a failure belongs to as `branch <fingerprint>` or `unbranched`; a log
+logs name the execution a failure belongs to as `branch <fingerprint>` or `unparametrized`; a log
 record carries the same text in its `scope` field. One type renders that text, and a branch key has
 no display form of its own, so a context that names a branch cannot print its key. The fingerprint
 is the lowercase hexadecimal digest of the branch's canonical key text, the identity `DESCRIBE WASM

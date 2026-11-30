@@ -2,7 +2,7 @@ Feature: Branch lifecycle metrics
 
   # Keep TTL beyond the complete suite budget so a delayed assertion cannot choose TTL first.
   Scenario Outline: Prometheus reports live and LRU-evicted branches
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -32,7 +32,7 @@ Feature: Branch lifecycle metrics
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_metric_users;
+        PARAMETRIZED BY by_metric_users;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -45,7 +45,7 @@ Feature: Branch lifecycle metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_metric_users
+        PARAMETRIZED BY by_metric_users
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -99,7 +99,7 @@ Feature: Branch lifecycle metrics
 
   # The live gauge is asserted above; here only expiry and its terminal zero are observed.
   Scenario Outline: Prometheus reports TTL-expired branches
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -129,7 +129,7 @@ Feature: Branch lifecycle metrics
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_metric_users;
+        PARAMETRIZED BY by_metric_users;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -142,7 +142,7 @@ Feature: Branch lifecycle metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_metric_users
+        PARAMETRIZED BY by_metric_users
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG

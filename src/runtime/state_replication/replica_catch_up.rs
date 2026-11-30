@@ -165,7 +165,7 @@ impl Runtime {
         self.read_owner_checkpoint_catalog(owner, branch_lru, checkpoints)
             .await;
         checkpoints.take_announced(announced.branches);
-        // Before this node holds a lifecycle, it names no branch: only unbranched work is caught
+        // Before this node holds a lifecycle, it names no branch: only unparametrized work is caught
         // up then.
         let unnamed = NamedBranches::default();
         let held = lifecycle.latest();

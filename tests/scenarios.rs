@@ -7683,7 +7683,7 @@ fn build_ingestor_logic_commands(
       CREATE IF NOT EXISTS PARAMETRIZER by_logic_ingestor
         SCHEMA tenant_branch
         TTL 5m;
-      CREATE RELAY logic_notifications SCHEMA {} BRANCHED BY by_logic_ingestor;
+      CREATE RELAY logic_notifications SCHEMA {} PARAMETRIZED BY by_logic_ingestor;
       {}
       CREATE {} INGESTOR logic_ingestor
         {}
@@ -7692,7 +7692,7 @@ fn build_ingestor_logic_commands(
         {}
         TO logic_notifications
         {}
-        BRANCHED BY by_logic_ingestor
+        PARAMETRIZED BY by_logic_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -9488,8 +9488,8 @@ async fn when_wasm_processor_state_is_reset_for_all_branches(
         .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error:#}"));
 }
 
-#[when(expr = "WASM processor {string} unbranched state is reset")]
-async fn when_unbranched_wasm_processor_state_is_reset(
+#[when(expr = "WASM processor {string} unparametrized state is reset")]
+async fn when_unparametrized_wasm_processor_state_is_reset(
     world: &mut ScenarioWorld,
     processor: String,
 ) {
@@ -9501,7 +9501,7 @@ async fn when_unbranched_wasm_processor_state_is_reset(
         .expect("the scenario WASM processor name must be valid");
     world
         .fault_injection
-        .reset_unbranched_wasm_processor(
+        .reset_unparametrized_wasm_processor(
             &crate::common::cluster::node_name(&leader),
             domain,
             processor,
@@ -9521,19 +9521,19 @@ async fn given_partitioned_state_counting_wasm_reset_graph(
         world,
         WasmStateResetGraph {
             partitions,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("a branched state-counting WASM reset graph is running")]
-async fn given_branched_state_counting_wasm_reset_graph_is_running(world: &mut ScenarioWorld) {
-    configure_wasm_state_reset_graph(world, WasmStateResetGraph::branched()).await;
+#[given("a parametrized state-counting WASM reset graph is running")]
+async fn given_parametrized_state_counting_wasm_reset_graph_is_running(world: &mut ScenarioWorld) {
+    configure_wasm_state_reset_graph(world, WasmStateResetGraph::parametrized()).await;
 }
 
-#[given(expr = "a branched state-counting WASM reset graph is running on host {string}")]
-async fn given_branched_state_counting_wasm_reset_graph_is_running_on_host(
+#[given(expr = "a parametrized state-counting WASM reset graph is running on host {string}")]
+async fn given_parametrized_state_counting_wasm_reset_graph_is_running_on_host(
     world: &mut ScenarioWorld,
     host: String,
 ) {
@@ -9541,102 +9541,108 @@ async fn given_branched_state_counting_wasm_reset_graph_is_running_on_host(
         world,
         WasmStateResetGraph {
             host: Some(host),
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("a branched state-counting WASM reset graph is running in the existing domain")]
-async fn given_branched_state_counting_wasm_reset_graph_is_running_in_the_existing_domain(
+#[given("a parametrized state-counting WASM reset graph is running in the existing domain")]
+async fn given_parametrized_state_counting_wasm_reset_graph_is_running_in_the_existing_domain(
     world: &mut ScenarioWorld,
 ) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
             create_domain: false,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("a node-1-owned branched state-counting WASM reset graph is running")]
-async fn given_node_one_owned_branched_state_counting_wasm_reset_graph_is_running(
+#[given("a node-1-owned parametrized state-counting WASM reset graph is running")]
+async fn given_node_one_owned_parametrized_state_counting_wasm_reset_graph_is_running(
     world: &mut ScenarioWorld,
 ) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
             placement: WasmStateResetGraphPlacement::NodeOne,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("a non-node-1-owned branched state-counting WASM reset graph is running")]
-async fn given_non_node_one_owned_branched_state_counting_wasm_reset_graph_is_running(
+#[given("a non-node-1-owned parametrized state-counting WASM reset graph is running")]
+async fn given_non_node_one_owned_parametrized_state_counting_wasm_reset_graph_is_running(
     world: &mut ScenarioWorld,
 ) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
             placement: WasmStateResetGraphPlacement::AwayFromNodeOne,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("an unbranched state-counting WASM reset graph is running")]
-async fn given_unbranched_state_counting_wasm_reset_graph_is_running(world: &mut ScenarioWorld) {
+#[given("an unparametrized state-counting WASM reset graph is running")]
+async fn given_unparametrized_state_counting_wasm_reset_graph_is_running(
+    world: &mut ScenarioWorld,
+) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
-            branched: false,
-            ..WasmStateResetGraph::branched()
+            parametrized: false,
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("a branched timeout-buffering WASM reset graph is running")]
-async fn given_branched_timeout_buffering_wasm_reset_graph_is_running(world: &mut ScenarioWorld) {
+#[given("a parametrized timeout-buffering WASM reset graph is running")]
+async fn given_parametrized_timeout_buffering_wasm_reset_graph_is_running(
+    world: &mut ScenarioWorld,
+) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
             timeout_buffering: true,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
 #[given(
-    "a branched state-counting WASM reset graph with a second usage of its resource is running"
+    "a parametrized state-counting WASM reset graph with a second usage of its resource is running"
 )]
-async fn given_branched_state_counting_wasm_reset_graph_with_a_second_usage_is_running(
+async fn given_parametrized_state_counting_wasm_reset_graph_with_a_second_usage_is_running(
     world: &mut ScenarioWorld,
 ) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
             second_wasm_usage: true,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("an unbranched timeout-buffering WASM reset graph is running")]
-async fn given_unbranched_timeout_buffering_wasm_reset_graph_is_running(world: &mut ScenarioWorld) {
+#[given("an unparametrized timeout-buffering WASM reset graph is running")]
+async fn given_unparametrized_timeout_buffering_wasm_reset_graph_is_running(
+    world: &mut ScenarioWorld,
+) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
-            branched: false,
+            parametrized: false,
             timeout_buffering: true,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
@@ -9652,7 +9658,7 @@ enum WasmStateResetGraphPlacement {
 /// The shape of the guest-state graph a WASM reset or rebind scenario runs on.
 #[derive(Clone)]
 struct WasmStateResetGraph {
-    branched: bool,
+    parametrized: bool,
     partitions: u16,
     timeout_buffering: bool,
     placement: WasmStateResetGraphPlacement,
@@ -9667,9 +9673,9 @@ struct WasmStateResetGraph {
 }
 
 impl WasmStateResetGraph {
-    fn branched() -> Self {
+    fn parametrized() -> Self {
         Self {
-            branched: true,
+            parametrized: true,
             partitions: 1,
             timeout_buffering: false,
             placement: WasmStateResetGraphPlacement::Unconstrained,
@@ -9682,7 +9688,7 @@ impl WasmStateResetGraph {
 
 async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: WasmStateResetGraph) {
     let WasmStateResetGraph {
-        branched,
+        parametrized,
         partitions,
         timeout_buffering,
         placement,
@@ -9768,7 +9774,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
     } else {
         "even"
     };
-    let branch_schema = if branched {
+    let branch_schema = if parametrized {
         format!(
             "CREATE SCHEMA tenant_branch ( tenant STRING );\nCREATE PARAMETRIZER by_tenant SCHEMA \
              tenant_branch TTL 5m PARTITIONS {partitions};"
@@ -9776,30 +9782,30 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
     } else {
         String::new()
     };
-    let relay_branching = if branched {
-        " BRANCHED BY by_tenant"
+    let relay_parametrization = if parametrized {
+        " PARAMETRIZED BY by_tenant"
     } else {
-        " UNBRANCHED"
+        " UNPARAMETRIZED"
     };
-    let ingestor_branching = if branched {
-        "BRANCHED BY by_tenant\n        SET tenant = message.tenant"
+    let ingestor_parametrization = if parametrized {
+        "PARAMETRIZED BY by_tenant\n        SET tenant = message.tenant"
     } else {
-        "UNBRANCHED"
+        "UNPARAMETRIZED"
     };
-    let processor_branching = if branched {
-        "BRANCHED BY by_tenant"
+    let processor_parametrization = if parametrized {
+        "PARAMETRIZED BY by_tenant"
     } else {
-        "UNBRANCHED"
+        "UNPARAMETRIZED"
     };
-    let tenant_expression = if branched {
+    let tenant_expression = if parametrized {
         "branch.tenant"
     } else {
-        "\"unbranched\""
+        "\"unparametrized\""
     };
     let second_usage_commands = if second_wasm_usage {
         format!(
             r#"
-        CREATE RELAY counted_secondary_events SCHEMA counted_output_event{relay_branching};
+        CREATE RELAY counted_secondary_events SCHEMA counted_output_event{relay_parametrization};
         CREATE WASM PROCESSOR secondary_guest FROM counted_input_events
           FILTER WHERE input.sequence < 0 AS I32
           USING RESOURCE wasm_reset_guest VERSION 1
@@ -9807,7 +9813,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           MAX FUEL 1000000000
           MAX MEMORY 64MiB
           MAX TABLE ELEMENTS 4096
-          {processor_branching}
+          {processor_parametrization}
           TO counted_secondary_events
           SET tenant = {tenant_expression},
               note = coalesce(note, "{output_note}")
@@ -9825,8 +9831,8 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
         CREATE WIRE JSON SCHEMA counted_input_wire MODE STRICT ( tenant string, sequence integer );
         CREATE WIRE JSON CODEC counted_input_codec FROM WIRE SCHEMA counted_input_wire TO SCHEMA counted_input_event;
         {branch_schema}
-        CREATE RELAY counted_input_events SCHEMA counted_input_event{relay_branching};
-        CREATE RELAY {output_relay} SCHEMA counted_output_event{relay_branching};
+        CREATE RELAY counted_input_events SCHEMA counted_input_event{relay_parametrization};
+        CREATE RELAY {output_relay} SCHEMA counted_output_event{relay_parametrization};
         CREATE VHOST edge {host};
         CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
         CREATE HTTP ENDPOINT INGESTOR counted_source
@@ -9834,7 +9840,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING counted_input_codec
           TO counted_input_events
           INHERIT ALL
-          {ingestor_branching}
+          {ingestor_parametrization}
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
           ON GENERAL ERROR LOG;
@@ -9844,7 +9850,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           MAX FUEL 1000000000
           MAX MEMORY 64MiB
           MAX TABLE ELEMENTS 4096
-          {processor_branching}
+          {processor_parametrization}
           TO {output_relay}
           SET tenant = {tenant_expression},
               note = coalesce(note, "{output_note}")
@@ -11139,8 +11145,8 @@ fn parse_internal_transport_mode(value: &str) -> InternalTransportMode {
     }
 }
 
-#[given(expr = "branched relay expiration scan interval is configured as {string}")]
-async fn given_branched_relay_expiration_scan_interval_is_configured(
+#[given(expr = "branch expiration scan interval is configured as {string}")]
+async fn given_parametrized_relay_expiration_scan_interval_is_configured(
     world: &mut ScenarioWorld,
     scan_interval: String,
 ) {
@@ -14518,7 +14524,7 @@ async fn then_accepted_work_window_rows(
     for payload in matched {
         let (_, payload) = payload
             .split_once(" payload=")
-            .assured("the branched row displays separate key and payload objects");
+            .assured("the parametrized row displays separate key and payload objects");
         let row: serde_json::Value =
             serde_json::from_str(payload).assured("the subscription row payload is JSON");
         let id = row["id"].as_str().assured("the original id is preserved");
@@ -22477,7 +22483,7 @@ async fn given_stopped_transaction_qualification_graph(
         nervix_primitives::task::consume_budget().await;
         let relay = format!("qualification_relay_{index:04}");
         let command =
-            format!("CREATE RELAY {relay} SCHEMA qualification_event UNBRANCHED CAPACITY 1;");
+            format!("CREATE RELAY {relay} SCHEMA qualification_event UNPARAMETRIZED CAPACITY 1;");
         let outcome = client
             .execute(command)
             .await
@@ -23862,11 +23868,11 @@ impl UnacknowledgedSourceFixture {
       CREATE SCHEMA unacknowledged_event ( user_id I64 );
       CREATE JAQ JSON CODEC unacknowledged_codec TO SCHEMA unacknowledged_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY unacknowledged_events SCHEMA unacknowledged_event UNBRANCHED;{client}
+      CREATE RELAY unacknowledged_events SCHEMA unacknowledged_event UNPARAMETRIZED;{client}
       CREATE {head} INGESTOR {UNACKNOWLEDGED_SOURCE_INGESTOR}
         {source}
         DECODE USING unacknowledged_codec
-        TO unacknowledged_events INHERIT ALL UNBRANCHED
+        TO unacknowledged_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION unacknowledged_subscription TO unacknowledged_events;
 "#,

@@ -1185,14 +1185,15 @@ impl Runtime {
                 let key = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
                 if let Some(ingestor) = self.inner.ingestors.get(&key) {
                     ingestor
-                        .branched
+                        .parametrized
                         .iter()
                         .map(|entrypoint| entrypoint.branch_runtime.clone())
                         .collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 }
-            } else if let Some(entrypoints) = execution.branched_entrypoints.get(&entity.identifier)
+            } else if let Some(entrypoints) =
+                execution.parametrized_entrypoints.get(&entity.identifier)
             {
                 entrypoints
                     .iter()

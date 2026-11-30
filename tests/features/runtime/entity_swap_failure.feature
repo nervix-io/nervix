@@ -28,8 +28,8 @@ Feature: A failed entity swap keeps the running domain
         TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
       CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
-      CREATE RELAY swap_events SCHEMA swap_event BRANCHED BY by_swap_tenant;
-      CREATE RELAY swap_unique_events SCHEMA swap_event BRANCHED BY by_swap_tenant;
+      CREATE RELAY swap_events SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
+      CREATE RELAY swap_unique_events SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE KAFKA CLIENT swap_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -41,7 +41,7 @@ Feature: A failed entity swap keeps the running domain
         ON QUIESCE SUSPEND DECODE USING swap_event_codec
         TO swap_events
           INHERIT ALL
-          BRANCHED BY by_swap_tenant
+          PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -53,7 +53,7 @@ Feature: A failed entity swap keeps the running domain
         ON QUIESCE SUSPEND DECODE USING swap_event_codec
         TO swap_events
           INHERIT ALL
-          BRANCHED BY by_swap_tenant
+          PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -61,7 +61,7 @@ Feature: A failed entity swap keeps the running domain
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
-        BRANCHED BY by_swap_tenant
+        PARAMETRIZED BY by_swap_tenant
         TO swap_unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE KAFKA TOPIC EMITTER swap_output
         FROM swap_unique_events
@@ -247,8 +247,8 @@ Feature: A failed entity swap keeps the running domain
         TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
       CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
-      CREATE RELAY swap_events SCHEMA swap_event BRANCHED BY by_swap_tenant;
-      CREATE RELAY swap_unique_events SCHEMA swap_event BRANCHED BY by_swap_tenant;
+      CREATE RELAY swap_events SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
+      CREATE RELAY swap_unique_events SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE KAFKA CLIENT swap_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -260,7 +260,7 @@ Feature: A failed entity swap keeps the running domain
         ON QUIESCE SUSPEND DECODE USING swap_event_codec
         TO swap_events
           INHERIT ALL
-          BRANCHED BY by_swap_tenant
+          PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -272,7 +272,7 @@ Feature: A failed entity swap keeps the running domain
         ON QUIESCE SUSPEND DECODE USING swap_event_codec
         TO swap_events
           INHERIT ALL
-          BRANCHED BY by_swap_tenant
+          PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -280,7 +280,7 @@ Feature: A failed entity swap keeps the running domain
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
-        BRANCHED BY by_swap_tenant
+        PARAMETRIZED BY by_swap_tenant
         TO swap_unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE KAFKA TOPIC EMITTER swap_output
         FROM swap_unique_events

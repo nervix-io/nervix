@@ -12,7 +12,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC EMITTER outgoing FROM events
         DETACHED
@@ -48,7 +48,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE WIRE JSON CODEC replacement_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC EMITTER outgoing FROM events TO broker TOPIC 'Orders'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
@@ -89,7 +89,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC EMITTER outgoing FROM events TO broker TOPIC 'Orders'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
@@ -116,7 +116,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA telemetry ( event_ts DATETIME, body STRING, trace_id STRING, span_id STRING, value F64 );
-      CREATE RELAY events SCHEMA telemetry UNBRANCHED;
+      CREATE RELAY events SCHEMA telemetry UNPARAMETRIZED;
       CREATE OTEL CLIENT collector CONFIG { 'endpoint' = 'http://127.0.0.1:4317', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
       CREATE OTEL <entity> EMITTER outgoing FROM events TO collector <options>
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { <values> }
@@ -147,7 +147,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE <storage> CLIENT storage CONFIG { <config> };
       CREATE ICEBERG_REST CLIENT catalog CONFIG { 'uri' = 'http://127.0.0.1:8181', 'warehouse' = 'warehouse' };
       CREATE ICEBERG TABLE EMITTER outgoing FROM events TO storage TABLE 'Orders' NAMESPACE '{{domain}}'
@@ -180,7 +180,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE ICEBERG_REST CLIENT catalog CONFIG { 'uri' = 'http://127.0.0.1:8181', 'warehouse' = 'warehouse' };
       """
@@ -207,7 +207,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE <connector> CLIENT database POOL SIZE MIN 1 MAX 2 CONFIG { <config> };
       CREATE <connector> <entity> EMITTER outgoing FROM events TO database <locator> '<name>'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'seq' = input.seq }

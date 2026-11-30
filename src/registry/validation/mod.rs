@@ -14,12 +14,12 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-pub(in crate::registry) mod branching;
 pub(in crate::registry) mod connector;
 pub(in crate::registry) mod expression;
 pub(in crate::registry) mod inferencer_state;
 pub(in crate::registry) mod materialized_state;
 pub(in crate::registry) mod message_error;
+pub(in crate::registry) mod parametrization;
 pub(in crate::registry) mod processor;
 pub(in crate::registry) mod schema;
 pub(in crate::registry) mod vm;

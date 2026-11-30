@@ -17,7 +17,7 @@ Feature: Syslog name resolution
         message STRING
       );
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY syslog_events SCHEMA syslog_event UNBRANCHED;
+      CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'udp',
         'addr' = '{{syslog_ingest_addr}}'
@@ -31,7 +31,7 @@ Feature: Syslog name resolution
         ON QUIESCE SUSPEND DECODE USING syslog_codec
         TO syslog_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -74,8 +74,8 @@ Feature: Syslog name resolution
       """
       CREATE SCHEMA syslog_event (facility U8, severity U8, message STRING);
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY input_events SCHEMA syslog_event UNBRANCHED;
-      CREATE RELAY delivered_events SCHEMA syslog_event UNBRANCHED;
+      CREATE RELAY input_events SCHEMA syslog_event UNPARAMETRIZED;
+      CREATE RELAY delivered_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_input CONFIG {
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
       };
@@ -88,12 +88,12 @@ Feature: Syslog name resolution
       CREATE SYSLOG LISTENER INGESTOR syslog_input_ingestor
         FROM syslog_input MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO input_events
-        INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG LISTENER INGESTOR syslog_output_ingestor
         FROM syslog_output MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO delivered_events
-        INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
@@ -137,8 +137,8 @@ Feature: Syslog name resolution
       """
       CREATE SCHEMA syslog_event (facility U8, severity U8, message STRING);
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY input_events SCHEMA syslog_event UNBRANCHED;
-      CREATE RELAY delivered_events SCHEMA syslog_event UNBRANCHED;
+      CREATE RELAY input_events SCHEMA syslog_event UNPARAMETRIZED;
+      CREATE RELAY delivered_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_input CONFIG {
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
       };
@@ -151,12 +151,12 @@ Feature: Syslog name resolution
       CREATE SYSLOG LISTENER INGESTOR syslog_input_ingestor
         FROM syslog_input MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO input_events
-        INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG LISTENER INGESTOR syslog_output_ingestor
         FROM syslog_output MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO delivered_events
-        INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
@@ -203,8 +203,8 @@ Feature: Syslog name resolution
       """
       CREATE SCHEMA syslog_event (facility U8, severity U8, message STRING);
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY input_events SCHEMA syslog_event UNBRANCHED;
-      CREATE RELAY delivered_events SCHEMA syslog_event UNBRANCHED;
+      CREATE RELAY input_events SCHEMA syslog_event UNPARAMETRIZED;
+      CREATE RELAY delivered_events SCHEMA syslog_event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_input CONFIG {
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
       };
@@ -223,12 +223,12 @@ Feature: Syslog name resolution
       CREATE SYSLOG LISTENER INGESTOR syslog_input_ingestor
         FROM syslog_input MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO input_events
-        INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG LISTENER INGESTOR syslog_output_ingestor
         FROM syslog_output MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO delivered_events
-        INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s

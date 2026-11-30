@@ -53,13 +53,13 @@ Feature: Committed outward TLS algorithm policy
       CREATE SCHEMA policy_event (event_id STRING);
       CREATE JAQ JSON CODEC policy_codec TO SCHEMA policy_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA policy_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA policy_event UNPARAMETRIZED;
       CREATE VHOST edge tls-policy-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT policy_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR policy_ingestor
         FROM policy_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING policy_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT policy_client MOUNT policy_tls VERSION 1 CONFIG {
         'endpoint' = '{{http_receiver.policy_peer}}', 'timeout_ms' = 5000,

@@ -19,26 +19,26 @@ Feature: Delivery latency metrics
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, sequence integer, occurred_at string );
       CREATE WIRE JSON CODEC reading_wire_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading
         ENCODE occurred_at AS RFC3339;
-      CREATE RELAY raw_readings SCHEMA reading BRANCHED BY tenants;
-      CREATE RELAY admitted_readings SCHEMA reading BRANCHED BY tenants;
-      CREATE RELAY reingested_readings SCHEMA reading BRANCHED BY reingested_tenants;
-      CREATE RELAY emitted_readings SCHEMA reading BRANCHED BY reingested_tenants;
+      CREATE RELAY raw_readings SCHEMA reading PARAMETRIZED BY tenants;
+      CREATE RELAY admitted_readings SCHEMA reading PARAMETRIZED BY tenants;
+      CREATE RELAY reingested_readings SCHEMA reading PARAMETRIZED BY reingested_tenants;
+      CREATE RELAY emitted_readings SCHEMA reading PARAMETRIZED BY reingested_tenants;
       CREATE VHOST edge delivery-latency-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_batch_codec
         TIMESTAMP AT occurred_at
-        TO raw_readings INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO raw_readings INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE JUNCTION admit FROM raw_readings
         FILTER WHERE input.sequence < 100
-        BRANCHED BY tenants
+        PARAMETRIZED BY tenants
         TO admitted_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE REINGESTOR reingest FROM admitted_readings
-        TO reingested_readings INHERIT ALL BRANCHED BY reingested_tenants SET tenant = message.tenant
+        TO reingested_readings INHERIT ALL PARAMETRIZED BY reingested_tenants SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE JUNCTION forward FROM reingested_readings
-        BRANCHED BY reingested_tenants
+        PARAMETRIZED BY reingested_tenants
         TO emitted_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {

@@ -17,7 +17,7 @@ Feature: Forced ownership recovery while a former owner holds relay deliveries
       CREATE SCHEMA forced_event ( event_id STRING );
       CREATE WIRE JSON SCHEMA forced_wire MODE STRICT ( event_id string );
       CREATE WIRE JSON CODEC forced_codec FROM WIRE SCHEMA forced_wire TO SCHEMA forced_event;
-      CREATE RELAY forced_records SCHEMA forced_event UNBRANCHED;
+      CREATE RELAY forced_records SCHEMA forced_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT forced_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -26,7 +26,7 @@ Feature: Forced ownership recovery while a former owner holds relay deliveries
           OFFSET BY CONSUMER GROUP 'forced_delivery_group_{{test_id}}' START AT EARLIEST INSTANCES 1
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING forced_codec
-        TO forced_records INHERIT ALL UNBRANCHED
+        TO forced_records INHERIT ALL UNPARAMETRIZED
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER forced_emitter FROM forced_records
@@ -74,7 +74,7 @@ Feature: Forced ownership recovery while a former owner holds relay deliveries
       """
     And within "20s" these Plexus commands complete on node "node-1"
       """
-      CREATE RELAY forced_canary SCHEMA forced_event UNBRANCHED;
+      CREATE RELAY forced_canary SCHEMA forced_event UNPARAMETRIZED;
       """
     When Kafka message is published to topic "forced_delivery_in_{{test_id}}"
       """

@@ -107,14 +107,16 @@ fn generated_family_forms_render_their_own_sections_and_omit_what_they_do_not_de
             Some(models()),
             "global-create-button",
         );
-        signals.generator.update(|draft| draft.choose_branched());
+        signals
+            .generator
+            .update(|draft| draft.choose_parametrized());
         let generator = render(signals);
         assert_renders(
             &generator,
             "generator",
             &[
                 "create-generator-source",
-                "create-processor-branching",
+                "create-processor-parametrization",
                 "create-processor-parametrizer",
                 "create-generator-relay",
                 "create-generator-each",
@@ -143,7 +145,7 @@ fn generated_family_forms_render_their_own_sections_and_omit_what_they_do_not_de
             "global-create-button",
         );
         signals.inferencer.update(|draft| {
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             if let Some(inferencer) = draft.inferencer_mut() {
                 inferencer.state.add();
                 if let Some(binding) = inferencer.state.active_mut() {
@@ -201,7 +203,7 @@ fn generated_family_forms_render_their_own_sections_and_omit_what_they_do_not_de
             Some(models()),
             "global-create-button",
         );
-        signals.wasm.update(|draft| draft.choose_branched());
+        signals.wasm.update(|draft| draft.choose_parametrized());
         let wasm = render(signals);
         assert_renders(
             &wasm,
@@ -246,9 +248,11 @@ fn a_generator_asks_for_materialized_relays_on_exactly_its_branch_and_routes_by_
         );
         assert_eq!(
             missing(signals, ChoiceControl::GeneratorRelay),
-            "Choose the generator branch before its materialized relay"
+            "Choose the generator’s parametrization before its materialized relay"
         );
-        signals.generator.update(|draft| draft.choose_unbranched());
+        signals
+            .generator
+            .update(|draft| draft.choose_unparametrized());
         assert_eq!(
             question(signals, ChoiceControl::GeneratorRelay),
             (
@@ -256,10 +260,12 @@ fn a_generator_asks_for_materialized_relays_on_exactly_its_branch_and_routes_by_
                 vec![ChoiceValue::Domain(models())]
             )
         );
-        signals.generator.update(|draft| draft.choose_branched());
+        signals
+            .generator
+            .update(|draft| draft.choose_parametrized());
         assert_eq!(
             missing(signals, ChoiceControl::GeneratorRelay),
-            "Choose the named generator branch before its materialized relay"
+            "Choose the generator’s parametrizer before its materialized relay"
         );
         select_choice(
             signals,
@@ -448,14 +454,18 @@ fn inferencer_and_wasm_pickers_ask_for_their_binding_and_the_fields_their_routes
         // Its input relays are offered by the node-wide branch, which comes first.
         assert_eq!(
             missing(signals, ChoiceControl::ProcessorInputRelay),
-            "Choose the inferencer branch before its input relays"
+            "Choose the inferencer’s parametrization before its input relays"
         );
-        signals.inferencer.update(|draft| draft.choose_branched());
+        signals
+            .inferencer
+            .update(|draft| draft.choose_parametrized());
         assert_eq!(
             missing(signals, ChoiceControl::ProcessorInputRelay),
-            "Choose the named inferencer branch before its input relays"
+            "Choose the inferencer’s parametrizer before its input relays"
         );
-        signals.inferencer.update(|draft| draft.choose_unbranched());
+        signals
+            .inferencer
+            .update(|draft| draft.choose_unparametrized());
         select_choice(
             signals,
             ChoiceControl::ProcessorInputRelay,
@@ -476,7 +486,7 @@ fn inferencer_and_wasm_pickers_ask_for_their_binding_and_the_fields_their_routes
             ChoiceControl::InferencerInputField,
             ChoiceValue::Field(field("vector")),
         );
-        // An unbranched inferencer has no branch key to read.
+        // An unparametrized inferencer has no branch key to read.
         assert_eq!(
             missing(signals, ChoiceControl::ProcessorBranchKeyField),
             "Choose the parametrizer before its key fields"
@@ -516,14 +526,14 @@ fn inferencer_and_wasm_pickers_ask_for_their_binding_and_the_fields_their_routes
         );
         assert_eq!(
             missing(signals, ChoiceControl::ProcessorInputRelay),
-            "Choose the WASM processor branch before its input relays"
+            "Choose the WASM processor’s parametrization before its input relays"
         );
-        signals.wasm.update(|draft| draft.choose_branched());
+        signals.wasm.update(|draft| draft.choose_parametrized());
         assert_eq!(
             missing(signals, ChoiceControl::ProcessorInputRelay),
-            "Choose the named WASM processor branch before its input relays"
+            "Choose the WASM processor’s parametrizer before its input relays"
         );
-        signals.wasm.update(|draft| draft.choose_unbranched());
+        signals.wasm.update(|draft| draft.choose_unparametrized());
         select_choice(
             signals,
             ChoiceControl::ProcessorInputRelay,
@@ -591,7 +601,7 @@ fn generated_family_submissions_render_their_canonical_statements() {
         signals.open(CreateKind::Model(ModelKind::Generator), Some(models()), "global-create-button");
         signals.generator.update(|draft| {
             draft.name = "synth".into();
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             draft.select_generator_relay(&node(ModelKind::Relay, "notifications"));
             if let Some(generator) = draft.generator_mut() {
                 generator.each = "250ms".into();
@@ -607,7 +617,7 @@ fn generated_family_submissions_render_their_canonical_statements() {
         let generator = submitted_statement(signals);
         assert!(
             generator.contains(
-                "CREATE GENERATOR synth\n  USING MATERIALIZED STATE notifications\n  EACH 250ms\n  UNBRANCHED"
+                "CREATE GENERATOR synth\n  USING MATERIALIZED STATE notifications\n  EACH 250ms\n  UNPARAMETRIZED"
             ),
             "{generator}"
         );
@@ -615,7 +625,7 @@ fn generated_family_submissions_render_their_canonical_statements() {
         signals.open(CreateKind::Model(ModelKind::Inferencer), Some(models()), "global-create-button");
         signals.inferencer.update(|draft| {
             draft.name = "running_total".into();
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             draft.select_input(&node(ModelKind::Relay, "features"));
             if let Some(inferencer) = draft.inferencer_mut() {
                 inferencer.binding.pin.select_resource(resource("scoring"));
@@ -674,7 +684,7 @@ fn generated_family_submissions_render_their_canonical_statements() {
         );
         signals.wasm.update(|draft| {
             draft.name = "normalize".into();
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             draft.select_input(&node(ModelKind::Relay, "events"));
             if let Some(wasm) = draft.wasm_mut() {
                 wasm.binding.pin.select_resource(resource("guests"));
@@ -736,7 +746,7 @@ fn a_changed_domain_requires_the_materialized_relay_and_the_binding_again() {
         );
         signals.generator.update(|draft| {
             draft.name = "synth".into();
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             draft.select_generator_relay(&node(ModelKind::Relay, "notifications"));
         });
         signals.change_scope(Some(DomainName::parse("other").assured("valid domain")));
@@ -752,7 +762,7 @@ fn a_changed_domain_requires_the_materialized_relay_and_the_binding_again() {
         );
         signals.inferencer.update(|draft| {
             draft.name = "score".into();
-            draft.choose_unbranched();
+            draft.choose_unparametrized();
             draft.select_input(&node(ModelKind::Relay, "features"));
             if let Some(binding) = draft.binding_mut() {
                 binding.pin.select_resource(resource("scoring"));

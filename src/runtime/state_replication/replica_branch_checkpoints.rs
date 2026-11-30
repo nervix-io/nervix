@@ -299,7 +299,7 @@ impl ReplicaBranchCheckpoints {
     }
 
     /// Whether this node may install a checkpoint of `branch` while `named` is the lifecycle it
-    /// holds. A branch has to be named; unbranched work is never evicted, so its state is
+    /// holds. A branch has to be named; unparametrized work is never evicted, so its state is
     /// installed whatever the lifecycle names.
     fn may_install(named: &NamedBranches, branch: Option<&BranchKey>) -> bool {
         match branch {

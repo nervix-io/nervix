@@ -21,7 +21,7 @@ deadlines; logical timers due during a wait run in order afterwards. See
 
 Ordinary multi-source processors require every `FROM` relay to reference the same declared schema
 Model. Merely having structurally equal schemas is not enough. The relays must also use the same
-exact parametrizer, or all be unbranched.
+exact parametrizer, or all be unparametrized.
 
 A domain's graph has no loops. Data never comes back to a relay it already passed: no chain of
 routes, `ON MESSAGE ERROR SEND TO` routes, `ON CORRELATION TIMEOUT SEND TO` actions and reads of a
@@ -44,7 +44,7 @@ COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]
 ```
 
 The optional `ATTACHED | DETACHED` clause follows the complete input list and its optional
-`COLLECT FOR`, before the node filter, resource binding, branch selection or output routes. On a
+`COLLECT FOR`, before the node filter, resource binding, parametrization or output routes. On a
 correlator it follows the complete `RIGHT FROM` list and its collection policy. Omitting the clause
 selects `ATTACHED`; canonical Plexus and `SHOW CREATE` always write it explicitly in that body
 position. The supported `ALTER ... SET ATTACHED | SET DETACHED` operations change the same mode.
@@ -74,13 +74,13 @@ bound to the source relay, branch, domain, and `START` generation.
 Branch-preserving processors declare one node-wide contract:
 
 ```plexus,ignore
-BRANCHED BY <parametrizer>
+PARAMETRIZED BY <parametrizer>
 ```
 
 or:
 
 ```plexus,ignore
-UNBRANCHED
+UNPARAMETRIZED
 ```
 
 Every input and output relay must match it exactly. State, scheduling, buffers, and materialized
@@ -101,7 +101,7 @@ A processor or generator whose parametrizer declares `PARTITIONS n` runs as one 
 owned unit per partition. A concrete key selects the same partition index throughout the branch.
 Each unit has its own supervisor, branch registry, collection and output buffers, retained state,
 and state replicas. Branch TTL and `MAX BRANCHES` apply inside each unit's registry; account for
-all partitions when sizing a branched graph.
+all partitions when sizing a parametrized graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
@@ -161,7 +161,7 @@ independently and emits them on that route's same interval or maximum batch-size
 For mechanism selection, including differently keyed data, see
 [Choosing An Enrichment Mechanism](lookups.md#choosing-an-enrichment-mechanism).
 
-Normal processors declare ordered node-wide dependencies after their branch declaration:
+Normal processors declare ordered node-wide dependencies after their parametrization:
 
 ```plexus,ignore
 USING MATERIALIZED STATE profiles REQUIRED WAIT
@@ -196,7 +196,7 @@ Junctions perform transforming fan-out:
 CREATE JUNCTION route_notifications
   FROM notifications WHERE input.active
   FILTER WHERE input.amount > 0
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   USING MATERIALIZED STATE profiles REQUIRED SKIP
   TO accepted
     INHERIT ALL
@@ -233,7 +233,7 @@ ALTER JUNCTION route_notifications
 
 Input operations are `ADD FROM`, `DROP FROM`, and `ALTER FROM ... SET|DROP WHERE`. A junction must
 retain at least one input. `DROP FROM` also removes that input's `WHERE`. Collection, node filter,
-attachment mode, and branch selection each have `SET` forms; collection and filtering also have
+attachment mode, and parametrization each have `SET` forms; collection and filtering also have
 `DROP` forms.
 
 Materialized dependencies support `ADD MATERIALIZED STATE <relay> <policy>`,
@@ -256,7 +256,7 @@ same plan. Unchanged processors retain the exact prepared programs they already 
 update also forces an immediate convergence pass so buffered output is evaluated against the new
 policy without waiting for another input.
 
-Input/route topology, attachment, branching, dependencies, and changed error-route targets are
+Input/route topology, attachment, parametrization, dependencies, and changed error-route targets are
 classified entity pause. Nervix gates their source relays across the cluster, drains affected
 relay owner buffers, dispatch slots, and node work, and swaps only the altered junction task. Pending materialized-state
 work and branch presence residue are handed to the replacement before it resumes. Other nodes in
@@ -273,7 +273,7 @@ CREATE DEDUPLICATOR unique_notifications
   FILTER WHERE input.active
   DEDUPLICATE ON input.tenant, input.event_id
   MAX TIME 10m
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO unique_events
     INHERIT ALL
     FLUSH IMMEDIATE
@@ -325,7 +325,7 @@ ALTER DEDUPLICATOR unique_notifications
 
 The deduplicator-specific operations are `SET DEDUPLICATE ON <expr>, ...` and
 `SET MAX TIME <duration>`. It also supports the junction-style input, collection, filter,
-attachment, branching, materialized-state, and route operations described above. A processor must
+attachment, parametrization, materialized-state, and route operations described above. A processor must
 retain at least one input and one route. Duplicate materialized dependencies are rejected, and
 drop/replace route operations require a unique target when multiple routes use the same relay.
 
@@ -333,7 +333,7 @@ Changing only `MAX TIME`, filters, per-input `WHERE`, collection, route construc
 same-target message-error policy is dynamic. Changing the deduplication expressions is an
 entity-pause operation: Nervix gates and drains the input relays, stops the old task, purges its
 branch-local and persisted deduplication keyspace, then starts the replacement. Input/route
-topology, attachment, branching, dependencies, and changed error-route targets also use entity
+topology, attachment, parametrization, dependencies, and changed error-route targets also use entity
 pause.
 
 A [backup](backup-and-restore.md) archives each branch's keyspace with the time every key was
@@ -347,7 +347,7 @@ CREATE REORDERER ordered_notifications
   FROM notifications
   BY input.occurred_at, input.sequence
   MAX TIME 30s
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO ordered_events
     INHERIT ALL
     FLUSH IMMEDIATE
@@ -371,7 +371,7 @@ ALTER REORDERER ordered_notifications
 
 `SET BY <expr>, ...` replaces the complete ordering expression list. `SET MAX TIME <duration>`
 changes only the maximum holding time. The shared input, filter, route, materialized-state,
-attachment, and branching operations have the same validation and ordering semantics as
+attachment, and parametrization operations have the same validation and ordering semantics as
 deduplicators and junctions.
 
 `MAX TIME` and the shared expression/configuration-only aspects are dynamic. Changing `BY` uses
@@ -456,7 +456,7 @@ CREATE WINDOW PROCESSOR latency_windows
   WIDTH 5m DURATION
   STEP 1m DURATION
   MAX STATE SIZE 1MiB
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO latency_summary
     SET count = COUNT(input.latency),
         count_plus_one = COUNT(input.latency) + 1,
@@ -487,9 +487,9 @@ shows how a generator, window and inferencer use these fields.
 input and argument allocations, row handles, branch keys, and the reserved capacity of every
 sketch in every active pane. A row that would exceed the cap, or a row whose aggregate arguments
 fail, is refused before it changes the window: the refusal is logged and the row is not
-acknowledged. Sketches require this clause and duration `WIDTH` and `STEP`. A branched sketch
+acknowledged. Sketches require this clause and duration `WIDTH` and `STEP`. A parametrized sketch
 also requires its parametrizer to declare `MAX BRANCHES ... EVICT LRU`. That bounds live
-sketch state in each partition to `MAX STATE SIZE * MAX BRANCHES`. An unbranched window has one
+sketch state in each partition to `MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one
 state.
 A sketch's pane size is the greatest common divisor of its width and step, aligned to the Unix
 epoch. Each pane includes its starting timestamp and excludes the next pane's starting timestamp.
@@ -602,7 +602,7 @@ CREATE INFERENCER score_events
   OUTPUT SCHEMA {
     "score" DENSE TENSOR<F32>[1]
   }
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO scores
     SET tenant = branch.tenant,
         score = score
@@ -713,7 +713,7 @@ CREATE INFERENCER running_total
     'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS
   }
   OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO scores SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
 ```
 
@@ -760,8 +760,8 @@ starts branches from `INITIAL`.
 Branch eviction by `TTL` or `MAX BRANCHES` discards the tensors and publishes an empty final
 generation, so a returning key starts from `INITIAL`. Dropping the inferencer removes its stored
 state. The state identity includes the resource, pinned version, file and complete `STATE`
-declarations; changing that identity starts fresh state. `UNBRANCHED` owns one state sequence;
-`BRANCHED BY` owns one per concrete key.
+declarations; changing that identity starts fresh state. `UNPARAMETRIZED` owns one state sequence;
+`PARAMETRIZED BY` owns one per concrete key.
 
 `REBIND RESOURCE` to a different version starts every stateful branch from its declared `INITIAL`,
 even when the new version contains identical ONNX bytes. Applying the running domain's schedule
@@ -871,7 +871,7 @@ CREATE WASM PROCESSOR normalize_events
   MAX FUEL 1000000000
   MAX MEMORY 64MiB
   MAX TABLE ELEMENTS 4096
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO normalized_events
     SET tenant = tenant,
         normalized = normalized
@@ -966,13 +966,13 @@ domain is a different processor and keeps its state. The scope is mandatory:
 
 ```plexus
 USE sales;
-RESET WASM PROCESSOR normalize_events STATE FOR UNBRANCHED;
+RESET WASM PROCESSOR normalize_events STATE FOR UNPARAMETRIZED;
 RESET WASM PROCESSOR normalize_events STATE FOR ALL BRANCHES;
 RESET WASM PROCESSOR normalize_events STATE FOR BRANCH KEY { tenant = 'acme' };
 ```
 
-Use `FOR UNBRANCHED` only for an unbranched processor. Use `FOR ALL BRANCHES` or exact
-`FOR BRANCH KEY` fields only for a branched processor. Key fields must match the parametrizer's branch
+Use `FOR UNPARAMETRIZED` only for an unparametrized processor. Use `FOR ALL BRANCHES` or exact
+`FOR BRANCH KEY` fields only for a parametrized processor. Key fields must match the parametrizer's branch
 schema exactly. A selected branch must already be active; the command does not create one.
 The selected branch loses its previous guest computation state and starts from the guest's initial
 state. Sibling branches keep their state and continue processing.
@@ -996,7 +996,7 @@ CREATE CORRELATOR correlate_orders
   MATCH EARLIEST
   MAX TIME 5m
   ON CORRELATION TIMEOUT DROP, DROP
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO paid_orders
     SET order_id = left.order_id,
         amount = right.amount,
@@ -1038,7 +1038,7 @@ tasks too, and no snapshot or replica keeps them.
 ## Reingestor
 
 A reingestor transforms records and can change how they are grouped. Each route uses
-`UNBRANCHED` or constructs a key with `BRANCHED BY <parametrizer> SET ...`. The named
+`UNPARAMETRIZED` or constructs a key with `PARAMETRIZED BY <parametrizer> SET ...`. The named
 parametrization must match the destination relay and be distinct from every input relay's
 parametrization.
 
@@ -1048,7 +1048,7 @@ CREATE REINGESTOR repartition_events
   USING MATERIALIZED STATE profiles REQUIRED WAIT
   TO by_user_events
     INHERIT ALL
-    BRANCHED BY by_user
+    PARAMETRIZED BY by_user
     SET tenant = message.tenant,
         user_id = message.user_id
     FLUSH IMMEDIATE
@@ -1078,7 +1078,7 @@ ALTER REINGESTOR repartition_events
   SET DETACHED,
   REPLACE ROUTE TO by_user_events
     INHERIT ALL
-    BRANCHED BY by_user
+    PARAMETRIZED BY by_user
     SET tenant = message.tenant,
         user_id = message.user_id
     FLUSH IMMEDIATE
@@ -1086,8 +1086,8 @@ ALTER REINGESTOR repartition_events
 ```
 
 The input, collection, filter, attachment, and materialized-state forms are the same as for
-junctions. Branching is set on each route. Added and replaced routes declare
-`BRANCHED BY <parametrizer> SET ...` or `UNBRANCHED` for their destination.
+junctions. Parametrization is set on each route. Added and replaced routes declare
+`PARAMETRIZED BY <parametrizer> SET ...` or `UNPARAMETRIZED` for their destination.
 
 Every reingestor change uses entity pause because inputs, route construction, attachment, and
 dependency changes affect its relay consumers or branch-entrypoint wiring. Nervix gates both old
@@ -1108,7 +1108,7 @@ Generators run from a materialized relay on a domain-clock cadence. Their routes
 CREATE GENERATOR synth_notifications
   USING MATERIALIZED STATE notifications
   EACH 100ms
-  UNBRANCHED
+  UNPARAMETRIZED
   TO generated_notifications
     SET user_id = relay_state.notifications.user_id,
         amount = relay_state.notifications.amount
@@ -1124,7 +1124,7 @@ execution snapshot taken after the materialized-state read.
 ### Altering Generators
 
 `ALTER GENERATOR` supports `SET MATERIALIZED STATE <relay>`, `SET EACH <duration>`,
-`SET BRANCHED BY <parametrizer>`, `SET UNBRANCHED`, and the ordered `ADD ROUTE`, `DROP ROUTE`, and
+`SET PARAMETRIZED BY <parametrizer>`, `SET UNPARAMETRIZED`, and the ordered `ADD ROUTE`, `DROP ROUTE`, and
 `REPLACE ROUTE` operations:
 
 ```plexus
@@ -1181,6 +1181,6 @@ ordinary `SET`, so deterministic scalar functions, casts, unary expressions, bin
 and ordered reads of earlier error-record assignments are supported. Window aggregates and
 side-effect functions are not available in error construction.
 
-The error relay must declare the same exact parametrizer as the source route, or be unbranched
-when the source is unbranched. A rejected binding identifies the node, source route, error relay,
+The error relay must declare the same exact parametrizer as the source route, or be unparametrized
+when the source is unparametrized. A rejected binding identifies the node, source route, error relay,
 and both parametrizers.

@@ -26,7 +26,7 @@ use nervix_client_wire::{
 use nervix_models::{
     CanonicalPlexusError, CodecDirection, CreateParametrizer, CreateRelay, CreateSchema,
     DomainName, IngestorEntityKind, Model, ModelIndex, ModelKind, NodeRef, ParametrizerName,
-    RelayBranching, RelayName, RelayQuestion, RequestedResourceVersion, ResourceName,
+    RelayName, RelayParametrization, RelayQuestion, RequestedResourceVersion, ResourceName,
     ResourceVersionStatus, SchemaField, SchemaName,
 };
 
@@ -113,11 +113,11 @@ impl<'a> ConfiguredQuery<'a> {
             ChoiceTarget::IngestCodec => {
                 ConfiguredQuestion::DirectedCodecs(CodecDirection::Decoding)
             }
-            ChoiceTarget::IngestUnbranchedRelay => {
+            ChoiceTarget::IngestUnparametrizedRelay => {
                 ConfiguredQuestion::CompatibleRelays(RelayQuestion::OnBranch(None))
             }
-            ChoiceTarget::IngestBranchedRelay => {
-                return Self::ingest_branched_relays(request.dependencies());
+            ChoiceTarget::IngestParametrizedRelay => {
+                return Self::ingest_parametrized_relays(request.dependencies());
             }
             ChoiceTarget::BranchField => return Self::branch_fields(request.dependencies()),
             ChoiceTarget::ProcessorCompatibleInputRelay => {
@@ -254,7 +254,7 @@ impl<'a> ConfiguredQuery<'a> {
         })
     }
 
-    fn ingest_branched_relays(dependencies: &'a [ChoiceSelection]) -> Option<Self> {
+    fn ingest_parametrized_relays(dependencies: &'a [ChoiceSelection]) -> Option<Self> {
         let [
             ChoiceSelection {
                 value: ChoiceValue::Domain(domain),
@@ -298,8 +298,8 @@ impl<'a> ConfiguredQuery<'a> {
         })
     }
 
-    /// A generator's materialized relays: the domain alone asks for unbranched ones, and the
-    /// domain followed by a branch for ones branched by exactly that branch.
+    /// A generator's materialized relays: the domain alone asks for unparametrized ones, and the
+    /// domain followed by a branch for ones parametrized by exactly that branch.
     fn generator_materialized_relays(dependencies: &'a [ChoiceSelection]) -> Option<Self> {
         match dependencies {
             [
@@ -957,11 +957,13 @@ impl ModelCandidate {
     }
 
     fn relay(relay: &CreateRelay) -> Result<Self, ChoiceStatus> {
-        let branching = match &relay.branching {
-            RelayBranching::Unbranched => "unbranched".to_string(),
-            RelayBranching::BranchedBy { parametrizer } => format!("branched by {parametrizer}"),
+        let parametrization = match &relay.parametrization {
+            RelayParametrization::Unparametrized => "unparametrized".to_string(),
+            RelayParametrization::ParametrizedBy { parametrizer } => {
+                format!("parametrized by {parametrizer}")
+            }
         };
-        let mut detail = format!("schema {} · {branching}", relay.schema);
+        let mut detail = format!("schema {} · {parametrization}", relay.schema);
         if relay.materialized_state.is_some() {
             detail.push_str(" · materialized");
         }
@@ -991,7 +993,7 @@ mod tests {
         CreateRelay, CreateSchema, CreateSignalingProtocol, CreateVhost, CreateWireSchema,
         DomainName, FieldName, HttpIngestorEntity, JsonType, KafkaIngestorEntity,
         MaterializedRelayState, Model, ModelKind, ModelName, NodeRef, ParametrizerEviction,
-        ParametrizerName, ParseAsType, RelayBranching, RelayName, RelayQuestion,
+        ParametrizerName, ParseAsType, RelayName, RelayParametrization, RelayQuestion,
         RequestedResourceVersion, ResourceName, ResourceUpload, ResourceUploadIdentity,
         ResourceUploadKey, ResourceUploadState, ResourceUploads, ResourceVersionCounter,
         ResourceVersionStatus, SchemaField, SchemaName, SignalingProtocolName,
@@ -1022,7 +1024,7 @@ mod tests {
     fn relay(
         name: &str,
         schema: &str,
-        branching: RelayBranching,
+        parametrization: RelayParametrization,
         materialized_state: Option<MaterializedRelayState>,
     ) -> Model<RequestedResourceVersion> {
         Model::Relay(CreateRelay {
@@ -1030,7 +1032,7 @@ mod tests {
             name: RelayName::parse(name).assured("the test relay names are valid"),
             schema: SchemaName::parse(schema).assured("the test schema names are valid"),
             buffer: NonZeroUsize::MIN,
-            branching,
+            parametrization,
             materialized_state,
         })
     }
@@ -1076,14 +1078,19 @@ mod tests {
                 relay(
                     "orders",
                     "order_record",
-                    RelayBranching::branched_by(tenant),
+                    RelayParametrization::parametrized_by(tenant),
                     Some(MaterializedRelayState::LastByTimestamp),
                 ),
-                relay("audit", "order_record", RelayBranching::unbranched(), None),
+                relay(
+                    "audit",
+                    "order_record",
+                    RelayParametrization::unparametrized(),
+                    None,
+                ),
                 relay(
                     "dangling",
                     "missing_record",
-                    RelayBranching::unbranched(),
+                    RelayParametrization::unparametrized(),
                     None,
                 ),
             ],
@@ -1168,8 +1175,8 @@ mod tests {
             ),
             ["tenant"]
         );
-        let branched = ChoiceLookupRequest::new(
-            ChoiceTarget::IngestBranchedRelay,
+        let parametrized = ChoiceLookupRequest::new(
+            ChoiceTarget::IngestParametrizedRelay,
             vec![
                 ChoiceSelection {
                     value: ChoiceValue::Domain(domain()),
@@ -1181,14 +1188,14 @@ mod tests {
             String::new(),
         );
         assert_eq!(
-            ConfiguredQuery::of(&branched).map(|query| query.question),
+            ConfiguredQuery::of(&parametrized).map(|query| query.question),
             Some(ConfiguredQuestion::CompatibleRelays(
                 RelayQuestion::OnBranch(Some(parametrizer))
             )),
         );
         let key_fields = ChoiceLookupRequest::new(
             ChoiceTarget::BranchField,
-            branched.dependencies().to_vec(),
+            parametrized.dependencies().to_vec(),
             String::new(),
         );
         assert_eq!(
@@ -1213,37 +1220,37 @@ mod tests {
             relay(
                 "input",
                 "order_record",
-                RelayBranching::branched_by(tenant.clone()),
+                RelayParametrization::parametrized_by(tenant.clone()),
                 None,
             ),
             relay(
                 "same_contract",
                 "order_record",
-                RelayBranching::branched_by(tenant.clone()),
+                RelayParametrization::parametrized_by(tenant.clone()),
                 None,
             ),
             relay(
                 "other_schema",
                 "other_record",
-                RelayBranching::branched_by(tenant.clone()),
+                RelayParametrization::parametrized_by(tenant.clone()),
                 None,
             ),
             relay(
                 "other_branch",
                 "order_record",
-                RelayBranching::unbranched(),
+                RelayParametrization::unparametrized(),
                 None,
             ),
             relay(
                 "state",
                 "other_record",
-                RelayBranching::branched_by(tenant.clone()),
+                RelayParametrization::parametrized_by(tenant.clone()),
                 Some(MaterializedRelayState::LastByTimestamp),
             ),
             relay(
-                "unbranched_state",
+                "unparametrized_state",
                 "other_record",
-                RelayBranching::unbranched(),
+                RelayParametrization::unparametrized(),
                 Some(MaterializedRelayState::LastByTimestamp),
             ),
         ];
@@ -1326,31 +1333,31 @@ mod tests {
             relay(
                 "tenant_state",
                 "notification",
-                RelayBranching::branched_by(tenant.clone()),
+                RelayParametrization::parametrized_by(tenant.clone()),
                 Some(MaterializedRelayState::LastByTimestamp),
             ),
             relay(
                 "tenant_plain",
                 "notification",
-                RelayBranching::branched_by(tenant.clone()),
+                RelayParametrization::parametrized_by(tenant.clone()),
                 None,
             ),
             relay(
                 "region_state",
                 "notification",
-                RelayBranching::branched_by(region),
+                RelayParametrization::parametrized_by(region),
                 Some(MaterializedRelayState::LastByTimestamp),
             ),
             relay(
                 "flat_state",
                 "notification",
-                RelayBranching::unbranched(),
+                RelayParametrization::unparametrized(),
                 Some(MaterializedRelayState::LastByTimestamp),
             ),
             relay(
                 "flat_plain",
                 "notification",
-                RelayBranching::unbranched(),
+                RelayParametrization::unparametrized(),
                 None,
             ),
         ];
@@ -1645,11 +1652,11 @@ mod tests {
         assert_eq!(orders.value, ChoiceValue::Model(relay_node("orders")));
         assert_eq!(
             orders.presentation.detail.as_deref(),
-            Some("schema order_record · branched by by_tenant · materialized")
+            Some("schema order_record · parametrized by by_tenant · materialized")
         );
         assert_eq!(
             relays.choices[0].presentation.detail.as_deref(),
-            Some("schema order_record · unbranched")
+            Some("schema order_record · unparametrized")
         );
         let branches = configuration()
             .resolve(&ConfiguredQuestion::Parametrizers, "")
@@ -1919,7 +1926,12 @@ mod tests {
         let definitions = |ty| {
             vec![
                 schema("order_record", vec![field("amount", ty, false, false)]),
-                relay("orders", "order_record", RelayBranching::unbranched(), None),
+                relay(
+                    "orders",
+                    "order_record",
+                    RelayParametrization::unparametrized(),
+                    None,
+                ),
             ]
         };
         let fields = || ConfiguredQuestion::RelayFields(relay_node("orders"));

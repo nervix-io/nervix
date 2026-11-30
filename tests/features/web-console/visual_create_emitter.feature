@@ -12,12 +12,12 @@ Feature: Web console visual emitter creation
       CREATE SCHEMA visual_event (message STRING);
       CREATE WIRE JSON SCHEMA visual_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC visual_codec FROM WIRE SCHEMA visual_wire TO SCHEMA visual_event;
-      CREATE RELAY visual_input SCHEMA visual_event UNBRANCHED;
+      CREATE RELAY visual_input SCHEMA visual_event UNPARAMETRIZED;
       CREATE VHOST visual_host visual-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT visual_api CONFIG {
         'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
@@ -118,21 +118,21 @@ Feature: Web console visual emitter creation
       CREATE SCHEMA visual_event (user_id I64, action STRING);
       CREATE WIRE JSON SCHEMA visual_wire MODE STRICT (user_id integer, action string);
       CREATE WIRE JSON CODEC visual_codec FROM WIRE SCHEMA visual_wire TO SCHEMA visual_event;
-      CREATE RELAY visual_input SCHEMA visual_event UNBRANCHED;
+      CREATE RELAY visual_input SCHEMA visual_event UNPARAMETRIZED;
       CREATE VHOST visual_host visual-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT visual_client CONFIG {'bootstrap.servers' = '{{kafka_addr}}'};
       CREATE SCHEMA visual_key (user_id I64);
       CREATE PARAMETRIZER visual_branch SCHEMA visual_key TTL 5m;
-      CREATE RELAY visual_branched SCHEMA visual_event BRANCHED BY visual_branch;
+      CREATE RELAY visual_parametrized SCHEMA visual_event PARAMETRIZED BY visual_branch;
       CREATE HTTP ENDPOINT visual_other_endpoint ON visual_host PATH '/other';
       CREATE HTTP ENDPOINT INGESTOR visual_other_ingest FROM visual_other_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_branched INHERIT ALL BRANCHED BY visual_branch SET user_id = message.user_id
+        TO visual_parametrized INHERIT ALL PARAMETRIZED BY visual_branch SET user_id = message.user_id
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -153,9 +153,9 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-ack-max" is filled with "0"
     And selector ".create-emitter-ack-timeout" is filled with "5s"
     And selector ".create-emitter-add-input" is clicked
-    And selector ".create-emitter-input .create-choice-search" is filled with "visual_branched"
-    Then selector ".create-emitter-input [data-value='visual_branched']" exists
-    When selector ".create-emitter-input [data-value='visual_branched']" is clicked
+    And selector ".create-emitter-input .create-choice-search" is filled with "visual_parametrized"
+    Then selector ".create-emitter-input [data-value='visual_parametrized']" exists
+    When selector ".create-emitter-input [data-value='visual_parametrized']" is clicked
     And selector ".create-emitter-codec .create-choice-search" is filled with "visual_codec"
     Then selector ".create-emitter-codec [data-value='visual_codec']" exists
     When selector ".create-emitter-codec [data-value='visual_codec']" is clicked
@@ -188,12 +188,12 @@ Feature: Web console visual emitter creation
       """
     And http payload is posted to host "visual-emitter-{{test_id}}.example.com" path "/other"
       """
-      {"user_id":43,"action":"branched"}
+      {"user_id":43,"action":"parametrized"}
       """
     Then within "30s" the observed broker receives exactly these payloads
       """
       {"user_id":42,"action":"visual"}
-      {"user_id":43,"action":"branched"}
+      {"user_id":43,"action":"parametrized"}
       """
 
     Examples:
@@ -213,12 +213,12 @@ Feature: Web console visual emitter creation
       CREATE SCHEMA visual_event (user_id I64, action STRING);
       CREATE WIRE JSON SCHEMA visual_wire MODE STRICT (user_id integer, action string);
       CREATE WIRE JSON CODEC visual_codec FROM WIRE SCHEMA visual_wire TO SCHEMA visual_event;
-      CREATE RELAY visual_input SCHEMA visual_event UNBRANCHED;
+      CREATE RELAY visual_input SCHEMA visual_event UNPARAMETRIZED;
       CREATE VHOST visual_host visual-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE POSTGRES CLIENT visual_client POOL SIZE MIN 1 MAX 2 CONFIG {'addr' = '{{postgres_addr}}'};
       """
@@ -287,12 +287,12 @@ Feature: Web console visual emitter creation
       CREATE SCHEMA visual_event (user_id I64, action STRING);
       CREATE WIRE JSON SCHEMA visual_wire MODE STRICT (user_id integer, action string);
       CREATE WIRE JSON CODEC visual_codec FROM WIRE SCHEMA visual_wire TO SCHEMA visual_event;
-      CREATE RELAY visual_input SCHEMA visual_event UNBRANCHED;
+      CREATE RELAY visual_input SCHEMA visual_event UNPARAMETRIZED;
       CREATE VHOST visual_host visual-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE S3 CLIENT visual_client CONFIG {
         'endpoint' = '{{rustfs_addr}}', 'region' = 'us-east-1',
@@ -366,12 +366,12 @@ Feature: Web console visual emitter creation
       CREATE WIRE JSON SCHEMA visual_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC visual_codec FROM WIRE SCHEMA visual_wire TO SCHEMA visual_event;
       CREATE WIRE JSON CODEC visual_input_codec FROM WIRE SCHEMA visual_wire TO SCHEMA visual_secret;
-      CREATE RELAY visual_input SCHEMA visual_secret UNBRANCHED;
+      CREATE RELAY visual_input SCHEMA visual_secret UNPARAMETRIZED;
       CREATE VHOST visual_host visual-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_input_codec
-        TO visual_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT visual_api CONFIG {
         'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
@@ -446,14 +446,14 @@ Feature: Web console visual emitter creation
       CREATE SCHEMA visual_event (message STRING);
       CREATE WIRE JSON SCHEMA visual_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC visual_codec FROM WIRE SCHEMA visual_wire TO SCHEMA visual_event;
-      CREATE RELAY visual_input SCHEMA visual_event UNBRANCHED;
+      CREATE RELAY visual_input SCHEMA visual_event UNPARAMETRIZED;
       CREATE SCHEMA visual_error (reason STRING);
-      CREATE RELAY visual_errors SCHEMA visual_error UNBRANCHED;
+      CREATE RELAY visual_errors SCHEMA visual_error UNPARAMETRIZED;
       CREATE VHOST visual_host visual-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT visual_api CONFIG {
         'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
@@ -523,12 +523,12 @@ Feature: Web console visual emitter creation
       CREATE SCHEMA visual_event (message STRING);
       CREATE WIRE JSON SCHEMA visual_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC visual_codec FROM WIRE SCHEMA visual_wire TO SCHEMA visual_event;
-      CREATE RELAY visual_input SCHEMA visual_event UNBRANCHED;
+      CREATE RELAY visual_input SCHEMA visual_event UNPARAMETRIZED;
       CREATE VHOST visual_host visual-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT visual_api CONFIG {
         'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
@@ -588,12 +588,12 @@ Feature: Web console visual emitter creation
       CREATE SCHEMA visual_event (message STRING);
       CREATE WIRE JSON SCHEMA visual_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC visual_codec FROM WIRE SCHEMA visual_wire TO SCHEMA visual_event;
-      CREATE RELAY visual_input SCHEMA visual_event UNBRANCHED;
+      CREATE RELAY visual_input SCHEMA visual_event UNPARAMETRIZED;
       CREATE VHOST visual_host visual-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT visual_api CONFIG {
         'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
@@ -672,12 +672,12 @@ Feature: Web console visual emitter creation
       CREATE SCHEMA visual_event (message STRING);
       CREATE WIRE JSON SCHEMA visual_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC visual_codec FROM WIRE SCHEMA visual_wire TO SCHEMA visual_event;
-      CREATE RELAY visual_input SCHEMA visual_event UNBRANCHED;
+      CREATE RELAY visual_input SCHEMA visual_event UNPARAMETRIZED;
       CREATE VHOST visual_host visual-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_endpoint ON visual_host PATH '/input';
       CREATE HTTP ENDPOINT INGESTOR visual_ingest FROM visual_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
-        TO visual_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT visual_api CONFIG {
         'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000

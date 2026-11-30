@@ -31,14 +31,14 @@ Feature: A relay owner fails over while another node forwards to it
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY wire_records SCHEMA wire_record BRANCHED BY by_tenant;
+      CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge failover-forward-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR wire_ingestor
         FROM wire_ingress MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
-        BRANCHED BY by_tenant SET tenant = message.tenant
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       RELOCATE RELAY wire_records ONTO NODE {{owner}} IGNORE PREFERENCES;
@@ -103,14 +103,14 @@ Feature: A relay owner fails over while another node forwards to it
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY wire_records SCHEMA wire_record BRANCHED BY by_tenant;
+      CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge failover-forward-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR wire_ingestor
         FROM wire_ingress MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
-        BRANCHED BY by_tenant SET tenant = message.tenant
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       RELOCATE RELAY wire_records ONTO NODE {{owner}} IGNORE PREFERENCES;
@@ -178,14 +178,14 @@ Feature: A relay owner fails over while another node forwards to it
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY wire_records SCHEMA wire_record BRANCHED BY by_tenant;
+      CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge failover-forward-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR wire_ingestor
         FROM wire_ingress MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
-        BRANCHED BY by_tenant SET tenant = message.tenant
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       RELOCATE RELAY wire_records ONTO NODE {{owner}} IGNORE PREFERENCES;
@@ -267,14 +267,14 @@ Feature: A relay owner fails over while another node forwards to it
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY wire_records SCHEMA wire_record BRANCHED BY by_tenant;
+      CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge failover-forward-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR wire_ingestor
         FROM wire_ingress MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
-        BRANCHED BY by_tenant SET tenant = message.tenant
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       RELOCATE RELAY wire_records ONTO NODE {{owner}} IGNORE PREFERENCES;

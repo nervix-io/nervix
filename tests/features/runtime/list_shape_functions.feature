@@ -18,25 +18,25 @@ Feature: List shape functions
       CREATE WIRE JSON CODEC samples_codec FROM WIRE SCHEMA samples_wire TO SCHEMA samples;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY samples SCHEMA samples BRANCHED BY by_tenant;
-      CREATE RELAY retained SCHEMA samples BRANCHED BY by_tenant;
-      CREATE RELAY scored SCHEMA scored BRANCHED BY by_tenant;
+      CREATE RELAY samples SCHEMA samples PARAMETRIZED BY by_tenant;
+      CREATE RELAY retained SCHEMA samples PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge list-inference-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/samples';
       CREATE HTTP ENDPOINT INGESTOR ingest FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING samples_codec
-        TO samples INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO samples INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR retain_sequence FROM samples
-        WIDTH 1 MESSAGES STEP 1 MESSAGES BRANCHED BY by_tenant
+        WIDTH 1 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
         TO retained SET tenant = FIRST(input.tenant), sequence = FIRST(input.sequence)
           ON MESSAGE ERROR LOG;
       CREATE INFERENCER shaped_input FROM retained
         USING RESOURCE inference VERSION 1 FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED
         INPUTS { 'matrix' <tensor_type>[2, 3] = list_reshape(input.sequence, 2, 3) }
         OUTPUT SCHEMA { 'transformed' <tensor_type>[2, 3] }
-        BRANCHED BY by_tenant TO scored SET transformed = transformed
+        PARAMETRIZED BY by_tenant TO scored SET transformed = transformed
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION scored_subscription TO scored;
       START;
@@ -92,17 +92,17 @@ Feature: List shape functions
         absent BOOL
       );
       CREATE JAQ JSON CODEC source_codec TO SCHEMA source WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY sources SCHEMA source UNBRANCHED;
-      CREATE RELAY results SCHEMA result UNBRANCHED;
+      CREATE RELAY sources SCHEMA source UNPARAMETRIZED;
+      CREATE RELAY results SCHEMA result UNPARAMETRIZED;
       CREATE VHOST edge list-shapes-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/shapes';
       CREATE HTTP ENDPOINT INGESTOR ingest
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
-        TO sources INHERIT ALL UNBRANCHED
+        TO sources INHERIT ALL UNPARAMETRIZED
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION shapes FROM sources UNBRANCHED
+      CREATE JUNCTION shapes FROM sources UNPARAMETRIZED
         TO results
           SET id = input.id,
               reshaped = list_reshape(input.matrix, 1, 3, 2),
@@ -141,52 +141,52 @@ Feature: List shape functions
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA source (matrix <matrix_type>, flat <flat_type>, ragged <ragged_type>, width I64, secret <matrix_type> SENSITIVE);
       CREATE SCHEMA result (items <flat_type>);
-      CREATE RELAY sources SCHEMA source UNBRANCHED;
-      CREATE RELAY results SCHEMA result UNBRANCHED;
+      CREATE RELAY sources SCHEMA source UNPARAMETRIZED;
+      CREATE RELAY results SCHEMA result UNPARAMETRIZED;
       """
     When these Plexus commands fail with "list_reshape"
       """
-      CREATE JUNCTION invalid_product FROM sources UNBRANCHED TO results
+      CREATE JUNCTION invalid_product FROM sources UNPARAMETRIZED TO results
         SET items = list_reshape(input.matrix, 5) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "list_reshape"
       """
-      CREATE JUNCTION dynamic_dimension FROM sources UNBRANCHED TO results
+      CREATE JUNCTION dynamic_dimension FROM sources UNPARAMETRIZED TO results
         SET items = list_reshape(input.matrix, input.width) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "list_reshape"
       """
-      CREATE JUNCTION zero_dimension FROM sources UNBRANCHED TO results
+      CREATE JUNCTION zero_dimension FROM sources UNPARAMETRIZED TO results
         SET items = list_reshape(input.matrix, 0) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "list_reshape"
       """
-      CREATE JUNCTION negative_dimension FROM sources UNBRANCHED TO results
+      CREATE JUNCTION negative_dimension FROM sources UNPARAMETRIZED TO results
         SET items = list_reshape(input.matrix, -1) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "list_reshape"
       """
-      CREATE JUNCTION variable_reshape FROM sources UNBRANCHED TO results
+      CREATE JUNCTION variable_reshape FROM sources UNPARAMETRIZED TO results
         SET items = list_reshape(input.ragged, 6) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "list_transpose"
       """
-      CREATE JUNCTION variable_transpose FROM sources UNBRANCHED TO results
+      CREATE JUNCTION variable_transpose FROM sources UNPARAMETRIZED TO results
         SET items = list_transpose(input.ragged) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "list_transpose"
       """
-      CREATE JUNCTION rank_one FROM sources UNBRANCHED TO results
+      CREATE JUNCTION rank_one FROM sources UNPARAMETRIZED TO results
         SET items = list_transpose(input.flat) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "list_flatten"
       """
-      CREATE JUNCTION scalar_elements FROM sources UNBRANCHED TO results
+      CREATE JUNCTION scalar_elements FROM sources UNPARAMETRIZED TO results
         SET items = list_flatten(input.flat) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     And these Plexus commands fail with "would store sensitive data in a non-sensitive output field"
       """
-      CREATE JUNCTION sensitive_shape FROM sources UNBRANCHED TO results
+      CREATE JUNCTION sensitive_shape FROM sources UNPARAMETRIZED TO results
         SET items = list_reshape(input.secret, 6) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
 

@@ -1,22 +1,22 @@
 # Streams And State
 
-`RELAY` declares a named, schedulable runtime node between producers and consumers. Every relay
-has one primary owner, and a relay whose branch declares several partitions has one owner for each
-partition. Only an owner instantiates the relay buffer, branch presence, relay metrics,
+`RELAY` declares a named, schedulable runtime node between producers and consumers. A relay has
+one primary owner for each partition its parametrizer declares. A relay with one partition or
+no parametrizer has one primary owner. Only an owner instantiates the relay buffer, branch presence, relay metrics,
 subscription fan-out, and optional materialized state, each for the keys it owns.
 
 ```plexus
 CREATE IF NOT EXISTS RELAY notifications
   SCHEMA notification
-  UNBRANCHED
+  UNPARAMETRIZED
   CAPACITY 1;
 ```
 
 ## Streams, Branch Keys, And Branches
 
-External feeds commonly contain records for many tenants, users, devices, accounts, or other business groups. Nervix branching lets one declared graph process those groups independently.
-
-Branching is defined by a parametrizer, which names a schema:
+External feeds commonly contain records for many tenants, users, devices, or accounts.
+Parametrization lets one Nervix graph process those groups independently. A parametrizer names the
+schema for the key that identifies a group. Each distinct key gets its own branch of the graph.
 
 - `CREATE PARAMETRIZER by_user SCHEMA user_branch TTL 5m` isolates each user
 - `CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m` isolates each tenant
@@ -36,16 +36,17 @@ canonical declaration.
 
 The same menu has a relay form. It selects the relay's schema and parametrizer from server-backed lists
 of the captured domain, including models staged earlier in the attached transaction, and requires
-an explicit **UNBRANCHED** or **BRANCHED BY** choice. Capacity starts from the default relay buffer,
+an explicit **UNPARAMETRIZED** or **PARAMETRIZED BY** choice. Capacity starts from the default relay buffer,
 and materialized state is none or `LAST BY TIMESTAMP`. `SHOW CREATE RELAY <name>` returns the
 stored relay's canonical declaration, which always states its capacity. See
 [Web Console](client-tools-web-console.md).
 
-Relays select an explicit parametrizer or declare unbranched execution:
+`PARAMETRIZED BY` specifies the relay's parametrizer. `UNPARAMETRIZED` declares one relay without
+a branch key.
 
 ```plexus
-CREATE RELAY notifications SCHEMA notification BRANCHED BY by_tenant_user;
-CREATE RELAY global_notifications SCHEMA notification UNBRANCHED;
+CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_tenant_user;
+CREATE RELAY global_notifications SCHEMA notification UNPARAMETRIZED;
 ```
 
 ## Relay Partitions
@@ -71,7 +72,7 @@ It follows the observed count or folds coordinates into a declared number of gro
 co-producing topics, idle groups and reader placement are described in
 [Inherited Partitions](partitioning.md).
 
-Every relay branched by a branch of several partitions is scheduled as one unit per partition,
+Every relay whose parametrizer declares several partitions is scheduled as one unit per partition,
 partition `0` through `n - 1`. Each partition has its own owner, its own state replicas and its own
 failover. The scheduler spreads a relay's partitions over the eligible nodes, least loaded first and
 then round-robin, so four partitions on three nodes span at least two of them. Placement rules move a
@@ -92,7 +93,7 @@ a partition it owns, and only when the key it decodes lands in that partition. E
 fans its batches out to the relay's runtime consumers of that partition and to every session
 subscription of the relay, so a whole-relay consumer and a subscription receive every partition. One key's records pass through one partition
 owner, which keeps their order; records of different keys in different partitions are not ordered
-with each other. Processors and generators of the branch run one unit per partition, each reading
+with each other. Processors and generators that use the parametrizer run one unit per partition, each reading
 its own partition (see [Processors](processors.md#partitioned-processing)). An emitter reads every
 partition of its input relays unless it declares [instances](emitters.md#emitter-instances): then
 each partition owner delivers that partition only to the instance that serves it.
@@ -101,7 +102,7 @@ each partition owner delivers that partition only to the instance that serves it
 partition after the relay, such as
 `- domain=payments kind=relay name=tenant_events unit=partition:2 owner=node-3 replicas=-`.
 
-An unbranched relay and a relay of a parametrizer with one partition have one owner.
+An unparametrized relay and a relay of a parametrizer with one partition have one owner.
 
 ### Changing the partition count
 
@@ -193,25 +194,25 @@ so later operations may replace values set earlier in the same statement:
 ALTER RELAY notifications
   SET CAPACITY 8,
   SET SCHEMA notification_v2,
-  SET BRANCHED BY by_tenant,
+  SET PARAMETRIZED BY by_tenant,
   SET MATERIALIZED STATE LAST BY TIMESTAMP;
 ```
 
-The available operations are `SET CAPACITY`, `SET SCHEMA`, `SET BRANCHED BY`, `SET UNBRANCHED`,
+The available operations are `SET CAPACITY`, `SET SCHEMA`, `SET PARAMETRIZED BY`, `SET UNPARAMETRIZED`,
 `SET MATERIALIZED STATE LAST BY TIMESTAMP`, and `DROP MATERIALIZED STATE`. Dropping materialized
 state when it is not configured is an error. The registry validates the complete resulting graph,
-so schema or branching changes must be submitted in the same transaction as every dependent model
+so schema or parametrization changes must be submitted in the same transaction as every dependent model
 change needed to make the candidate graph valid.
 
 Capacity changes are dynamically applied to a running domain without replacing the owner buffer
-or its buffered batches. Schema and branching changes use domain pause because Arrow schemas and
+or its buffered batches. Schema and parametrization changes use domain pause because Arrow schemas and
 branch identity are compiled into producers and consumers. Materialized-state add/drop uses entity
 pause: Nervix gates and drains the relay, changes the relay's state-replica membership without
 replacing its owner buffer, advances the state epoch observed by readers, and releases the gate.
 Adding state therefore has no interval in which post-commit records can bypass materialization.
 Dropping state purges the relay's in-memory and persisted materialized records before flow resumes.
 
-An ingestor or reingestor uses `BRANCHED BY <parametrizer>` to compute the branch key for each
+An ingestor or reingestor uses `PARAMETRIZED BY <parametrizer>` to compute the branch key for each
 record. A branch is the runtime execution path for one key. Nervix sends records with the same
 key through that branch.
 
@@ -229,16 +230,16 @@ once per declared relay and may contain interleaved batches from several branche
 
 Runtime branch rules:
 
-- an `INGESTOR` starts a branch for one branch key through `BRANCHED BY <parametrizer>`
+- an `INGESTOR` starts a branch for one branch key through `PARAMETRIZED BY <parametrizer>`
 - normal downstream processors keep the same parametrizer and branch key
 - output routes and forwarders send records to downstream relay names inside the same branch
 - stateful processors keep branch-local state for that group
-- a `REINGESTOR` may consume across a branch boundary and start new downstream branches through `BRANCHED BY <parametrizer>`
+- a `REINGESTOR` may consume across a branch boundary and start new downstream branches through `PARAMETRIZED BY <parametrizer>`
 - an `EMITTER` consumes records across the whole input relay and terminates the branch at an external emitter
 
 `branch` is a reserved namespace, so a relay cannot be named `branch`. Expressions inside a
 branch may read its immutable key with `branch.<key>`. Bare fields never resolve to branch
-fields. Unbranched execution has no `branch.<key>` values, and successful emitter expressions do
+fields. Unparametrized execution has no `branch.<key>` values, and successful emitter expressions do
 not expose the branch scope.
 
 ## Internal Payload Model
@@ -337,7 +338,7 @@ across every branch. If omitted, Nervix uses the default relay buffer.
 
 ## TTL
 
-TTL is a branch contract, not a relay-local setting. `CREATE PARAMETRIZER` declares `TTL <duration>` after `SCHEMA <schema>`. `UNBRANCHED` branch roots do not declare TTL because there are no branches to expire.
+TTL is a branch contract, not a relay-local setting. `CREATE PARAMETRIZER` declares `TTL <duration>` after `SCHEMA <schema>`. `UNPARAMETRIZED` branch roots do not declare TTL because there are no branches to expire.
 
 TTL controls:
 
@@ -383,7 +384,7 @@ Materialized relay state is enabled with:
 ```plexus
 CREATE IF NOT EXISTS RELAY notifications
   SCHEMA notification
-  UNBRANCHED
+  UNPARAMETRIZED
   WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 ```
 
@@ -430,7 +431,7 @@ SHOW RELAY events MATERIALIZED STATE
   FOR BRANCH KEY { tenant = 'alpha' } LIMIT 10 FORMAT TEXT;
 ```
 
-The clauses are ordered: optional `FOR ALL BRANCHES`, `FOR UNBRANCHED` or
+The clauses are ordered: optional `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED` or
 `FOR BRANCH KEY { field = literal, ... }`; optional `LIMIT n` with optional
 `AFTER 'continuation'`; optional `FORMAT TEXT` or `FORMAT JSON`. The default selector reads all
 branches and the default format is text. `LIMIT` is positive and cannot exceed the serving node's
@@ -442,7 +443,7 @@ shares these clauses, the envelope, the continuation rules and the refusals desc
 
 Every successful read carries `CommandOutcome.state`, a typed `StateInspection` envelope. It names
 the domain and relay, complete selected branch/row/Arrow-byte counts, and each execution unit's
-owner, replicas and read origin. Branch counts count branch keys; unbranched state has
+owner, replicas and read origin. Branch counts count branch keys; unparametrized state has
 zero branches even when it has a row. Each origin includes the serving process incarnation, a captured-cut
 fingerprint, generation and revision high-watermarks, and the `live` or `stored` stage. The
 fingerprint includes every captured branch-local state lifetime and its generation/revision; the
@@ -454,7 +455,7 @@ verified Row batches, omitted-row count and positional low/high watermark column
 watermark columns follow the relay's fields as `ingested_at_low_watermark` and
 `ingested_at_high_watermark`. A user payload field with a watermark-like name retains its name and
 type; metadata receives a distinct name. Typed branch keys accompany each
-branched batch. Sensitive payload and branch cells are `Redacted`, exactly as for subscriptions;
+parametrized batch. Sensitive payload and branch cells are `Redacted`, exactly as for subscriptions;
 text renders them as `"<masked>"`. Empty state has zero counts, no row sections and no continuation.
 
 Text prints owner and origin headers followed by the shared subscription Row presentation, one
@@ -462,7 +463,7 @@ line per row. JSON is one document containing the same envelope; cells carry the
 point bits, datetime nanoseconds and base64 bytes, preserving values that ordinary JSON numbers
 cannot express exactly. Programs should read the typed envelope rather than parse text.
 
-Rows are ordered by unit and canonical branch key, with the unbranched execution first. A bounded reply may include a continuation even
+Rows are ordered by unit and canonical branch key, with the unparametrized execution first. A bounded reply may include a continuation even
 when fewer than `LIMIT` rows fit. Resume with the same relay and selector, `LIMIT n AFTER 'token'`.
 Complete counts remain counts of the selected state, not just this page. Tokens bind the committed
 control revision, schema, all captured source lifetimes/origins and the last branch/offset. A changed

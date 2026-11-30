@@ -16,13 +16,13 @@ Feature: Clause keywords written inside expressions
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA reading ( id I64, name STRING, readings <readings_type> );
-      CREATE RELAY sensors SCHEMA reading UNBRANCHED;
-      CREATE RELAY labels SCHEMA reading UNBRANCHED;
-      CREATE RELAY peaks SCHEMA reading UNBRANCHED;
-      CREATE RELAY matched SCHEMA reading UNBRANCHED;
+      CREATE RELAY sensors SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY labels SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY peaks SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY matched SCHEMA reading UNPARAMETRIZED;
       CREATE JUNCTION peak_readings
         FROM sensors WHERE (max(input.readings) > 10)
-        UNBRANCHED
+        UNPARAMETRIZED
         TO peaks INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE CORRELATOR suffix_matches
         LEFT FROM sensors WHERE (right(left.name, 2) = 'ab')
@@ -31,7 +31,7 @@ Feature: Clause keywords written inside expressions
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
-        UNBRANCHED
+        UNPARAMETRIZED
         TO matched SET id = left.id, name = right.name, readings = left.readings
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       SHOW CREATE JUNCTION peak_readings;
@@ -41,7 +41,7 @@ Feature: Clause keywords written inside expressions
       CREATE JUNCTION peak_readings
         FROM sensors WHERE max(input.readings) > 10
         ATTACHED
-        UNBRANCHED
+        UNPARAMETRIZED
         TO peaks
           INHERIT ALL
           FLUSH IMMEDIATE
@@ -61,7 +61,7 @@ Feature: Clause keywords written inside expressions
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
-        UNBRANCHED
+        UNPARAMETRIZED
         TO matched
           SET id = left.id,
               name = right.name,
@@ -76,7 +76,7 @@ Feature: Clause keywords written inside expressions
       CREATE JUNCTION peak_readings
         FROM sensors WHERE max(input.readings) > 10
         ATTACHED
-        UNBRANCHED
+        UNPARAMETRIZED
         TO peaks
           INHERIT ALL
           FLUSH IMMEDIATE
@@ -89,7 +89,7 @@ Feature: Clause keywords written inside expressions
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
-        UNBRANCHED
+        UNPARAMETRIZED
         TO matched
           SET id = left.id,
               name = right.name,
@@ -119,26 +119,26 @@ Feature: Clause keywords written inside expressions
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA reading ( id I64, name STRING, readings <readings_type> );
-      CREATE RELAY sensors SCHEMA reading UNBRANCHED;
-      CREATE RELAY peaks SCHEMA reading UNBRANCHED;
-      CREATE RELAY distinct_readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY ordered_readings SCHEMA reading UNBRANCHED;
+      CREATE RELAY sensors SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY peaks SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY distinct_readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY ordered_readings SCHEMA reading UNPARAMETRIZED;
       CREATE JUNCTION peak_readings
         FROM sensors
         FILTER WHERE max(input.readings) > 10
-        UNBRANCHED
+        UNPARAMETRIZED
         TO peaks INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE DEDUPLICATOR distinct_peaks
         FROM sensors
         DEDUPLICATE ON coalesce(max(input.readings), 0)
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO distinct_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE REORDERER peaks_in_order
         FROM sensors
         BY coalesce(max(input.readings), 0)
         MAX TIME 10s
-        UNBRANCHED
+        UNPARAMETRIZED
         TO ordered_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       SHOW CREATE DEDUPLICATOR distinct_peaks;
       """
@@ -149,7 +149,7 @@ Feature: Clause keywords written inside expressions
         ATTACHED
         DEDUPLICATE ON coalesce(max(input.readings), 0)
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO distinct_readings
           INHERIT ALL
           FLUSH IMMEDIATE
@@ -166,7 +166,7 @@ Feature: Clause keywords written inside expressions
         ATTACHED
         BY coalesce(max(input.readings), 0)
         MAX TIME 10s
-        UNBRANCHED
+        UNPARAMETRIZED
         TO ordered_readings
           INHERIT ALL
           FLUSH IMMEDIATE
@@ -185,7 +185,7 @@ Feature: Clause keywords written inside expressions
         FROM sensors
         DETACHED
         FILTER WHERE concat(input.name, replace(input.name, 'a', 'b')) != ''
-        UNBRANCHED
+        UNPARAMETRIZED
         TO peaks
           INHERIT ALL
           FLUSH IMMEDIATE

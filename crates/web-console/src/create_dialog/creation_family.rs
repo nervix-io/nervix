@@ -180,7 +180,7 @@ impl CreateKind {
             ModelKind::WireCborSchema => ("Wire CBOR schema", "CBOR payload fields"),
             ModelKind::WireAvroSchema => ("Wire AVRO schema", "AVRO payload fields"),
             ModelKind::Parametrizer => ("Parametrizer", "Key schema and lifetime"),
-            ModelKind::Relay => ("Relay", "Schema, branching and capacity"),
+            ModelKind::Relay => ("Relay", "Schema, parametrization and capacity"),
             ModelKind::Codec => ("Codec", "Wire format and schema mapping"),
             ModelKind::SignalingProtocol => ("Signaling protocol", "Ordered connection handshake"),
             ModelKind::Client => ("Client", "External transport configuration"),

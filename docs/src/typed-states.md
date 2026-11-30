@@ -101,10 +101,10 @@ PEM parsing and key consistency are checked at startup before stores or listener
 material is a typed failure, never a substituted identity. The [Client Session Protocol](client-session-protocol.md#native-grpc)
 owns the listener and certificate lifetime.
 
-Materialized relay inspection requires the payload schema and resolved branching from its
+Materialized relay inspection requires the payload schema and resolved parametrization from its
 captured schedule. Incomplete scheduled metadata is an inspection failure, never an empty
 sensitivity set. The prepared sensitivity governs local, stored and remote record rendering;
-the declared unbranched variant has no concrete key to render.
+the declared unparametrized variant has no concrete key to render.
 
 A backup cut's active phase is a typed state. Its completed phase measurements are an ordered
 sequence of typed phases and durations; an empty sequence means the first phase is still active.
@@ -358,7 +358,7 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX DUR CODEC` archive signature identifies the current Model layout, including
+The registry's `NERVIX PARAM CFG` archive signature identifies the current Model layout, including
 the `parametrizer` kind text of the declared entity that defines a parametrization, that union, a
 placement's colocation or node rule with its `FOR` members or domain-wide scope and its
 `REQUIRE NODES`, `PREFER NODES` or `ANY NODE` policy and selector, the ordered `RATE LIMIT` clauses an ingestor body writes, the endpoint kind and an endpoint pause buffer’s response timing, the separate JSON and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec
@@ -386,8 +386,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_cf379c64b869c232_` keyspaces and `ClusterState`
-metadata encoding 65 identify its stored shapes, including the publication revision and targets
+Consensus's `raft_54d83ab724998459_` keyspaces and `ClusterState`
+metadata encoding 67 identify its stored shapes, including the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
@@ -413,7 +413,7 @@ registry's instancing boundary checks native count conversion and the layout of 
 unit entries before materialization. An unaddressable declaration is a typed validation failure;
 its full-width Model remains representable independently of the target's execution capacity. The
 client placement union carries an instance index as an unsigned 64-bit value. Backup format
-major `9` and its unit-bearing record versions own an eight-byte primitive unit rank. The native
+major `10` and its unit-bearing record versions own an eight-byte primitive unit rank. The native
 `NervixKafkaState` checkpoint contains
 positions and an optional applied explicit-start generation. Pending canonical starts and
 subsequent unit-owned progress use that current shape. An unrecognized signature, namespace or
@@ -536,10 +536,10 @@ publication before installation is a distinct connection failure, not a choice o
 The lazy connector waits through the publication primitive; its export connection timeout starts
 only after installation, preserving early startup spans.
 
-**Branching.** A validated branch declaration is either unbranched or carries its named branch
-and resolved schema together. The schema supplies the branch fields and their sensitivity, so a
+**Parametrization.** A parametrized node's validated configuration carries its parametrizer and
+resolved schema together. The schema supplies the branch fields and their sensitivity, so a
 runtime plan cannot pair a present branch schema with an independently missing sensitivity set.
-Unbranched execution has no branch key; a concrete key has a nonempty declared shape. An empty
+Unparametrized execution has no branch key; a concrete key has a nonempty declared shape. An empty
 field list or synthetic root identifier does not select a branch. A concrete key holds only finite
 floats, because the VM turns a non-finite float result into a row error and a non-finite float has
 no canonical text to key a branch by. A record's fields are not held to that rule: a payload number
@@ -552,16 +552,16 @@ branch schema when it holds exactly the schema's fields, each with a value of ex
 type; a missing or undeclared field and a value of another type are distinct
 `BranchKeyShapeError` states naming the field, never a value converted to fit. The subscription
 Row encoder holds each key to its relay's branch with that one check, and a restore holds every
-archived key it installs to the branching its restored entity declares before staging it; see
+archived key it installs to the parametrization its restored entity declares before staging it; see
 [Backup And Restore](./backup-and-restore.md#archived-branch-keys). Materialized-state reads use the
-incoming branch, or the actual unbranched state, and reporting keeps the optional branch
+incoming branch, or the actual unparametrized state, and reporting keeps the optional branch
 identity until the display boundary. The structural ASCII graph projection is domain-free; a
 serialized graph retains its real typed domain.
 
 An emitter's buffered Arrow carrier keeps its typed source relay and optional branch key.
 The relay's declared branch name is fixed, so the pair identifies the exact source branch even if
 another relay uses the same key fields and values. Payload assembly compares the pair before
-combining carriers, and unbranched absence remains `None` throughout buffering and packing. Each
+combining carriers, and unparametrized absence remains `None` throughout buffering and packing. Each
 buffered row is one of three states: pending, carried by a batch payload or prepared request the
 emitter retains, or resolved. A retained payload's members are therefore neither packed or prepared
 again nor mistaken for resolved rows, which a delivered flag could not express.
@@ -572,7 +572,7 @@ fingerprint, never its key values. An attempt is pending or assigned to one cons
 reference and deadline. Retry, timeout or detach makes that reference stale before another
 attempt becomes live. Confirmed ACK, retry and rejection results have bounded retention for
 idempotence and expire independently of the delivery identity. An absent consumer is not encoded
-as an empty consumer id, and an unbranched batch has no synthetic branch fingerprint.
+as an empty consumer id, and an unparametrized batch has no synthetic branch fingerprint.
 
 The Rust client's desired producer and consumer handles have distinct active, interrupted,
 restoring, reopen-required and closed states. An attachment belongs to one session exchange; a
@@ -1062,15 +1062,15 @@ context offers a fresh lookup; only lookup and transport failures are alerts.
 Incomplete schema, branch, relay, and subscription form values stay in browser drafts. The
 completed conversion creates the current schema, branch, or relay Model, with field order,
 optionality, sensitivity, wire format and mode intact, or the current subscription client
-statement. A relay draft's branching starts unselected, a state distinct from unbranched execution,
-so a completed relay is never unbranched by omission; its materialized state is absent until
+statement. A relay draft's parametrization starts unselected, a state distinct from unparametrized execution,
+so a completed relay is never unparametrized by omission; its materialized state is absent until
 `LAST BY TIMESTAMP` is chosen, because a relay without one is itself valid. A schema, branch, or
 relay selection retained after its captured domain changes is explicitly invalid until reselected;
 no empty name or fabricated Model stands for a missing selection.
 
-Junction and reingestor drafts use the same boundary. A junction's branch is unselected until the
-operator chooses unbranched execution or a named branch; a reingestor route separately chooses
-preserve, unbranched, or a named outgoing branch. A materialized dependency remains incomplete
+Junction and reingestor drafts use the same boundary. A junction's parametrization is unselected
+until the operator chooses unparametrized execution or a parametrizer. A reingestor route selects
+its own parametrization. A materialized dependency remains incomplete
 until its relay and absence policy are selected. Ordered input, dependency, assignment, and route
 drafts become the existing semantic Model only when every required choice and expression builds.
 Changing the captured domain or a dependent reference invalidates selected references while
@@ -1236,8 +1236,8 @@ intake; held replies observe the event while later requests observe absence.
 
 A second in-memory decision, the domain's entrypoint plans, resolves every ingestor's connector,
 client, codec and routes and every reingestor's inputs, node filter and routes. It records how a
-route's records get their branch key as one of three states: unbranched, keeping the incoming key,
-or constructing a new key with a lowered program. The two branched states carry the branch and the
+route's records get their branch key as one of three states: unparametrized, keeping the incoming key,
+or constructing a new key with a lowered program. The two parametrized states carry the branch and the
 retention of the relay the route writes, so the branch a route declares and the branch its
 entrypoint retains are one value, and a route whose declaration disagrees with its relay fails
 planning. An ingestor's transport class is read from the one entity it declares rather than stored
@@ -1282,7 +1282,7 @@ Materialized archive descriptors and row identities are archive-owned types. The
 fingerprint binds once to the archived start generation for native storage, independently of the
 installation authority; payload values stay exact-schema Arrow columns. Typed branch identities,
 watermark ordering, counts and framing are validated before those values reach the runtime, and
-each record identity's branch must be a key of the restored relay's branching.
+each record identity's branch must be a key of the restored relay's parametrization.
 
 A captured archive section carries its publication key, content kind and staged artifact as named fields.
 Guest capture retains a selected checkpoint handle until its scheduled generation is checked;

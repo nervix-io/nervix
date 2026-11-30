@@ -1117,7 +1117,7 @@ async fn current_materialized_containers_validate_counts_keys_and_full_consumpti
         (1, 2, vec![], false, "group count"),
         (u64::MAX, 1, vec![], false, "metadata"),
         (2, 1, vec![alpha.clone(), alpha.clone()], false, "duplicate"),
-        (2, 1, vec![None, beta.clone()], false, "unbranched"),
+        (2, 1, vec![None, beta.clone()], false, "unparametrized"),
         (2, 1, vec![alpha.clone()], false, "describes"),
         (
             1,

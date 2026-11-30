@@ -115,12 +115,12 @@ fn expression_references_fill_complete_syntactic_units() {
     let materializer = Materializer::new();
     for case in [
         Case {
-            prefix: "CREATE JUNCTION j FROM incoming UNBRANCHED TO outgoing SET ",
+            prefix: "CREATE JUNCTION j FROM incoming UNPARAMETRIZED TO outgoing SET ",
             label: "ref:expression_target",
             suffix: " FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
         },
         Case {
-            prefix: "CREATE JUNCTION j FROM incoming UNBRANCHED TO outgoing SET x = udf::",
+            prefix: "CREATE JUNCTION j FROM incoming UNPARAMETRIZED TO outgoing SET x = udf::",
             label: "ref:expression_udf",
             suffix: " FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
         },
@@ -153,7 +153,7 @@ fn websocket_upgrade_header_completion_builds_a_literal_header_declaration() {
         .expect("upgrade header names have a literal filler");
     let statement = format!(
         "{prefix} {} = 'fixture' }} MODE NO ACK ON QUIESCE DROP DECODE USING nx_codec TO nx_relay \
-         UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
+         UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
         header.text
     );
     assert_eq!(
@@ -178,8 +178,8 @@ fn endpoint_request_window_completion_builds_both_endpoint_declarations() {
             .expect("the endpoint request window has a bounded positive completion filler");
         let statement = format!(
             "{prefix} {} ACK TIMEOUT 100ms ON QUIESCE REJECT RETRY AFTER 100ms DECODE USING \
-             nx_codec TO nx_relay INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON \
-             GENERAL ERROR LOG;",
+             nx_codec TO nx_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG \
+             ON GENERAL ERROR LOG;",
             literal.text
         );
         assert_eq!(
@@ -197,7 +197,7 @@ fn classify_covers_every_label_shape() {
         Some(SuggestionClass::Keyword)
     );
     assert_eq!(
-        SuggestionClass::classify("BRANCHED BY"),
+        SuggestionClass::classify("PARAMETRIZED BY"),
         Some(SuggestionClass::Keyword)
     );
     assert_eq!(

@@ -1165,7 +1165,7 @@ def run_inspection(session, report):
     for section in license.units[0].sections:
         for field in described(section.schema.fields):
             report(field_line(f"INSPECTION license {section.name}", field))
-    outcome = execute(session, "SHOW RELAY events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;")
+    outcome = execute(session, "SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;")
     inspection = outcome.state_inspection
     assert inspection is not None
     assert inspection.domain == os.environ["NERVIX_PROBE_DOMAIN"]
@@ -1205,7 +1205,7 @@ def run_inspection(session, report):
     assert second.units[0].sections[0].frames[0].row_count == 1
     assert first.json != second.json
     assert "alpha-private" not in first.json and "first-private" not in first.json
-    report("INSPECTION branched rows=2 pages=2")
+    report("INSPECTION parametrized rows=2 pages=2")
     session.__exit__(None, None, None)
     del outcome, refused_outcome, first, second, unit, section, frame
     gc.collect()

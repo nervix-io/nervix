@@ -1092,7 +1092,7 @@ impl Runtime {
                         .remove(&entity)
                         .unwrap_or_default(),
                     execution
-                        .branched_entrypoints
+                        .parametrized_entrypoints
                         .remove(&entity.identifier)
                         .unwrap_or_default(),
                 ),
@@ -1176,8 +1176,8 @@ impl Runtime {
             return Err(Report::new(EntitySwapRestoreError::ExecutionUnavailable));
         };
         execution
-            .branched_entrypoints
-            .extend(runtimes.branched_entrypoints);
+            .parametrized_entrypoints
+            .extend(runtimes.parametrized_entrypoints);
         execution.reingestor_tasks.extend(runtimes.tasks);
         Ok(())
     }
@@ -1299,7 +1299,7 @@ impl Runtime {
                 restore.domain,
                 &relay,
                 plan.capacity,
-                RelaySubscriptionDefinition::new(plan.schema.clone(), plan.branching.clone()),
+                RelaySubscriptionDefinition::new(plan.schema.clone(), plan.parametrization.clone()),
             ))
             .await;
         }

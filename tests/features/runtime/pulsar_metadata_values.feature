@@ -22,7 +22,7 @@ Feature: Pulsar transport metadata values
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA observed UNBRANCHED;
+      CREATE RELAY events SCHEMA observed UNPARAMETRIZED;
       CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC INGESTOR records FROM source TOPIC 'values_{{test_id}}'
         SUBSCRIPTION 'values_{{test_id}}' PROVISIONED TYPE SHARED MODE <mode>
@@ -34,7 +34,7 @@ Feature: Pulsar transport metadata values
               key = metadata.key, ordering_hex = coalesce(hex_encode(metadata.ordering_key), 'absent'),
               producer = metadata.producer_name, sequence_id = metadata.sequence_id,
               redelivery_count = metadata.redelivery_count, property = read_header('Case')
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       """
     And these Pulsar metadata records are published to topic "values_{{test_id}}"
@@ -81,17 +81,17 @@ Feature: Pulsar transport metadata values
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY events SCHEMA timed BRANCHED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA timed PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC INGESTOR records FROM source TOPIC 'windows_{{test_id}}'
         SUBSCRIPTION 'windows_{{test_id}}' PROVISIONED TYPE SHARED MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec TIMESTAMP AT metadata.event_time
         TO events INHERIT ALL SET event_time = metadata.event_time
-          BRANCHED BY by_tenant SET tenant = message.tenant
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR historical FROM events
-        WIDTH 24h DURATION STEP 24h DURATION BRANCHED BY by_tenant
+        WIDTH 24h DURATION STEP 24h DURATION PARAMETRIZED BY by_tenant
         TO summaries SET tenant = FIRST(input.tenant), total = SUM(input.value), event_time = FIRST(input.event_time)
         ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION observations TO summaries;
@@ -144,7 +144,7 @@ Feature: Pulsar transport metadata values
       CREATE SCHEMA observed ( seq I64, message_id STRING OPTIONAL, redelivery_count I64 OPTIONAL );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA observed UNBRANCHED;
+      CREATE RELAY events SCHEMA observed UNPARAMETRIZED;
       CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC INGESTOR records FROM source TOPIC 'redelivery_{{test_id}}'
         SUBSCRIPTION 'redelivery_{{test_id}}' PROVISIONED TYPE SHARED
@@ -152,7 +152,7 @@ Feature: Pulsar transport metadata values
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL
           SET message_id = metadata.message_id, redelivery_count = metadata.redelivery_count
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE PULSAR TOPIC EMITTER forwarded FROM events
         ATTACHED
         TO source TOPIC 'out_{{test_id}}'

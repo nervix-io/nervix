@@ -546,7 +546,7 @@ fn every_kind_report() -> TransactionImpactReport {
         activations: CanonicalImpactSet::new([ActivationImpact {
             node: ImpactNodeCoverage::execution(
                 dropped.clone(),
-                ConcreteBranchCoverage::Unbranched,
+                ConcreteBranchCoverage::Unparametrized,
             ),
             action: ActivationAction::Deactivate,
             attribution: ImpactAttribution::single(operation(1)),
@@ -695,7 +695,7 @@ fn text_names_every_operation_reason_effect_and_outcome() {
         "  effect: topology before nodes=1 edges=0 after nodes=0 edges=0",
         "  effect: ownership move kind=junction name=enrich branches=ALL_OF_PARAMETRIZER \
          parametrizer=tenant from=node-1 to=node-2 operations=1",
-        "  effect: activation DEACTIVATE kind=relay name=retired_events branches=UNBRANCHED \
+        "  effect: activation DEACTIVATE kind=relay name=retired_events branches=UNPARAMETRIZED \
          operations=1",
         "  effect: rebuild OWNERSHIP kind=junction name=enrich branches=SELECTED \
          parametrizer=tenant keys=2 operations=1",

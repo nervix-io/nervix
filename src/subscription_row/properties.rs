@@ -201,7 +201,7 @@ impl ArrowCase {
             .collect();
         let batch = RecordBatch::try_new(StdArc::new(Schema::new(arrow_fields)), columns)
             .assured("generated columns have exactly three rows and declared types");
-        let branched = arbitrary.entropy().flag();
+        let parametrized = arbitrary.entropy().flag();
         let mut branch_fields = Vec::new();
         let mut branch_columns = Vec::new();
         let finite32 = if f32::from_bits(f32_bits).is_finite() {
@@ -239,9 +239,9 @@ impl ArrowCase {
             });
             branch_columns.push(array);
         }
-        let branch = if branched {
+        let branch = if parametrized {
             Some(
-                nervix_client_wire::RowBranch::new(
+                nervix_client_wire::RowParametrization::new(
                     "by_tenant".parse().assured("a branch name"),
                     branch_fields.clone(),
                 )
@@ -252,7 +252,7 @@ impl ArrowCase {
         };
         let mut branches = Vec::new();
         for row in [0, 2, 0] {
-            if !branched {
+            if !parametrized {
                 branches.push(None);
                 continue;
             }

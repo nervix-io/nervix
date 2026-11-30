@@ -507,13 +507,13 @@ Feature: Committed cluster parameters
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA input_schema (id I64);
-      CREATE RELAY input_relay SCHEMA input_schema UNBRANCHED;
+      CREATE RELAY input_relay SCHEMA input_schema UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR input_in
         FROM SCHEMA input_schema
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO input_relay INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO input_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -543,7 +543,7 @@ Feature: Committed cluster parameters
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event_schema (id STRING);
-      CREATE RELAY outgoing SCHEMA event_schema UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event_schema UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
       };
@@ -579,14 +579,14 @@ Feature: Committed cluster parameters
       CREATE SCHEMA event_schema (id STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event_schema;
-      CREATE RELAY incoming SCHEMA event_schema UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event_schema UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
-        DECODE USING event_codec TO incoming INHERIT ALL UNBRANCHED
+        DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "<refusal>"
@@ -608,7 +608,7 @@ Feature: Committed cluster parameters
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
-        DECODE USING event_codec TO incoming INHERIT ALL UNBRANCHED
+        DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
 
@@ -644,14 +644,14 @@ Feature: Committed cluster parameters
       CREATE SCHEMA event_schema (id STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event_schema;
-      CREATE RELAY incoming SCHEMA event_schema UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event_schema UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT api CONFIG {
         'endpoint' = 'ws://127.0.0.1:9', 'connect_timeout_ms' = 60000
       };
       CREATE WEBSOCKETS CONNECTION INGESTOR two_headers FROM api
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
         MODE NO ACK ON QUIESCE DROP
-        DECODE USING event_codec TO incoming INHERIT ALL UNBRANCHED
+        DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "<refusal>"
@@ -673,7 +673,7 @@ Feature: Committed cluster parameters
       CREATE WEBSOCKETS CONNECTION INGESTOR two_headers FROM api
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
         MODE NO ACK ON QUIESCE DROP
-        DECODE USING event_codec TO incoming INHERIT ALL UNBRANCHED
+        DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
 
@@ -694,14 +694,14 @@ Feature: Committed cluster parameters
       CREATE SCHEMA event_schema (id STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event_schema;
-      CREATE RELAY incoming SCHEMA event_schema UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event_schema UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
-        DECODE USING event_codec TO incoming INHERIT ALL UNBRANCHED
+        DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     Then the current leader node is saved as placeholder "leader"

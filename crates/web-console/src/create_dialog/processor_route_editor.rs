@@ -19,7 +19,7 @@ use super::{
     ChoiceControl, CreateSignals, RequestSender,
     choice_group::ChoiceGroup,
     event_target_textarea_value, event_target_value,
-    ingestor_route_draft::{FlushDraft, MessageErrorDraft, RouteBranchDraft},
+    ingestor_route_draft::{FlushDraft, MessageErrorDraft, RouteParametrizationDraft},
     processor_assignment_editor::{AssignmentArea, ProcessorAssignmentRows},
     processor_draft::ProcessorFamily,
     processor_editor::indices,
@@ -88,7 +88,7 @@ pub(super) fn ProcessorRouteEditor(
                         disabled=move || { pending() || draft.get().routes.len() == 1 }
                         on:click=move |_| { draft.update(|state| state.remove_route()); signals.edit(); }>"Remove route"</button>
                 </div>
-                <ProcessorRouteBranchEditor family=family signals=signals request_tx=request_tx session_generation=session_generation />
+                <ProcessorRouteParametrizeditor family=family signals=signals request_tx=request_tx session_generation=session_generation />
                 <ChoiceGroup class_name="create-processor-route-relay" label="Output relay"
                     control=ChoiceControl::ProcessorRouteRelay signals=signals request_tx=request_tx
                     session_generation=session_generation show_detail=true />
@@ -107,7 +107,7 @@ pub(super) fn ProcessorRouteEditor(
 
 /// The active route's branch and its branch key assignments, for the families whose routes choose one.
 #[component]
-fn ProcessorRouteBranchEditor(
+fn ProcessorRouteParametrizeditor(
     family: ProcessorFamily,
     signals: CreateSignals,
     request_tx: RwSignal<Option<RequestSender>>,
@@ -116,29 +116,29 @@ fn ProcessorRouteBranchEditor(
     let draft = signals.processor(family);
     let pending = move || signals.progress.get().is_pending();
     view! {
-        <Show when=move || !family.declares_node_branch() fallback=|| ()>
-            <fieldset class="create-field create-processor-route-branching">
-                <legend>"Route branch"</legend>
-                <button type="button" data-branch="unbranched"
-                    class:active=move || draft.get().active_route().is_some_and(|route| matches!(route.branch, RouteBranchDraft::Unbranched))
+        <Show when=move || !family.declares_node_parametrization() fallback=|| ()>
+            <fieldset class="create-field create-processor-route-parametrization">
+                <legend>"Route parametrization"</legend>
+                <button type="button" data-parametrization="unparametrized"
+                    class:active=move || draft.get().active_route().is_some_and(|route| matches!(route.parametrization, RouteParametrizationDraft::Unparametrized))
                     disabled=pending
                     on:click=move |_| { draft.update(|state| {
                         if let Some(route) = state.active_route_mut() {
-                            route.branch.choose_unbranched();
+                            route.parametrization.choose_unparametrized();
                             if let Some(relay) = &mut route.relay { relay.invalidate(); }
                         }
-                    }); signals.edit(); }>"UNBRANCHED"</button>
-                <button type="button" data-branch="named"
-                    class:active=move || draft.get().active_route().is_some_and(|route| matches!(route.branch, RouteBranchDraft::Branched { .. }))
+                    }); signals.edit(); }>"UNPARAMETRIZED"</button>
+                <button type="button" data-parametrization="parametrized"
+                    class:active=move || draft.get().active_route().is_some_and(|route| matches!(route.parametrization, RouteParametrizationDraft::Parametrized { .. }))
                     disabled=pending
                     on:click=move |_| { draft.update(|state| {
                         if let Some(route) = state.active_route_mut() {
-                            route.branch.choose_branched();
+                            route.parametrization.choose_parametrized();
                             if let Some(relay) = &mut route.relay { relay.invalidate(); }
                         }
-                    }); signals.edit(); }>"Parametrizer"</button>
+                    }); signals.edit(); }>"PARAMETRIZED BY"</button>
             </fieldset>
-            <Show when=move || draft.get().active_route().is_some_and(|route| matches!(route.branch, RouteBranchDraft::Branched { .. })) fallback=|| ()>
+            <Show when=move || draft.get().active_route().is_some_and(|route| matches!(route.parametrization, RouteParametrizationDraft::Parametrized { .. })) fallback=|| ()>
                 <ChoiceGroup class_name="create-processor-route-parametrizer" label="Route parametrizer"
                     control=ChoiceControl::ProcessorRouteParametrizer signals=signals request_tx=request_tx
                     session_generation=session_generation show_detail=true />

@@ -20,16 +20,16 @@ def rows_resting_in_a_window(session: nx.Session, domain: str, unique: str) -> I
     for statement in (
         f"CREATE SCHEMA reading_{unique} ( id U32 );",
         f"CREATE SCHEMA summary_{unique} ( samples I64 );",
-        f"CREATE RELAY readings_{unique} SCHEMA reading_{unique} UNBRANCHED;",
-        f"CREATE RELAY summaries_{unique} SCHEMA summary_{unique} UNBRANCHED;",
+        f"CREATE RELAY readings_{unique} SCHEMA reading_{unique} UNPARAMETRIZED;",
+        f"CREATE RELAY summaries_{unique} SCHEMA summary_{unique} UNPARAMETRIZED;",
         f"""CREATE CLIENT PRODUCER INGESTOR readings_in_{unique}
             FROM SCHEMA reading_{unique}
               MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
             ON QUIESCE SUSPEND
-            TIMESTAMP NOW TO readings_{unique} INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+            TIMESTAMP NOW TO readings_{unique} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
             ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;""",
         f"""CREATE WINDOW PROCESSOR {window} FROM readings_{unique}
-            WIDTH 100 MESSAGES STEP 100 MESSAGES UNBRANCHED
+            WIDTH 100 MESSAGES STEP 100 MESSAGES UNPARAMETRIZED
             TO summaries_{unique} SET samples = COUNT(input.id) ON MESSAGE ERROR LOG;""",
     ):
         completed(session, statement)
@@ -44,7 +44,7 @@ def rows_resting_in_a_window(session: nx.Session, domain: str, unique: str) -> I
 
         def retained() -> bool:
             outcome = execute(
-                session, f"SHOW WINDOW PROCESSOR {window} STATE FOR UNBRANCHED FORMAT JSON;"
+                session, f"SHOW WINDOW PROCESSOR {window} STATE FOR UNPARAMETRIZED FORMAT JSON;"
             )
             inspection = outcome.state_inspection
             return (

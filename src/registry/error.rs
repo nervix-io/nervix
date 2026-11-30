@@ -16,8 +16,8 @@ use std::fmt;
 
 use error_stack::{Context, Report};
 use nervix_models::{
-    BranchSelection, ClientName, ConnectorKind, DomainName, EmitterEntityKind, EndpointName,
-    EndpointType, FieldName, IngestorEntityKind, IngestorMetadataType, ModelKind, ModelName,
+    ClientName, ConnectorKind, DomainName, EmitterEntityKind, EndpointName, EndpointType,
+    FieldName, IngestorEntityKind, IngestorMetadataType, ModelKind, ModelName, NodeParametrization,
     ParametrizerName, ReingestorName, RelayName,
 };
 use nervix_vm::program::WindowAggregateFunction;
@@ -215,7 +215,7 @@ pub(crate) enum ConnectorDeclarationIssue {
         site: EnvelopeValueSite,
         expected: nervix_models::EnvelopeValueType,
     },
-    #[error("PARTITION FROM BRANCH requires branched input; relay '{relay}' is unbranched")]
+    #[error("PARTITION FROM BRANCH requires parametrized input; relay '{relay}' is unparametrized")]
     PartitionRequiresBranch { relay: nervix_models::RelayName },
     #[error("{0}")]
     RateLimit(nervix_models::RateLimitRefusal),
@@ -829,8 +829,8 @@ pub(crate) enum RegistryError {
         node: ModelName,
         route: RelayName,
         error_relay: RelayName,
-        actual_branch: BranchSelection,
-        expected_branch: BranchSelection,
+        actual_branch: NodeParametrization,
+        expected_branch: NodeParametrization,
     },
     #[error(
         "emitter '{emitter}' in domain '{domain}' VALUES target '{target}' for {connector} would \

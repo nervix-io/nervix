@@ -290,7 +290,7 @@ pub(super) fn selected_choice(
             signals.ingestor.get().active_route().is_some_and(|route| {
                 node.kind == ModelKind::Parametrizer
                     && route
-                        .branch
+                        .parametrization
                         .current_parametrizer()
                         .is_some_and(|branch| branch.as_str() == node.identifier.as_str())
             })
@@ -324,7 +324,7 @@ pub(super) fn selected_choice(
             signals.active_processor().is_some_and(|signal| {
                 signal
                     .get()
-                    .branching
+                    .parametrization
                     .current_parametrizer()
                     .is_some_and(|branch| {
                         node.kind == ModelKind::Parametrizer
@@ -345,10 +345,13 @@ pub(super) fn selected_choice(
         (ChoiceControl::ProcessorRouteParametrizer, ChoiceValue::Model(node)) => {
             signals.active_processor().is_some_and(|signal| {
                 signal.get().active_route().is_some_and(|route| {
-                    route.branch.current_parametrizer().is_some_and(|branch| {
-                        node.kind == ModelKind::Parametrizer
-                            && branch.as_str() == node.identifier.as_str()
-                    })
+                    route
+                        .parametrization
+                        .current_parametrizer()
+                        .is_some_and(|branch| {
+                            node.kind == ModelKind::Parametrizer
+                                && branch.as_str() == node.identifier.as_str()
+                        })
                 })
             })
         }
@@ -427,7 +430,9 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
             signals.relay.update(|draft| draft.select_schema(&node));
         }
         (ChoiceControl::RelayParametrizer, ChoiceValue::Model(node)) => {
-            signals.relay.update(|draft| draft.select_branch(&node));
+            signals
+                .relay
+                .update(|draft| draft.select_parametrizer(&node));
         }
         (ChoiceControl::SubscriptionRelay, ChoiceValue::Model(node)) => {
             signals
@@ -543,7 +548,9 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
             });
         }
         (ChoiceControl::IngestRouteParametrizer, ChoiceValue::Model(node)) => {
-            signals.ingestor.update(|draft| draft.select_branch(&node));
+            signals
+                .ingestor
+                .update(|draft| draft.select_parametrizer(&node));
         }
         (ChoiceControl::IngestRouteRelay, ChoiceValue::Model(node)) => {
             signals.ingestor.update(|draft| {
@@ -562,7 +569,7 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
         (ChoiceControl::IngestBranchField, ChoiceValue::Field(field)) => {
             signals.ingestor.update(|draft| {
                 if let Some(route) = draft.active_route_mut() {
-                    route.branch.add_assignment(field);
+                    route.parametrization.add_assignment(field);
                 }
             });
         }
@@ -589,7 +596,7 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
         }
         (ChoiceControl::ProcessorParametrizer, ChoiceValue::Model(node)) => {
             if let Some(signal) = signals.active_processor() {
-                signal.update(|draft| draft.select_branch(&node));
+                signal.update(|draft| draft.select_parametrizer(&node));
             }
         }
         (ChoiceControl::ProcessorStateRelay, ChoiceValue::Model(node)) => {
@@ -616,9 +623,9 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
             if let Some(signal) = signals.active_processor() {
                 signal.update(|draft| {
                     if let Some(route) = draft.active_route_mut() {
-                        let previous = route.branch.current_parametrizer().cloned();
-                        route.branch.select_branch(&node);
-                        if route.branch.current_parametrizer() != previous.as_ref()
+                        let previous = route.parametrization.current_parametrizer().cloned();
+                        route.parametrization.select_parametrizer(&node);
+                        if route.parametrization.current_parametrizer() != previous.as_ref()
                             && let Some(relay) = &mut route.relay
                         {
                             relay.invalidate();
@@ -658,7 +665,7 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
             if let Some(signal) = signals.active_processor() {
                 signal.update(|draft| {
                     if let Some(route) = draft.active_route_mut() {
-                        route.branch.add_assignment(field);
+                        route.parametrization.add_assignment(field);
                     }
                 });
             }
