@@ -29,8 +29,8 @@ use nervix_connector::{
     EmitterBoundedExecution, EmitterEventReporter, EmitterFinish, EmitterFinishError,
     EmitterGeneralErrorHandler, EmitterHost, EmitterNameResolution, EmitterOutwardTls,
     EmitterRecordAcknowledgementServices, EmitterRecordAcknowledgements, EmitterStagingDirectory,
-    EmitterTaskEnd, EmitterTransientErrorStatus, HostServiceError, OutwardTlsPolicy, PooledClient,
-    PooledClientLease,
+    EmitterTaskEnd, EmitterTransientErrorStatus, EntityVerificationError, HostServiceError,
+    MissingExternalEntity, OutwardTlsPolicy, PooledClient, PooledClientLease,
     physical_time::{PhysicalDeadline, actual_utc_now},
 };
 use nervix_models::{DiscardedWorkKind, ExternalErrorCode};
@@ -784,15 +784,19 @@ impl EmitterGeneralErrorHandler for EmitterConnectorContext {
     }
 }
 
-/// How an emitter describes `error`: by the first printable attachment in its chain, which carries
-/// the connector's or task's own description; or else by what its host could not hand it, the
-/// outermost of a service its node does not provide and a client the node could not open, which
-/// name themselves; or else by the error's outermost context.
+/// How an emitter describes `error`. Entity failures name the exact entity. Other failures
+/// use the connector's description, the unavailable host service or client, or the outer context.
 #[cfg_attr(
     nervix_lint,
     nervix::dispatch(reason = "the failure is formatted through its context's Display contract")
 )]
 pub(super) fn emitter_error_message<C: error_stack::Context>(error: &Report<C>) -> String {
+    if let Some(verification) = error.downcast_ref::<EntityVerificationError>() {
+        return verification.to_string();
+    }
+    if let Some(missing) = error.downcast_ref::<MissingExternalEntity>() {
+        return missing.to_string();
+    }
     if let Some(attached) = emitter_attached_message(error) {
         return attached;
     }

@@ -51,8 +51,8 @@ use nervix_tls::OutwardTlsPolicy;
 use thiserror::Error;
 
 use crate::{
-    EmitterPayloadMeasurement, EmitterPayloadObserver, HostServiceError, PooledClient,
-    PooledClientLease, pooled_client::ErasedPooledClientLease,
+    EmitterPayloadMeasurement, EmitterPayloadObserver, EntityVerification, HostServiceError,
+    MissingExternalEntity, PooledClient, PooledClientLease, pooled_client::ErasedPooledClientLease,
 };
 
 /// How many publishes may await confirmation at once, and how long each one may take.
@@ -816,15 +816,25 @@ pub enum EmitterOpenError {
     Initialize { connector: &'static str },
     /// Nervix creates nothing in an external system, so an entity an emitter writes to has to exist
     /// before it starts. A connector reports the entity it looked for rather than creating one.
-    #[error("{kind} '{name}' does not exist")]
+    #[error("{entity}")]
     MissingExternalEntity {
         connector: &'static str,
-        kind: &'static str,
-        name: String,
+        entity: MissingExternalEntity,
     },
 }
 
 impl EmitterOpenError {
+    pub fn missing_external_entity(
+        connector: &'static str,
+        kind: &'static str,
+        name: String,
+    ) -> Self {
+        Self::MissingExternalEntity {
+            connector,
+            entity: MissingExternalEntity { kind, name },
+        }
+    }
+
     pub fn outcome(&self) -> ConnectorOutcome {
         match self {
             Self::InvalidConfiguration { .. } | Self::MissingExternalEntity { .. } => {
@@ -1034,6 +1044,13 @@ pub trait EmitterLifecycle: Send {
     /// Acquires or repairs the transport. Drivers with native reconnect retain their client.
     fn resume(&mut self) -> EmitterLifecycleStep<'_, EmitterResume> {
         EmitterLifecycleStep::ready(Ok(EmitterResume::Ready))
+    }
+
+    /// Checks an operator-provisioned entity through the retained transport after resume.
+    /// Use a bounded, read-only request and keep the cause if it could not answer. Return
+    /// `None` when the emitter performs no separate verification.
+    fn verify_entity(&mut self) -> Option<EntityVerification<'_>> {
+        None
     }
 
     /// Ends this exact instance, after the host has received its finish outcome.

@@ -29,6 +29,22 @@ pub(super) enum EmitterFaultMode {
 }
 
 impl FaultInjection {
+    pub fn install_fake_emitter_topic(
+        &self,
+        emitter: EmitterName,
+        topic: nervix_connector_fake::ProvisionedTopic,
+    ) {
+        self.inner.fake_emitter_topics.insert(emitter, topic);
+    }
+
+    pub fn fake_emitter_topic(
+        &self,
+        emitter: &EmitterName,
+    ) -> Option<nervix_connector_fake::ProvisionedTopic> {
+        let topic = self.inner.fake_emitter_topics.get(emitter)?;
+        Some(topic.clone())
+    }
+
     pub fn fail_emitter(&self, emitter: &str) {
         self.inner
             .emitter_faults

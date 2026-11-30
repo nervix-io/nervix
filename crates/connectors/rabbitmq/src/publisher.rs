@@ -453,11 +453,11 @@ impl RabbitMqChannel {
                 });
             }
         };
-        let missing = EmitterOpenError::MissingExternalEntity {
-            connector: RABBITMQ,
-            kind: "RabbitMQ exchange",
-            name: exchange.as_str().to_string(),
-        };
+        let missing = EmitterOpenError::missing_external_entity(
+            RABBITMQ,
+            "RabbitMQ exchange",
+            exchange.as_str().to_string(),
+        );
         let message = missing.to_string();
         Report::new(error)
             .change_context(missing)
@@ -1691,14 +1691,14 @@ mod tests {
                 "NOT_FOUND - no exchange 'events' in vhost '/'",
             )),
         );
-        assert!(matches!(
+        assert_eq!(
             missing.current_context(),
-            EmitterOpenError::MissingExternalEntity {
-                connector: RABBITMQ,
-                kind: "RabbitMQ exchange",
-                name,
-            } if name == "events"
-        ));
+            &EmitterOpenError::missing_external_entity(
+                RABBITMQ,
+                "RabbitMQ exchange",
+                "events".to_string()
+            ),
+        );
         let leading = missing
             .frames()
             .find_map(|frame| frame.downcast_ref::<String>());

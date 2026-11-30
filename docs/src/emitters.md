@@ -325,6 +325,11 @@ lifecycle observations under `destination:`. Use `incoming_edges` for traffic fr
 [Connector Interaction Metrics](metrics-and-observability.md#connector-interaction-metrics)
 inventory defines the matching Prometheus families and their counting points.
 
+A connector that verifies a provisioned destination checks it before publishing. A missing
+destination appears by kind and name in `DESCRIBE EMITTER`. See
+[Verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities)
+for the checks and their permissions.
+
 ## Publishing modes
 
 Every emitter entity requires `MODE <body>` before its body selection, immediately before
