@@ -34,7 +34,14 @@ pub struct Runner {
     pub compiler: String,
     pub identity: String,
     pub inputs: BTreeMap<String, String>,
+    /// The environment of the Cargo commands the runner starts on [`TOOLCHAIN`], whose compiler
+    /// flags end with [`TOOLCHAIN_RUSTFLAGS`].
     pub environment: BTreeMap<String, String>,
+    /// The environment of a command that selects its own compiler: `environment` with the compiler
+    /// flags the runner's caller set, and no [`TOOLCHAIN_RUSTFLAGS`]. A recipe gives each toolchain
+    /// it builds on that toolchain's flags, none to the stable one, and a nested runner selects
+    /// [`TOOLCHAIN_RUSTFLAGS`] itself.
+    pub caller_environment: BTreeMap<String, String>,
     pub work: PathBuf,
 }
 
@@ -90,7 +97,6 @@ impl Runner {
         );
         environment.insert("NERVIX_RATCHET_ROOT".into(), root.display().to_string());
         environment.insert("CARGO_TARGET_DIR".into(), target.display().to_string());
-        Self::select_toolchain_flags(&mut environment);
         if environment
             .get("NERVIX_NATIVE_COVERAGE_ATTEMPT")
             .is_some_and(|value| !value.is_empty())
@@ -123,6 +129,9 @@ impl Runner {
             _ => library.display().to_string(),
         };
         environment.insert("LD_LIBRARY_PATH".into(), library_path);
+        // The caller's environment is complete: only the toolchain's Cargo commands take more.
+        let caller_environment = environment.clone();
+        Self::select_toolchain_flags(&mut environment);
         let payload = Identity {
             mode: environment["NERVIX_LINT_MODE"].clone(),
             root: root.clone(),
@@ -146,6 +155,7 @@ impl Runner {
             identity,
             inputs,
             environment,
+            caller_environment,
             work,
         })
     }
@@ -167,6 +177,18 @@ impl Runner {
             flags.push(' ');
         }
         flags.push_str(TOOLCHAIN_RUSTFLAGS);
+    }
+
+    /// Runs a recipe of this worktree's justfile, which selects the compiler and the flags of each
+    /// build it starts.
+    pub fn just(&self, recipe: &str) -> Result<()> {
+        process::output(
+            "just",
+            &[recipe.into()],
+            &self.root,
+            &self.caller_environment,
+        )?;
+        Ok(())
     }
 
     pub fn failure(
