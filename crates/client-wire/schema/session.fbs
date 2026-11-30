@@ -1938,12 +1938,12 @@ union StopEnding {
   StopEnforced
 }
 
-/// What a stop's teardown cut. The first five are states of motion, each under the name a waiting
-/// stop lists it by; every other kind is held work that has no saved form yet, or was discarded with
-/// the ingestor session that held it. The counts of the states of motion overlap: a record whose
-/// publish is on the wire is also one of the records its emitter holds to publish and part of the
-/// step in hand that publishes it. A count says what its own state held, and counts of different
-/// states never add up to a number of records.
+/// What a stop's teardown cut. The first five are the states of motion a stop waits for; every other
+/// kind is held work that has no saved form yet, or was discarded with the ingestor session that held
+/// it. The counts of the states of motion overlap: a record whose publish is on the wire is also one
+/// of the records its emitter holds to publish and part of the step in hand that publishes it. A
+/// count says what its own state held, and counts of different states never add up to a number of
+/// records.
 enum StopCutKind : ubyte {
   /// Steps a node had in hand, and batches it had queued, collected or buffered for a route.
   NodeWorkInMotion,
