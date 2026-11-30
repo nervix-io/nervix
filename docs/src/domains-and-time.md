@@ -212,7 +212,7 @@ stop waits. Each count has its own unit:
 | In the answer | What it counts |
 | --- | --- |
 | `steps and batches in hand` | Steps a node was running, and batches it had queued, collected or buffered for a route |
-| `batches being delivered` | Batches a relay held for consumers that take them |
+| `batches being delivered` | Batches a relay held for consumers that take them; a batch waiting for attached and for detached consumers counts once for each of the two |
 | `a relay admitting a batch` | The relay itself, once, when it took a batch while its node looked at what the domain held |
 | `records still to publish` | Records an emitter held to publish, the records of a publish on the wire included; a batch published in part counts whole until the rest of it is published |
 | `publishes on the wire` | Publish attempts an emitter had on the wire, each one attempt however many records it carries |
