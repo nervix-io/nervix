@@ -10,9 +10,9 @@ use crate::{
     processor::Processor,
 };
 
-/// Branch-instance configuration decoded from the host `BranchInit` payload.
+/// Branch configuration decoded from the host `BranchInit` payload.
 ///
-/// One guest instance exists per concrete branch, so everything here is
+/// One guest instance exists per branch, so everything here is
 /// branch-local by construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchContext {
@@ -72,7 +72,7 @@ impl BranchContext {
         &self.init.domain_type
     }
 
-    /// The concrete branch key of this instance as its canonical JSON text, or `None` for the
+    /// The branch key of this instance as its canonical JSON text, or `None` for the
     /// explicit unbranched instance of an unbranched processor.
     pub fn branch_key(&self) -> Option<&[u8]> {
         self.init.branch_key.as_deref()
@@ -106,7 +106,7 @@ impl DomainTime {
 
 /// Handle identifying one guest-requested domain-clock timeout.
 ///
-/// The host issues handles per branch instance, so a handle never outlives the instance that
+/// The host issues handles per branch, so a handle never outlives the instance that
 /// requested it and is never part of saved state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TimeoutHandle(i64);
@@ -143,7 +143,7 @@ impl GuestContext<'_> {
     /// Requests a domain-clock timeout; the host later invokes the
     /// processor's `on_timeout` with the returned handle.
     ///
-    /// The timeout belongs to this branch instance. An instance recreated from saved state starts
+    /// The timeout belongs to this branch. An instance recreated from saved state starts
     /// without it, so request it again from the next callback when the restored state needs it.
     pub fn request_timeout(&self, delay: Duration) -> Result<TimeoutHandle, GuestError> {
         let delay_nanos =

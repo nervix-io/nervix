@@ -16,7 +16,7 @@ Feature: Window processor runtime behavior
       CREATE WIRE JSON SCHEMA window_wire MODE STRICT (tenant string, value integer);
       CREATE WIRE JSON CODEC window_codec FROM WIRE SCHEMA window_wire TO SCHEMA window_input;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX INSTANCES 2 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 2 EVICT LRU;
       CREATE RELAY window_inputs SCHEMA window_input BRANCHED BY by_tenant;
       CREATE RELAY window_outputs SCHEMA window_output BRANCHED BY by_tenant;
       CREATE VHOST edge window-drain-{{test_id}}.example.com;
@@ -93,7 +93,7 @@ Feature: Window processor runtime behavior
       CREATE WIRE JSON SCHEMA window_wire MODE STRICT (tenant string, value integer);
       CREATE WIRE JSON CODEC window_codec FROM WIRE SCHEMA window_wire TO SCHEMA window_input;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX INSTANCES 2 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 2 EVICT LRU;
       CREATE RELAY window_inputs SCHEMA window_input BRANCHED BY by_tenant;
       CREATE RELAY window_outputs SCHEMA window_output BRANCHED BY by_tenant;
       CREATE VHOST edge window-move-{{test_id}}.example.com;
@@ -1012,7 +1012,7 @@ Feature: Window processor runtime behavior
       | 3            | 1             |
 
   @slots_3
-  Scenario Outline: Branched window chains preserve concrete branch keys through output routes
+  Scenario Outline: Branched window chains preserve branch keys through output routes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

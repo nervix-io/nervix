@@ -1013,7 +1013,7 @@ names the rows among them that contain its expected text, so such a failure says
 arrived before its wait began.
 
 The generator cadence assertion checks execution timestamps rather than subscription throughput.
-Every row must preserve the expected source fields and its concrete branch key, timestamps must
+Every row must preserve the expected source fields and its branch key, timestamps must
 increase within each branch, and a complete occurrence has one shared timestamp across both
 branches. Rows from different branches may arrive in either order. Early rows from the first branch
 remain checked while the second branch becomes ready; they do not count as complete occurrences.
@@ -2333,7 +2333,7 @@ assertions and pause release fit inside the handoff budget under concurrent suit
 
 The branch-activity sampling scenario observes each initial input at the correlator through its
 received counter, then waits for the initial branch to disappear from the relay and for the retained
-branch-instance count to reach zero on both the HTTP intake node and the correlator owner. That
+branch count to reach zero on both the HTTP intake node and the correlator owner. That
 count deduplicates a concrete key while any local owner retains it; zero after confirmed receipt
 establishes retirement of the initial state. Each runtime owner has its own physical maintenance
 scan, so relay disappearance does not identify the correlator's scan phase.

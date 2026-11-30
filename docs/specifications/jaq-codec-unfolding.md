@@ -136,7 +136,7 @@ Every message unfolded from a payload is an ordinary ingested message:
   continue.
 - Each route's `INHERIT`, `SET`, and `WHERE` run per message, and `BRANCHED BY` constructs each
   message's branch key from its own fields. Messages from one payload may reach different routes and
-  different concrete branches.
+  different branches.
 - A construction failure is a message error of that message alone, handled by the route's
   `ON MESSAGE ERROR` policy. The other messages of the payload are unaffected.
 - `metadata.<field>`, `read_header`, and `read_headers` describe the source payload, so every
@@ -253,7 +253,7 @@ which remains true for its schemaful codec and is qualified for JAQ-backed codec
    the next payload unaffected.
 6. A payload whose program produces more than 65,536 messages is rejected with a diagnostic naming
    the limit, and the ingestor keeps serving.
-7. Messages of one payload construct different branch keys and reach different concrete branches,
+7. Messages of one payload construct different branch keys and reach different branches,
    each carrying the same source metadata and headers.
 8. A hash map created from a file whose single line unfolds into two entries reports two entries, and
    `LOOKUP` finds both keys.

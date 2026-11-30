@@ -2,7 +2,7 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Relay fan-out, branch-local ingress and outbound ordering, concrete branch
+//! - **Owns.** Relay fan-out, branch-local ingress and outbound ordering, branch
 //!   retention, owner tasks, and materialized relay state.
 //! - **Depends on.** Validated execution graphs, compiled schemas, execution admission, and the
 //!   interconnect dispatcher.
@@ -16,8 +16,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "relay membership and channel installation establish retained concrete branch \
-                  and delivery handles"
+        reason = "relay membership and channel installation establish retained branch and \
+                  delivery handles"
     )
 )]
 
@@ -90,7 +90,7 @@ pub(super) fn addressable_count(configured: NonZeroU64) -> NonZeroUsize {
         .assured("a non-zero configured count is still non-zero at this target's pointer width")
 }
 
-/// The concrete branches this node's owner of one unit of a relay holds, as `DESCRIBE`,
+/// The branches this node's owner of one unit of a relay holds, as `DESCRIBE`,
 /// materialized reads and the console's graph observe them. The unit's owner task alone changes it,
 /// and only when a branch appears, is evicted or expires, or the owner starts or stops.
 pub(super) type RelayBranchPresence = Arc<BranchPresence<BranchKey>>;
@@ -253,7 +253,7 @@ pub(super) struct RelayBoundaryServices {
     pub(super) partitioning: RelayPartitioning,
     /// Where each unit's owner runs, published whole whenever the committed schedule moves one.
     pub(super) owners: ArcSwap<RelayOwnerRoutes>,
-    /// The concrete branches this node's owner of each unit holds, shared with the unit's state
+    /// The branches this node's owner of each unit holds, shared with the unit's state
     /// placement so materialized reads observe the same membership across execution rebuilds.
     pub(super) branch_presences: RelayBranchPresences,
     /// Record ACK roots retain this domain drain tracker after the relay service's borrow ends.
@@ -633,7 +633,7 @@ pub(super) struct RelayOwnerTask {
 }
 
 pub(super) struct RelayOwnerBranchState {
-    /// The concrete branches this owner holds, each with its metric series, and the presence it
+    /// The branches this owner holds, each with its metric series, and the presence it
     /// publishes for them. Dropping it releases the presence.
     #[cfg_attr(
         nervix_lint,
@@ -1561,7 +1561,7 @@ impl RelayBoundaryServices {
         }
     }
 
-    /// The fingerprint of every concrete branch this node's owners of the relay's units hold.
+    /// The fingerprint of every branch this node's owners of the relay's units hold.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2608,7 +2608,7 @@ impl Runtime {
 
     /// Starts the owner task of `unit` of `relay` on this node: its buffer, its branch presence and
     /// retention, its metric series and its fan-out. A partitioned relay has one such task for each
-    /// partition this node owns, and each enforces `CAPACITY`, TTL and `MAX INSTANCES` on the keys
+    /// partition this node owns, and each enforces `CAPACITY`, TTL and `MAX BRANCHES` on the keys
     /// of its own partition only.
     pub(in crate::runtime) fn spawn_relay_owner_task(
         &self,
@@ -2647,7 +2647,7 @@ impl Runtime {
             branch_ttl,
             branch_capacity,
         } = retention;
-        let expiration_scan_interval = self.inner.branch_instance_expiration_scan_interval;
+        let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
         // Claiming before the task starts makes this owner the presence's only publisher from here
         // on: a predecessor that is still ending can no longer change what observers read.
         #[cfg_attr(

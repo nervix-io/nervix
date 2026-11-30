@@ -1,15 +1,15 @@
 //! Processor program instantiation and branch-state binding.
 //!
 //! Layer: data plane.
-//! - **Owns.** Binding each prepared processor program to one unit's concrete branch state.
+//! - **Owns.** Binding each prepared processor program to one unit's branch state.
 //! - **Depends on.** Typed plans, prepared engines and unit-qualified runtime state services.
 //! - **Must not know.** Plexus parsing, semantic Models or placement policy.
 
 use error_stack::{Report, ResultExt as _};
 
-use super::{branch_runtime::BranchInstanceRuntime, *};
+use super::{branch_runtime::BranchLaneRuntime, *};
 
-/// Which executor handle building a concrete branch opens the state its processors retain on.
+/// Which executor handle building a branch opens the state its processors retain on.
 ///
 /// Every opening waits for its places and its room; the opening only chooses whether anyone is told
 /// while it waits.
@@ -32,7 +32,7 @@ impl RetainedStateOpening {
     }
 }
 
-/// The concrete branch a processor node is built for.
+/// The branch a processor node is built for.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ProcessorNodeBranch<'a> {
     /// The scheduled unit that runs the branch.
@@ -770,7 +770,7 @@ impl RelayProcessorTemplate {
     }
 }
 
-impl BranchInstanceTemplate {
+impl BranchTemplate {
     /// Prepare every inferencer's shared definition: its output schema and, for an inferencer
     /// that declares `STATE`, the initial generation every new branch starts from.
     pub(super) async fn prepare_inferencers(
@@ -862,7 +862,7 @@ impl BranchInstanceTemplate {
         key: Option<BranchKey>,
         incarnation: u64,
         opening: &RetainedStateOpening,
-    ) -> error_stack::Result<BranchInstanceRuntime, ProcessorTemplateError> {
+    ) -> error_stack::Result<BranchLaneRuntime, ProcessorTemplateError> {
         let delivery_lifetime = CancellationToken::new();
         let relays = self
             .relays
@@ -1020,7 +1020,7 @@ impl BranchInstanceTemplate {
                 processor_outputs,
             },
         });
-        Ok(BranchInstanceRuntime {
+        Ok(BranchLaneRuntime {
             delivery_lifetime,
             state,
         })

@@ -57,7 +57,7 @@ it does not randomize placement or disable the scheduler's normal heuristics.
 A runtime node has one or more execution units. Unbranched work and a branch with one partition
 have one unit. A branch with several partitions has one unit per partition index. An instanced
 ingestor has one unit per instance index. Each unit has its own primary owner, replicas and
-ownership transition. Concrete branch keys within one partition share that partition's owner.
+ownership transition. Branch keys within one partition share that partition's owner.
 
 Nervix classifies each directed hop before applying its effective policy:
 
@@ -282,7 +282,7 @@ unavailable.
 Colocation rules constrain primary owners. They do not control replica count or replica
 placement; a node rule's requirement restricts every assignment slot, replicas included. An
 ordinary relay has no replicas; a materialized relay's replicas contain only materialized state.
-Concrete branch keys do not have separate placement: their declared partition is the unit of
+Branch keys do not have separate placement: their declared partition is the unit of
 ownership. The scheduler balances primary counts across eligible cluster nodes before comparing
 ordinary assignment load, then uses round-robin ordering to break ties. Replicas do not count as
 additional active consumers. Existing live assignments remain sticky.

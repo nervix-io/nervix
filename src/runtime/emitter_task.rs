@@ -1305,7 +1305,7 @@ impl EmitterTask {
         let task_materialized_state = emitter.materialized_state.clone();
         let retention = EmitterBranchRetention::new(
             &emitter.inputs,
-            runtime.inner.branch_instance_expiration_scan_interval,
+            runtime.inner.branch_expiration_scan_interval,
         );
         let fault_injection = runtime.inner.fault_injection.clone();
         let runtime = runtime.clone();

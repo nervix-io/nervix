@@ -62,7 +62,7 @@ pub(super) enum WindowProcessorError {
     SnapshotArgumentSchema,
     #[error("window snapshot input columns do not match the compiled input schema")]
     SnapshotInputSchema,
-    #[error("window snapshot row belongs to another concrete branch")]
+    #[error("window snapshot row belongs to another branch")]
     SnapshotBranchKey,
     #[error("window snapshot row sequence {found} does not follow sequence {previous}")]
     SnapshotSequence { previous: u64, found: u64 },
@@ -604,7 +604,7 @@ impl WindowProcessorState {
 
     /// Charge retained Arrow allocations, row handles, key storage and every pane's reserved
     /// sketch capacity before changing any state. The branch limit in the model bounds the sum
-    /// across live branches by `MAX INSTANCES * MAX STATE SIZE`.
+    /// across live branches by `MAX BRANCHES * MAX STATE SIZE`.
     pub(super) fn check_admission(
         &self,
         plan: &WindowAccumulatorPlan,

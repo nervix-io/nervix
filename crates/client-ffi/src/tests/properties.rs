@@ -155,7 +155,7 @@ fn check(bytes: &[u8]) {
                     expected
                         .batch()
                         .branch_key()
-                        .assured("concrete branch exists")
+                        .assured("branch exists")
                         .get(column)
                         .assured("key cell exists"),
                 ],

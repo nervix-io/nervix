@@ -262,7 +262,7 @@ Feature: Branched branch expiration
       """
       DESCRIBE RELAY left_events WHERE (user_id = 42);
       """
-    And node "{{correlator_owner}}" observability metric "nervix_branch_instances" with labels eventually equals 1
+    And node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 1
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
@@ -272,7 +272,7 @@ Feature: Branched branch expiration
       """
       DESCRIBE RELAY left_events WHERE (user_id = 42);
       """
-    And node "{{correlator_owner}}" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
@@ -420,7 +420,7 @@ Feature: Branched branch expiration
 
       CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_limited_users SCHEMA user_id_branch TTL 5m MAX INSTANCES 1 EVICT LRU;
+      CREATE IF NOT EXISTS PARAMETRIZER by_limited_users SCHEMA user_id_branch TTL 5m MAX BRANCHES 1 EVICT LRU;
 
       CREATE RELAY notifications SCHEMA notification BRANCHED BY by_limited_users;
 

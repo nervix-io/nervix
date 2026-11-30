@@ -1,4 +1,4 @@
-//! Prepared processor programs and concrete branch execution.
+//! Prepared processor programs and branch execution.
 //!
 //! Layer: data plane.
 //! - **Owns.** Shared compiled processor artifacts and the state of one concrete processor branch.
@@ -42,7 +42,7 @@ use super::{
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
-    registry::{BranchInstanceAckBoundary, BranchedProcessorNodeSpec},
+    registry::{BranchAckBoundary, BranchedProcessorNodeSpec},
     runtime_ack::AckSet,
     runtime_schema::{CompiledSchema, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeValue},
 };
@@ -79,7 +79,7 @@ impl ProcessorPlanRevision {
 pub(super) struct PublishedProcessorPlan {
     pub(super) source: Arc<BranchedProcessorNodeSpec>,
     pub(super) unit_revision: ProcessorUnitRevision,
-    pub(super) template: StdArc<BranchInstanceTemplate>,
+    pub(super) template: StdArc<BranchTemplate>,
 }
 
 /// The state lifetime of one unit, independent of the programs its logical node shares.
@@ -132,13 +132,13 @@ pub(super) struct WasmAckContext {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct BranchInstanceTemplate {
+pub(super) struct BranchTemplate {
     pub(super) revision: ProcessorPlanRevision,
     pub(super) owner: NodeUnitRef,
     pub(super) root_relay: RelayName,
     pub(super) parametrizer: Option<ParametrizerName>,
     pub(super) branch_ttl: Option<Duration>,
-    pub(super) branch_max_instances: Option<NonZeroUsize>,
+    pub(super) branch_max_branches: Option<NonZeroUsize>,
     pub(super) error_policies: ErrorPolicies,
     pub(super) relays: HashMap<RelayName, RelayProcessorRelayTemplate>,
     pub(super) processors: HashMap<ModelName, RelayProcessorTemplate>,
@@ -150,8 +150,8 @@ pub(super) struct BranchInstanceTemplate {
 
 #[derive(Debug, Clone)]
 pub(super) struct IngestorRouteTemplate {
-    pub(super) branch: BranchInstanceTemplate,
-    pub(super) ack_boundary: BranchInstanceAckBoundary,
+    pub(super) branch: BranchTemplate,
+    pub(super) ack_boundary: BranchAckBoundary,
     pub(super) flush_policy: RuntimeFlushPolicy,
 }
 
@@ -1181,7 +1181,7 @@ pub(super) struct WasmFlushContext<'a> {
 }
 
 /// The guest module of the one resource version a WASM processor pins, compiled once and shared
-/// by every branch instance of the processor.
+/// by every branch of the processor.
 #[derive(Clone)]
 pub(super) struct WasmCompiledBranchProcessor {
     pub(super) compiled: Arc<CompiledWasmProcessor>,

@@ -140,6 +140,92 @@ fn every_cargo_command_selects_the_stable_trait_solver_after_the_callers_flags()
     );
 }
 
+/// Records what a recipe invocation receives, in place of `just`.
+const JUST: &str = r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+observed = {key: os.environ.get(key) for key in ['RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_DIR']}
+invocation = {'arguments': sys.argv[1:], 'directory': os.getcwd(), 'environment': observed}
+state = pathlib.Path(os.environ['NERVIX_TEST_ROOT']) / 'target'
+(state / 'just.json').write_text(json.dumps(invocation))
+"#;
+
+#[test]
+fn a_recipe_receives_the_callers_flags_without_the_toolchains() {
+    for encoded in [None, Some("-C\u{1f}debuginfo=1")] {
+        let mut fixture = Harness::new();
+        prepare(&mut fixture);
+        executable(&fixture.path("bin/just"), JUST);
+        fixture.set("RUSTFLAGS", "--cfg tokio_unstable");
+        if let Some(encoded) = encoded {
+            fixture.set("CARGO_ENCODED_RUSTFLAGS", encoded);
+        }
+        let captured = capture(&fixture);
+        captured
+            .just("typed-ratchet-build")
+            .assured("the recipe fixture succeeds");
+        let invocation: serde_json::Value =
+            io::read(&fixture.path("just.json")).assured("the recipe recorded its invocation");
+        assert_eq!(
+            invocation["arguments"],
+            serde_json::json!(["typed-ratchet-build"])
+        );
+        assert_eq!(invocation["directory"], captured.root.display().to_string());
+        let received = &invocation["environment"];
+        assert_eq!(received["RUSTFLAGS"], "--cfg tokio_unstable");
+        if let Some(encoded) = encoded {
+            assert_eq!(received["CARGO_ENCODED_RUSTFLAGS"], encoded);
+        }
+        assert_eq!(
+            received["CARGO_TARGET_DIR"],
+            captured.target.display().to_string()
+        );
+    }
+}
+
+#[test]
+fn a_nested_runner_selects_the_toolchains_flags_once_and_keeps_its_parents_identity() {
+    let mut fixture = Harness::new();
+    prepare(&mut fixture);
+    fixture.set("RUSTFLAGS", "--cfg tokio_unstable");
+    let parent = capture(&fixture);
+    let nested = Runner::from_environment(
+        fixture.directory.path(),
+        &fixture.path(""),
+        false,
+        parent.caller_environment.clone(),
+    )
+    .assured("the nested runner reads the same isolated inputs");
+    assert_eq!(
+        nested.environment["RUSTFLAGS"],
+        "--cfg tokio_unstable -Znext-solver=coherence"
+    );
+    assert_eq!(nested.identity, parent.identity);
+}
+
+#[test]
+fn the_callers_environment_differs_from_the_runners_only_in_its_compiler_flags() {
+    for (key, value) in [
+        ("RUSTFLAGS", "--cfg tokio_unstable"),
+        ("CARGO_ENCODED_RUSTFLAGS", "-C\u{1f}debuginfo=1"),
+    ] {
+        let mut fixture = Harness::new();
+        prepare(&mut fixture);
+        fixture.set("NERVIX_NATIVE_COVERAGE_ATTEMPT", "current-attempt");
+        fixture.set(key, value);
+        let captured = capture(&fixture);
+        let mut expected = captured.environment.clone();
+        expected.insert(key.into(), value.into());
+        assert_eq!(captured.caller_environment, expected);
+    }
+    // Without flags of the caller's own, only the selection is absent.
+    let mut fixture = Harness::new();
+    prepare(&mut fixture);
+    let captured = capture(&fixture);
+    let mut expected = captured.environment.clone();
+    expected.remove("RUSTFLAGS");
+    assert_eq!(captured.caller_environment, expected);
+}
+
 #[test]
 fn every_authored_input_extension_driver_compiler_and_binary_digest_invalidates() {
     let mut fixture = Harness::new();

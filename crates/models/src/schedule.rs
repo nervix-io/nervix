@@ -827,7 +827,7 @@ impl ScheduledNode {
         self.sole_unit()?.wasm_state_recoveries.as_ref()
     }
 
-    /// The execution unit of a concrete branch, using the same fingerprint seed as data routing.
+    /// The execution unit of a branch, using the same fingerprint seed as data routing.
     pub fn unit_of_branch(&self, branch: Option<&BranchKeyFingerprint>) -> Option<Unit> {
         self.unit_of_key(branch, None)
     }
@@ -1025,7 +1025,7 @@ impl ScheduledNode {
         }
     }
 
-    /// Start a new guest-state lifetime for one concrete branch of this WASM processor, leaving every
+    /// Start a new guest-state lifetime for one branch of this WASM processor, leaving every
     /// other branch in the lifetime it has.
     pub fn begin_wasm_branch_state_generation(&mut self, branch: BranchKeyFingerprint) {
         for identity in self.units_for_wasm_state_scope(&WasmStateResetScope::Branch(branch)) {

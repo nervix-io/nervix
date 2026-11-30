@@ -104,7 +104,7 @@ impl ProcessorFamily {
         self.reads_inputs()
     }
 
-    /// Whether the family's routes offer the concrete branch's key fields to assign beside the
+    /// Whether the family's routes offer the branch's key fields to assign beside the
     /// fields they generate, as generator, inferencer and WASM processor routes do.
     pub(super) fn offers_branch_key_references(self) -> bool {
         match self {
@@ -850,7 +850,7 @@ impl ProcessorDraft {
         self.insert_into_last_assignment(&reference);
     }
 
-    /// Appends `field` of the concrete branch's key to the last assignment of the active route.
+    /// Appends `field` of the branch's key to the last assignment of the active route.
     pub(super) fn insert_branch_key_reference(&mut self, field: FieldName) {
         let reference = InsertedReference::Field(FieldReference::scoped(FieldScope::Branch, field));
         self.insert_into_last_assignment(&reference);

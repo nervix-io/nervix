@@ -51,9 +51,8 @@ use fjall::Database;
 use futures_util::{future::BoxFuture, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::{ApproxInto as _, CheckedApproxInto as _};
-use nervix_branch_instances::{
-    BranchInstanceRegistry, BranchInstanceSnapshotEntry, BranchPresence, GetOrCreateBranchInstance,
-    OwnedBranches,
+use nervix_branches::{
+    BranchPresence, BranchRegistry, BranchSnapshotEntry, GetOrCreateBranch, OwnedBranches,
 };
 use nervix_checkpoint_replication::{Announcer, AnnouncerStep, CheckpointReplication};
 use nervix_dns::DnsResolver;
@@ -171,7 +170,7 @@ use crate::{
         RuntimeMetrics, RuntimeMetricsSnapshot,
     },
     registry::{
-        BranchInstanceAckBoundary, BranchedNodeSpecs, BranchedProcessorNodeSpec,
+        BranchAckBoundary, BranchedNodeSpecs, BranchedProcessorNodeSpec,
         BranchedProcessorOperationSpec, BranchedProcessorOutputSpec, BranchedProcessorOutputsSpec,
         BranchedProcessorSpec, ClientIngestorStartPlan, DomainActivationPlan,
         DynamicExecutionUpdate, EndpointIntakeStartPlan, EndpointRequestPlan, EntitySwapExecution,
@@ -427,7 +426,7 @@ use branch_runtime::{
     BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedBatchWaitContext,
     MaterializedDomainHandles, ParkedMaterializedBatch, PendingMaterializedBatch, RouteStop,
     branch_lru_placement, flush_branch_junction, internal_processor_error_policies,
-    persist_branch_instance_lru_snapshot, publish_branch_instance_lru_snapshot,
+    persist_branch_lru_snapshot, publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
 pub(crate) use client_emitter::{
@@ -637,7 +636,7 @@ use processor_template::{
     RetainedStateOpening, wasm_guest_call_schemas, wasm_instance_next_deadline,
 };
 use processors::{
-    BranchInstanceTemplate, CompiledCorrelatorOutputProgram, CompiledCorrelatorWhereProgram,
+    BranchTemplate, CompiledCorrelatorOutputProgram, CompiledCorrelatorWhereProgram,
     CompiledInferencerInputProgram, CompiledReordererProgram, CompiledWindowAggregateProgram,
     CorrelatorBranchState, CorrelatorPendingMessage, FilterMapPlan, IngestorRouteTemplate,
     JunctionFlushContext, PlannedGeneralError, PlannedGeneralFailure, PlannedGeneralResult,
@@ -711,8 +710,8 @@ use test_fixtures::{
     TWO_ITEM_TEST_CHANNEL_CAPACITY, TestIngestHeaders, TestWindow, accepted_large_value_batch,
     accepted_work_after_cpu_room, accepted_zero_charge_work_after_cpu_room,
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
-    branch_lifecycle_snapshot, branch_model, branched_by, concrete_branch_key, construction,
-    domain, execute_filter_map_for_test, expression, ingest_metadata_for_test,
+    branch_key, branch_lifecycle_snapshot, branch_model, branched_by, construction, domain,
+    execute_filter_map_for_test, expression, ingest_metadata_for_test,
     install_test_domain_execution, install_unpaced_test_domain, junction_branch_template,
     key_label, named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings,
     paced_domain_state, planned_entrypoints_for_test, processor_branched_by,

@@ -102,7 +102,7 @@ pre-engagement failure.
 | Required level | Typed scope | What it requires before the step's effect |
 | --- | --- | --- |
 | `DYNAMIC` | `NO_PAUSE` | No execution gate or domain drain. Configuration, listener, or activation work may still be required. |
-| `ENTITY_PAUSE` | One named subgraph, its concrete branch coverage, and admission relay gates | Hold new admission at those boundaries and drain the affected work while unrelated graph traffic continues. |
+| `ENTITY_PAUSE` | One named subgraph, its branch coverage, and admission relay gates | Hold new admission at those boundaries and drain the affected work while unrelated graph traffic continues. |
 | `DOMAIN_PAUSE` | The owning domain | Stop domain intake and generators and drain all attached execution work before publication. |
 
 The pause requirement is a typed `NO_PAUSE`, `SUBGRAPH`, or `DOMAIN` value. The displayed level is
@@ -230,7 +230,7 @@ revision; it does not change the committed step's impact report.
 | On a running graph, change a relay's capacity, then add an optional field to its schema in the same consecutive model run. | Capacity alone is dynamic, but the run changes a schema. Its single step is `DOMAIN_PAUSE`, with both operations attributed to the affected result. |
 | Add an optional schema field, then drop that field in the same model run. | The base and final graph match. The run is a `DYNAMIC` no-op even though the operations keep their individual contributions and ordered reasons. |
 | Change the keys of two deduplicators on independent relay paths in one run. | Both contribute `ENTITY_PAUSE`; the step's subgraph is the union of the two path scopes. If both paths share an admission relay, that gate appears once with both operation numbers. Unrelated paths stay outside the paused subgraph. |
-| Reset one concrete branch of a WASM processor, then change an unrelated deduplicator key across its declared branch. | These are separate `ENTITY_PAUSE` steps. The reset retains selected-key coverage while the model step covers every key of its own branch; the transaction summary unions their two subgraphs without broadening the reset to all branches. |
+| Reset one branch of a WASM processor, then change an unrelated deduplicator key across its declared branch. | These are separate `ENTITY_PAUSE` steps. The reset retains selected-key coverage while the model step covers every key of its own branch; the transaction summary unions their two subgraphs without broadening the reset to all branches. |
 
 The qualification scenarios in `tests/features/runtime/plexus_transactions.feature` and the
 planner checks in `src/registry/transaction/tests.rs` exercise the first and second patterns. The

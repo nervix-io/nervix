@@ -1238,7 +1238,7 @@ void nx_delivery_reference(const nx_delivery *delivery, const uint8_t **referenc
 /* The relay the batch's rows came from. */
 void nx_delivery_source_relay(const nx_delivery *delivery, const uint8_t **name,
                               size_t *name_len);
-/* Whether the rows came from a concrete branch, and its opaque 32-byte fingerprint when they did.
+/* Whether the rows came from a branch, and its opaque 32-byte fingerprint when they did.
    It carries no branch key value. */
 bool nx_delivery_branch_fingerprint(const nx_delivery *delivery, const uint8_t **fingerprint,
                                     size_t *fingerprint_len);

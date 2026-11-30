@@ -153,7 +153,7 @@ impl Runtime {
                 );
             }
         }
-        let branch_instance_expiration_scan_interval = settings.data_plane.branch_expiration_scan();
+        let branch_expiration_scan_interval = settings.data_plane.branch_expiration_scan();
         let domain_drain_timeout = nervix_models::DomainDrainTimeout::DEFAULT;
         let entity_gate_deadline =
             <nervix_models::EntityGateDeadline as nervix_models::SettingDefinition>::default_value(
@@ -268,7 +268,7 @@ impl Runtime {
                 })
                 .change_context(RuntimePersistenceError::ConfigureWasmEngine)?,
                 guest_wasm_state_resets: PendingGuestWasmStateResets::default(),
-                branch_instance_expiration_scan_interval,
+                branch_expiration_scan_interval,
                 state_store,
                 snapshot_staging: SnapshotStaging::new(
                     temp_dir.join("snapshot-staging"),

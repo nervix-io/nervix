@@ -137,7 +137,7 @@ impl PreparedWasmStateReset {
     }
 }
 
-impl BranchInstanceTemplate {
+impl BranchTemplate {
     /// Instantiate a selected branch without a saved state and capture the state its fresh guest
     /// reports. The returned bytes stay in memory until a new generation has been published; this
     /// method never writes them under the generation it is replacing.

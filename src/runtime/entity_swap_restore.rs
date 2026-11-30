@@ -833,7 +833,7 @@ impl Runtime {
             plan.template.as_ref().clone(),
             inputs,
             handoffs,
-            self.inner.branch_instance_expiration_scan_interval,
+            self.inner.branch_expiration_scan_interval,
         );
         self.install_restored_node_task(restore, owner, task, failures)
             .await;

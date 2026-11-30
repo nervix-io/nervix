@@ -52,7 +52,7 @@ impl StateInspectionEntity {
     RkyvDeserialize,
 )]
 pub struct StateInspectionCounts {
-    /// Concrete branched keys in the selection; an unbranched row adds no branch.
+    /// Branch keys in the selection. An unbranched row adds no branch.
     pub branches: u64,
     pub rows: u64,
     /// The inspected state owner's byte charge: logical payloads or bounded live window state.

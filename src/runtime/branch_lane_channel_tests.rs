@@ -1,9 +1,9 @@
-//! Delivery channels a branch lane ends together with its concrete branch.
+//! Delivery channels a branch lane ends together with its branch.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests for the relay channels a processor or entrypoint branch lane retires
-//!   when its concrete branch expires or is evicted, and the channels it leaves to their owners.
+//!   when its branch expires or is evicted, and the channels it leaves to their owners.
 //! - **Depends on.** The production branch expiry and eviction paths and the runtime's test
 //!   fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -24,9 +24,7 @@ use crate::runtime::{
     branch_runtime::{
         evict_branch_instance_instances_to_capacity, expire_branch_instance_instances,
     },
-    processor_branch_task::{
-        evict_processor_branch_instances_to_capacity, expire_processor_branch_instances,
-    },
+    processor_branch_task::{evict_processor_branches_to_capacity, expire_processor_branches},
 };
 
 /// The time a branch's last input was accepted at.
@@ -44,7 +42,7 @@ fn long_after_last_input() -> Timestamp {
 struct LaneRelays {
     runtime: Runtime,
     domain: DomainName,
-    template: BranchInstanceTemplate,
+    template: BranchTemplate,
     sibling_services: Arc<RelayBoundaryServices>,
 }
 
@@ -83,7 +81,7 @@ impl LaneRelays {
     async fn ingress_slots(
         &self,
         key: &Option<BranchKey>,
-        instance: &BranchInstanceRuntime,
+        instance: &BranchLaneRuntime,
     ) -> BranchKeyIngressSlots {
         BranchKeyIngressSlots {
             published: instance
@@ -98,7 +96,7 @@ impl LaneRelays {
         }
     }
 
-    async fn entrypoint_branch(&self, key: &Option<BranchKey>) -> BranchInstanceRuntime {
+    async fn entrypoint_branch(&self, key: &Option<BranchKey>) -> BranchLaneRuntime {
         self.template
             .instantiate(
                 &self.runtime,
@@ -131,7 +129,7 @@ impl BranchKeyIngressSlots {
 }
 
 /// Keeps the processor's instantiated producer until the production stop path ends its task.
-fn processor_branch_task(instance: BranchInstanceRuntime) -> ProcessorBranchTask {
+fn processor_branch_task(instance: BranchLaneRuntime) -> ProcessorBranchTask {
     let (input, _) = mpsc::channel(1);
     let (commands, mut stop) = mpsc::channel(1);
     let delivery_lifetime = instance.delivery_lifetime.clone();
@@ -161,7 +159,7 @@ async fn an_expiring_processor_branch_ends_only_the_channels_it_publishes_throug
         ProcessorBranchSlot::Live(processor_branch_task(branch)),
     );
 
-    expire_processor_branch_instances(
+    expire_processor_branches(
         &lane.runtime,
         &lane.domain,
         &lane.template,
@@ -197,7 +195,7 @@ async fn an_evicted_processor_branch_ends_only_the_channels_it_publishes_through
         ProcessorBranchSlot::Live(processor_branch_task(retained_branch)),
     );
 
-    evict_processor_branch_instances_to_capacity(
+    evict_processor_branches_to_capacity(
         &lane.runtime,
         &lane.domain,
         &lane.template,
@@ -220,7 +218,7 @@ async fn an_expiring_entrypoint_branch_ends_only_the_channels_it_publishes_throu
     let key = string_branch_key("tenant", "acme");
     let branch = lane.entrypoint_branch(&key).await;
     let slots = lane.ingress_slots(&key, &branch).await;
-    let mut instances = BranchInstanceRegistry::new();
+    let mut instances = BranchRegistry::new();
     instances.insert_restored(key.clone(), last_input(), 1, branch);
 
     let expired = expire_branch_instance_instances(
@@ -246,7 +244,7 @@ async fn an_expiring_entrypoint_preserves_a_second_producers_relay_channel() {
     let active = lane.entrypoint_branch(&key).await;
     let slot = lane.ingress_slots(&key, &idle).await.published;
     let first_delivery = slot.next_delivery();
-    let mut instances = BranchInstanceRegistry::new();
+    let mut instances = BranchRegistry::new();
     instances.insert_restored(key.clone(), last_input(), 1, idle);
 
     let expired = expire_branch_instance_instances(
@@ -298,7 +296,7 @@ async fn an_evicted_entrypoint_branch_ends_only_the_channels_it_publishes_throug
     let evicted_branch = lane.entrypoint_branch(&evicted).await;
     let retained_branch = lane.entrypoint_branch(&retained).await;
     let slots = lane.ingress_slots(&evicted, &evicted_branch).await;
-    let mut instances = BranchInstanceRegistry::new();
+    let mut instances = BranchRegistry::new();
     instances.insert_restored(evicted.clone(), last_input(), 1, evicted_branch);
     instances.insert_restored(
         retained.clone(),

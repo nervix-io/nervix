@@ -357,7 +357,7 @@ impl ArrowCase {
             for cells in batch.rows() {
                 let row = selected[position];
                 if let Some(branch) = &self.schema.branch {
-                    let key = batch.branch_key().assured("a concrete branch is present");
+                    let key = batch.branch_key().assured("a branch is present");
                     assert_eq!(key.len(), branch.fields().len());
                     for (index, array) in self.branch_columns.iter().enumerate() {
                         let cell = key

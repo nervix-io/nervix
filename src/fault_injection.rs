@@ -1769,7 +1769,7 @@ impl FaultInjection {
         pause.release();
     }
 
-    /// Holds a concrete branch before creating its buffer and arming its flush deadline.
+    /// Holds a branch before creating its buffer and arming its flush deadline.
     pub fn pause_ingestor_branch_buffer(
         &self,
         ingestor: DomainNodeRef,

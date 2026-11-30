@@ -1,6 +1,6 @@
 Feature: Relay delivery across a node capability roll
   A retained input batch keeps its row acknowledgements while its receiver restarts with a
-  different committed bound. Both concrete branches arrive once through the resulting slices.
+  different committed bound. Both branches arrive once through the resulting slices.
 
   @node_capability_roll
   Scenario Outline: A pending two-branch batch adopts a receiver's <change> relay bound

@@ -1531,7 +1531,7 @@ the value nor its nullness. A null in a nullable field is `NullCell`; a list ele
 or redacted. A null fixed array has no visible elements: physical child nulls masked by its Arrow
 validity are not encoded.
 
-A frame holds rows of one concrete branch. Its branch key is written once per frame, with sensitive
+A frame holds rows of one branch. Its branch key is written once per frame, with sensitive
 key fields redacted, and is absent exactly when the relay is unbranched. The encoder groups the
 selected rows of a relay batch into runs of adjacent rows with the same branch key, so interleaved
 branches produce one frame per run.
@@ -2606,7 +2606,7 @@ The protocol guarantees:
 - **Responsive control.** Replies and session events are never queued behind subscription rows, and
   a command waiting for its completion boundary delays no concurrent request.
 - **Typed rows.** A Row frame carries every value with its declared type and nullability, withholds
-  every sensitive value, and names its concrete branch. Its schema precedes it, and no row of a
+  every sensitive value, and names its branch. Its schema precedes it, and no row of a
   redefined relay reaches a subscription announced under the earlier definition.
 - **Named losses.** A subscription reports the rows the server skipped, the rows a `DROPPING`
   subscription discarded before its next rows, and its end. The Rust client and its bindings also

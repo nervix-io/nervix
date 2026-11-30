@@ -1093,7 +1093,7 @@ fn explicit_branch_coverage_is_kept_on_every_role() {
             BranchKeyFingerprint::new([2; 32]),
         ],
     )
-    .expect("two keys select concrete branches");
+    .expect("two keys select branches");
     let relay = ImpactNodeCoverage::execution(node(ModelKind::Relay, "orders"), keys.clone());
     let step = planned_step(
         range(1, 1),

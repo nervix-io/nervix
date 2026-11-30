@@ -653,7 +653,7 @@ impl Arbitrary<'_> {
         SchemaFingerprint::from_digest(self.digest())
     }
 
-    /// The fingerprint naming one concrete branch.
+    /// The fingerprint naming one branch.
     pub fn branch_fingerprint(&mut self) -> BranchKeyFingerprint {
         BranchKeyFingerprint::new(self.digest())
     }
