@@ -228,8 +228,15 @@ An administrative **cordon** is the other eligibility control, and the two are i
 | Cleared by | `UNCORDON NODE <node_id>` | Process exit |
 | Visible as | `raft.cordoned_nodes` in `SHOW CLUSTER STATUS` | `terminating: true` in node status |
 
-Both filters compose when the scheduler chooses an owner: a candidate must be a live Raft voter
-that is neither cordoned nor a terminating incarnation. `RELOCATE` and `DESCRIBE RELOCATION` apply
+**Lost** is the third state that keeps work away from a node, and its owner is the leader: it records
+that one run of the node is lost, and withdraws that, as [Judging A Run
+Lost](./interconnect.md#judging-a-run-lost) describes. It belongs to the run, is stored in replicated
+consensus state, and is visible as `raft.lost_nodes` in `SHOW CLUSTER STATUS`. No flow sets or clears
+a state another owns: a node that stops is never cordoned or lost for stopping, and one that is lost
+is neither cordoned nor terminating for it.
+
+The filters compose when the scheduler chooses an owner: a candidate must be a Raft voter that is not
+lost and is neither cordoned nor a terminating incarnation. `RELOCATE` and `DESCRIBE RELOCATION` apply
 the same checks in a fixed order and name the first one that fails — not a Raft member, then not a
 live Raft voter, then `node '<node_id>' is terminating`, then `node '<node_id>' is cordoned`.
 The planning snapshot retains terminating live voters separately from the composed destination
@@ -1531,16 +1538,18 @@ the typed join error. After startup, the ordinary shutdown phases handle the ref
 ### Whole-Cluster Restart Keeps Ownership
 
 When every node restarts, the first node to lead can form a quorum while the others are still
-starting and gossip has not observed them live yet. Its automatic scheduling therefore waits, for
-the first ten seconds of its reconciliation, while any current voter has never been observed live
-by this process's reconciliation task. A first heartbeat relayed by another peer can initially put
-the voter in Chitchat's dead set before sufficient heartbeat intervals establish liveness. That
-initial dead verdict keeps the voter unobserved during the grace.
-Each owner that returns in that time keeps its work and restores it from its own storage and
-replicas. Live observations made while following survive a leadership change, and the original
-ten-second deadline continues running. Once it expires, a voter that never returned is eligible for
-ordinary failover. The observation history is private to this process and is discarded after the
-grace. See
+starting. That moves no work: a voter is lost only once the leader's own health probes of its
+recorded run have failed for the whole node-unavailability timeout, ten seconds by default, and the
+leader that has just started has not probed anyone yet. Each owner that answers within that time, as
+its recorded run or as the new one the restart began, keeps its work and restores it from its own
+storage and replicas. No further grace exists, and gossip delays or shortens none of it: a voter
+whose first heartbeat reaches the leader through another peer, or not at all, is judged by its
+answers alone.
+
+A voter that never returns is recorded lost when the timeout ends and is then eligible for ordinary
+failover. A verdict recorded before the restart is still recorded after it: it ends when the node's
+new run commits its record, and a new leader acts on it only once its own probe of that run has
+failed. See [Judging A Run Lost](./interconnect.md#judging-a-run-lost) and
 [Planned Ownership Handoffs And Failover](./control-plane.md#planned-ownership-handoffs-and-failover).
 
 ### Restoring Processor Branches

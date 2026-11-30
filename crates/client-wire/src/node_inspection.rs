@@ -16,9 +16,10 @@ use error_stack::{Report, ResultExt as _};
 use flatbuffers::WIPOffset;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    CudaProviderRegistration, Detected, ExecutionProviders, GpuDevice, GpuDevices, GpuInventory,
-    NodeInspection, NodeInspectionRecord, NodeInspectionRow, NodeProperties, NodeTags, OnnxRuntime,
-    OnnxRuntimeDetection, PropertyText, TagKey, TagValue, UndetectedReason,
+    ClusterNodeIncarnation, CudaProviderRegistration, Detected, ExecutionProviders, GpuDevice,
+    GpuDevices, GpuInventory, NodeInspection, NodeInspectionRecord, NodeInspectionRow, NodeLoss,
+    NodeProperties, NodeTags, OnnxRuntime, OnnxRuntimeDetection, PropertyText, TagKey, TagValue,
+    Timestamp, UndetectedReason,
 };
 
 use crate::{
@@ -73,6 +74,7 @@ fn encode_row<'fbb>(
     encoder: &mut Encoder<'fbb>,
 ) -> Result<WIPOffset<wire::NodeInspectionRow<'fbb>>, Report<WireEncodeError>> {
     let name = encoder.text("NodeInspectionRow.name", row.name.as_str())?;
+    let lost = row.lost.as_ref().map(|loss| encode_loss(loss, encoder));
     let record = row
         .record
         .as_ref()
@@ -86,9 +88,24 @@ fn encode_row<'fbb>(
             voter: Some(row.voter),
             cordoned: Some(row.cordoned),
             terminating: Some(row.terminating),
+            lost,
             record,
         },
     ))
+}
+
+fn encode_loss<'fbb>(
+    loss: &NodeLoss,
+    encoder: &mut Encoder<'fbb>,
+) -> WIPOffset<wire::NodeLoss<'fbb>> {
+    wire::NodeLoss::create(
+        encoder.fbb(),
+        &wire::NodeLossArgs {
+            incarnation: Some(loss.incarnation.get()),
+            since: Some(loss.since.unix_nanos()),
+            term: Some(loss.term),
+        },
+    )
 }
 
 fn encode_record<'fbb>(
@@ -322,6 +339,10 @@ fn decode_row(
     decoder: Decoder<'_>,
     row: wire::NodeInspectionRow<'_>,
 ) -> Result<NodeInspectionRow, Report<WireDecodeError>> {
+    let lost = row
+        .lost()
+        .map(|loss| decode_loss(decoder, loss))
+        .transpose()?;
     let record = row
         .record()
         .map(|record| decode_record(decoder, record))
@@ -332,7 +353,21 @@ fn decode_row(
         voter: decoder.required("NodeInspectionRow.voter", row.voter())?,
         cordoned: decoder.required("NodeInspectionRow.cordoned", row.cordoned())?,
         terminating: decoder.required("NodeInspectionRow.terminating", row.terminating())?,
+        lost,
         record,
+    })
+}
+
+fn decode_loss(
+    decoder: Decoder<'_>,
+    loss: wire::NodeLoss<'_>,
+) -> Result<NodeLoss, Report<WireDecodeError>> {
+    let incarnation = decoder.required("NodeLoss.incarnation", loss.incarnation())?;
+    let since = decoder.required("NodeLoss.since", loss.since())?;
+    Ok(NodeLoss {
+        incarnation: ClusterNodeIncarnation::new(incarnation),
+        since: Timestamp::from_unix_nanos(since),
+        term: decoder.required("NodeLoss.term", loss.term())?,
     })
 }
 

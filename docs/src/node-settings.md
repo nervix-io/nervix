@@ -478,12 +478,11 @@ for clock progress, 50ms for backups, and a 30s restore conversion wait retried 
 `--control-plane-runtime-state-retry-interval` keeps runtime admission, installation and node
 capability publication retries at 500ms by default, independently of the Raft heartbeat. A node
 may tune that retry without changing the cluster's consensus prerequisite.
-Startup voter observation lasts twenty gossip rounds. Completion probes use one Raft heartbeat,
-authority reassignment retries four fifths of a heartbeat, cordon release keeps four heartbeats,
-and shutdown leader observation uses one tenth of a heartbeat. `--task-grace-period` controls
-cooperative listener and background-task stop grace, two seconds by default. `--shutdown-timeout`
-bounds only the moves of a stopping node's work to other nodes, ten minutes by default, counted
-from the end of its save, which has no limit of its own; [Shutdown And
+Completion probes use one Raft heartbeat, authority reassignment retries four fifths of a heartbeat,
+cordon release keeps four heartbeats, and shutdown leader observation uses one tenth of a heartbeat.
+`--task-grace-period` controls cooperative listener and background-task stop grace, two seconds by
+default. `--shutdown-timeout` bounds only the moves of a stopping node's work to other nodes, ten
+minutes by default, counted from the end of its save, which has no limit of its own; [Shutdown And
 Recovery](shutdown.md#the-shutdown-timeout) describes both.
 
 The complete parameter record stays allocation-free and `Copy`. Its validated parameter projection stores

@@ -62,6 +62,7 @@ them substitutes for another.
 | `crates/interconnect/tests/simulation/isolation.rs` | Harness | The three-host stalled-peer scenario and the capacity bounds it checks |
 | `crates/interconnect/tests/simulation/materialized.rs` | Harness | Typed branch descriptions and 3 MiB Arrow payloads in 64 KiB bulk chunks across a partition, repair and serving transport replacement |
 | `crates/interconnect/tests/simulation/progress.rs` | Harness | Application progress reports and revision queries between a reporter and a leader across a partition, a held reply and repair |
+| `crates/interconnect/tests/simulation/node_loss.rs` | Harness | Members that answer health probes and judges that probe their recorded runs, rule on each and record and withdraw verdicts while they lead, across silent gossip, partitions, leader changes and a whole-cluster restart |
 | `crates/interconnect/tests/simulation/process_target.rs` | Harness | Exact-process requests before and after the receiver transport restarts under the same authenticated node name |
 | `crates/interconnect/src/authentication/simulation_tests.rs` | Harness | Certificate validity, expiry drain, handshake deadlines, and trace replay under the simulated clock |
 | `crates/interconnect/src/wire.rs`, module `simulation_checks` | Harness | Seeded rkyv round trips through the execution owner |
@@ -614,6 +615,10 @@ seeds twice each, in fresh processes; the sweep replaces the seeds without weake
 | application progress through a partition and a held reply | `transport::progress::application_progress_reaches_the_leader_through_a_partition_a_held_reply_and_repair` | 131, 133 | 120 s / 200,000 / 120 s | The leader holds the reporter's first progress report; across a partition the reporter's next report and the leader's revision query each go unanswered, ended by liveness or by their caller's own ten-second deadline; after repair, once each side's liveness probe answers again, the reporter's reply is held and the leader's query keeps waiting on the live link; once released, that same query supplies the progress the failed report carried, and a newer report followed by a late older one leaves the newer progress held. This exercises the production progress shapes, their liveness and their merge over the transport; the server's barriers, reporter and leader fencing are covered by their owner tests, the registered Shuttle checks and the public scenarios. |
 | a stop with a node that answers late | `transport::stop::a_stop_waits_for_a_node_that_answers_late_and_collects_its_report_after_repair` | 151, 153 | 85 s / 100,000 / 90 s | Three hosts: the stop's owner, a prompt node and a late one. In the releasing round the prompt node answers that it still releases a batch, and the late node's view is held: its drain request keeps the round waiting on the live link, so the round cannot find the domain at rest until the late node answers. Once it answers, the confirming round and the round after it find every node at rest with the same motion, and the late node's view arrives intact. The report request across a partition of the late node goes unanswered, ended by liveness or by the caller's own deadline; after repair it answers pending while its teardown runs, then reports exactly what its teardown cut, beside the prompt node's report. This exercises the production stop request shapes, their coordination identity and their liveness over the transport; the owner's decisions from these answers are covered by its owner tests, the registered Shuttle checks and the public scenarios. |
 | a drop with a node partitioned across it | `transport::entity_drop::a_drop_report_reaches_a_node_partitioned_across_the_drop_after_repair` | 171, 173 | 85 s / 100,000 / 90 s | Three hosts: the drop's coordinator, a prompt node and a late one. The prompt node reports what it discarded at once. The drop report request across a partition of the late node ends unanswered within the ceiling its coordinator names for the collection; after repair the late node answers pending until it applies the drop, then reports exactly what it discarded. This exercises the production drop report request shape, its coordination identity and the collection's ceiling over the transport; what a node destroys and releases is covered by its owner tests, the registered Shuttle check and the public scenarios, a node down during the drop included. |
+| a node that gossip never reaches | `transport::node_loss::a_node_that_answers_probes_while_gossip_never_reaches_it_is_never_lost` | 601, 603 | 240 s / 400,000 / 120 s | A leader and a node whose gossip exchanges all go unanswered, so no member list ever names the node. For three times the node unavailability timeout the leader's probes find the node's recorded run answering and rule nothing, over the connection the unanswered gossip shares with them |
+| an interconnect partition of a member | `transport::node_loss::a_partitioned_node_is_lost_after_the_interval_and_found_again_after_repair` | 611, 613 | 240 s / 400,000 / 120 s | A partition of the leader from a node that answered records the node's run lost no sooner than the node unavailability timeout after the cut; after repair the same run's answer withdraws the verdict |
+| a leader change while a verdict stands | `transport::node_loss::a_new_leader_withdraws_a_verdict_its_probes_refute_and_keeps_one_they_bear_out` | 621, 623 | 240 s / 400,000 / 120 s | Only the first leader loses the node. A successor whose own probes reach it withdraws the verdict; partitioned in turn, it records its own no sooner than the interval after its own cut; leadership back at the first leader, whose probes still fail, keeps that verdict unchanged; repair withdraws it |
+| a whole-cluster restart | `transport::node_loss::a_restarted_cluster_loses_only_a_node_that_stays_silent_for_the_interval` | 631, 633 | 240 s / 400,000 / 120 s | The leader and two nodes stop and the leader returns first, as a transport that has probed nobody: it records nothing while its own probes have failed for less than the interval. A node that returns within it answers as a run its record does not name yet and is never lost, and only the node that stays down is recorded lost, no sooner than the interval after the leader started. These four cases exercise the production probe, its history, its standing and its ruling over the transport. A register every host reads at once stands in for the replicated verdicts; their commands and fences, and what placement does with them, are covered by their owners' tests and the public scenarios. |
 | process-bound request across transport replacement | `transport::process_target::a_process_bound_request_cannot_reach_a_replacement_transport` | 137, 139 | 30 s / 50,000 / 90 s | An exact-process request succeeds; the receiver restarts its transport at the same address with a distinct authenticated process epoch; a request retaining the preceding epoch fails before its handler, and a request naming the replacement succeeds. The connection lease supplies the epoch fence without adding fields to each request payload. |
 
 The simulation target also holds 26 runner and driver checks, such as the supervision, bound, clock,
@@ -727,6 +732,26 @@ connections the hub opened to it at once, together with the handlers still waiti
 releasing the link closes the hub's inbound connections from the torn-down peer. The [Traffic And
 Resource Isolation](./interconnect.md#traffic-and-resource-isolation) contract is what these values
 check.
+
+### Judging Lost Runs
+
+The node-loss cases run the production health probe, the history it keeps, the standing of a member's
+recorded run and the ruling a leader draws from it, as [Judging A Run
+Lost](./interconnect.md#judging-a-run-lost) defines them. Each judge host probes every recorded run
+once a second, as a health round does, and keeps a target for each member itself: one whose run
+answers is live, and any other has a target for its probe alone. No host ever reports another live
+from gossip. From before its first round, each judge also has one gossip exchange with every node in
+flight, on the management connection the probes travel by, and no node answers one. Those exchanges
+outlive every round, so a round that replaced a connection would leave its probes waiting behind
+it.
+
+The verdicts, the recorded runs and the leading judge live in one register that every host reads at
+once. It stands in for the replicated state, so these cases say nothing about Raft, about the fences
+of the commands that record and withdraw a verdict, or about placement. They establish what a leader
+may conclude from its own probes over a faulty network, and when. A verdict never comes sooner than
+the node unavailability timeout after the fault that silences the run, whichever judge records it and
+however recently that judge started, and no verdict survives the run's answer to the judge that
+leads.
 
 ### Join Refusal And Rolling Timing Changes
 

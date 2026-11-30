@@ -2,9 +2,8 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** Publishing a domain schedule, cordon and drain, relocation, failover onto live
-//!   members, process-local startup voter observations, and the Kafka partition schedule the leader
-//!   watches.
+//! - **Owns.** Publishing a domain schedule, cordon and drain, relocation, failover off lost runs,
+//!   and the Kafka partition schedule the leader watches.
 //! - **Depends on.** The registry to compute a schedule, consensus to publish it, and the ownership
 //!   handoff to move state the schedule moves.
 //! - **Must not know.** How a scheduled node executes once it is placed.
@@ -23,7 +22,7 @@ use ahash::HashSet;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{
-    CommandExecution, ConsensusError, DomainMutationLease, DomainPlanningInputs, GossipState,
+    CommandExecution, ConsensusError, DomainMutationLease, DomainPlanningInputs,
     TransactionScheduleEligibility,
 };
 use nervix_interconnect::{
@@ -82,60 +81,6 @@ fn common_live_group_primary(
         Some(primary.clone())
     } else {
         None
-    }
-}
-
-/// How long automatic scheduling waits, after this process's reconciliation starts, to observe
-/// every voter live before treating an unobserved voter as failed.
-///
-/// After a whole cluster restarts, the first node to lead can reach a quorum before gossip has
-/// observed the other nodes live, which are still starting. Failing their work over then would move it
-/// away from the node that holds its state and start that state afresh. The grace covers twenty
-/// configured gossip rounds; a voter that has not appeared by its end is treated as failed.
-///
-/// Live voter observations belong to one process's reconciliation task, including while it follows.
-/// A first relayed heartbeat can be classified dead before gossip has enough samples for liveness;
-/// that verdict supplies no live observation and cannot end the startup wait.
-pub(in crate::application) struct StartupVoterObservations {
-    grace: Duration,
-    observed_live: BTreeSet<ClusterNodeName>,
-}
-
-impl StartupVoterObservations {
-    /// The startup grace for a configured gossip interval: twenty gossip rounds.
-    pub(in crate::application) fn grace_for(gossip_interval: Duration) -> Duration {
-        gossip_interval
-            .checked_mul(20)
-            .assured("twenty supported gossip rounds fit a duration")
-    }
-
-    pub(in crate::application) fn new(grace: Duration) -> Self {
-        Self {
-            grace,
-            observed_live: BTreeSet::new(),
-        }
-    }
-    pub(in crate::application) fn observe(&mut self, gossip: &GossipState, elapsed: Duration) {
-        if elapsed < self.grace {
-            self.observed_live.extend(gossip.live_node_ids());
-        } else {
-            self.observed_live.clear();
-        }
-    }
-
-    pub(in crate::application) fn unobserved_voters(
-        &self,
-        voters: &[ClusterNodeName],
-        elapsed: Duration,
-    ) -> BTreeSet<ClusterNodeName> {
-        if elapsed >= self.grace {
-            return BTreeSet::new();
-        }
-        voters
-            .iter()
-            .filter(|voter| !self.observed_live.contains(*voter))
-            .cloned()
-            .collect()
     }
 }
 
@@ -1639,27 +1584,23 @@ impl SessionServiceImpl {
         ShutdownOwnershipMove::Requested(answer.into_drain_outcome(local_node_id))
     }
 
-    /// Whether a live schedulable node besides this one could take its work. Answering asks the
-    /// leader for nothing.
+    /// Whether a schedulable node besides this one could take its work. Answering asks the leader
+    /// for nothing.
     async fn shutdown_replacement_exists(
         &self,
         local_node_id: &ClusterNodeName,
         departed: &BTreeSet<ClusterNodeName>,
     ) -> bool {
-        let availability = self.inner.cluster.availability_state().await;
-        let placement_candidate_node_ids = availability.placement_candidate_node_ids();
-        let drain_targets = self
-            .inner
-            .consensus
-            .schedulable_live_voter_ids(placement_candidate_node_ids)
-            .await;
+        let member_runs = self.member_runs().await;
+        let drain_targets = member_runs.candidates().collect::<Vec<_>>();
         debug!(
             node_id = %local_node_id,
             drain_targets = ?drain_targets,
-            "the live, schedulable nodes that are not terminating, as this stopping node sees them"
+            "the schedulable nodes that are neither lost nor terminating, as this stopping node sees \
+             them"
         );
         drain_targets
-            .iter()
+            .into_iter()
             .any(|node_id| node_id != local_node_id && !departed.contains(node_id))
     }
 
@@ -1709,7 +1650,7 @@ impl SessionServiceImpl {
         departed: &BTreeSet<ClusterNodeName>,
     ) -> ShutdownReleaseQuorum {
         let availability = self.inner.cluster.availability_state().await;
-        let mut staying_node_ids = availability.placement_candidate_node_ids();
+        let mut staying_node_ids = availability.staying_node_ids();
         staying_node_ids.retain(|node_id| !departed.contains(node_id));
         let voters = self.inner.consensus.membership_voter_ids().await;
         ShutdownReleaseQuorum::of(local_node_id, &voters, &staying_node_ids)

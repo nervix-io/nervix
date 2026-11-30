@@ -108,7 +108,8 @@ A node leads from the moment it is elected, and it may not have applied yet what
 wrote. It commits their last entries together with the first entry of its own tenure and applies
 them after that. A leader that decides a proposal from its applied state in that moment may
 contradict a change its log already holds, and the state machine refuses the proposal. Such a leader
-first waits for its caught-up tenure, the `Proposer` operation the licensing operations use.
+first waits for its caught-up tenure, the `Proposer` operation the licensing operations and the
+[judgement of lost runs](./interconnect.md#judging-a-run-lost) use.
 
 A leader has caught up once the newest entry it applied is one its own tenure wrote. A new leader's
 first entry follows everything its predecessors left in its log, and entries apply in log order. The
@@ -593,10 +594,19 @@ recorded its start applies nothing, so a resumed execution never starts the doma
 planning-input conflict is a typed refusal the execution answers by placing and proposing again.
 Transaction commit plans and step effects hold no lifecycle step.
 
+Two commands record and withdraw the verdict that a member's recorded run is lost, which the leader
+[judges from its own probes](./interconnect.md#judging-a-run-lost). Each names the run and the
+tenure that judged it, and one applied revision checks both: an entry the tenure's term did not
+write, a node that is not a member, and a run the node's committed record does not name are typed
+refusals that change nothing. Recording a verdict that stands keeps its time and term, and
+withdrawing one that does not stand changes nothing. A verdict ends in the same applied revision
+that replaces its run's record with a new run's, or that removes the record when the node's
+admission is fenced.
+
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_54d83ab724998459_logs`, `raft_54d83ab724998459_meta`, `raft_54d83ab724998459_state` and
-`raft_54d83ab724998459_snapshots`, named by the stored-shape marker `54d83ab724998459` ([Keyspace
+`raft_302aed23ffcc425a_logs`, `raft_302aed23ffcc425a_meta`, `raft_302aed23ffcc425a_state` and
+`raft_302aed23ffcc425a_snapshots`, named by the stored-shape marker `302aed23ffcc425a` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -634,8 +644,10 @@ the transaction, as the step effect and commit plan step keep it too. The databa
 committed node records under record-family tag `C`, each with the revision that committed it, its
 incarnation-bound capacity claim, including transport, DNS, database (each database's open-file limit included), consensus, engine, connector
 host, membership, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities, its detected properties and its tags. The boxed node record
-announcement keeps unrelated command variants within the inline payload-size bound. Its state metadata
-requires the current `ClusterState` encoding, 67. The state carries the runtime publication
+announcement keeps unrelated command variants within the inline payload-size bound. Record-family tag
+`g` holds the verdict about each lost run under its node's name: the run, the time it was recorded
+and the leader term that recorded it. Its state metadata
+requires the current `ClusterState` encoding, 68. The state carries the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster
@@ -673,7 +685,8 @@ canonical encoding of its key, so a key spelled another way, or one with bytes a
 is refused instead of being read as a neighbouring record. A record whose value names its own
 identity must name the key it is stored under: a domain, a schedule's domain and each of its nodes,
 a user, a resource version, node status or upload, a transaction, its commit plan header or impact
-report header, and a command execution. The state keyspace holds those records and the metadata and
+report header, and a command execution. A verdict that a run is lost names the run its node's record
+names, and a node without a record has none. The state keyspace holds those records and the metadata and
 nothing else, so a record no family owns is refused as well. Recovered resource records hold at
 most one upload for each resource version, and an expired command execution's reference carries
 the issue time its expiry is ordered by. A transaction is in a state its transitions reach: an

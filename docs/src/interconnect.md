@@ -140,8 +140,10 @@ destinations. A restarted process has a new incarnation and does not inherit the
 
 The failure detector retains dead process identities separately from the live peer view. Explicit
 Raft member removal uses the newest observed live or dead identity to fence the stopped process;
-dead identities alone never make a peer eligible for membership admission. Scheduling can retain an
-already established health target while gossip liveness lapses, as described below.
+dead identities alone never make a peer eligible for membership admission. Runtime availability can
+retain an already established health target while gossip liveness lapses, as described below.
+Placement reads neither: it counts on a member until the leader records its run lost, as
+[Judging A Run Lost](#judging-a-run-lost) describes.
 Explicit member removal is checked against the mutation owner's effective availability, including
 that retained health target. Gossip absence can precede effective unavailability. Removal
 qualification establishes the target on both surviving voters and observes effective unavailability
@@ -2706,6 +2708,20 @@ run is declared dead, and Chitchat keeps probing the address the earlier run adv
 after that. Neither moves the node's target back to that run: a probe restores a target only for a
 node that has none, and otherwise reaches the node where it runs now.
 
+Every node also probes every member of the committed Raft membership, whether or not discovery lists
+it. A member discovery gives no target is probed at the endpoint gossip last knew for its recorded
+run or a later one, and otherwise at the endpoint the membership records for it. The run a member's
+committed record names is **present** to this node from its first answer until its probes have
+failed for the whole node-unavailability interval, or a later run of the node answered. A member
+whose recorded run is present is live to this node whatever gossip says of it: it keeps an outbound
+target and its connections like a discovered peer. Any other member discovery gives no target has
+one for the probe alone, so a member that answers again is found whether or not discovery finds it
+first. That target stays as it is, with its connections, through every health round, so a probe
+never waits for a connection that is being replaced under it. While it is not connected it is
+dialled on the reconnect ladder, and at once when the node's own gossip reaches this one or when it
+becomes live again. A probe is the one exchange besides discovery's own that does not require its
+target to be live, because its answer is what tells.
+
 Each health round probes every peer together, with one probe for each peer: a peer's management
 connection reserves liveness streams of its own, so a probe never waits behind another peer's. A
 probe's total deadline is the probe timeout, a tenth of the node-unavailability interval: one second
@@ -2719,11 +2735,14 @@ updates must not prevent an unreachable peer's deadline from becoming a failed o
 Every result is bound to the exact certificate node identifier, discovery incarnation, endpoint
 generation, advertised address, and observation time that were targeted. A healthy response must
 return the same application identity. If discovery replaces the incarnation or endpoint while a
-probe is running, its late result is ignored.
+probe is running, its late result is ignored. The same result is bound separately to the run the
+node's committed record named when the probe was sent, and is ignored there once another run is
+recorded.
 
-A failed probe records its exact target and complete typed request-error chain at debug level.
-A response with a different application identity records the target and returned identity at the
-same level. These diagnostics do not change availability classification or the probe deadline.
+A failed probe of a discovered peer records its exact target and complete typed request-error chain
+at debug level. A response with a different application identity records the target and returned
+identity at the same level. These diagnostics do not change availability classification or the probe
+deadline.
 
 Health observations distinguish:
 
@@ -2745,25 +2764,64 @@ observation, so the node-unavailability interval must exceed both together on ev
 [Node Settings](node-settings.md#committed-parameter-changes) describes how a commit, a node
 announcement and a node start refuse a value that does not.
 
-Scheduling and runtime availability retain a previously discovered incarnation that gossip stops
-listing live only while its latest application observation is younger than the node-unavailability
-interval and has not made it unavailable. A healthy, briefly failing, or capacity-refused
-observation from that interval keeps the peer available. A peer with no completed observation in the
-interval falls back to its gossip liveness, even though no failure was recorded. A stopped peer
-therefore leaves scheduling and runtime availability no later than when gossip declares it dead and
-its last observation has aged out, whether or not any probe to it completes.
+Runtime availability retains a previously discovered incarnation that gossip stops listing live only
+while its latest application observation is younger than the node-unavailability interval and has
+not made it unavailable. A healthy, briefly failing, or capacity-refused observation from that
+interval keeps the peer available. A peer with no completed observation in the interval falls back
+to its gossip liveness, even though no failure was recorded. A stopped peer therefore leaves runtime
+availability no later than when gossip declares it dead and its last observation has aged out,
+whether or not any probe to it completes.
 
-During startup, Chitchat's dead set can also contain a voter whose first heartbeat arrived through
-another peer's digest: the failure detector has insufficient heartbeat intervals to establish
-liveness. Automatic scheduling uses a separate process-local live-observation history for its
-first ten seconds, including observations made before acquiring leadership. A voter that has never
-been observed live keeps scheduling in that bounded wait even when Chitchat lists it dead. Once all
-current voters have been observed or the grace expires, ordinary effective availability governs
-automatic failover. See [Whole-Cluster Restart Keeps Ownership](./shutdown.md#whole-cluster-restart-keeps-ownership).
+Runtime availability also lists a present recorded run that gossip lists neither itself nor by a
+later run of its node. A member that gossip never introduced, or still lists by an earlier run,
+therefore takes part like any other while it answers: a command's completion waits for it, a drain
+and a backup's cut reach it, and it attaches to a domain clock. Command completion, drains, backups,
+domain clocks, resource replication and status read this availability. Placement does not.
 
 `SHOW CLUSTER STATUS` exposes the interconnect address, endpoint generation, observation age,
 observation outcome, and derived availability. Its `connected` status means the latest application
 probe is healthy, rather than merely that a transport pool exists.
+
+### Judging A Run Lost
+
+Whether a member is gone is decided for placement once, by the leader, and recorded: the committed
+verdict that one **run** of the node is lost. The leader judges by two facts and no others, the run
+the member's committed node record names and the answers to its own probes of that run. Gossip
+decides none of it, so a node whose gossip is delayed or dropped while it answers is never lost.
+
+What a node's probes say about a recorded run is one of these standings:
+
+| Standing | When | What the leader rules |
+| --- | --- | --- |
+| Answering | The recorded run answered the latest probe | A verdict about it is withdrawn |
+| Unrecorded | A later run of the node answered, which has not committed its record yet | Nothing: the node is there, and its record ends any verdict |
+| Failing | The latest probe failed, for less than the node-unavailability interval. An earlier run answering is a failure of the recorded one | Nothing yet |
+| Silent | Probes failed without a break for the whole interval | The run is recorded lost |
+| Unknown | No probe within the interval decided anything: none completed, or this node had no capacity to send one | Nothing |
+
+The failures must be continuous and fresh by the rule above: an answer, a probe that decided
+nothing, or a gap as long as the interval starts them over. Every node probes every member and keeps
+its own standings, so a new leader judges from what it already observed. It keeps each verdict it
+finds until its own probes refute it, and records a new one only once its own probes have failed for
+the whole interval. A process that has just started observed nothing yet, so after a whole-cluster
+restart each voter has the whole interval from the new leader's first failed probe to answer, and no
+further grace.
+
+The leader judges again after every probe result, at the moment a standing next changes, and at
+least every `--control-plane-health-probe-interval`, and proposes each change through Raft under the
+leader tenure that judged it. A new leader judges nothing before it [caught
+up](./consensus-storage-and-replication.md#a-leaders-catch-up) with what its predecessors committed,
+so the recorded runs and the verdicts it judges by are the cluster's. The verdict records the run,
+the leader's clock when it recorded it and the leader's term. It is refused once another leader
+leads, when the node is no member, or when its committed record names another run. The first verdict
+about a run stands until it ends: the leader withdraws it when the run answers again, and a newer run
+that commits its record, or removing the node, ends it with the record of the run it judged.
+
+`raft.lost_nodes` in `SHOW CLUSTER STATUS`, the `lost` state of `SHOW NODES` and the `lost` line of
+`DESCRIBE CLUSTER` show each verdict with its run, since when and the leader term, apart from the
+node's cordoned and terminating states. [Control
+Plane](./control-plane.md#planned-ownership-handoffs-and-failover) describes what placement does
+with a verdict.
 
 ## Application Progress
 
@@ -2853,10 +2911,13 @@ inferred from silence.
 ## Connection And Credential Lifecycle
 
 A preconnected pool slot that fails reconnects with exponential backoff beginning at 200
-milliseconds and capped at five seconds. A peer removal, incarnation change, or advertised endpoint
-change retires the old target and cancels work tied to its slots. New operations use only the new
-target generation. A new DNS answer for the same advertised endpoint is not a target change: it
-leaves established connections in place and is used by the next connection attempt.
+milliseconds and capped at five seconds. Its present wait ends early only when a member whose target
+was kept through its silence is heard from or becomes live again, as [Application Health And
+Availability](#application-health-and-availability) describes. A peer removal, incarnation change,
+or advertised endpoint change retires the old target and cancels work tied to its slots. New
+operations use only the new target generation. A new DNS answer for the same advertised endpoint is
+not a target change: it leaves established connections in place and is used by the next connection
+attempt.
 
 Each established HTTP/2 connection sends a protocol ping every half of the committed
 `NODE_UNAVAILABILITY_TIMEOUT`, five seconds at the default ten, and waits at most a quarter of it

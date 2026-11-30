@@ -2114,6 +2114,14 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
                 "NODE name={} live={} voter={} cordoned={} terminating={}",
                 row.name, row.live, row.voter, row.cordoned, row.terminating
             ));
+            if let Some(loss) = &row.lost {
+                lines.push(format!(
+                    "NODE_LOSS incarnation={} since={} term={}",
+                    loss.incarnation,
+                    loss.since.unix_nanos(),
+                    loss.term
+                ));
+            }
             let Some(record) = &row.record else {
                 lines.push("NODE_RECORD none".to_string());
                 continue;

@@ -48,7 +48,7 @@ names it. The contracts its scenarios verify stay with the chapters that own the
   [Cluster Interconnect](./interconnect.md)
 - domain time: [Domain Clock](./domain-clock.md)
 - guest checkpoints: [WASM State And Recovery](./wasm-state.md)
-- scheduling, the voter observation grace and planned handoffs:
+- scheduling, failover of lost runs and planned handoffs:
   [Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover)
 - backup cuts, archives and restore installation:
   [Backup And Restore Architecture](./backup-and-restore-architecture.md), and the statements and
@@ -1821,12 +1821,11 @@ The run proceeds in order:
 4. Listeners must return within 120 seconds, the cluster must settle within 150 seconds, and output
    must resume within 90 seconds.
 
-Ownership is judged against the [voter observation
-grace](./control-plane.md#planned-ownership-handoffs-and-failover): a leader waits ten seconds from
-its own process start for gossip to observe every voter before it fails over the work of a voter it
-has not heard from. When every node that led after the restart observed every voter live within ten
-seconds of its own Docker start event, each owner must keep its work. Otherwise failover is
-permitted, and the verdict says which case applied.
+Ownership is judged against the [recorded
+verdicts](./control-plane.md#planned-ownership-handoffs-and-failover): failover moves the work of a
+run the leader recorded lost, and of no other. Each owner must keep its work unless a status sample
+reports its node's run lost in `raft.lost_nodes`, and the verdict lists each reported loss with when
+it was first reported.
 
 Each node must report the same committed configuration as before the crash, and the label probe's
 verdict through every node, in `restart/labels.json`. The consumer group must run only on the
@@ -1836,7 +1835,7 @@ ledger shows that every accepted record was delivered from the replayable ingest
 `results/cluster-restart-progress.json` records:
 
 - the Raft, liveness and retention settings read from Docker inspection
-- the ten-second grace and the external bounds
+- the external bounds
 - the start times and the ownership verdict
 
 The stale-follower, former-owner and cluster-restart scenarios share one findings channel. A product

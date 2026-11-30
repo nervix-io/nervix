@@ -2,7 +2,7 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Waiting for a scheduling revision or the next effective health transition.
+//! - **Owns.** Waiting for an availability revision or the next effective health transition.
 //! - **Depends on.** The parent health snapshot, governed watch channels and monotonic time.
 //! - **Must not know.** Domain clocks, resource operations, graphs or consumer policy.
 
@@ -36,7 +36,7 @@ use super::PeerHealthStateSnapshot;
 pub(super) struct PeerHealthStateWatcher<'a> {
     state: watch::Receiver<PeerHealthStateSnapshot>,
     observation_freshness: &'a ArcSwap<Duration>,
-    /// The scheduling revision the caller last read the cluster state under: the one current when
+    /// The availability revision the caller last read the cluster state under: the one current when
     /// the watcher subscribed, and then the one each wait returned for. A caller subscribes before
     /// it reads, so a change it has not read yet always differs from this.
     observed: u64,
@@ -47,7 +47,7 @@ impl<'a> PeerHealthStateWatcher<'a> {
         mut state: watch::Receiver<PeerHealthStateSnapshot>,
         observation_freshness: &'a ArcSwap<Duration>,
     ) -> Self {
-        let observed = state.borrow_and_update().scheduling_revision();
+        let observed = state.borrow_and_update().availability_revision();
         Self {
             state,
             observation_freshness,
@@ -55,13 +55,13 @@ impl<'a> PeerHealthStateWatcher<'a> {
         }
     }
 
-    /// Waits until the scheduling revision differs from the one the caller last read under, or
+    /// Waits until the availability revision differs from the one the caller last read under, or
     /// until a peer's health next takes effect. A change made after the caller read, even one made
     /// before this wait was prepared, ends the wait.
     pub(super) async fn wait_for_change_or_next_transition(&mut self) {
         loop {
             nervix_primitives::task::consume_budget().await;
-            let current = self.state.borrow_and_update().scheduling_revision();
+            let current = self.state.borrow_and_update().availability_revision();
             if current != self.observed {
                 self.observed = current;
                 return;
@@ -99,7 +99,7 @@ pub(super) fn install_observation_freshness(
     freshness.store(StdArc::new(duration));
     state.send_modify(|snapshot| {
         snapshot.advance_revision();
-        snapshot.advance_scheduling_revision();
+        snapshot.advance_availability_revision();
     });
 }
 
@@ -163,7 +163,7 @@ mod tests {
         let mut watcher = PeerHealthStateWatcher::new(receiver, &freshness);
         install_observation_freshness(&freshness, &state, Duration::from_secs(20));
         // A scheduling event wakes this retained subscription independently of policy publication.
-        state.send_modify(|snapshot| snapshot.advance_scheduling_revision());
+        state.send_modify(|snapshot| snapshot.advance_availability_revision());
         watcher.wait_for_change_or_next_transition().await;
         let mut waiting = std::pin::pin!(watcher.wait_for_change_or_next_transition());
         assert!(waiting.as_mut().now_or_never().is_none());

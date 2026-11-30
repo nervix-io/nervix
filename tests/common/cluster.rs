@@ -772,15 +772,15 @@ pub(crate) struct StoppedNodeDatabase {
 enum RestartArrangement<'a> {
     /// Every node starts again as it stopped.
     Unchanged,
-    /// The bootstrap node holds the first heartbeat this voter relays and fails its health probes,
-    /// so the scenario observes scheduling while the voter looks unavailable.
+    /// The bootstrap node holds the first heartbeat this voter relays, so the scenario observes
+    /// scheduling while the voter's gossip looks dead to it. The voter answers its health probes.
     RelayedVoter(&'a str),
     /// The first runtime installation this node begins waits until the scenario releases it.
     HeldRuntimeInstallation(&'a str),
     /// This node runs and gossips as soon as it starts, but the restart counts it ready only once
-    /// the restarted cluster's leader has ended its startup voter observation, as a loaded host can
-    /// keep a live node from reporting ready.
-    ReadyAfterStartupObservation(&'a str),
+    /// a leader of the restarted cluster has judged every voter, as a loaded host can keep a live
+    /// node from reporting ready.
+    ReadyAfterVoterJudgement(&'a str),
 }
 
 impl<'a> RestartArrangement<'a> {
@@ -791,14 +791,14 @@ impl<'a> RestartArrangement<'a> {
             Self::RelayedVoter(voter) => Some(voter),
             Self::Unchanged
             | Self::HeldRuntimeInstallation(_)
-            | Self::ReadyAfterStartupObservation(_) => None,
+            | Self::ReadyAfterVoterJudgement(_) => None,
         }
     }
 
-    /// The node the restart counts ready only once the leader's startup voter observation ended.
-    fn ready_after_startup_observation(self) -> Option<&'a str> {
+    /// The node the restart counts ready only once a leader has judged every voter.
+    fn ready_after_voter_judgement(self) -> Option<&'a str> {
         match self {
-            Self::ReadyAfterStartupObservation(node) => Some(node),
+            Self::ReadyAfterVoterJudgement(node) => Some(node),
             Self::Unchanged | Self::RelayedVoter(_) | Self::HeldRuntimeInstallation(_) => None,
         }
     }
@@ -2379,43 +2379,43 @@ impl Cluster {
             .await
     }
 
-    /// Restarts every node with `node` counted ready only once the restarted cluster's leader has
-    /// ended its startup voter observation, as when a loaded host keeps a node that already runs
-    /// and gossips from reporting ready.
-    pub(crate) async fn restart_with_node_ready_after_startup_observation(
+    /// Restarts every node with `node` counted ready only once a leader of the restarted cluster
+    /// has judged every voter, as when a loaded host keeps a node that already runs and gossips
+    /// from reporting ready.
+    pub(crate) async fn restart_with_node_ready_after_voter_judgement(
         &mut self,
         node: &str,
     ) -> io::Result<()> {
-        self.restart_arranged(RestartArrangement::ReadyAfterStartupObservation(node))
+        self.restart_arranged(RestartArrangement::ReadyAfterVoterJudgement(node))
             .await
     }
 
     /// Starts every node of a restarted cluster at once, as a restart of the whole cluster does,
     /// and returns once each of them is ready, each inside its own startup budget nested in the
     /// restart's. Starting each node only once the one before it is ready would hold the last voter
-    /// back by every earlier node's startup, which on a loaded host can outlast the grace a newly
-    /// started leader gives voters it has not yet observed before it fails their work over. The
-    /// node `ready_after_startup_observation` names counts as ready only once a leader of the
-    /// restarted cluster has ended that observation, so a restart that waited for it before
-    /// starting the next node would start that node only after the grace.
+    /// back by every earlier node's startup, which on a loaded host can outlast the unavailability
+    /// timeout after which the leader's probes of a voter that has not started record it lost. The
+    /// node `ready_after_voter_judgement` names counts as ready only once a leader of the restarted
+    /// cluster has judged every voter, so a restart that waited for it before starting the next
+    /// node would start that node only once it was recorded lost.
     async fn start_restarted_nodes_together(
         &mut self,
         construction: PhaseDeadline,
-        ready_after_startup_observation: Option<&str>,
+        ready_after_voter_judgement: Option<&str>,
     ) -> io::Result<()> {
         let mut startups = Vec::with_capacity(self.nodes.len());
         for handle in self.nodes.values_mut() {
-            let ready_after_observation_end =
-                ready_after_startup_observation == Some(handle.spec.node_id.as_str());
+            let ready_after_judgement =
+                ready_after_voter_judgement == Some(handle.spec.node_id.as_str());
             startups.push(async move {
                 let node = node_name(&handle.spec.node_id);
                 let budget = construction.nested(NODE_STARTUP_BUDGET);
                 NodeStartup::start(&node, handle, budget, StartupRetryPolicy::Transient)
                     .await
                     .map_err(io::Error::other)?;
-                if ready_after_observation_end {
+                if ready_after_judgement {
                     handle
-                        .wait_for_startup_voter_observation_end(construction)
+                        .wait_for_restarted_voter_judgement(construction)
                         .await?;
                 }
                 Ok::<(), io::Error>(())
@@ -2505,15 +2505,13 @@ impl Cluster {
             RestartArrangement::RelayedVoter(voter) => {
                 self.fault_injection
                     .hold_restarted_voter_heartbeat(node_name(&bootstrap), node_name(voter));
-                self.fault_injection
-                    .fail_health_responses_between(node_name(&bootstrap), node_name(voter));
             }
             RestartArrangement::HeldRuntimeInstallation(node) => {
                 self.fault_injection
                     .pause_runtime_installation_on(node_name(node));
             }
-            RestartArrangement::ReadyAfterStartupObservation(_) => {
-                self.fault_injection.await_startup_voter_observation_end();
+            RestartArrangement::ReadyAfterVoterJudgement(_) => {
+                self.fault_injection.await_restarted_voter_judgement();
             }
         }
         if arrangement.relayed_voter().is_some() {
@@ -2527,12 +2525,12 @@ impl Cluster {
                 .complete(&leader, construction.nested(STATUS_WAIT_BUDGET))
                 .await?;
             self.fault_injection
-                .begin_startup_voter_observation(&node_name(&bootstrap));
+                .begin_relayed_voter_reconciliation(&node_name(&bootstrap));
             return Ok(());
         }
         self.start_restarted_nodes_together(
             construction,
-            arrangement.ready_after_startup_observation(),
+            arrangement.ready_after_voter_judgement(),
         )
         .await?;
         for node_id in &node_ids {
@@ -5440,23 +5438,20 @@ impl NodeHandle {
         Ok(ClusterStatus::parse(status))
     }
 
-    /// Waits, inside the restart's budget, until a leader of the restarted cluster has ended its
-    /// startup voter observation, for a node the restart counts as ready only after that.
-    async fn wait_for_startup_voter_observation_end(
+    /// Waits, inside the restart's budget, until a leader of the restarted cluster has judged every
+    /// voter, for a node the restart counts as ready only after that.
+    async fn wait_for_restarted_voter_judgement(
         &self,
         construction: PhaseDeadline,
     ) -> io::Result<()> {
-        let ended = construction
-            .bound(
-                self.fault_injection
-                    .wait_for_startup_voter_observation_end(),
-            )
+        let judged = construction
+            .bound(self.fault_injection.wait_for_restarted_voter_judgement())
             .await;
-        match ended {
+        match judged {
             BeforeDeadline::Finished(()) => Ok(()),
             BeforeDeadline::Passed => Err(io::Error::other(format!(
-                "no leader of the restarted cluster ended its startup voter observation within \
-                 the restart's budget, so node '{}' never counted as ready",
+                "no leader of the restarted cluster judged every voter within the restart's \
+                 budget, so node '{}' never counted as ready",
                 self.spec.node_id
             ))),
         }

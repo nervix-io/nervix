@@ -1069,7 +1069,7 @@ impl SessionServiceImpl {
             )));
         }
         SessionServiceImpl::verify_ownership_handoff_node_incarnation(
-            &self.live_node_incarnations().await,
+            &self.available_node_incarnations().await,
             &request.destination,
             request.destination_incarnation,
             "destination",
@@ -1105,41 +1105,21 @@ impl SessionServiceImpl {
             .await;
     }
 
-    /// Cluster nodes the cluster considers usable: gossip peers that are not marked unavailable.
+    /// The members the cluster still counts on to run their work.
     ///
-    /// Scheduling and failover read liveness this way, so every leader-orchestrated hold must too.
-    /// A node marked unavailable cannot answer a gate request, and contacting it would only wait
-    /// out the gate's deadline before the hold fails.
+    /// Scheduling and failover count on exactly these, so every leader-orchestrated hold must too:
+    /// a member left out of a hold while it keeps its work could admit more of it. A member that
+    /// is recorded lost and answers no probe cannot answer a gate request either, and contacting it
+    /// would only wait out the gate's deadline before the hold fails.
     pub(in crate::application) async fn available_node_ids(&self) -> Vec<ClusterNodeName> {
-        self.available_node_incarnations()
-            .await
-            .into_keys()
-            .collect()
+        self.member_runs().await.members().cloned().collect()
     }
 
-    async fn available_node_incarnations(
+    /// The current run of every member the cluster still counts on.
+    pub(in crate::application) async fn available_node_incarnations(
         &self,
     ) -> BTreeMap<ClusterNodeName, ClusterNodeIncarnation> {
-        let gossip = self.inner.cluster.availability_state().await;
-        let nodes = gossip.latest_nodes_by_id();
-        nodes
-            .into_iter()
-            .filter(|(node_id, _)| !gossip.dead_node_ids.contains(node_id))
-            .map(|(node_id, node)| (node_id, node.incarnation))
-            .collect()
-    }
-
-    pub(in crate::application) async fn live_node_incarnations(
-        &self,
-    ) -> BTreeMap<ClusterNodeName, ClusterNodeIncarnation> {
-        self.inner
-            .cluster
-            .gossip_state()
-            .await
-            .latest_nodes_by_id()
-            .into_iter()
-            .map(|(node_id, node)| (node_id, node.incarnation))
-            .collect()
+        self.member_runs().await.incarnations()
     }
 
     pub(in crate::application) fn verify_ownership_handoff_node_incarnation(
@@ -1179,7 +1159,7 @@ impl SessionServiceImpl {
         &self,
         handoff: &PlannedOwnershipHandoff,
     ) -> OwnershipHandoffResult<()> {
-        let current = self.live_node_incarnations().await;
+        let current = self.available_node_incarnations().await;
         for moved in &handoff.moves {
             for (node, role) in moved
                 .source_nodes()
@@ -1673,7 +1653,7 @@ impl SessionServiceImpl {
         }
         self.verify_ownership_handoff_coordinator(&request.coordination)
             .await?;
-        let current_incarnations = self.live_node_incarnations().await;
+        let current_incarnations = self.available_node_incarnations().await;
         Self::verify_ownership_handoff_node_incarnation(
             &current_incarnations,
             &request.source,
@@ -1860,7 +1840,7 @@ impl SessionServiceImpl {
                 ));
             }
             Self::verify_ownership_handoff_node_incarnation(
-                &self.live_node_incarnations().await,
+                &self.available_node_incarnations().await,
                 local_node,
                 *incarnation,
                 "source",
@@ -1922,7 +1902,7 @@ impl SessionServiceImpl {
             // reaches it here, so the destination refuses it once more before the move commits.
             self.refuse_handoff_destination_while_terminating().await?;
             Self::verify_ownership_handoff_node_incarnation(
-                &self.live_node_incarnations().await,
+                &self.available_node_incarnations().await,
                 local_node,
                 request.destination_incarnation,
                 "destination",
@@ -2213,7 +2193,7 @@ impl SessionServiceImpl {
                         service
                             .refuse_handoff_destination_while_terminating()
                             .await?;
-                        let current_incarnations = service.live_node_incarnations().await;
+                        let current_incarnations = service.available_node_incarnations().await;
                         Self::verify_ownership_handoff_node_incarnation(
                             &current_incarnations,
                             &request.source,
@@ -2474,7 +2454,7 @@ impl SessionServiceImpl {
                     self.inner.consensus.local_node_id()
                 )));
             }
-            let current_incarnations = self.live_node_incarnations().await;
+            let current_incarnations = self.available_node_incarnations().await;
             Self::verify_ownership_handoff_node_incarnation(
                 &current_incarnations,
                 &request.source,

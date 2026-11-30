@@ -445,6 +445,15 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// A verdict that a node's run is lost, recorded at any time under any term.
+    pub fn node_loss(&mut self) -> nervix_models::NodeLoss {
+        nervix_models::NodeLoss {
+            incarnation: self.incarnation(),
+            since: self.timestamp(),
+            term: self.entropy.any_u64(),
+        }
+    }
+
     /// Operator tags: none, a few, or as many as a node holds, with keys and values drawn up to
     /// their byte bounds.
     pub fn node_tags(&mut self) -> nervix_models::NodeTags {

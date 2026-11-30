@@ -12,6 +12,7 @@ module RubySuite
       assert_instance_of NX::NodeInspection, nodes
       assert_equal ['node-1'], nodes.names
       assert_includes nodes.json, '"architecture":'
+      assert_includes nodes.json, '"lost":null'
       # ANCHOR_END: node_inspection
       assert_nil execute('DESCRIBE LICENSE;').node_inspection
     end

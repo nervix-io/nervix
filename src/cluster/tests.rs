@@ -685,7 +685,7 @@ fn established_health_target_survives_gossip_loss_until_continuous_failure() {
         unavailable_at,
         timeout,
     );
-    assert!(still_live.scheduling_revision() > unavailable.scheduling_revision());
+    assert!(still_live.availability_revision() > unavailable.availability_revision());
     health.replace_endpoints([], &BTreeSet::new(), unavailable_at, timeout);
     let retired = health.effective_snapshot(unavailable_at, timeout);
     let mut after_retirement = gossip_miss();
@@ -693,8 +693,8 @@ fn established_health_target_survives_gossip_loss_until_continuous_failure() {
     assert_eq!(after_retirement, failed);
     assert!(retired.revision() > unavailable.revision());
     assert_eq!(
-        retired.scheduling_revision(),
-        unavailable.scheduling_revision()
+        retired.availability_revision(),
+        unavailable.availability_revision()
     );
 }
 
@@ -1061,7 +1061,7 @@ fn peer_health_ignores_results_superseded_by_an_endpoint_change() {
         state
             .effective_snapshot(started_at, timeout)
             .status(&ClusterNodeName::parse("node-2").assured("the test node name is valid")),
-        Some(PeerHealthStatus::Unobserved)
+        Some(ProbeStanding::Unobserved)
     );
 
     assert!(matches!(
@@ -1077,7 +1077,7 @@ fn peer_health_ignores_results_superseded_by_an_endpoint_change() {
     ));
     let healthy = state.effective_snapshot(started_at, timeout);
     let node = ClusterNodeName::parse("node-2").assured("the test node name is valid");
-    assert_eq!(healthy.status(&node), Some(PeerHealthStatus::Healthy));
+    assert_eq!(healthy.status(&node), Some(ProbeStanding::Healthy));
     assert_eq!(healthy.observed_at(&node), Some(started_at));
 }
 
@@ -1120,8 +1120,8 @@ fn repeated_equivalent_observations_do_not_invalidate_scheduling() {
 
     assert!(repeated.revision() > first.revision());
     assert_eq!(
-        repeated.scheduling_revision(),
-        first.scheduling_revision(),
+        repeated.availability_revision(),
+        first.availability_revision(),
         "a fresher observation with the same effective availability cannot stale a schedule"
     );
 }
@@ -1166,14 +1166,14 @@ fn only_fresh_continuous_failures_become_unavailable() {
     let failed = state.effective_snapshot(second_observation_at, timeout);
     assert_eq!(
         failed.status(&ClusterNodeName::parse("node-2").assured("the test node name is valid")),
-        Some(PeerHealthStatus::Failure)
+        Some(ProbeStanding::Failure)
     );
     let revision_before_deadline = failed.revision();
     let unavailable = state.effective_snapshot(unavailable_at, timeout);
     assert_eq!(
         unavailable
             .status(&ClusterNodeName::parse("node-2").assured("the test node name is valid")),
-        Some(PeerHealthStatus::Unavailable)
+        Some(ProbeStanding::Unavailable)
     );
     assert!(unavailable.revision() > revision_before_deadline);
     assert!(
@@ -1185,7 +1185,7 @@ fn only_fresh_continuous_failures_become_unavailable() {
     let stale = state.effective_snapshot(stale_at, timeout);
     assert_eq!(
         stale.status(&ClusterNodeName::parse("node-2").assured("the test node name is valid")),
-        Some(PeerHealthStatus::Stale)
+        Some(ProbeStanding::Stale)
     );
     assert!(stale.unavailable_nodes().is_empty());
 }
@@ -1226,7 +1226,7 @@ fn capacity_results_break_a_failure_run_without_marking_the_peer_dead() {
     let capacity = state.effective_snapshot(original_failure_deadline, timeout);
     assert_eq!(
         capacity.status(&ClusterNodeName::parse("node-2").assured("the test node name is valid")),
-        Some(PeerHealthStatus::Inconclusive)
+        Some(ProbeStanding::Inconclusive)
     );
     assert_eq!(
         capacity.latest_outcome(
@@ -1248,12 +1248,14 @@ async fn a_live_set_subscription_waits_for_a_change_made_after_it() {
     let (_peer_health_state, peer_health_state_receiver) =
         watch::channel(PeerHealthStateSnapshot::default());
     let observation_freshness = ArcSwap::from_pointee(Duration::from_secs(10));
+    let (_run_probes, run_probes_receiver) = watch::channel(RunProbes::default());
     let mut watcher = ClusterStateWatcher {
         live_node_states: ClusterHandle::live_node_changes_after(chitchat_receiver.clone()),
         peer_health_state: PeerHealthStateWatcher::new(
             peer_health_state_receiver,
             &observation_freshness,
         ),
+        present_runs: PresentRunsWatcher::new(run_probes_receiver, &observation_freshness),
     };
     let mut waiting = Box::pin(watcher.wait_for_change_or_next_unavailability());
 
@@ -1276,12 +1278,14 @@ async fn cluster_state_watcher_observes_a_health_target_change_before_wait_prepa
     let (peer_health_state, peer_health_state_receiver) =
         watch::channel(PeerHealthStateSnapshot::default());
     let freshness_policy = ArcSwap::from_pointee(observation_freshness);
+    let (_run_probes, run_probes_receiver) = watch::channel(RunProbes::default());
     let mut watcher = ClusterStateWatcher {
         live_node_states: live_state_receiver,
         peer_health_state: PeerHealthStateWatcher::new(
             peer_health_state_receiver,
             &freshness_policy,
         ),
+        present_runs: PresentRunsWatcher::new(run_probes_receiver, &freshness_policy),
     };
     peer_health_state.send_modify(|snapshot| {
         snapshot.replace_endpoints(
@@ -1310,12 +1314,14 @@ async fn cluster_state_watcher_observes_a_health_target_change_after_wait_prepar
     let (peer_health_state, peer_health_state_receiver) =
         watch::channel(PeerHealthStateSnapshot::default());
     let freshness_policy = ArcSwap::from_pointee(observation_freshness);
+    let (_run_probes, run_probes_receiver) = watch::channel(RunProbes::default());
     let mut watcher = ClusterStateWatcher {
         live_node_states: live_state_receiver,
         peer_health_state: PeerHealthStateWatcher::new(
             peer_health_state_receiver,
             &freshness_policy,
         ),
+        present_runs: PresentRunsWatcher::new(run_probes_receiver, &freshness_policy),
     };
     let mut waiting = Box::pin(watcher.wait_for_change_or_next_unavailability());
     peer_health_state.send_modify(|snapshot| {
@@ -1332,6 +1338,146 @@ async fn cluster_state_watcher_observes_a_health_target_change_after_wait_prepar
         _ = &mut waiting => {}
         () = nervix_primitives::task::yield_now() => {
             panic!("a health target update after wait preparation must wake the waiter")
+        }
+    }
+}
+
+/// The probes of a node that follows run 7 of node-3, and what they came back with from it.
+fn probes_of_node_3(answers: &[nervix_interconnect::HealthProbeAnswer]) -> RunProbes {
+    let node = health_identity("node-3", 7).node_id().clone();
+    let recorded = Some(ClusterNodeIncarnation::new(7));
+    let mut probes = RunProbes::default();
+    probes.follow(&BTreeMap::from([(node.clone(), recorded)]));
+    let mut observed_at = Instant::now();
+    for answer in answers {
+        observed_at += Duration::from_millis(1);
+        probes.record(
+            &node,
+            recorded,
+            answer,
+            observed_at,
+            Duration::from_secs(10),
+        );
+    }
+    probes
+}
+
+fn answered_by_run_7() -> nervix_interconnect::HealthProbeAnswer {
+    nervix_interconnect::HealthProbeAnswer::Answered(health_identity("node-3", 7))
+}
+
+/// A member gossip does not list, or lists only by an earlier run, takes part in runtime
+/// coordination while its recorded run answers this node.
+#[test]
+fn availability_lists_the_recorded_runs_that_answer_and_gossip_does_not() {
+    let present = || BTreeSet::from([health_identity("node-3", 7)]);
+    let node_2 = GossipNode::undiscovered(&health_identity("node-2", 5));
+    let unlisted = GossipState {
+        live_nodes: vec![node_2.clone()],
+        dead_node_ids: BTreeSet::from([health_identity("node-3", 7).node_id().clone()]),
+        dead_node_identities: BTreeSet::from([health_identity("node-3", 7)]),
+    };
+
+    let mut availability = unlisted.clone();
+    run_probes::list_present_runs(&mut availability, BTreeSet::new(), &BTreeMap::new());
+    assert_eq!(availability, unlisted, "no run answers");
+
+    run_probes::list_present_runs(&mut availability, present(), &BTreeMap::new());
+    assert_eq!(
+        availability.live_identities(),
+        BTreeSet::from([health_identity("node-2", 5), health_identity("node-3", 7)])
+    );
+    assert!(availability.dead_node_ids.is_empty());
+
+    let mut known = GossipNode::undiscovered(&health_identity("node-3", 7));
+    known.terminating = true;
+    let known_nodes = BTreeMap::from([(known.node_id.clone(), known)]);
+    let mut availability = unlisted.clone();
+    run_probes::list_present_runs(&mut availability, present(), &known_nodes);
+    assert_eq!(
+        availability.staying_node_ids(),
+        BTreeSet::from([node_2.node_id.clone()]),
+        "a run gossip knows keeps what it advertised"
+    );
+    assert!(
+        availability
+            .live_identities()
+            .contains(&health_identity("node-3", 7))
+    );
+
+    for (listed, newest) in [(6, 7), (7, 7), (8, 8)] {
+        let mut availability = GossipState {
+            live_nodes: vec![GossipNode::undiscovered(&health_identity("node-3", listed))],
+            ..GossipState::default()
+        };
+        run_probes::list_present_runs(&mut availability, present(), &BTreeMap::new());
+        assert_eq!(
+            availability.live_identities(),
+            BTreeSet::from([health_identity("node-3", newest)]),
+            "gossip lists run {listed}"
+        );
+    }
+}
+
+/// A wait on the runs that answer ends when another set of them does, whether the change came
+/// before or after the wait was prepared, and by time alone when the probes of one have failed for
+/// the whole interval.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_wait_on_present_runs_ends_when_another_set_of_them_answers() {
+    let interval = ArcSwap::from_pointee(Duration::from_secs(10));
+    let (probes, receiver) = watch::channel(probes_of_node_3(&[]));
+    let mut watcher = PresentRunsWatcher::new(receiver, &interval);
+    probes.send_replace(probes_of_node_3(&[answered_by_run_7()]));
+    watcher.wait_for_change().await;
+
+    let mut waiting = std::pin::pin!(watcher.wait_for_change());
+    probes.send_replace(probes_of_node_3(&[
+        answered_by_run_7(),
+        answered_by_run_7(),
+    ]));
+    nervix_primitives::select! {
+        biased;
+        _ = &mut waiting => panic!("the same run answered again"),
+        () = nervix_primitives::task::yield_now() => {}
+    }
+    nervix_primitives::time::advance(Duration::from_secs(9)).await;
+    nervix_primitives::select! {
+        biased;
+        _ = &mut waiting => panic!("the run answered within the interval"),
+        () = nervix_primitives::task::yield_now() => {}
+    }
+    nervix_primitives::time::advance(Duration::from_secs(2)).await;
+    waiting.await;
+}
+
+#[nervix_primitives::test]
+async fn cluster_state_watcher_observes_a_run_that_begins_to_answer() {
+    let (_live_state, live_state_receiver) =
+        nervix_primitives::unmodeled::sync::watch::channel(BTreeMap::new());
+    let (_peer_health_state, peer_health_state_receiver) =
+        watch::channel(PeerHealthStateSnapshot::default());
+    let freshness_policy = ArcSwap::from_pointee(Duration::from_secs(10));
+    let (probes, run_probes_receiver) = watch::channel(probes_of_node_3(&[]));
+    let mut watcher = ClusterStateWatcher {
+        live_node_states: live_state_receiver,
+        peer_health_state: PeerHealthStateWatcher::new(
+            peer_health_state_receiver,
+            &freshness_policy,
+        ),
+        present_runs: PresentRunsWatcher::new(run_probes_receiver, &freshness_policy),
+    };
+    let mut waiting = Box::pin(watcher.wait_for_change_or_next_unavailability());
+    nervix_primitives::select! {
+        biased;
+        _ = &mut waiting => panic!("nothing changed yet"),
+        () = nervix_primitives::task::yield_now() => {}
+    }
+    probes.send_replace(probes_of_node_3(&[answered_by_run_7()]));
+    nervix_primitives::select! {
+        biased;
+        _ = &mut waiting => {}
+        () = nervix_primitives::task::yield_now() => {
+            panic!("a run that begins to answer must wake the waiter")
         }
     }
 }
