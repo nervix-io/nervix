@@ -258,7 +258,11 @@ async fn the_client_a_host_opens_runs_its_construction_on_the_executor_the_host_
     ];
     let bounds = ClientPoolBounds::new(0, std::num::NonZeroU32::MIN)
         .assured("the minimum does not exceed the maximum");
-    let host = PooledClientHost::new(None, executor.clone());
+    let host = PooledClientHost::new(
+        None,
+        executor.clone(),
+        nervix_connector::OutwardTlsPolicy::default(),
+    );
     let result = <MongoDbClient as PooledClient>::open(&config, bounds, &host).await;
     let report = match result {
         Ok(_) => panic!("a missing CA cannot initialize native TLS"),

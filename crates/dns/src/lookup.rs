@@ -20,7 +20,6 @@ use std::{error::Error, fmt};
 
 use error_stack::Report;
 use hickory_resolver::net::{DnsError, NetError};
-use nervix_primitives::sync::StdArc;
 use strum::AsRefStr;
 use thiserror::Error;
 
@@ -141,16 +140,8 @@ impl DnsLookupReport {
             if let Some(lookup) = cause.downcast_ref::<Self>() {
                 return Some(lookup);
             }
-            // Redis exposes its stored cause as an `Arc<dyn Error>` rather than the
-            // value inside the Arc, so normal `source` traversal stops at the wrapper.
-            if let Some(inner) = cause.downcast_ref::<StdArc<dyn Error + Send + Sync>>()
-                && let Some(lookup) = Self::find_in(inner.as_ref())
-            {
-                return Some(lookup);
-            }
             // `std::io::Error::other` holds its custom error in `get_ref`, but its `source`
-            // implementation does not expose that value. The MQTT and Redis DNS hooks cross this
-            // boundary.
+            // implementation does not expose that value. The MQTT dialer crosses this boundary.
             if let Some(inner) = cause
                 .downcast_ref::<std::io::Error>()
                 .and_then(std::io::Error::get_ref)
@@ -190,7 +181,7 @@ mod tests {
 
     fn name_not_found() -> Report<DnsLookupError> {
         Report::new(DnsLookupError::new(
-            "redis.nervix.test",
+            "mqtt.nervix.test",
             DnsLookupFailure::NameNotFound,
         ))
         .attach_printable("the name servers answered NXDOMAIN")
@@ -199,10 +190,9 @@ mod tests {
     #[test]
     fn a_lookup_wrapped_by_an_io_error_remains_discoverable() {
         let io = std::io::Error::other(DnsLookupReport::from(name_not_found()));
-        let arc: StdArc<dyn Error + Send + Sync> = StdArc::new(io);
-        let lookup = DnsLookupError::find_in(&arc)
-            .expect("the typed cause survives Redis's Arc and io::Error wrappers");
-        assert_eq!(lookup.name(), "redis.nervix.test");
+        let lookup = DnsLookupError::find_in(&io)
+            .expect("the typed cause survives the io::Error an MQTT dialer carries it in");
+        assert_eq!(lookup.name(), "mqtt.nervix.test");
         assert_eq!(lookup.failure(), DnsLookupFailure::NameNotFound);
     }
 
@@ -220,7 +210,7 @@ mod tests {
         assert_eq!(attachments, ["the name servers answered NXDOMAIN"]);
         assert_eq!(
             carried.to_string(),
-            "resolving 'redis.nervix.test' failed: the name does not exist"
+            "resolving 'mqtt.nervix.test' failed: the name does not exist"
         );
         assert!(
             format!("{carried:?}").contains("the name servers answered NXDOMAIN"),

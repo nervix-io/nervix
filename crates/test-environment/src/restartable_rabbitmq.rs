@@ -28,6 +28,10 @@ impl RestartableRabbitMq {
         self.environment.endpoints().get(RABBITMQ_ADDR)
     }
 
+    pub fn management_address(&self) -> io::Result<&str> {
+        self.environment.endpoints().get(RABBITMQ_MANAGEMENT_ADDR)
+    }
+
     /// The isolated broker whose diagnostics a failed test must retain before teardown.
     pub fn container_id(&self) -> &str {
         let [RunningContainer::Generic(container)] = self.environment.containers.as_slice() else {
@@ -54,6 +58,29 @@ impl RestartableRabbitMq {
             RABBITMQ_ADDR,
             format!("amqp://guest:guest@127.0.0.1:{port}/%2f"),
         );
+        Ok(())
+    }
+
+    /// Stops the broker and all its AMQP connections while keeping the container's mapped ports.
+    pub async fn stop_application(&self) -> io::Result<()> {
+        self.run_broker_control("stop_app").await
+    }
+
+    /// Starts the broker on the same address an emitter configured before the outage.
+    pub async fn start_application(&self) -> io::Result<()> {
+        self.run_broker_control("start_app").await
+    }
+
+    async fn run_broker_control(&self, operation: &'static str) -> io::Result<()> {
+        let [RunningContainer::Generic(container)] = self.environment.containers.as_slice() else {
+            unreachable!("this private environment starts exactly one RabbitMQ container");
+        };
+        let command = ExecCommand::new(["rabbitmqctl", operation])
+            .with_cmd_ready_condition(CmdWaitFor::exit_code(0));
+        nervix_primitives::time::timeout(STARTUP_TIMEOUT, container.exec(command))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, operation))?
+            .map_err(testcontainers_error(operation))?;
         Ok(())
     }
 

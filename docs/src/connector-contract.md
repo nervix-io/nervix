@@ -239,8 +239,8 @@ Every public method of a handle hands over one service:
 | `domain_offsets` | `domain_offsets` | Ingestor | The offsets an ingestor's domain keeps for it: a Kafka ingestor in `DOMAIN` offset mode reads, replaces and commits them through `DomainOffsets`, which the contract defines. |
 | `signaling` | `signaling_protocol::<P>` | Ingestor | The signaling protocol the host compiled for an ingestor that names one, as the shared value its connector reads. |
 
-`PooledClientHost` hands over `dns` and `executor`, and `PartitionInspectorHost` `executor` and
-`tls_policy`, through methods of the same names and with the same meaning.
+`PooledClientHost` hands over `dns`, `executor` and `tls_policy`, and `PartitionInspectorHost`
+`executor` and `tls_policy`, through methods of the same names and with the same meaning.
 
 The instance's end is not its stop. A stop still ends an ingestor through `close` and an emitter
 through `finish` and `close`, and the token of `cancellation` is cancelled only afterwards: when the
@@ -295,8 +295,8 @@ over, and the fake connectors stand in for any real one, so neither declares ser
 A connector whose client pools its connections says how the client opens by implementing
 `PooledClient` for its pool type: the connector kind whose `CLIENT` statement the pool serves, the
 typed failure of its open, and `open`, which takes the client's resolved entries, its declared
-`POOL SIZE` bounds and a `PooledClientHost` that hands it the node's resolver and executor. MySQL,
-Postgres, MongoDB and Redis implement it.
+`POOL SIZE` bounds and a `PooledClientHost` that hands it the node's resolver, executor and outward
+TLS policy. MySQL, Postgres, MongoDB and Redis implement it.
 
 The host opens a pool once for one named client in one domain on one node, however many local
 emitters of that client start together, from the first user's resolved configuration, and keeps the
@@ -745,16 +745,28 @@ address-attempt expiry.
 
 ### DNS for Redis
 
-The shared Redis command pool takes the node resolver from the `PooledClientHost` it opens
-through, and each Pub/Sub ingestor takes it from its host handle. Redis 1.8.0 exposes `AsyncConnectionConfig::set_dns_resolver` for command connections. The
-connector's `bb8` manager installs that hook whenever it opens a physical pooled connection;
-pool bounds, health checks and lease ownership remain with the existing pool and host. `bb8` tests
+Every connection of one Redis client opens through one owner, the connector's `RedisServer`, whether
+a Pub/Sub ingestor subscribes on it or the command pool keeps it. The owner reads the client's `addr`,
+its TLS files and its `connect_timeout_ms`, and for each connection resolves the configured hostname
+through the node resolver, dials the answers, completes TLS for a `rediss://` or `valkeys://` address
+and hands over the stream, all inside that deadline, 30 seconds by default, which Redis's own setup of
+the stream shares. An ingestor builds that owner in `open`, with the bounded executor and outward TLS
+policy of its host handle, and takes the resolver from the handle at each resume; the pool builds it
+with the resolver, bounded executor and outward TLS policy of the `PooledClientHost` it opens through.
+Each direction keeps its own way of dialling: a subscription
+dials the answers in order, each within an equal share of what is left; the pool dials every answer at
+once, TLS included, and keeps the first that completes, and its lookup also keeps within the node's
+hook budget. A Unix socket remains a direct Unix connection with no DNS query.
+
+The pool hands each stream to the driver's `MultiplexedConnection::new_with_config`, which sets up
+authentication, the database and the protocol, and drives the connection from a task that ends with
+it. Pool bounds, health checks and lease ownership remain with the existing pool and host. `bb8` tests
 every connection it hands to a checkout with the manager's `PING`, its `test_on_check_out` default,
-inside the checkout's `connect_timeout_ms`, and closes one that fails it. The manager sets only the
-connection timeout, so every command on a command connection, that `PING` and each `PUBLISH`, keeps
-the driver's default 500 ms response timeout; a late `PUBLISH` answer fails the publish as
-transient, and its retry can deliver a message Redis already published a second time. A pooled
-socket may remain open past an answer's TTL until the pool retires it. The pool reads the client's
+inside the checkout's `connect_timeout_ms`, and closes one that fails it. The manager sets up each
+connection with the driver's defaults, so every command on a command connection, that `PING` and each
+`PUBLISH`, keeps the driver's default 500 ms response timeout; a late `PUBLISH` answer fails the
+publish as transient, and its retry can deliver a message Redis already published a second time. A
+pooled socket may remain open past an answer's TTL until the pool retires it. The pool reads the client's
 `pool_idle_timeout_ms` and `pool_max_lifetime_ms` from the vocabulary's client schema, whose
 defaults are 10 and 30 minutes: it closes a connection idle that long, the ones it keeps for
 `POOL SIZE MIN` included, and a connection that old when a publish returns it or while it is idle,
@@ -774,34 +786,33 @@ idle ones are taken once and `bb8` opens the rest, within the maximum it account
 client's `connect_timeout_ms`. A failed restoration is retried as soon as it ends. The keeper stops
 with the pool's last handle.
 
-The driver's Pub/Sub convenience connection does not accept that DNS hook. An ingestor instead
-resolves the configured `redis://` or `rediss://` hostname through the node resolver on every
-initial subscribe and resume, and opens a dedicated TCP or TLS stream. It tries the returned
-addresses in order inside the client's `connect_timeout_ms`, 30 seconds by default, shared by DNS,
-TCP, TLS, Redis setup, and subscribe.
-The ingestor uses Redis's command encoder and asynchronous RESP parser for authentication,
-database selection, protocol negotiation and the subscription on that stream: `SUBSCRIBE` for a
-`CHANNEL` and `PSUBSCRIBE` for a `PATTERN`, each confirmed by Redis before the reader starts. A
-Unix socket remains a direct Unix connection with no DNS query. The dedicated subscription never
-occupies a pooled command connection.
+An ingestor opens a dedicated stream on every initial subscribe and resume. It uses Redis's command
+encoder and asynchronous RESP parser for authentication, database selection, protocol negotiation and
+the subscription on that stream: `SUBSCRIBE` for a `CHANNEL` and `PSUBSCRIBE` for a `PATTERN`, each
+confirmed by Redis before the reader starts. The dedicated subscription never occupies a pooled
+command connection.
 
-For `rediss://`, the configured hostname remains the TLS server name after an address is chosen.
-The ingestor's TLS configuration keeps the same optional client certificate and key as the command
-client. Without a CA file both paths use native roots; a configured `tls_ca_file` replaces those
-roots in both paths. The shared TLS configuration helper exposes that replacement policy
-explicitly because other connectors add a configured CA to their default roots. The two paths
-differ when part of the native store cannot be read: the ingestor's helper logs each failure and
-keeps the certificates it read, while the driver fails every command connection it opens, with or
-without a CA file. Neither path connects with the driver's `#insecure` address fragment, which the
-network-free address check accepts: the ingestor refuses it before dialling, and the driver, built
-without its `tls-rustls-insecure` feature, refuses it when it connects. A plaintext `redis://`
-address reads no TLS file on either path.
+For a secure address, the configured hostname remains the TLS server name after an address is chosen.
+Every connection negotiates under the node's committed outward TLS policy as it is when the connection
+opens, and presents the client's optional certificate and key. The contract's `ReplacementCaTls` owns
+what it trusts. A configured `tls_ca_file` replaces the native roots; other connectors add a
+configured CA to their default roots. The CA and identity files are read once, when the client opens,
+and one that cannot be read or used fails that open. A client without a CA file trusts the native
+store, which each direction reads at its own moment. An ingestor reads it once, in `open`, so a
+subscription that comes back after a disconnect trusts what was read then and waits for no file. The
+pool reads it again for each connection, so an authority added to it or withdrawn from it counts from
+the next command connection on, without the pool being reopened; a connection that finds the store
+unchanged shares the configuration of the one before it, which lets a server resume its session. A
+part of the store that cannot be read, or a certificate in it that is no trust anchor, is logged as a
+warning when it is first found and leaves the rest trusted. The files and the store are read on the
+filesystem storage workers of the node's bounded executor, never on an asynchronous worker. While
+every one of them is busy, an ingestor's `open` waits for one, and a command connection waits for one
+within its `connect_timeout_ms`. No connection is opened with the driver's `#insecure` address
+fragment, which the network-free address check accepts: the owner refuses it when a connection is
+asked for. A plaintext `redis://` or `valkey://` address reads no TLS file.
 
-The Redis hook gives a lookup at most 30 seconds, inside the connection timeout the pool sets on
-the driver for the whole connection, which is the client's `connect_timeout_ms`, 30 seconds by
-default. The pool waits no longer than that for a connection to check out. Pub/Sub connection
-attempts share one budget of the same key.
-Missing names, empty answers, silence and transport failures are connection outcomes. They do not
+The pool waits no longer than `connect_timeout_ms` for a connection to check out. Missing names, empty
+answers, silence and transport failures are connection outcomes. They do not
 reject a record or confirm a publish; the host resumes the ingestor and retries failed emitter work
 according to its existing policy. A Pub/Sub connection broken by the broker or network is dropped
 and reopened with a new lookup, while an established connection is not interrupted solely because
@@ -3119,8 +3130,10 @@ when the finish begins sends what it holds as soon as the broker answers its `CO
 out its reconnect backoff sends it on its next connection.
 
 A brokered record emitter in `MODE ACK` awaits its broker's answers through the contract crate's
-`ConfirmationWindow`. The emitter hands each record to its driver and gives the window the record's
-identity, its execution time and the future through which the broker answers for it: a
+`ConfirmationWindow`. It tracks at most `MAX` records, starts each record's `ACK TIMEOUT` at its
+hand-over, and collects replies already given when a wait ends. In the independent-reply mode the
+emitter hands each record to its driver and gives the window the record's identity, its execution
+time and the future through which the broker answers for it: a
 confirmation, a refusal for good with the message its message error reports and the code the broker
 refused it with, if it gave one, or a failure that leaves the record's outcome unknown. The connector maps its driver's answer to one of those three;
 the window decides nothing else about the driver. A record's deadline is `ACK TIMEOUT` after its own
@@ -3145,6 +3158,13 @@ channels, which read as empty once a task has spent its budget even though their
 arrived, so a failure that found more given answers than one budget allows would otherwise leave
 the rest unresolved. A record without an answer, or whose answer failed, stays unresolved and is
 sent again, which is the at-least-once delivery `MODE ACK` promises.
+
+RabbitMQ uses the grouped-reply mode because one reply can include the return for another record.
+The window collects the full group before admitting more records. If a reply fails or misses its
+deadline, it returns the records in publication order with any replies already given. The RabbitMQ
+publisher matches those replies against the original messages and decides which records are
+delivered, rejected, or still unresolved. The host counts a missed RabbitMQ confirmation
+deadline through the shared typed timeout in the publish report.
 
 A driver can keep trying to deliver a record after the window stopped waiting for it, and so deliver
 its own copy beside the one the host's retry sends. A connector whose driver does ends a failed
@@ -3914,8 +3934,9 @@ answer:
   declaration when it opens, and a missing exchange is `EmitterOpenError::MissingExternalEntity`.
   A record whose envelope carries `MANDATORY` is published mandatory, and a message the broker
   returns unrouted rejects its record in either mode. Under `ACK`, the driver can attach a return
-  to another message's confirm, so `publisher::confirmation_window` retains at most `MAX` messages,
-  collects their answers, and attributes all returns before refilling the window. It indexes borrowed
+  to another message's confirm. The shared `ConfirmationWindow` retains at most `MAX` messages
+  and collects their answers as a group. The RabbitMQ publisher attributes all returns before
+  refilling the window. It indexes borrowed
   routing keys and bodies, then compares the actual AMQP properties through the message owner;
   payloads are not cloned for attribution. Each return rejects the first matching mandatory message
   in publication order, including when identical messages cannot be distinguished. A positive
@@ -4414,9 +4435,9 @@ locked-insert/retry and shared-pool-contention scenarios own the public deadline
 the mounted-certificate scenario uses an account that requires a client certificate.
 
 The host's ingestor start keeps every connector report it composes an ingestor from. A client
-configuration that does not resolve, a connector plan that fails, such as a Syslog, Redis,
-WebSocket, Pulsar or SQS plan, an instance whose `open` fails, and a domain cadence that does not
-bind all stay beneath the ingestor's initialize failure, which names the ingestor and its domain.
+configuration that does not resolve, a connector plan that fails, such as a Syslog, WebSocket,
+Pulsar or SQS plan, an instance whose `open` fails, and a domain cadence that does not bind all stay
+beneath the ingestor's initialize failure, which names the ingestor and its domain.
 Host-owned refusals, such as a missing node resolver, signaling protocol or endpoint, Kafka
 `DOMAIN` offsets this node does not own, or a delivery-mode duration that does not parse, are typed
 causes in the same place. Host decoding returns the codec's report through the ingest group

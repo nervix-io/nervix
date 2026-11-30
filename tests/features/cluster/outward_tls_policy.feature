@@ -93,6 +93,88 @@ Feature: Committed outward TLS algorithm policy
       | 1            |
       | 3            |
 
+  Scenario Outline: A Redis client's subscription and retained command pool adopt committed algorithms on <cluster_size> nodes
+    Given Redis is running
+    And Redis is reached through a TLS endpoint that offers only ChaCha20 and X25519
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And node "node-1" has the authority of the restricted TLS endpoint in resource directory "policy_tls"
+    And Redis channel "policy_out_{{test_id}}" is observed
+    When these Plexus commands are executed
+      """
+      CREATE RESOURCE policy_tls;
+      """
+    And these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE policy_tls VERSION "{{policy_tls}}";
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY outgoing SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY incoming SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge redis-policy-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR http_notifications
+        FROM notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 MOUNT policy_tls VERSION 1 CONFIG {
+        'addr' = '{{redis_restricted_tls_addr}}',
+        'tls_ca_file' = '{{policy_tls}}/ca.pem',
+        'connect_timeout_ms' = '1000',
+        'subscription_buffer_messages' = '1024',
+        'idle_timeout_ms' = '30000'
+      };
+      CREATE REDIS PUBSUB INGESTOR redis_in
+        FROM redis_main CHANNEL 'policy_in_{{test_id}}' MODE NO ACK
+        ON QUIESCE DROP DECODE USING notification_codec
+        TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE REDIS PUBSUB EMITTER redis_out FROM outgoing
+        TO redis_main CHANNEL 'policy_out_{{test_id}}'
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_codec
+        INHERIT ALL FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      """
+    Given constructions of emitter "redis_out" are observed
+    When these Plexus commands are executed
+      """
+      START;
+      """
+    And http payload is posted to host "redis-policy-{{test_id}}.example.com" path "/notifications"
+      """
+      {"user_id":42}
+      """
+    Then the restricted TLS endpoint refuses a handshake for lack of a common algorithm
+    And within "30s" DESCRIBE EMITTER "redis_out" on the leader node contains
+      """
+      within connect_timeout_ms 1s
+      """
+    And the restricted TLS endpoint has completed no handshake
+    When these Plexus statements are executed on the leader node
+      """
+      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
+      """
+    Then the observed broker receives a payload
+      """
+      {"user_id":42}
+      """
+    And Redis channel "policy_in_{{test_id}}" eventually has 1 subscribers
+    And emitter "redis_out" has been constructed exactly 1 time
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: HTTPS dynamic certificate publication keeps the live algorithm policy on <cluster_size> nodes
     Given a <cluster_size> node nervix cluster is started
     And node "node-1" has TLS resource directory "tls_first" for hosts "policy-{{test_id}}.example.com"
