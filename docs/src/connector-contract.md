@@ -3105,8 +3105,10 @@ when the finish begins sends what it holds as soon as the broker answers its `CO
 out its reconnect backoff sends it on its next connection.
 
 A brokered record emitter in `MODE ACK` awaits its broker's answers through the contract crate's
-`ConfirmationWindow`. The emitter hands each record to its driver and gives the window the record's
-identity, its execution time and the future through which the broker answers for it: a
+`ConfirmationWindow`. It tracks at most `MAX` records, starts each record's `ACK TIMEOUT` at its
+hand-over, and collects replies already given when a wait ends. In the independent-reply mode the
+emitter hands each record to its driver and gives the window the record's identity, its execution
+time and the future through which the broker answers for it: a
 confirmation, a refusal for good with the message its message error reports and the code the broker
 refused it with, if it gave one, or a failure that leaves the record's outcome unknown. The connector maps its driver's answer to one of those three;
 the window decides nothing else about the driver. A record's deadline is `ACK TIMEOUT` after its own
@@ -3131,6 +3133,13 @@ channels, which read as empty once a task has spent its budget even though their
 arrived, so a failure that found more given answers than one budget allows would otherwise leave
 the rest unresolved. A record without an answer, or whose answer failed, stays unresolved and is
 sent again, which is the at-least-once delivery `MODE ACK` promises.
+
+RabbitMQ uses the grouped-reply mode because one reply can include the return for another record.
+The window collects the full group before admitting more records. If a reply fails or misses its
+deadline, it returns the records in publication order with any replies already given. The RabbitMQ
+publisher matches those replies against the original messages and decides which records are
+delivered, rejected, or still unresolved. The host counts a missed RabbitMQ confirmation
+deadline through the shared typed timeout in the publish report.
 
 A driver can keep trying to deliver a record after the window stopped waiting for it, and so deliver
 its own copy beside the one the host's retry sends. A connector whose driver does ends a failed
@@ -3892,8 +3901,9 @@ answer:
   declaration when it opens, and a missing exchange is `EmitterOpenError::MissingExternalEntity`.
   A record whose envelope carries `MANDATORY` is published mandatory, and a message the broker
   returns unrouted rejects its record in either mode. Under `ACK`, the driver can attach a return
-  to another message's confirm, so `publisher::confirmation_window` retains at most `MAX` messages,
-  collects their answers, and attributes all returns before refilling the window. It indexes borrowed
+  to another message's confirm. The shared `ConfirmationWindow` retains at most `MAX` messages
+  and collects their answers as a group. The RabbitMQ publisher attributes all returns before
+  refilling the window. It indexes borrowed
   routing keys and bodies, then compares the actual AMQP properties through the message owner;
   payloads are not cloned for attribution. Each return rejects the first matching mandatory message
   in publication order, including when identical messages cannot be distinguished. A positive

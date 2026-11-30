@@ -130,12 +130,26 @@ Feature: RabbitMQ emission
       START;
       """
     Then Kafka consumer group "rabbitmq_boundary_group_{{test_id}}" eventually has 1 consumers
+    And within "30s" DESCRIBE EMITTER "rabbitmq_boundary" on the leader node contains
+      """
+      destination:
+      """
+    And the last command output owner is saved as placeholder "confirmation_owner"
+    And node "{{confirmation_owner}}" observability metric "nervix_emitter_opens_total" with labels eventually reaches at least 1
+      """
+      emitter="rabbitmq_boundary"
+      outcome="succeeded"
+      """
     When the stallable endpoint "rabbitmq" is paused
     And Kafka message is published to topic "rabbitmq_boundary_in_{{test_id}}"
       """
       {"user_id":42}
       """
-    Then within "2s" Kafka consumer group "rabbitmq_boundary_group_{{test_id}}" next offset for topic "rabbitmq_boundary_in_{{test_id}}" partition 0 is "below 1"
+    Then node "{{confirmation_owner}}" observability metric "nervix_emitter_confirmation_timeouts_total" with labels eventually reaches at least 1
+      """
+      emitter="rabbitmq_boundary"
+      """
+    And within "2s" Kafka consumer group "rabbitmq_boundary_group_{{test_id}}" next offset for topic "rabbitmq_boundary_in_{{test_id}}" partition 0 is "below 1"
     When the stallable endpoint "rabbitmq" is resumed
     Then the observed broker receives a payload
       """
@@ -150,6 +164,82 @@ Feature: RabbitMQ emission
       | 3            |                                    | {"user_id":42}   |
       | 1            | BATCH MAX MESSAGES 2 MAX SIZE 1KiB | [{"user_id":42}] |
       | 3            | BATCH MAX MESSAGES 2 MAX SIZE 1KiB | [{"user_id":42}] |
+
+  @rabbitmq_publisher_recovery @deloxide_stress
+  Scenario Outline: A RabbitMQ publisher resumes after the broker restarts and reuses its connection
+    Given a scenario-owned RabbitMQ broker is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And durable RabbitMQ queue "publisher_recovery_{{test_id}}" exists
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge publisher-recovery-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT incoming ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR incoming FROM incoming MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{envelope_broker_addr}}' };
+      CREATE RABBITMQ QUEUE EMITTER outgoing FROM events
+        TO broker QUEUE 'publisher_recovery_{{test_id}}'
+        MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
+        ENCODE USING event_codec PERSISTENT INHERIT ALL
+        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "publisher-recovery-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then RabbitMQ envelope queue "publisher_recovery_{{test_id}}" holds 1 ready messages
+    And within "30s" DESCRIBE EMITTER "outgoing" on the leader node contains
+      """
+      destination:
+      """
+    And the last command output owner is saved as placeholder "publisher_node"
+    And within "30s" DESCRIBE EMITTER "outgoing" on the leader node contains
+      """
+      messages_total sent relay=events physical_node={{publisher_node}} total=1
+      """
+    When the scenario-owned RabbitMQ application is stopped
+    And http payload is posted to host "publisher-recovery-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    Then within "30s" DESCRIBE EMITTER "outgoing" on the leader node contains
+      """
+      reconnect backoff:
+      """
+    When the scenario-owned RabbitMQ application is started again
+    Then RabbitMQ envelope queue "publisher_recovery_{{test_id}}" holds 2 ready messages
+    And the resumed RabbitMQ publisher connection is recorded
+    When http payload is posted to host "publisher-recovery-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":3}
+      """
+    Then RabbitMQ envelope queue "publisher_recovery_{{test_id}}" holds 3 ready messages
+    And within "30s" DESCRIBE EMITTER "outgoing" on the leader node contains
+      """
+      messages_total sent relay=events physical_node={{publisher_node}} total=3
+      """
+    And RabbitMQ still shows the same publisher connection
+    And RabbitMQ queue "publisher_recovery_{{test_id}}" yields these payloads in order
+      """
+      [{"seq":1},{"seq":2},{"seq":3}]
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   # Lapin logs each message a broker returns at warn with the whole message, its body included. The
   # node is one process with one log, so a single server process shows what an operator's filter

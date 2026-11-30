@@ -77,7 +77,9 @@ pub use client_config::{
 };
 pub use client_deadline::{ConfiguredDeadline, DeadlineElapsed};
 pub use confirmation_window::{
-    BrokerAnswer, BrokerVerdict, ConfirmationWindow, ConfirmationWindowError,
+    BrokerAnswer, BrokerVerdict, ConfirmationGroup, ConfirmationGroupEnd, ConfirmationReply,
+    ConfirmationWindow, ConfirmationWindowError, EmitterConfirmation,
+    EmitterConfirmationSettlement,
 };
 pub use connector_events::{
     ConnectorEventCounter, ConnectorEventProvider, UndeclaredConnectorEvent,

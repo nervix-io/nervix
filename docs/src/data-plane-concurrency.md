@@ -1699,10 +1699,9 @@ ordinary primitive and window tests deliver more answers than one budget permits
 every given answer is settled. [Execution Primitives](execution-primitives.md) owns the adapter's
 behavior in each mode, and [Connector Contract](connector-contract.md) owns the publish outcomes.
 
-RabbitMQ's confirmation owner in
-`crates/connectors/rabbitmq/src/publisher/confirmation_window.rs` holds one bounded set of driver
-futures and messages exclusively. A driver confirm can carry another message's return, so the
-owner collects the set before attributing returns and refilling it. An interrupted mandatory
+The shared `ConfirmationWindow` holds one bounded group of RabbitMQ driver futures and messages
+exclusively. A driver confirm can carry another message's return, so the window collects the group
+and the RabbitMQ publisher attributes returns before refilling it. An interrupted mandatory
 window retains positive answers whose return attribution remains unknown, rather than reporting
 delivery; known returns and safe nonmandatory answers are settled once. The lookup borrows payload
 contents and compares each message's complete prepared AMQP properties, including persistence and
