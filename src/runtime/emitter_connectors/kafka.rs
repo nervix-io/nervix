@@ -27,6 +27,21 @@ impl EmitterConnectorStarter {
         label: &str,
         batch: Option<EmitterBatchPolicy>,
     ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
+        #[cfg(feature = "testing")]
+        if let Some(topic) = context
+            .runtime
+            .inner
+            .fault_injection
+            .fake_emitter_topic(&context.emitter)
+        {
+            use nervix_connector_fake::{FakeEmitter, PublishAnswer, PublishScript, Records};
+
+            let fake =
+                FakeEmitter::<Records>::new(PublishScript::Repeat(PublishAnswer::ConfirmAll))
+                    .with_provisioned_topic(topic);
+            let opened = FakeEmitter::open(fake, context.emitter_host()).await;
+            return Self::record(label, codec, batch, opened);
+        }
         let opened = Self::record(
             label,
             codec,

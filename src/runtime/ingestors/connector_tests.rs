@@ -969,6 +969,94 @@ async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_read
 }
 
 #[nervix_primitives::test]
+async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
+    use nervix_connector_fake::{ProvisionedTopic, ProvisionedTopicState};
+
+    let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
+    let topic = ProvisionedTopic::new("orders".to_owned(), ProvisionedTopicState::Missing);
+    let mut connector = empty_ingestor(observations.clone()).with_provisioned_topic(topic.clone());
+    let mut host = FakeHost::running(observations.clone());
+    host.wake_quiesce = true;
+    let connector_host = host.connector_host();
+    let (_shutdown_tx, mut shutdown) = watch::channel(false);
+    let mut ready = false;
+    let mut failed_poll = false;
+    let ordinary_retry = Duration::from_millis(5);
+
+    let refused = prepare_paced_ingestor(
+        &mut connector,
+        &mut host,
+        &connector_host,
+        &mut ready,
+        &mut failed_poll,
+        &mut shutdown,
+        ordinary_retry,
+    )
+    .await;
+    assert_eq!(refused, PacedIngestorAction::Restart);
+    assert!(!ready);
+    assert_eq!(topic.attempts().checks, 1);
+    assert_eq!(
+        host.lifecycle.lock().resumes,
+        [IngestorResumeOutcome::Misconfigured]
+    );
+    assert!(
+        observations
+            .lock()
+            .reported_errors
+            .iter()
+            .any(|error| error.contains("topic 'orders' does not exist"))
+    );
+
+    topic.set_state(ProvisionedTopicState::Unreachable);
+    let interrupted = prepare_paced_ingestor(
+        &mut connector,
+        &mut host,
+        &connector_host,
+        &mut ready,
+        &mut failed_poll,
+        &mut shutdown,
+        ordinary_retry,
+    )
+    .await;
+    assert_eq!(interrupted, PacedIngestorAction::Restart);
+    assert!(!ready);
+    assert_eq!(
+        host.lifecycle.lock().transport_failures,
+        [
+            (
+                ConnectorOutcome::Misconfiguration,
+                host.maximum_retry_delay()
+            ),
+            (ConnectorOutcome::Transient, ordinary_retry),
+        ]
+    );
+    assert!(
+        observations
+            .lock()
+            .reported_errors
+            .iter()
+            .any(|error| error.contains("could not verify topic 'orders'"))
+    );
+
+    topic.set_state(ProvisionedTopicState::Available);
+    let recovered = prepare_paced_ingestor(
+        &mut connector,
+        &mut host,
+        &connector_host,
+        &mut ready,
+        &mut failed_poll,
+        &mut shutdown,
+        ordinary_retry,
+    )
+    .await;
+    assert_eq!(recovered, PacedIngestorAction::Poll);
+    assert!(ready);
+    assert_eq!(topic.attempts().checks, 3);
+    assert_eq!(observations.lock().transient_clears, 1);
+}
+
+#[nervix_primitives::test]
 async fn ingestor_loop_replays_a_buffer_released_during_resume_before_polling() {
     let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
     let mut connector = empty_ingestor(observations.clone());

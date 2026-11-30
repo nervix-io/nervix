@@ -7129,10 +7129,24 @@ selections = [
 ]
 test = "runtime::emitter_lifecycle::tests::diagnostic_cancellation_retains_one_owner"
 
+[[workload]]
+coverage = "The retained emitter owner resumes, checks a scripted topic and records readiness through the fake host. The scripted topic and the readiness observations each acquire their fixture mutex. External connections and lookup waits are untracked."
+id = "owner.emitter-entity-verification"
+invariant = "A waiting transport makes no lookup. A missing topic keeps its instance unready until verification succeeds through that same instance."
+invocation = "emitter-retained-lifecycle"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+test = "runtime::emitter_lifecycle::tests::diagnostic_verification_holds_readiness_until_the_entity_exists"
+
 [[owner]]
 gap = "Other fake publish, preparation and staging scripts retain their separate ordinary/Shuttle tests; this workload drives lifecycle observations only."
 path = "crates/connector-fake/src/emitter.rs"
 workloads = [
+  "owner.emitter-entity-verification",
   "owner.emitter-retained-recovery",
   "owner.emitter-retained-cancellation",
 ]
@@ -7146,9 +7160,15 @@ workloads = []
 gap = "Native payload and subdivision observation callbacks have their connector owner tests; this workload exercises readiness publication only."
 path = "crates/connector-fake/src/emitter_host.rs"
 workloads = [
+  "owner.emitter-entity-verification",
   "owner.emitter-retained-recovery",
   "owner.emitter-retained-cancellation",
 ]
+
+[[owner]]
+gap = "The diagnostic owner runs the lookup and reads its attempt counts. The public Cucumber scenarios also drive the scripted write fault and topic state changes."
+path = "crates/connector-fake/src/provisioned_entity.rs"
+workloads = ["owner.emitter-entity-verification"]
 
 [[owner]]
 gap = "No diagnostic workload instantiates the fake ingestor host. The services it scripts behind an ingestor's handle and its observation log are covered by the fake connector's host tests, the ingestor host's loop tests and the registered Shuttle check shuttle_a_connectors_instance_ends_for_it_only_after_its_host_loop_closed_it; no Deloxide claim covers its lock."

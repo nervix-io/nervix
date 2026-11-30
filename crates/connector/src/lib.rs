@@ -59,6 +59,7 @@ mod ingest_metadata;
 // declares stays the only file in this crate that names the capability constructor and UTC read.
 mod emitter;
 mod emitter_observation;
+mod external_entity;
 mod ingestor;
 mod partition_inspector;
 pub mod physical_time;
@@ -101,6 +102,9 @@ pub use emitter::{
     TypedRecordHeader,
 };
 pub use emitter_observation::{EmitterPayloadMeasurement, EmitterPayloadObserver};
+pub use external_entity::{
+    EntityVerification, EntityVerificationError, EntityVerificationResult, MissingExternalEntity,
+};
 pub use host_service::HostServiceError;
 pub use http_client::{DeclaredProxy, HttpClientConfig, HttpClientConfigError};
 pub use ingest_metadata::{

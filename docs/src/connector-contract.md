@@ -4108,6 +4108,45 @@ and identified text matches where a driver provides only text. The capability ma
 these mappings as `External outcomes`. The connector classifies the answer where it still has
 the transport type. Runtime scheduling, inspection and metrics consume that typed classification.
 
+### Verification of provisioned entities
+
+A connected client can still be missing the exact queue, topic or table it was configured to use.
+The ingestor and emitter hosts call the connector's `verify_entity` hook after a ready `resume`
+and before marking the instance ready. A connector that has a separate check uses a read-only
+lookup through its retained transport and existing deadline. The lookup never creates an external
+entity. Each readiness attempt records one connector outcome.
+
+When the external system confirms that an entity is missing, the typed cause names its kind and
+its configured name. The host reports the misconfiguration in `DESCRIBE` and waits the retry
+policy's maximum delay. An outage during lookup leaves the entity's existence unknown and uses the
+transient retry schedule. The same instance retries until the lookup can succeed. An emitter's
+`GIVE UP AFTER` still applies to the work it holds.
+
+If a write reports that an entity disappeared, the connector retains a typed
+`MissingExternalEntity` cause in the failure report. The next attempt runs through readiness
+verification before sending more work. A successful check is used until the connector
+next needs to resume. Runtime reports retain the transport cause and the host keeps unanswered
+work through recovery.
+
+The table describes the lookup each shipped entity currently performs and the permission for that
+lookup. The permissions for sending, receiving and committing work are additional.
+
+| Entity | Lookup | Permission for the lookup |
+| --- | --- | --- |
+| `KAFKA TOPIC` | The ingestor fetches topic metadata for partition assignment. The emitter fetches metadata for explicit partition routing. | `Describe` on the topic. [Kafka authorization and ACLs](https://kafka.apache.org/39/security/authorization-and-acls/) |
+| `PULSAR TOPIC` | The ingestor probes a provisioned subscription and looks up partitions when it has an explicit assignment. The emitter opens the producer. | Consume access for the subscription. The standard broker grants topic lookup through consume or produce access. [Pulsar authorization](https://pulsar.apache.org/docs/next/security-authorization/) |
+| `NATS STREAM` | The ingestor reads its durable pull consumer, including its stream and pull configuration. The emitter reads its destination stream. | JetStream consumer-info access on the ingestor and stream-info access on the emitter, with access to the corresponding reply inbox. [JetStream API](https://docs.nats.io/reference/jetstream/api/) |
+| `RABBITMQ QUEUE` | The ingestor opens a consumer on the named queue. The emitter checks the queue with a passive declaration. | Read access on the ingestor's queue. On RabbitMQ 4.3.1 and later, a passive declaration requires any of `configure`, `write` or `read` on the target. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |
+| `RABBITMQ EXCHANGE` | The emitter checks the exchange with a passive declaration. | On RabbitMQ 4.3.1 and later, any of `configure`, `write` or `read` on the exchange. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |
+| `SQS QUEUE` | The ingestor and emitter resolve the configured queue name to its URL. | `sqs:GetQueueUrl` on the queue. [Amazon SQS permissions](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-api-permissions-reference.html) |
+| `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
+| `POSTGRES TABLE` | The emitter reads mapped column types from `pg_attribute` before an insert. | Read access on the catalog query. |
+| `MONGODB COLLECTION` | The emitter asks for the authorized collection with the configured name before publishing. | A privilege on the collection is sufficient for this names-only lookup. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
+| `CLICKHOUSE TABLE`, `MYSQL TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
+| `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
+| `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |
+| `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, `SYSLOG LISTENER`, `ZEROMQ PULL`, `ZEROMQ PUSH`, `CLIENT PRODUCER`, `CLIENT CONSUMER` | The operation uses a listener, a peer socket or a Nervix client session. | The listener or session's access rules. |
+
 The host records each external interaction it owns through the node's connector-interaction metric
 families. The typed outcome used by the data plane also selects the observation. For example, a
 publish attempt reports its attempt outcome once, and the host counts any settled record rejections

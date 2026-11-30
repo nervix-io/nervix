@@ -17606,6 +17606,55 @@ async fn when_emitter_client_enters_unavailable_fault_mode(
         .fail_emitter_client_unavailable_on_all_nodes(&emitter);
 }
 
+#[given(expr = "fake Kafka emitter {string} sees topic {string} as {word}")]
+fn fake_kafka_topic_for_emitter(
+    world: &mut ScenarioWorld,
+    emitter: String,
+    topic: String,
+    state: String,
+) {
+    use nervix_connector_fake::{ProvisionedTopic, ProvisionedTopicState};
+
+    let state = match state.as_str() {
+        "available" => ProvisionedTopicState::Available,
+        "missing" => ProvisionedTopicState::Missing,
+        "unreachable" => ProvisionedTopicState::Unreachable,
+        other => panic!("unknown topic state '{other}'"),
+    };
+    let name = expand_placeholders(world, &topic);
+    world
+        .cluster()
+        .install_fake_emitter_topic(&emitter, ProvisionedTopic::new(name, state));
+}
+
+#[when(expr = "the topic for fake Kafka emitter {string} becomes available")]
+fn fake_emitter_topic_becomes_available(world: &mut ScenarioWorld, emitter: String) {
+    let topic = world.cluster().fake_emitter_topic(&emitter);
+    topic.set_state(nervix_connector_fake::ProvisionedTopicState::Available);
+}
+
+#[when(expr = "the topic for fake Kafka emitter {string} is reported missing on its next write")]
+fn fake_emitter_topic_is_missing_for_next_write(world: &mut ScenarioWorld, emitter: String) {
+    world
+        .cluster()
+        .fake_emitter_topic(&emitter)
+        .fail_next_write_as_missing();
+}
+
+#[then(expr = "fake Kafka emitter {string} has attempted {int} topic check(s) and {int} write(s)")]
+fn fake_emitter_topic_attempts(
+    world: &mut ScenarioWorld,
+    emitter: String,
+    checks: usize,
+    writes: usize,
+) {
+    let attempts = world.cluster().fake_emitter_topic(&emitter).attempts();
+    assert_eq!(
+        attempts,
+        nervix_connector_fake::ProvisionedTopicAttempts { checks, writes }
+    );
+}
+
 #[when(expr = "emitter client for emitter {string} leaves fault mode")]
 #[then(expr = "emitter client for emitter {string} leaves fault mode")]
 async fn when_emitter_client_leaves_fault_mode(world: &mut ScenarioWorld, emitter: String) {

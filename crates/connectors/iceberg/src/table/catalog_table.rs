@@ -150,16 +150,16 @@ impl IcebergTableOpenError {
     /// uninitialized.
     fn contract_failure(&self) -> EmitterOpenError {
         match self {
-            Self::MissingNamespace { namespace } => EmitterOpenError::MissingExternalEntity {
-                connector: ICEBERG,
-                kind: "namespace",
-                name: namespace.to_string(),
-            },
-            Self::MissingTable { namespace, table } => EmitterOpenError::MissingExternalEntity {
-                connector: ICEBERG,
-                kind: "table",
-                name: format!("{namespace}.{table}"),
-            },
+            Self::MissingNamespace { namespace } => EmitterOpenError::missing_external_entity(
+                ICEBERG,
+                "namespace",
+                namespace.to_string(),
+            ),
+            Self::MissingTable { namespace, table } => EmitterOpenError::missing_external_entity(
+                ICEBERG,
+                "table",
+                format!("{namespace}.{table}"),
+            ),
             Self::Load { .. } | Self::NamespaceLookup { .. } => {
                 EmitterOpenError::Initialize { connector: ICEBERG }
             }

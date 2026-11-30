@@ -1744,6 +1744,44 @@ logs `stopping this node` at `error` with why, requests its own stop, runs the o
 phases and returns `AppError::GossipStopped`, because a node without gossip no longer learns which of
 its peers are live.
 
+### How Gossip Judges A Peer
+
+Each node judges its peers for itself, from the heartbeats that reach it through gossip. A node
+raises its own heartbeat on every gossip round and on every gossip message it handles, and its
+digests carry the newest heartbeat it knows of every run, so a newer heartbeat reaches a peer
+through whichever member has it, usually more often than once a round. A node that learns a newer
+heartbeat of a run measures the time since the run's previous one as one interval, and at the end of
+each of its own gossip rounds it judges every run it knows.
+
+A judgement compares two times. The silence is the time since the run's newest heartbeat. The usual
+interval is the mean of the run's newest intervals, smoothed so that the first few of them do not
+decide it alone: Chitchat adds five assumed intervals to the ones it measured. It divides the
+silence by the usual interval, a ratio it calls phi. The run is live while phi is at most the phi
+threshold, and dead once phi is above it. A run with no measured interval is not live, and a run
+judged dead loses its measured intervals, so it is live again only once new ones are measured.
+
+Nervix sets every value of this detector, so no default of Chitchat's decides how a peer is judged:
+
+| Value | Set to | What it decides |
+| --- | --- | --- |
+| Phi threshold | 8, fixed | How many of its usual intervals a run may be silent before it is dead |
+| Sampling window | 1,000 intervals, fixed | How many of a run's newest intervals its usual interval is the mean of |
+| Assumed interval | Ten gossip intervals, 5 s by default | The interval the smoothing adds five times |
+| Longest interval | Twenty gossip intervals, 10 s by default | A longer gap between two heartbeats is not measured as an interval |
+| Dead-node retention | 24 hours, fixed | How long a dead run stays in gossip |
+
+The threshold and the window are fixed rather than settings. Both count a run's own intervals, never
+time, bytes or anything a host, a network or a workload sets, so they hold at every gossip interval,
+and every node judges the same silence by the same rule. The two intervals derive from the gossip
+interval, as [Node Settings](node-settings.md#the-prerequisite-list-is-closed) describes.
+
+A run that stops therefore leaves a peer's live set after eight of its usual intervals, at the next
+gossip round. A run that was heard at least once every gossip round for some minutes leaves within
+nine gossip rounds of its last heartbeat, 4.5 seconds at the default gossip interval. A run that has
+only just begun leaves later, because the assumed intervals outweigh its own. Every run leaves
+within 161 gossip intervals, about 80 seconds by default, because its usual interval is always below
+the longest interval. A run's window takes 8,000 bytes until the run leaves gossip.
+
 ### The Largest Membership
 
 A cluster has at most 316 members. That is how many members one gossip digest describes when each
@@ -1792,9 +1830,10 @@ verdicts or licensing connectivity, stays a tombstone for the node capability
 collects it. A peer whose view of that node is older than its last collected tombstone receives the
 node's whole published state again, in place of the deltas it missed.
 
-Each node's Chitchat live set is its own failure-detector estimate. An isolated peer can remain
-listed live until its missing heartbeats are observed, even after its links stop carrying requests;
-application probes provide the separate signal that eventually makes its work eligible for failover.
+Each node's Chitchat live set is its own [failure-detector estimate](#how-gossip-judges-a-peer). An
+isolated peer can remain listed live until its missing heartbeats are observed, even after its links
+stop carrying requests; application probes provide the separate signal that eventually makes its
+work eligible for failover.
 
 Chitchat wakes the node's membership task whenever any live member's state changes, including every
 key a member publishes. The task republishes subscription interest, prerequisites and routes from
