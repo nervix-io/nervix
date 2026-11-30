@@ -37,7 +37,8 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::future::select_ok;
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    ConfiguredDeadline, OutwardTlsPolicy, ReplacementCaTls, optional_client_config_value,
+    ConfiguredDeadline, HostTrustReading, OutwardTlsPolicy, ReplacementCaTls,
+    optional_client_config_value,
 };
 use nervix_dns::{DnsLookupFailure, DnsResolver, LookupShare, OperationBudget};
 use nervix_execution::Executor;
@@ -257,12 +258,14 @@ impl Transport {
 const CONNECTING: &str = "connecting to the Redis server";
 
 impl RedisServer {
-    /// The server `config` names, for a client whose TLS takes its algorithms from `tls_policy`.
+    /// The server `config` names, for a client whose TLS takes its algorithms from `tls_policy`
+    /// and, when it names no CA file, reads its host's trust store as `trust` says.
     ///
     /// The client's TLS files are read here, on `executor`, so one that cannot be read or used
     /// refuses the client before it connects. A plaintext address reads none.
     pub(crate) async fn open(
         config: &[ClientConfigEntry],
+        trust: HostTrustReading,
         tls_policy: &OutwardTlsPolicy,
         executor: &Executor,
     ) -> Result<Self, Report<RedisClientError>> {
@@ -274,7 +277,7 @@ impl RedisServer {
             ConnectionAddr::Tcp(host, port) => ServerAddress::Plain(Endpoint::new(host, *port)),
             ConnectionAddr::TcpTls { insecure: true, .. } => ServerAddress::Unverified,
             ConnectionAddr::TcpTls { host, port, .. } => {
-                let tls = ReplacementCaTls::open(config, tls_policy, executor)
+                let tls = ReplacementCaTls::open(config, trust, tls_policy, executor)
                     .await
                     .change_context(RedisClientError::Tls)?;
                 ServerAddress::Secure {

@@ -81,8 +81,9 @@ pub use ingestor::{
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError, PerRecordOutcome,
-    PooledClient, PooledClientHost, PooledClientLease, RecordEmitter, optional_client_config_value,
+    EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError, HostTrustReading,
+    PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease, RecordEmitter,
+    optional_client_config_value,
 };
 use nervix_dns::{DnsResolver, LookupShare};
 use nervix_models::{
@@ -326,7 +327,15 @@ impl RedisCommandPool {
         let dns = host
             .dns()
             .change_context(RedisClientError::MissingNodeResolver)?;
-        let server = RedisServer::open(config, host.tls_policy(), host.executor()).await?;
+        // The pool outlives any one of its connections, so an authority an operator adds to the
+        // host's trust store counts from the next connection on, without the pool being reopened.
+        let server = RedisServer::open(
+            config,
+            HostTrustReading::EachConnection,
+            host.tls_policy(),
+            host.executor(),
+        )
+        .await?;
         let connect_timeout = server.connect_timeout();
         let lifetimes = RedisPoolLifetimes::read(config)?;
         let closures = ConnectionClosures::default();
@@ -643,7 +652,7 @@ mod tests {
         connection::RedisAttemptError,
         pubsub::{
             counting_redis::{ConnectionCounts, CountingRedis},
-            test_fixture::Fixture,
+            test_fixture::{Fixture, HeldFileWorkers},
         },
     };
 
@@ -689,10 +698,14 @@ mod tests {
 
     /// A manager of command connections to the server at `addr`, which closes nothing it counts.
     async fn manager(fixture: &Fixture, entries: &[(&str, &str)]) -> RedisCommandManager {
-        let config = config(entries);
-        let server = RedisServer::open(&config, &OutwardTlsPolicy::default(), &Executor::default())
-            .await
-            .assured("the fixture's client is valid");
+        let server = RedisServer::open(
+            &config(entries),
+            HostTrustReading::EachConnection,
+            &OutwardTlsPolicy::default(),
+            &Executor::default(),
+        )
+        .await
+        .assured("the fixture's client is valid");
         RedisCommandManager {
             server,
             dns: fixture.dns.clone(),
@@ -1351,6 +1364,77 @@ mod tests {
             shown(&error).contains(&missing.display().to_string()),
             "{error:?}"
         );
+    }
+
+    /// The pool of a client that names no CA file, on a node whose bounded executor is `executor`.
+    ///
+    /// Nothing listens at the client's address, so a connection that is done reading what it trusts
+    /// is refused by the address it dials.
+    async fn pool_that_trusts_its_host(
+        fixture: &Fixture,
+        executor: &Executor,
+        connect_timeout_ms: &str,
+    ) -> RedisCommandPool {
+        let config = config(&[
+            ("addr", "rediss://127.0.0.1:1"),
+            ("connect_timeout_ms", connect_timeout_ms),
+        ]);
+        let host = fixture.pooled_client_host_on(executor.clone());
+        RedisCommandPool::open(&config, bounds(0, 1), &host)
+            .await
+            .assured("a client without TLS files trusts its host")
+    }
+
+    /// Why one further connection of `pool` could not be opened.
+    async fn connection_refusal(pool: &RedisCommandPool) -> Report<RedisClientError> {
+        let opened = pool
+            .shared
+            .commands
+            .connections
+            .dedicated_connection()
+            .await;
+        match opened {
+            Ok(_) => panic!("nothing listens at the fixture's address"),
+            Err(error) => error,
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn each_command_connection_that_trusts_its_host_reads_the_store() {
+        let fixture = Fixture::start().await;
+        let executor = Executor::default();
+        let pool = pool_that_trusts_its_host(&fixture, &executor, "30000").await;
+        let opened_with = executor.snapshot().filesystem_storage.admitted;
+        for connection in 1..=2 {
+            let refused = connection_refusal(&pool).await;
+            assert!(
+                matches!(refused.current_context(), RedisClientError::Connect),
+                "{refused:?}"
+            );
+            let read = executor.snapshot().filesystem_storage.admitted;
+            assert_eq!(read, opened_with + connection);
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_command_connection_waits_for_a_file_worker_within_connect_timeout() {
+        let fixture = Fixture::start().await;
+        let executor = Executor::default();
+        let pool = pool_that_trusts_its_host(&fixture, &executor, "300").await;
+        let _held = HeldFileWorkers::take(&executor).await;
+        let waited = timeout(Duration::from_secs(10), connection_refusal(&pool))
+            .await
+            .assured("connect_timeout_ms bounds the wait for a worker");
+        assert!(
+            matches!(waited.current_context(), RedisClientError::NotEstablished),
+            "{waited:?}"
+        );
+        let elapsed = waited
+            .downcast_ref::<DeadlineElapsed>()
+            .assured("the elapsed deadline stays beneath the connection failure");
+        assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+        assert_eq!(elapsed.bound, Duration::from_millis(300));
+        assert_eq!(elapsed.operation, "preparing TLS for the Redis server");
     }
 
     #[nervix_primitives::test]

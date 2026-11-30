@@ -1,4 +1,5 @@
-//! The trust a host-trusting client's connections share, explored under Shuttle.
+//! The trust shared by the connections of a client that reads its host's store for each of them,
+//! explored under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariant of two connections that open at once: whichever finding is published,

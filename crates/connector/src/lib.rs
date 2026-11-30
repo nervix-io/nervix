@@ -134,7 +134,8 @@ pub use row_requests::{
 };
 pub use service_url::{ServiceUrl, ServiceUrlError};
 pub use tls::{
-    ReplacementCaTls, RustlsClientConfigProvider, ServerCertificateTrust, TlsClientConfigError,
+    HostTrustReading, ReplacementCaTls, RustlsClientConfigProvider, ServerCertificateTrust,
+    TlsClientConfigError,
 };
 
 mod retry_settings;

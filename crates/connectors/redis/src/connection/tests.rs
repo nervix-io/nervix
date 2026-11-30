@@ -49,12 +49,13 @@ pub(crate) fn entry(key: &str, value: &str) -> ClientConfigEntry {
     }
 }
 
-/// The server `entries` name, for a client under `policy`.
+/// The server `entries` name, for a client under `policy` whose connections wait for no file.
 async fn opened(
     entries: &[ClientConfigEntry],
     policy: &OutwardTlsPolicy,
 ) -> Result<RedisServer, Report<RedisClientError>> {
-    RedisServer::open(entries, policy, &Executor::default()).await
+    let trust = HostTrustReading::AtOpen;
+    RedisServer::open(entries, trust, policy, &Executor::default()).await
 }
 
 /// The server at `addr`, for a client that declares nothing else.

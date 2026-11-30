@@ -2382,12 +2382,14 @@ connection opens. It trusts the host's trust store, or only the certificates in 
 the client sets it, and presents `tls_cert_file` with `tls_key_file` as its client certificate.
 These files are read once, when the ingestor or the pool opens; one that cannot be read or used keeps
 it from opening, and its transient error says what is wrong. A plaintext `redis://` or `valkey://`
-address reads none of them. A client without `tls_ca_file` reads the host's trust store
-again for each connection, so a certificate added to the store or withdrawn from it counts from the
-next connection on. When part of the store cannot be read, such as an unreadable file or a malformed
-certificate, Nervix logs a warning and trusts the certificates it could read. `CREATE REDIS CLIENT`
-accepts an address with the driver's `#insecure` fragment, but no connection is opened with it; the
-ingestor and the emitter each report the refusal as their transient error and retry on their policy.
+address reads none of them. Without `tls_ca_file`, an ingestor reads the host's trust store once, when
+it opens, and the pool reads it again for each command connection. A certificate added to the store or
+withdrawn from it therefore counts from the next command connection on, and for a subscription from
+the next time its ingestor starts. When part of the store cannot be read, such as an unreadable file
+or a malformed certificate, Nervix logs a warning and trusts the certificates it could read.
+`CREATE REDIS CLIENT` accepts an address with the driver's `#insecure` fragment, but no connection is
+opened with it; the ingestor and the emitter each report the refusal as their transient error and
+retry on their policy.
 
 A Redis ingestor's client must set `subscription_buffer_messages` and `idle_timeout_ms` in its
 `CONFIG`; neither key has an implicit default. The message capacity bounds read-ahead separately

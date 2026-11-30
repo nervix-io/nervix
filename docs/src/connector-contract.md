@@ -797,15 +797,19 @@ Every connection negotiates under the node's committed outward TLS policy as it 
 opens, and presents the client's optional certificate and key. The contract's `ReplacementCaTls` owns
 what it trusts. A configured `tls_ca_file` replaces the native roots; other connectors add a
 configured CA to their default roots. The CA and identity files are read once, when the client opens,
-and one that cannot be read or used fails that open. A client without a CA file reads the native store
-again for each connection, so an authority added to it or withdrawn from it counts from the next
-connection on; a connection that finds the store unchanged shares the configuration of the one before
-it, which lets a server resume its session. A part of the store that cannot be read, or a certificate
-in it that is no trust anchor, is logged as a warning when it is first found and leaves the rest
-trusted. The files and the store are read on the filesystem storage workers of the node's bounded
-executor, never on an asynchronous worker. No connection is opened with the driver's `#insecure`
-address fragment, which the network-free address check accepts: the owner refuses it when a connection
-is asked for. A plaintext `redis://` or `valkey://` address reads no TLS file.
+and one that cannot be read or used fails that open. A client without a CA file trusts the native
+store, which each direction reads at its own moment. An ingestor reads it once, in `open`, so a
+subscription that comes back after a disconnect trusts what was read then and waits for no file. The
+pool reads it again for each connection, so an authority added to it or withdrawn from it counts from
+the next command connection on, without the pool being reopened; a connection that finds the store
+unchanged shares the configuration of the one before it, which lets a server resume its session. A
+part of the store that cannot be read, or a certificate in it that is no trust anchor, is logged as a
+warning when it is first found and leaves the rest trusted. The files and the store are read on the
+filesystem storage workers of the node's bounded executor, never on an asynchronous worker. While
+every one of them is busy, an ingestor's `open` waits for one, and a command connection waits for one
+within its `connect_timeout_ms`. No connection is opened with the driver's `#insecure` address
+fragment, which the network-free address check accepts: the owner refuses it when a connection is
+asked for. A plaintext `redis://` or `valkey://` address reads no TLS file.
 
 The pool waits no longer than `connect_timeout_ms` for a connection to check out. Missing names, empty
 answers, silence and transport failures are connection outcomes. They do not

@@ -47,10 +47,11 @@ use std::num::NonZeroUsize;
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, ConfiguredDeadline, IngestMessageHeaders, IngestMessageMetadata,
-    IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest,
-    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
-    IngestorResult, IngestorResume, NoIngestHeaders, optional_client_config_value,
+    BrokerIngestorConnector, ConfiguredDeadline, HostTrustReading, IngestMessageHeaders,
+    IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
+    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
+    IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume, NoIngestHeaders,
+    optional_client_config_value,
 };
 use nervix_dns::{DnsResolver, LookupShare};
 use nervix_models::{ClientConfigEntry, ConnectorKind, RedisSubscriptionTarget};
@@ -178,13 +179,21 @@ struct Subscriber {
 
 impl Subscriber {
     /// The subscriber of `plan`, whose client opens through the services of `host`.
+    ///
+    /// Everything its subscriptions trust is read here, so a subscription that comes back after a
+    /// disconnect waits for no file of the node.
     async fn open(
         plan: &RedisPubSubIngestorPlan,
         host: &IngestorHost,
     ) -> RedisPubSubIngestorResult<Self> {
-        let server = RedisServer::open(&plan.config, &host.tls_policy(), &host.executor())
-            .await
-            .change_context(RedisPubSubIngestorError::Client)?;
+        let server = RedisServer::open(
+            &plan.config,
+            HostTrustReading::AtOpen,
+            &host.tls_policy(),
+            &host.executor(),
+        )
+        .await
+        .change_context(RedisPubSubIngestorError::Client)?;
         let bounds = SubscriptionBounds::read(&plan.config)?;
         Ok(Self {
             server,
@@ -413,8 +422,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        connection::{RedisClientError, tests::entry},
-        pubsub::test_fixture::Fixture,
+        connection::{RedisAttemptError, RedisClientError, tests::entry},
+        pubsub::test_fixture::{Fixture, HeldFileWorkers},
     };
 
     #[test]
@@ -696,6 +705,35 @@ mod tests {
             .await
             .map(|_| ())
             .assured("a plaintext address reads no TLS file");
+    }
+
+    #[nervix_primitives::test]
+    async fn a_subscription_that_trusts_its_host_waits_for_no_file_worker() {
+        let fixture = Fixture::start().await;
+        let executor = Executor::default();
+        let host = fixture.ingestor_host_on(executor.clone());
+        // The store is read when the instance opens. Nothing listens at the address, so each
+        // subscription is refused by the address it dials.
+        let subscriber = Subscriber::open(&plan("rediss://127.0.0.1:1"), &host)
+            .await
+            .assured("a client without TLS files trusts its host");
+        let _held = HeldFileWorkers::take(&executor).await;
+        for _ in 0..2 {
+            let refused = timeout(Duration::from_secs(10), subscriber.subscribe(&fixture.dns))
+                .await
+                .assured("a subscription waits for no file worker");
+            let Err(error) = refused else {
+                panic!("nothing listens at the fixture's address");
+            };
+            assert!(
+                matches!(
+                    error.downcast_ref(),
+                    Some(RedisAttemptError::Address { failure, .. })
+                        if failure.kind() == std::io::ErrorKind::ConnectionRefused
+                ),
+                "{error:?}"
+            );
+        }
     }
 
     #[nervix_primitives::test]

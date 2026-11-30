@@ -23,7 +23,7 @@ use std::path::PathBuf;
 
 use error_stack::{Report, ResultExt as _};
 use nervix_primitives::sync::StdArc;
-pub use replacement_ca::ReplacementCaTls;
+pub use replacement_ca::{HostTrustReading, ReplacementCaTls};
 use rustls::{
     CertificateError, ClientConfig as RustlsClientConfig, ConfigBuilder, DigitallySignedStruct,
     Error as RustlsError, RootCertStore, SignatureScheme,

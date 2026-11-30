@@ -3,9 +3,9 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The client's identity and, when it names a CA file, its trust anchors, each read
-//!   once when the client opens; the host's trust store, read again for every connection of a
-//!   client that names none; the configuration one connection is made with; and running that work,
-//!   which blocks on files, on the node's bounded executor.
+//!   once when the client opens; the host's trust store, which a client that names none reads when
+//!   it opens or again for every connection, as it asks; the configuration one connection is made
+//!   with; and running that work, which blocks on files, on the node's bounded executor.
 //! - **Depends on.** The shared client configuration builder, the host's trust store, the outward
 //!   TLS policy, the bounded executor, and the primitive boundary's shared ownership and
 //!   publication.
@@ -15,10 +15,14 @@
 //! # What a connection trusts
 //!
 //! A client that names a `tls_ca_file` trusts only the certificates in it, and every connection
-//! shares one configuration. A client that names none trusts its host, as the host's store is when
-//! the connection opens: an authority an operator adds to the store or withdraws from it counts
-//! from the next connection on. A connection that finds the store as the one before it did shares
-//! that one's configuration, so a server may resume a session with it.
+//! shares one configuration. A client that names none trusts its host, and says when it reads the
+//! host's store ([`HostTrustReading`]):
+//!
+//! - Once, when it opens. Every connection shares one configuration, trusts what the store held
+//!   then, and waits for no file.
+//! - Again for every connection. An authority an operator adds to the store or withdraws from it
+//!   counts from the next connection on. A connection that finds the store as the one before it did
+//!   shares that one's configuration, so a server may resume a session with it.
 //!
 //! A part of the store that cannot be read, and a certificate in it that is no trust anchor, leave
 //! the rest trusted. They are reported rather than absorbed, because the store is where an operator
@@ -64,6 +68,16 @@ use super::{
 };
 use crate::client_config::{ClientTlsPaths, client_tls_paths};
 
+/// When a client that names no `tls_ca_file` reads its host's trust store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostTrustReading {
+    /// Once, when the client opens, so none of its connections waits for a file. Each trusts what
+    /// the store held then.
+    AtOpen,
+    /// Again for every connection, so each trusts what the store holds when it opens.
+    EachConnection,
+}
+
 /// A TLS client that trusts only its `tls_ca_file`, or its host's trust store when it names none.
 #[derive(Clone)]
 pub struct ReplacementCaTls {
@@ -74,13 +88,15 @@ pub struct ReplacementCaTls {
 /// Where the trust anchors of a client's connections come from.
 #[derive(Clone)]
 enum ClientTrust {
-    /// The client's `tls_ca_file`, in the one configuration every connection shares.
-    CaFile(StdArc<RustlsClientConfig>),
+    /// What the client read when it opened, its `tls_ca_file` or its host's trust store, in the one
+    /// configuration every connection shares.
+    ReadAtOpen(StdArc<RustlsClientConfig>),
     /// The host's trust store, as each connection finds it.
     Host(Arc<HostTrust>),
 }
 
-/// What a client that trusts its host makes each connection's configuration from.
+/// What a client that reads its host's trust store for every connection makes each one's
+/// configuration from.
 struct HostTrust {
     /// What the client presents to a server that asks for a certificate.
     identity: StdArc<dyn ResolvesClientCert>,
@@ -150,17 +166,19 @@ impl HostTrust {
 }
 
 impl ReplacementCaTls {
-    /// Reads the TLS files `entries` name, for a client under `policy`.
+    /// Reads the TLS files `entries` name, for a client under `policy` that reads its host's trust
+    /// store as `reading` says when it names no CA file.
     ///
     /// A file that cannot be read or used refuses the client here, whether or not it connects.
     pub async fn open(
         entries: &[ClientConfigEntry],
+        reading: HostTrustReading,
         policy: &OutwardTlsPolicy,
         executor: &Executor,
     ) -> Result<Self, Report<TlsClientConfigError>> {
         let tls = client_tls_paths(entries);
         let policy = policy.clone();
-        let trust = Self::prepare(executor, move || Self::read(&tls, policy)).await?;
+        let trust = Self::prepare(executor, move || Self::read(&tls, reading, policy)).await?;
         Ok(Self {
             trust,
             executor: executor.clone(),
@@ -172,7 +190,7 @@ impl ReplacementCaTls {
         &self,
     ) -> Result<StdArc<RustlsClientConfig>, Report<TlsClientConfigError>> {
         let host = match &self.trust {
-            ClientTrust::CaFile(config) => return Ok(config.clone()),
+            ClientTrust::ReadAtOpen(config) => return Ok(config.clone()),
             ClientTrust::Host(host) => host.clone(),
         };
         Self::prepare(&self.executor, move || {
@@ -183,31 +201,51 @@ impl ReplacementCaTls {
 
     fn read(
         tls: &ClientTlsPaths,
+        reading: HostTrustReading,
         policy: OutwardTlsPolicy,
     ) -> Result<ClientTrust, Report<TlsClientConfigError>> {
         nervix_crypto::tls::install_default_provider();
-        let mut anchors = RootCertStore::empty();
-        if let Some(ca_file) = tls.ca_file.as_ref() {
-            RustlsClientConfigProvider::add_ca_file(&mut anchors, ca_file)?;
-        }
+        let anchors = match (tls.ca_file.as_ref(), reading) {
+            (Some(ca_file), _) => {
+                let mut anchors = RootCertStore::empty();
+                RustlsClientConfigProvider::add_ca_file(&mut anchors, ca_file)?;
+                anchors
+            }
+            (None, HostTrustReading::AtOpen) => {
+                let store = HostTrustStore::read();
+                store.report_unusable();
+                store.anchors
+            }
+            (None, HostTrustReading::EachConnection) => {
+                // Each connection makes its configuration from the store it finds, so only the
+                // identity of this one, which trusts nothing, is kept.
+                let config = Self::configuration(tls, &policy, RootCertStore::empty())?;
+                return Ok(ClientTrust::Host(Arc::new(HostTrust {
+                    identity: config.client_auth_cert_resolver,
+                    policy,
+                    latest: ArcSwapOption::empty(),
+                })));
+            }
+        };
+        let config = Self::configuration(tls, &policy, anchors)?;
+        Ok(ClientTrust::ReadAtOpen(StdArc::new(
+            policy.client_config(config),
+        )))
+    }
+
+    /// The configuration of a client that trusts `anchors` and presents the identity the files of
+    /// `tls` hold.
+    fn configuration(
+        tls: &ClientTlsPaths,
+        policy: &OutwardTlsPolicy,
+        anchors: RootCertStore,
+    ) -> Result<RustlsClientConfig, Report<TlsClientConfigError>> {
         let client = RustlsClientConfigProvider::trusting(
-            &policy,
+            policy,
             StdArc::new(anchors),
             ServerCertificateTrust::NamedAndAnchored,
         )?;
-        let config = RustlsClientConfigProvider::presenting(client, tls)?;
-        if tls.ca_file.is_some() {
-            return Ok(ClientTrust::CaFile(StdArc::new(
-                policy.client_config(config),
-            )));
-        }
-        // Each connection makes its configuration from the store it finds, so only the identity of
-        // this one, which trusts nothing, is kept.
-        Ok(ClientTrust::Host(Arc::new(HostTrust {
-            identity: config.client_auth_cert_resolver,
-            policy,
-            latest: ArcSwapOption::empty(),
-        })))
+        RustlsClientConfigProvider::presenting(client, tls)
     }
 
     /// Runs `job`, which reads TLS files, on the node's bounded executor.
