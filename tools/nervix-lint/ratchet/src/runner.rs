@@ -38,9 +38,9 @@ pub struct Runner {
     /// flags end with [`TOOLCHAIN_RUSTFLAGS`].
     pub environment: BTreeMap<String, String>,
     /// The environment of a command that selects its own compiler: `environment` with the compiler
-    /// flags the runner's caller set, and no [`TOOLCHAIN_RUSTFLAGS`]. A recipe gives each toolchain
-    /// it builds on that toolchain's flags, none to the stable one, and a nested runner selects
-    /// [`TOOLCHAIN_RUSTFLAGS`] itself.
+    /// flags the runner's caller set, and no [`TOOLCHAIN_RUSTFLAGS`]. A recipe adds those to its
+    /// nightly compilations and leaves its stable ones the caller's flags, and a nested runner
+    /// selects them itself.
     pub caller_environment: BTreeMap<String, String>,
     pub work: PathBuf,
 }
