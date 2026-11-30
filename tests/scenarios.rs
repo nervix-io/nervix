@@ -29146,7 +29146,7 @@ impl DescribedRetry {
             if wait == "-" {
                 continue;
             }
-            let wait = humantime::parse_duration(wait)
+            let wait = parse_duration_text(wait)
                 .expect("DESCRIBE reports the reconnect wait as a duration");
             described.reconnect_wait = Some(wait);
         }

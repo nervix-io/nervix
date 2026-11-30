@@ -58,11 +58,11 @@ Feature: Ingestor retry cadence
       """
 
     Examples:
-      | failed       | cluster_size | first_answer                                                                                                  |
-      | queue lookup | 1            | respond 500                                                                                                   |
-      | queue lookup | 3            | respond 500                                                                                                   |
-      | read         | 1            | respond 200; header Content-Type: application/x-amz-json-1.0; body {"QueueUrl":"http://sqs.test/cadence"}       |
-      | read         | 3            | respond 200; header Content-Type: application/x-amz-json-1.0; body {"QueueUrl":"http://sqs.test/cadence"}       |
+      | failed       | cluster_size | first_answer                                                                                              |
+      | queue lookup | 1            | respond 500                                                                                               |
+      | queue lookup | 3            | respond 500                                                                                               |
+      | read         | 1            | respond 200; header Content-Type: application/x-amz-json-1.0; body {"QueueUrl":"http://sqs.test/cadence"} |
+      | read         | 3            | respond 200; header Content-Type: application/x-amz-json-1.0; body {"QueueUrl":"http://sqs.test/cadence"} |
 
   # Only the first request, the lookup, is answered, so every request after it is a receive that
   # fails: the gaps between them are the waits of the policy.
