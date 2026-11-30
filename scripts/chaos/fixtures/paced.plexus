@@ -45,7 +45,6 @@ CREATE KAFKA TOPIC INGESTOR chaos_paced_ingestor
     SET received_at = now()
     PARAMETRIZED BY chaos_paced_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SCHEMA chaos_paced_window (
@@ -85,8 +84,7 @@ CREATE WINDOW PROCESSOR chaos_paced_window_processor
         first_sequence = min(input.sequence),
         last_sequence = max(input.sequence),
         opened_at = min(input.received_at),
-        closed_at = now()
-    ON MESSAGE ERROR LOG;
+        closed_at = now();
 
 CREATE KAFKA TOPIC EMITTER chaos_paced_emitter
   FROM chaos_paced_windows
@@ -96,7 +94,6 @@ CREATE KAFKA TOPIC EMITTER chaos_paced_emitter
     ENCODE USING chaos_paced_window_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

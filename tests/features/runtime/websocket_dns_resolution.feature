@@ -32,7 +32,6 @@ Feature: WebSocket client name resolution
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;

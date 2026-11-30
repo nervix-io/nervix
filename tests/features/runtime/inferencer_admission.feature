@@ -39,7 +39,6 @@ Feature: Inferencer admission
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER one_run_score FROM features
         USING RESOURCE inference VERSION 1
@@ -50,11 +49,9 @@ Feature: Inferencer admission
         TO scored_now
           SET scores = scores
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO scored_later
           SET later_scores = scores
-          FLUSH EACH 1h MAX BATCH SIZE 24B
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 24B;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -142,7 +139,7 @@ Feature: Inferencer admission
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER checked FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/checked_running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS {
@@ -152,7 +149,7 @@ Feature: Inferencer admission
         OUTPUT SCHEMA { 'score' <tensor_type>[1], 'state_out' <tensor_type>[2] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO rejected
+          ON ANY ERROR SEND TO rejected
             SET failed_id = input.id, message = error.message;
       """
     When these Plexus commands are executed on the leader node
@@ -214,14 +211,14 @@ Feature: Inferencer admission
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER ratio_score FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO ratios SET ratio = 1 AS F32 / dot(score, score) FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO rejected SET failed_id = input.id;
+          ON ANY ERROR SEND TO rejected SET failed_id = input.id;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -286,7 +283,6 @@ Feature: Inferencer admission
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER collected_score FROM features
         COLLECT FOR 1h MAX BATCH SIZE 72B
@@ -297,8 +293,7 @@ Feature: Inferencer admission
         PARAMETRIZED BY by_tenant
         TO scored
           SET scores = scores
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed on the leader node
       """

@@ -810,7 +810,7 @@ impl PostgresTableEmitter {
     /// and returns the failure that ends the write when the insert fails for every row alike.
     ///
     /// When the server refuses a multi-row insert for one of its rows, each row is inserted alone
-    /// on the same connection: healthy rows land, only the refused ones follow the error policy,
+    /// on the same connection: healthy rows land, only the refused ones follow the error arms,
     /// and the write learns which rows those are without waiting on the pool again, where a shared
     /// client's other borrowers or a new connection's establishment could hold it for long.
     async fn write_insert(

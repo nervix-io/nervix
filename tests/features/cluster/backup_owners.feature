@@ -16,13 +16,13 @@ Feature: A backup cut reaches every scheduled state owner
       CREATE HTTP ENDPOINT INGESTOR payment_ingestor FROM payment_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
         TO payments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR unique_payment_filter FROM payments
         DEDUPLICATE ON input.transaction_id, input.amount
         MAX TIME 30m
         PARAMETRIZED BY by_tenant
-        TO unique_payments INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
       """
 
   Scenario Outline: A quiesced cut refuses to archive without a deduplicator whose owner went down, with <replica_count> replicas

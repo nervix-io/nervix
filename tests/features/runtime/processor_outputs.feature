@@ -1,5 +1,5 @@
 Feature: Processor output routing
-  Scenario Outline: Each output route owns its message error policy
+  Scenario Outline: Each output route owns its error arms
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -42,7 +42,6 @@ Feature: Processor output routing
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION project_events
         FROM source_events
@@ -51,12 +50,11 @@ Feature: Processor output routing
           INHERIT ALL
           SET result = 10
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO failing_events
           INHERIT ALL
           SET result = 10 / input.divisor
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO route_errors
+          ON ANY ERROR SEND TO route_errors
             SET error_reference = error.reference,
                 error_code = error.class,
                 error_message = error.message,
@@ -116,7 +114,6 @@ Feature: Processor output routing
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events
         FROM incoming_events
@@ -125,12 +122,10 @@ Feature: Processor output routing
           INHERIT ALL
           SET route = "immediate"
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO delayed_events
           INHERIT ALL
           SET route = "delayed"
-          FLUSH EACH 40s MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 40s MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION immediate_events_subscription TO immediate_events;
       CREATE SUBSCRIPTION delayed_events_subscription TO delayed_events;
       START;
@@ -197,7 +192,6 @@ Feature: Processor output routing
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events
         FROM incoming_events
@@ -206,12 +200,10 @@ Feature: Processor output routing
           INHERIT ALL
           SET route = "immediate"
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO delayed_events
           INHERIT ALL
           SET route = "delayed"
-          FLUSH EACH 40s MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 40s MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION immediate_events_subscription TO immediate_events;
       CREATE SUBSCRIPTION delayed_events_subscription TO delayed_events;
       START;
@@ -301,14 +293,12 @@ Feature: Processor output routing
           WHERE input.level = "ERROR"
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         TO audit_events
           INHERIT id
           SET route = "audit",
               normalized = lower(trim(input.raw))
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE SUBSCRIPTION error_events_subscription TO error_events;
@@ -374,7 +364,6 @@ Feature: Processor output routing
         SET amount = 1, amount = amount + 1
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION projected_events_subscription TO projected_events;
       START;
@@ -420,8 +409,7 @@ Feature: Processor output routing
         UNPARAMETRIZED
         TO projected_events
         SET note = relay_state.source_events.note
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -475,7 +463,6 @@ Feature: Processor output routing
         PARAMETRIZED BY by_source_logs_a
         SET id = message.id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR ingestor_logs_b
         FROM ingress_b MODE NO ACK
@@ -485,7 +472,6 @@ Feature: Processor output routing
         PARAMETRIZED BY by_source_logs_a
         SET id = message.id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR log_splitter FROM incoming_logs_a WHERE input.level != "skip", incoming_logs_b WHERE input.level != "hold" FILTER WHERE input.active
         DEDUPLICATE ON input.id
@@ -495,16 +481,13 @@ Feature: Processor output routing
         INHERIT ALL
         WHERE level = "error"
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         TO warnings_ss
         INHERIT ALL
         WHERE urgent
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         TO info_ss
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION errors_ss_subscription TO errors_ss;
         CREATE SUBSCRIPTION warnings_ss_subscription TO warnings_ss;
         CREATE SUBSCRIPTION info_ss_subscription TO info_ss;
@@ -599,7 +582,6 @@ Feature: Processor output routing
           SET tenant = message.tenant,
               user_id = message.user_id
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR project_notifications
         FROM notifications
@@ -611,8 +593,7 @@ Feature: Processor output routing
           INHERIT ALL EXCEPT raw, active
           SET normalized = lower(trim(input.raw)),
               amount = input.amount + 1
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
         CREATE SUBSCRIPTION projected_notifications_subscription TO projected_notifications;
         START;
       """
@@ -692,7 +673,6 @@ Feature: Processor output routing
           PARAMETRIZED BY by_source_logs
           SET id = message.id
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR project_by_destination
         FROM incoming_logs
@@ -705,18 +685,15 @@ Feature: Processor output routing
           SET severity = lower(input.level)
           WHERE input.level = "ERROR"
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         TO warnings_ss
           INHERIT ALL EXCEPT level, legacy
           SET severity = lower(input.level)
           WHERE input.level = "WARN"
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         TO info_ss
           INHERIT ALL EXCEPT level, legacy
           SET severity = lower(input.level)
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION errors_ss_subscription TO errors_ss;
         CREATE SUBSCRIPTION warnings_ss_subscription TO warnings_ss;
         CREATE SUBSCRIPTION info_ss_subscription TO info_ss;
@@ -815,7 +792,6 @@ Feature: Processor output routing
         PARAMETRIZED BY by_branch_state
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR notification_ingestor
         FROM ingress MODE NO ACK
@@ -825,7 +801,6 @@ Feature: Processor output routing
         PARAMETRIZED BY by_branch_state
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR branch_state_fanout FROM incoming
         DEDUPLICATE ON input.id
@@ -837,13 +812,11 @@ Feature: Processor output routing
           SET source = relay_state.tenant_preferences.theme,
               note = relay_state.tenant_preferences.hint
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         TO audit_out
           INHERIT ALL
           SET source = relay_state.tenant_preferences.theme,
               note = relay_state.tenant_preferences.hint
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION primary_subscription TO primary_out;
         CREATE SUBSCRIPTION audit_subscription TO audit_out;
         START;

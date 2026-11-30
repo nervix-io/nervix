@@ -1511,11 +1511,11 @@ impl Runtime {
     /// node's data workers the route task would pay per message.
     ///
     /// Every failure below is handled before it is returned: the affected acknowledgements go to
-    /// the ingestor's general error policy, which is what decides whether the messages are logged,
-    /// routed to a dead-letter relay, or dropped. The returned error is a second copy of the first
-    /// such failure, for callers that need to stop rather than continue collecting. A caller that
-    /// only continues is therefore right to discard it, and discarding it loses no report. Such
-    /// a caller names [`INGEST_FLUSH_FAILURES_ARE_HANDLED`] as its reason.
+    /// the ingestor's general error policy, which is what decides whether the messages are logged
+    /// or dropped. The returned error is a second copy of the first such failure, for callers that
+    /// need to stop rather than continue collecting. A caller that only continues is therefore
+    /// right to discard it, and discarding it loses no report. Such a caller names
+    /// [`INGEST_FLUSH_FAILURES_ARE_HANDLED`] as its reason.
     pub(in crate::runtime) async fn flush_ingest_collector(
         &self,
         domain: &DomainName,
@@ -1556,7 +1556,7 @@ impl Runtime {
                 self.handle_general_error_for_acks(
                     domain,
                     &NodeRef::new(ModelKind::Ingestor, ingestor),
-                    &ErrorPolicies::handled_by_log(),
+                    &GeneralErrorPolicy::Log,
                     group.messages.iter().map(|message| &message.acks),
                     // Nervix stopped the domain or the branch the payload was for: it cut the work.
                     MessageErrorClass::INTERRUPTED,
@@ -1581,7 +1581,7 @@ impl Runtime {
                 self.handle_general_error_for_acks(
                     domain,
                     &NodeRef::new(ModelKind::Ingestor, ingestor),
-                    &ErrorPolicies::handled_by_log(),
+                    &GeneralErrorPolicy::Log,
                     acks.iter(),
                     // The ingestor's own routing failed, which breaks Nervix's contract.
                     MessageErrorClass::INTERNAL,
@@ -1599,7 +1599,7 @@ impl Runtime {
                     self.handle_general_error_for_acks(
                         domain,
                         &NodeRef::new(ModelKind::Ingestor, ingestor),
-                        &ErrorPolicies::handled_by_log(),
+                        &GeneralErrorPolicy::Log,
                         acks.iter(),
                         // The ingestor's own routing failed, which breaks Nervix's contract.
                         MessageErrorClass::INTERNAL,
@@ -1617,7 +1617,7 @@ impl Runtime {
                 self.handle_general_error_for_acks(
                     domain,
                     &NodeRef::new(ModelKind::Ingestor, ingestor),
-                    &ErrorPolicies::handled_by_log(),
+                    &GeneralErrorPolicy::Log,
                     batch.acks.iter(),
                     // The ingestor's own routing failed, which breaks Nervix's contract.
                     MessageErrorClass::INTERNAL,
@@ -1635,7 +1635,7 @@ impl Runtime {
                 self.handle_general_error_for_acks(
                     domain,
                     &NodeRef::new(ModelKind::Ingestor, ingestor),
-                    &ErrorPolicies::handled_by_log(),
+                    &GeneralErrorPolicy::Log,
                     batch.acks.iter(),
                     // Nervix stopped the domain or the branch the payload was for: it cut the work.
                     MessageErrorClass::INTERRUPTED,
@@ -1786,23 +1786,21 @@ impl Runtime {
                         ..
                     } => {
                         keep.append(false);
-                        collector.input_refused |= output_routes.routes.iter().any(|output| {
-                            matches!(output.message_error_policy, MessageErrorPolicy::Log)
-                        });
                         let acks = std::mem::replace(&mut rows.acks[row], AckSet::empty());
-                        self.handle_ingestor_message_error(IngestorMessageError {
-                            routing,
-                            domain,
-                            ingestor,
-                            output_routes,
-                            record: &rows.row(row)?,
-                            ingest_metadata: rows.metadata_row(row),
-                            acks,
-                            error,
-                            materialized_state,
-                            execution_now,
-                        })
-                        .await;
+                        collector.input_refused |= self
+                            .handle_ingestor_message_error(IngestorMessageError {
+                                routing,
+                                domain,
+                                ingestor,
+                                output_routes,
+                                record: &rows.row(row)?,
+                                ingest_metadata: rows.metadata_row(row),
+                                acks,
+                                error,
+                                materialized_state,
+                                execution_now,
+                            })
+                            .await;
                     }
                 }
             }
@@ -1856,10 +1854,6 @@ impl Runtime {
                 if admitted.value(row) {
                     continue;
                 }
-                collector.input_refused |= output_routes
-                    .routes
-                    .iter()
-                    .any(|output| matches!(output.message_error_policy, MessageErrorPolicy::Log));
                 let missing = event_timestamps.is_null(row);
                 let error = raised_message_error(
                     execution_now,
@@ -1872,19 +1866,20 @@ impl Runtime {
                     error_fields.clone(),
                 );
                 let acks = std::mem::replace(&mut rows.acks[row], AckSet::empty());
-                self.handle_ingestor_message_error(IngestorMessageError {
-                    routing,
-                    domain,
-                    ingestor,
-                    output_routes,
-                    record: &rows.row(row)?,
-                    ingest_metadata: rows.metadata_row(row),
-                    acks,
-                    error,
-                    materialized_state: HashMap::default(),
-                    execution_now,
-                })
-                .await;
+                collector.input_refused |= self
+                    .handle_ingestor_message_error(IngestorMessageError {
+                        routing,
+                        domain,
+                        ingestor,
+                        output_routes,
+                        record: &rows.row(row)?,
+                        ingest_metadata: rows.metadata_row(row),
+                        acks,
+                        error,
+                        materialized_state: HashMap::default(),
+                        execution_now,
+                    })
+                    .await;
             }
         }
         rows.record_metadata = RecordMetadataColumns::from_timestamp_column(&event_timestamps);
@@ -2171,29 +2166,26 @@ impl Runtime {
                 let acks = ack_queue
                     .pop_front()
                     .verified("the queue above was filled with one ACK entry per route");
-                let output = &output_routes.routes[route_error.output_index];
-                if let MessageErrorPolicy::Log = output.message_error_policy {
-                    collector.input_refused = true;
-                }
-                self.handle_structured_message_error(MessageErrorHandling {
-                    routing: Some(routing),
-                    domain,
-                    node_kind: ModelKind::Ingestor,
-                    node: &ModelName::from(ingestor),
-                    source_route: Some(&output.relay),
-                    policy: &output.message_error_policy,
-                    message: RelayMessage {
-                        key: None,
-                        record: rows.row(row)?,
-                        acks,
-                    },
-                    error: route_error.error,
-                    partial_output: route_error.partial_output,
-                    materialized_state: route_error.materialized_state,
-                    ingest_metadata: rows.metadata_row(row),
-                    execution_now,
-                })
-                .await;
+                let outcome = self
+                    .handle_structured_message_error(MessageErrorHandling {
+                        routing: Some(routing),
+                        domain,
+                        node_kind: ModelKind::Ingestor,
+                        node: &ModelName::from(ingestor),
+                        arms: Some(ErrorArmsSite::Route(route_error.output_index)),
+                        message: RelayMessage {
+                            key: None,
+                            record: rows.row(row)?,
+                            acks,
+                        },
+                        error: route_error.error,
+                        partial_output: route_error.partial_output,
+                        materialized_state: route_error.materialized_state,
+                        ingest_metadata: rows.metadata_row(row),
+                        execution_now,
+                    })
+                    .await;
+                collector.input_refused |= outcome == MessageErrorOutcome::Refused;
             }
             for route_output in route_outputs {
                 let acks = ack_queue
@@ -2214,7 +2206,7 @@ impl Runtime {
     }
 
     /// Refuses every row whose message handed a field the ingestor's programs read a value that
-    /// field's type cannot hold, through every output route's message-error policy with code
+    /// field's type cannot hold, through every output route's error arms with class
     /// `validation` and operation `admit`, and returns the rows that remain. A group none of whose
     /// messages was refused returns as it came, without visiting a row.
     async fn refuse_unrepresentable_metadata(
@@ -2245,31 +2237,32 @@ impl Runtime {
                 [refusal.field_path()],
             );
             keep.append(false);
-            collector.input_refused |= output_routes
-                .routes
-                .iter()
-                .any(|output| matches!(output.message_error_policy, MessageErrorPolicy::Log));
             let acks = std::mem::replace(&mut rows.acks[row], AckSet::empty());
-            self.handle_ingestor_message_error(IngestorMessageError {
-                routing,
-                domain: &context.domain,
-                ingestor: &context.ingestor,
-                output_routes,
-                record: &rows.row(row)?,
-                ingest_metadata: rows.metadata_row(row),
-                acks,
-                error,
-                materialized_state: HashMap::default(),
-                execution_now,
-            })
-            .await;
+            collector.input_refused |= self
+                .handle_ingestor_message_error(IngestorMessageError {
+                    routing,
+                    domain: &context.domain,
+                    ingestor: &context.ingestor,
+                    output_routes,
+                    record: &rows.row(row)?,
+                    ingest_metadata: rows.metadata_row(row),
+                    acks,
+                    error,
+                    materialized_state: HashMap::default(),
+                    execution_now,
+                })
+                .await;
         }
         rows.select(&keep.finish())
     }
 
-    /// Fans an ingestor-wide message error out to every output route's error policy, splitting
-    /// ACKs the same way a routed message would have.
-    pub(super) async fn handle_ingestor_message_error(&self, handling: IngestorMessageError<'_>) {
+    /// Fans an ingestor-wide message error out to every output route's error arms, splitting
+    /// ACKs the same way a routed message would have, and returns whether a route refused the row:
+    /// its arms rethrew the error or none handled it.
+    pub(super) async fn handle_ingestor_message_error(
+        &self,
+        handling: IngestorMessageError<'_>,
+    ) -> bool {
         let IngestorMessageError {
             routing,
             domain,
@@ -2285,44 +2278,46 @@ impl Runtime {
         let route_count = output_routes.routes.len();
         if route_count == 0 {
             acks.no_ack(error.message);
-            return;
+            return false;
         }
         let mut ack_queue = VecDeque::with_capacity(route_count);
         for _ in 1..route_count {
             ack_queue.push_back(acks.attached());
         }
         ack_queue.push_front(acks);
-        for output in &output_routes.routes {
-            let acks = ack_queue
-                .pop_front()
-                .verified("the queue above was filled with one ACK entry per route");
-            self.handle_structured_message_error(MessageErrorHandling {
-                routing: Some(routing),
-                domain,
-                node_kind: ModelKind::Ingestor,
-                node: &ModelName::from(ingestor),
-                source_route: Some(&output.relay),
-                policy: &output.message_error_policy,
-                message: RelayMessage {
-                    key: None,
-                    record: record.clone(),
-                    acks,
-                },
-                error: error.clone(),
-                partial_output: None,
-                materialized_state: materialized_state.clone(),
-                ingest_metadata: ingest_metadata.clone(),
-                execution_now,
-            })
-            .await;
+        let mut refused = false;
+        for (route, acks) in ack_queue.into_iter().enumerate() {
+            nervix_primitives::task::consume_budget().await;
+            let outcome = self
+                .handle_structured_message_error(MessageErrorHandling {
+                    routing: Some(routing),
+                    domain,
+                    node_kind: ModelKind::Ingestor,
+                    node: &ModelName::from(ingestor),
+                    arms: Some(ErrorArmsSite::Route(route)),
+                    message: RelayMessage {
+                        key: None,
+                        record: record.clone(),
+                        acks,
+                    },
+                    error: error.clone(),
+                    partial_output: None,
+                    materialized_state: materialized_state.clone(),
+                    ingest_metadata: ingest_metadata.clone(),
+                    execution_now,
+                })
+                .await;
+            refused |= outcome == MessageErrorOutcome::Refused;
         }
+        refused
     }
 
     /// Runs one validated client batch through its ingestor as one ingest group, then forwards
     /// the routed rows to their branch entrypoints.
     ///
     /// Like [`Self::flush_ingest_collector`], every failure after the rows entered the group is
-    /// handled by the ingestor's error policies before it is returned.
+    /// handled by the ingestor's general error policy or its routes' error arms before it is
+    /// returned.
     pub(super) async fn dispatch_client_batch(
         &self,
         dispatch: ClientBatchDispatch<'_>,

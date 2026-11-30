@@ -1116,7 +1116,7 @@ pub(crate) fn read_assignment_prefix(
 ///
 /// `tokens` follow the `SET` keyword. Each complete assignment is read as `SET` reads it, and a `,`
 /// right after one begins the next. Any other token after a complete assignment ends the body: a
-/// route's `WHERE`, its message-error policy or the statement's next clause follows it.
+/// route's `WHERE`, its error arms or the statement's next clause follows it.
 pub(crate) fn open_assignment(tokens: &[Token]) -> Option<&[Token]> {
     let mut rest = tokens;
     loop {
@@ -1264,7 +1264,8 @@ mod tests {
             open("value = COUNT(input.x) WHERE output.value > 0 AND"),
             None
         );
-        assert_eq!(open("value = COUNT(input.x) ON MESSAGE ERROR"), None);
+        assert_eq!(open("value = COUNT(input.x) ON ANY ERROR"), None);
+        assert_eq!(open("value = COUNT(input.x) LOG RETHROW"), None);
     }
 
     #[test]

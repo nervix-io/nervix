@@ -34,7 +34,6 @@ Feature: NATS ingestion
         PARAMETRIZED BY by_nats_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -96,7 +95,6 @@ Feature: NATS ingestion
         PARAMETRIZED BY by_nats_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -159,7 +157,6 @@ Feature: NATS ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -249,7 +246,6 @@ Feature: NATS ingestion
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -323,7 +319,6 @@ Feature: NATS ingestion
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS SUBJECT EMITTER nats_forward FROM notifications
         TO nats_main SUBJECT 'redelivered_out_{{test_id}}'
@@ -331,7 +326,6 @@ Feature: NATS ingestion
         ENCODE USING notification_codec
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -388,7 +382,6 @@ Feature: NATS ingestion
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -431,7 +424,6 @@ Feature: NATS ingestion
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -480,7 +472,6 @@ Feature: NATS ingestion
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -556,7 +547,6 @@ Feature: NATS ingestion
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -645,7 +635,6 @@ Feature: NATS ingestion
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE NATS SUBJECT EMITTER nats_forward FROM notifications
         TO nats_main SUBJECT 'failover_out_{{test_id}}'
@@ -653,7 +642,6 @@ Feature: NATS ingestion
         ENCODE USING notification_codec
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       DESCRIBE INGESTOR nats_orders;

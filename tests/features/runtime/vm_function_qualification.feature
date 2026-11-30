@@ -23,7 +23,6 @@ Feature: VM functions remain valid through public graph changes
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION transform
         FROM function_inputs
@@ -31,8 +30,7 @@ Feature: VM functions remain valid through public graph changes
         TO function_outputs
           SET id = input.id,
               result = upper(input.value)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION before_change TO function_outputs;
       START;
       """
@@ -59,8 +57,7 @@ Feature: VM functions remain valid through public graph changes
         TO function_outputs
           SET id = input.id,
               result = abs(input.value)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       COMMIT;
       """
     And these Plexus commands are executed on the leader node
@@ -105,7 +102,6 @@ Feature: VM functions remain valid through public graph changes
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION patternize
         FROM pattern_inputs
@@ -113,8 +109,7 @@ Feature: VM functions remain valid through public graph changes
         TO pattern_outputs
           SET id = input.id,
               result = regexp_replace(input.text, '^a', 'A')
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION pattern_results TO pattern_outputs;
       START;
       """
@@ -136,8 +131,7 @@ Feature: VM functions remain valid through public graph changes
         TO pattern_outputs
           SET id = input.id,
               result = regexp_replace(input.text, '^p', 'B')
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       COMMIT;
       """
     And http payload is posted to node "node-1" with host "vm-pattern-{{test_id}}.example.com" path "/patterns"

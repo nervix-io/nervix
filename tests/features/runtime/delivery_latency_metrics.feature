@@ -29,17 +29,17 @@ Feature: Delivery latency metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_batch_codec
         TIMESTAMP AT occurred_at
         TO raw_readings INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION admit FROM raw_readings
         FILTER WHERE input.sequence < 100
         PARAMETRIZED BY tenants
-        TO admitted_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO admitted_readings INHERIT ALL FLUSH IMMEDIATE;
       CREATE REINGESTOR reingest FROM admitted_readings
         TO reingested_readings INHERIT ALL PARAMETRIZED BY reingested_tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION forward FROM reingested_readings
         PARAMETRIZED BY reingested_tenants
-        TO emitted_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO emitted_readings INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
@@ -47,7 +47,7 @@ Feature: Delivery latency metrics
         };
       CREATE ZEROMQ PUSH EMITTER publish FROM emitted_readings TO zeromq_main MODE NO ACK
         RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING reading_wire_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:01:00Z' TIME RATE 1e-300;
       """
     # Each tenant's first batch holds one row 100 ms or 2.5 s before the domain time and one row

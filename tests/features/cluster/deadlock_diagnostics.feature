@@ -32,7 +32,6 @@ Feature: Diagnostic nodes track their blocking locks for active deadlocks
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events
         FROM incoming
@@ -40,7 +39,7 @@ Feature: Diagnostic nodes track their blocking locks for active deadlocks
         TO outgoing INHERIT ALL
           WHERE input.seq / (input.seq - 2) >= -100
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR SEND TO event_errors
+          ON ANY ERROR SEND TO event_errors
             SET seq = input.seq, operation = error.operation;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;

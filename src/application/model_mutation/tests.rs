@@ -349,15 +349,13 @@ async fn process_command_preserves_detached_deduplicator_and_emitter_modes() {
         "CREATE KAFKA TOPIC INGESTOR notifications_ingestor FROM kafka_main TOPIC 'notifications' \
          OFFSET BY CONSUMER GROUP 'notifications_group' START AT EARLIEST MODE NO ACK ON QUIESCE \
          SUSPEND DECODE USING notification_codec TIMESTAMP NOW TO notifications INHERIT ALL \
-         UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL \
-         ERROR LOG;",
+         UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
         "CREATE DEDUPLICATOR passthrough FROM notifications DETACHED DEDUPLICATE ON input.user_id \
          MAX TIME 10m UNPARAMETRIZED TO forwarded_notifications INHERIT ALL FLUSH EACH 100ms MAX \
-         BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+         BATCH SIZE 1MiB;",
         "CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications DETACHED TO kafka_main TOPIC \
          'notifications_out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING \
-         notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG \
-         ON GENERAL ERROR LOG;",
+         notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
     ];
 
     for command in commands {
@@ -414,15 +412,13 @@ async fn process_command_creates_junction_model() {
         "CREATE KAFKA TOPIC INGESTOR ingest_a FROM kafka_main TOPIC 'notifications_a' OFFSET BY \
          CONSUMER GROUP 'notifications_a_group' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND \
          DECODE USING notification_codec TIMESTAMP NOW TO notifications_a INHERIT ALL \
-         UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL \
-         ERROR LOG;",
+         UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
         "CREATE KAFKA TOPIC INGESTOR ingest_b FROM kafka_main TOPIC 'notifications_b' OFFSET BY \
          CONSUMER GROUP 'notifications_b_group' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND \
          DECODE USING notification_codec TIMESTAMP NOW TO notifications_b INHERIT ALL \
-         UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL \
-         ERROR LOG;",
+         UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
         "CREATE JUNCTION join_streams FROM notifications_a, notifications_b UNPARAMETRIZED TO \
-         notifications_all INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+         notifications_all INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     ] {
         nervix_primitives::task::consume_budget().await;
         let result = service
@@ -477,10 +473,9 @@ async fn process_command_creates_deduplicator_model() {
         "CREATE KAFKA TOPIC INGESTOR inbound_ingestor FROM kafka_main TOPIC 'inbound' OFFSET BY \
          CONSUMER GROUP 'inbound_group' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND DECODE \
          USING transaction_codec TIMESTAMP NOW TO inbound INHERIT ALL UNPARAMETRIZED FLUSH EACH \
-         100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
+         100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
         "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX TIME \
-         10m UNPARAMETRIZED TO deduped INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON \
-         MESSAGE ERROR LOG;",
+         10m UNPARAMETRIZED TO deduped INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     ] {
         nervix_primitives::task::consume_budget().await;
         let result = service
@@ -532,7 +527,7 @@ async fn process_command_creates_deduplicator_model() {
 fn parse_server_statement_accepts_junction_from_application_crate() {
     let parsed = nervix_plexus::server_statement::parse_server_statement(
         "CREATE JUNCTION join_streams FROM ss1, ss2 UNPARAMETRIZED TO ss10 INHERIT ALL FLUSH EACH \
-         100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+         100ms MAX BATCH SIZE 1MiB;",
     )
     .expect("junction statement should parse");
     let Statement::Create(model) = parsed else {
@@ -545,8 +540,7 @@ fn parse_server_statement_accepts_junction_from_application_crate() {
 fn parse_server_statement_accepts_deduplicator_from_application_crate() {
     let parsed = nervix_plexus::server_statement::parse_server_statement(
         "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX TIME 10m \
-         UNPARAMETRIZED TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR \
-         LOG;",
+         UNPARAMETRIZED TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     )
     .expect("deduplicator statement should parse");
     let Statement::Create(model) = parsed else {

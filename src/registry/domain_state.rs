@@ -53,8 +53,7 @@ use crate::registry::{
             model_materialized_state_dependencies, validate_declared_materialized_state_references,
         },
         message_error::{
-            add_message_error_policy_edges, add_output_message_error_policy_edges,
-            validate_model_message_error_policies,
+            add_error_arm_edges, add_output_error_arm_edges, validate_model_error_arms,
         },
         parametrization::{
             add_route_parametrizer_edges, ensure_route_parametrization,
@@ -402,7 +401,7 @@ impl DomainState {
                     for output in generator.output_routes.outputs() {
                         validate_generator_output(domain, identifier, models, generator, output)?;
                     }
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -485,7 +484,7 @@ impl DomainState {
                             &generated_schema,
                         )?;
                     }
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -546,7 +545,7 @@ impl DomainState {
                         branch_schema,
                     )?;
 
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -784,7 +783,7 @@ impl DomainState {
                         ingestor,
                         producer_schema,
                     )?;
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -909,7 +908,7 @@ impl DomainState {
                             Some(&input_parametrizations),
                         )?;
                     }
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -1036,7 +1035,7 @@ impl DomainState {
                         "deduplicator flow",
                         ProcessorOutputSchemaCompatibility::Compatible,
                     )?;
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -1162,7 +1161,7 @@ impl DomainState {
                             branch_schema,
                         )?;
                     }
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -1239,7 +1238,7 @@ impl DomainState {
                         "reorderer flow",
                         ProcessorOutputSchemaCompatibility::Compatible,
                     )?;
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -1305,7 +1304,7 @@ impl DomainState {
                         "junction flow",
                         ProcessorOutputSchemaCompatibility::Equal,
                     )?;
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -1378,7 +1377,7 @@ impl DomainState {
                         &input_schemas,
                         branch_schema,
                     )?;
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -1662,18 +1661,18 @@ impl DomainState {
                             SensitivityCompatibility::AllowSensitiveProducer,
                         )?;
                     }
-                    add_message_error_policy_edges(
+                    add_error_arm_edges(
                         domain,
                         identifier,
                         models,
                         &indices,
                         &mut graph,
                         source,
-                        &emitter.error_policies.message,
+                        &emitter.error_arms,
                     )?;
                 }
             }
-            validate_model_message_error_policies(domain, identifier, models, model)?;
+            validate_model_error_arms(domain, identifier, models, model)?;
         }
 
         if has_required_by_cycle(&graph) {

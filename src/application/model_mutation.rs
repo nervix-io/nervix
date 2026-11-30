@@ -26,11 +26,11 @@ use nervix_consensus::{
 };
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    DomainName, DomainSchedule, DomainStatus, DropReport, ExecutionStepImpactReport,
-    ImpactDiagnosticKind, ModelKind, ModelName, NodeRef, OperationImpactReason,
-    OperationImpactReport, PauseRequirement, QuiesceLevel, RequestedResourceVersion,
-    ResourceBindingImpact, Statement, TransactionOperation, TransactionOperationNumber,
-    TransactionStatus,
+    CanonicalPlexusError, DomainName, DomainSchedule, DomainStatus, DropReport,
+    ExecutionStepImpactReport, ImpactDiagnosticKind, ModelKind, ModelName, NodeRef,
+    OperationImpactReason, OperationImpactReport, PauseRequirement, QuiesceLevel,
+    RequestedResourceVersion, ResourceBindingImpact, Statement, TransactionOperation,
+    TransactionOperationNumber, TransactionStatus,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use tracing::{error, info, warn};
@@ -40,6 +40,7 @@ use super::{
     cluster_status::render_cluster_status,
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult},
     completion::CompletionError,
+    describe_output::append_metrics_lines,
     domain_lifecycle::DomainAlterError,
     entity_drop::dropped_entity_text,
     entity_gate::{ClusterEntityGateScope, EntityGateParticipants},
@@ -108,6 +109,17 @@ pub(in crate::application) fn command_ok(message: String) -> CommandResult {
         },
         message,
     )
+}
+
+/// The answer to a `DESCRIBE`: the entity's description, then what its nodes report of it.
+pub(in crate::application) fn command_described(
+    description: error_stack::Result<String, CanonicalPlexusError>,
+    reported: Vec<String>,
+) -> CommandResult {
+    match description {
+        Ok(description) => command_ok(append_metrics_lines(description, reported)),
+        Err(error) => command_error(format!("{error:#}")),
+    }
 }
 
 pub(in crate::application) fn command_ok_already_existed(message: String) -> CommandResult {

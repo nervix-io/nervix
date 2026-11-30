@@ -44,7 +44,6 @@ Feature: Prometheus TLS resource mounts
         PARAMETRIZED BY by_prom_samples
         SET source = message.source
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION samples_subscription TO samples;
         START;

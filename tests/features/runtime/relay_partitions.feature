@@ -115,7 +115,6 @@ Feature: Relay partitions
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ PUSH EMITTER partitioned_notifications_out
@@ -123,7 +122,6 @@ Feature: Relay partitions
         ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -320,7 +318,6 @@ Feature: Relay partitions
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE GENERATOR synth_notifications
@@ -330,8 +327,7 @@ Feature: Relay partitions
         TO generated_notifications
           SET tenant = relay_state.notifications.tenant,
               seq = relay_state.notifications.seq
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       START;
       """
@@ -451,7 +447,6 @@ Feature: Relay partitions
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -556,7 +551,6 @@ Feature: Relay partitions
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR http_short_lived
@@ -567,7 +561,6 @@ Feature: Relay partitions
         PARAMETRIZED BY by_tenant_short
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -697,7 +690,6 @@ Feature: Relay partitions
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR http_flowing
@@ -708,7 +700,6 @@ Feature: Relay partitions
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -811,7 +802,6 @@ Feature: Relay partitions
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -914,7 +904,6 @@ Feature: Relay partitions
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;

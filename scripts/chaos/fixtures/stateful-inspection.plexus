@@ -9,7 +9,6 @@ CREATE KAFKA TOPIC INGESTOR chaos_inspect_ingestor
     INHERIT ALL
     PARAMETRIZED BY chaos_state_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE RELAY chaos_released SCHEMA chaos_state_record PARAMETRIZED BY chaos_state_branch CAPACITY 1;
@@ -22,8 +21,7 @@ CREATE REORDERER chaos_reorderer
   PARAMETRIZED BY chaos_state_branch
   TO chaos_released
     INHERIT ALL
-    FLUSH EACH 1h MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 1h MAX BATCH SIZE 1MiB;
 
 CREATE RELAY chaos_settlements SCHEMA chaos_state_record PARAMETRIZED BY chaos_state_branch CAPACITY 1;
 
@@ -46,7 +44,6 @@ CREATE CORRELATOR chaos_correlator
   TO chaos_settled
     SET branch_name = left.branch_name,
         sequence = left.sequence
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 COMMIT;

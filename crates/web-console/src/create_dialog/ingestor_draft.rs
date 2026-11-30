@@ -312,7 +312,7 @@ mod tests {
     use super::{IngestorDraft, TimestampDraft};
     use crate::create_dialog::{
         SelectedReference,
-        ingestor_route_draft::{FlushDraft, InheritDraft, MessageErrorDraft},
+        ingestor_route_draft::{FlushDraft, InheritDraft},
     };
 
     fn node(kind: ModelKind, name: &str) -> NodeRef {
@@ -341,7 +341,6 @@ mod tests {
         draft.routes[0].inherit = InheritDraft::All;
         draft.routes[0].parametrization.choose_unparametrized();
         draft.routes[0].flush = FlushDraft::Immediate;
-        draft.routes[0].message_error = MessageErrorDraft::Log;
         draft.general_error = Some(GeneralErrorPolicy::Log);
         draft
     }
@@ -360,7 +359,6 @@ mod tests {
             fields[0].leak_sensitive = true;
         }
         route.flush = FlushDraft::Immediate;
-        route.message_error = MessageErrorDraft::Ignore;
 
         assert_eq!(
             draft

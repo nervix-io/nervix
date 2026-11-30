@@ -614,9 +614,10 @@ node's teardown cut.
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
 `WIRE_CONTRACT` fingerprint identifies that archived Model layout, including the `parametrizer`
-Model kind, an inferencer's required `WORKING MEMORY` policy, a WASM processor's required
-`MAX TABLE ELEMENTS`, a codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with
-their rounding words, the typed `payload` expression scope,
+Model kind, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
+inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
+codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
+typed `payload` expression scope,
 typed materialized relay inspection, ingestor read interactions,
 corridor/domain-wide placement coverage, pace-only domain configuration, exact partition/instance
 relocation selections, ingestor acknowledgement and connector lifecycle observations, and the current

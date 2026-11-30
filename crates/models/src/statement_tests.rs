@@ -252,7 +252,7 @@ fn ingestor_alter_applies_operations_in_order_and_is_atomic() {
             interval: "1s".to_string(),
             max_batch_size: "1MiB".to_string(),
         }),
-        message_error_policy: super::MessageErrorPolicy::Log,
+        error_arms: crate::ErrorArms::NONE,
         parametrization: Some(crate::RouteParametrization::Unparametrized),
     };
     let mut ingestor = CreateIngestor {

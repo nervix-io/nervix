@@ -706,11 +706,11 @@ Feature: Entity labels through faults and recovery
         RATE LIMIT 2 PER 1s BURST 2
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR distinct_ids FROM events
         DEDUPLICATE ON input.id MAX TIME 5m PARAMETRIZED BY tenants
-        TO distinct_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO distinct_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO distinct_events;
       START;
       """
@@ -824,7 +824,7 @@ Feature: Entity labels through faults and recovery
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO raw_metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter VERSION LATEST
@@ -835,7 +835,6 @@ Feature: Entity labels through faults and recovery
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET tenant = branch.tenant, note = coalesce(note, "even")
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       START;
       """

@@ -40,7 +40,6 @@ Feature: Route-local value construction
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION project_events
         FROM source_events
@@ -51,8 +50,7 @@ Feature: Route-local value construction
               amount = amount * 2,
               normalized = lower(trim(input.raw))
           WHERE output.amount = 20
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION projected_events_subscription TO projected_events;
       START;
       """
@@ -119,7 +117,7 @@ Feature: Route-local value construction
               result = input.numerator / input.denominator
           UNPARAMETRIZED
           FLUSH EACH 3s MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR SEND TO header_calculation_errors
+          ON ANY ERROR SEND TO header_calculation_errors
           SET input_id = input.id,
               source_route = read_header('route'),
               operation = error.operation
@@ -196,7 +194,6 @@ Feature: Route-local value construction
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION calculate
         FROM calculations
@@ -206,7 +203,7 @@ Feature: Route-local value construction
               result = input.numerator,
               result = result / input.denominator
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO calculation_errors
+          ON ANY ERROR SEND TO calculation_errors
           SET input_id = input.id,
               error_reference = error.reference,
               error_code = upper(error.class),

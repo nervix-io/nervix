@@ -337,8 +337,7 @@ Feature: Ephemeral activation expiry and the licensing stop gate
       CREATE HTTP ENDPOINT INGESTOR buffered
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the committed license decision is saved as placeholder "ephemeral"
@@ -402,8 +401,7 @@ Feature: Ephemeral activation expiry and the licensing stop gate
           OFFSET BY CONSUMER GROUP 'licensed_stop_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT stuck_api CONFIG {
         'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 300000
       };
@@ -411,7 +409,7 @@ Feature: Ephemeral activation expiry and the licensing stop gate
         ATTACHED
         TO stuck_api METHOD 'POST' PATH concat('/events/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the committed license decision is saved as placeholder "ephemeral"

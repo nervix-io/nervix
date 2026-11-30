@@ -26,7 +26,6 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-processor-route-relay [data-value='visual_scope_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE JUNCTION visual_scope_junction"
     When selector ".create-close" is clicked
     And selector ".domain-select" is clicked
@@ -70,7 +69,6 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-processor-route-relay [data-value='visual_reconnect_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     Then node "{{old_leader}}" eventually reports leader "{{new_leader}}"
     And selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -139,16 +137,14 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-processor-route-relay [data-value='visual_order_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And selector ".create-processor-add-route" is clicked
     And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_staged_output"
     Then selector ".create-processor-route-relay [data-value='visual_staged_output']" exists
     When selector ".create-processor-route-relay [data-value='visual_staged_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And selector ".create-processor-route-up" is clicked
-    Then selector ".create-preview" contains "TO visual_staged_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG TO visual_order_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG"
+    Then selector ".create-preview" contains "TO visual_staged_output INHERIT ALL FLUSH IMMEDIATE TO visual_order_output INHERIT ALL FLUSH IMMEDIATE"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
     When selector ".create-close" is clicked
@@ -166,7 +162,6 @@ Feature: Web console visual junction and reingestor creation
       TO visual_staged_output
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO visual_order_output
       """
 
@@ -186,7 +181,7 @@ Feature: Web console visual junction and reingestor creation
       CREATE HTTP ENDPOINT visual_route_endpoint ON visual_route_host PATH '/route';
       CREATE HTTP ENDPOINT INGESTOR visual_route_ingestor FROM visual_route_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_route_codec
-        TO visual_route_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO visual_route_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -207,7 +202,6 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-processor-output-fields [data-value='result']" is clicked
     And selector ".create-processor-assignment-expression" is filled with "input.message"
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE JUNCTION visual_route_junction"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
@@ -252,7 +246,7 @@ Feature: Web console visual junction and reingestor creation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_partition_codec
         TO visual_partition_input INHERIT ALL
         PARAMETRIZED BY visual_incoming_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -276,7 +270,6 @@ Feature: Web console visual junction and reingestor creation
     When selector ".create-processor-route-relay [data-value='visual_partition_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE REINGESTOR visual_partition_stage"
     And selector ".create-preview" contains "PARAMETRIZED BY visual_by_tenant SET tenant = lower(input.tenant)"
     When selector ".create-submit" is clicked
@@ -328,7 +321,7 @@ Feature: Web console visual junction and reingestor creation
       CREATE HTTP ENDPOINT visual_sensitive_endpoint ON visual_sensitive_host PATH '/sensitive';
       CREATE HTTP ENDPOINT INGESTOR visual_sensitive_ingestor FROM visual_sensitive_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_sensitive_codec
-        TO visual_sensitive_in INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO visual_sensitive_in INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -349,7 +342,6 @@ Feature: Web console visual junction and reingestor creation
     And selector ".create-processor-input-fields [data-value='secret']" is clicked
     And selector ".create-processor-inherited-field:has-text('secret') .create-processor-leak" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "INHERIT message, secret LEAK SENSITIVE"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"

@@ -52,8 +52,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT encoded_client CONFIG {
         'endpoint' = '{{http_receiver.encoded_api}}', 'timeout_ms' = 60000
       };
@@ -70,7 +69,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
         INVOKE write_header('Authorization', leak_sensitive(input.token)),
                write_header('X-Padding', repeat('x', 200))
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET emitter = 'encoded',
               event_id = input.event_id,
               error_code = error.class,
@@ -87,7 +86,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
         INVOKE write_header('Authorization', leak_sensitive(input.token)),
                write_header('X-Padding', repeat('x', 200))
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET emitter = 'empty',
               event_id = input.event_id,
               error_code = error.class,
@@ -276,7 +275,6 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
@@ -286,7 +284,6 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
         TO api METHOD 'POST' PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR IGNORE;
       START;
       """

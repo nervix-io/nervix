@@ -46,7 +46,6 @@ Feature: Keyed branch behavior
         PARAMETRIZED BY by_source_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
@@ -105,7 +104,6 @@ Feature: Keyed branch behavior
         PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
@@ -113,8 +111,7 @@ Feature: Keyed branch behavior
         PARAMETRIZED BY by_source_txns
         TO ss2
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss2_subscription TO ss2;
         START;
       """
@@ -188,15 +185,13 @@ Feature: Keyed branch behavior
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR latency_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency);
         CREATE SUBSCRIPTION metric_summaries_subscription TO metric_summaries WHERE tenant = 'acme';
         START;
       """
@@ -266,7 +261,6 @@ Feature: Keyed branch behavior
         PARAMETRIZED BY by_source_one
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR ingestor_two
         FROM ingress_two MODE NO ACK
@@ -276,14 +270,12 @@ Feature: Keyed branch behavior
         PARAMETRIZED BY by_source_one
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE JUNCTION join_streams FROM ss1, ss2
         PARAMETRIZED BY by_source_one
         TO ss10
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss10_subscription TO ss10 WHERE tenant = 'acme';
         START;
       """
@@ -348,15 +340,13 @@ Feature: Keyed branch behavior
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REINGESTOR tenant_partition FROM notifications
         TO tenant_notifications
         INHERIT ALL
         PARAMETRIZED BY by_tenant_partition
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION tenant_notifications_subscription TO tenant_notifications WHERE tenant = 'acme';
         START;
       """

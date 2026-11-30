@@ -131,7 +131,6 @@ pub(super) struct BoundEntryRoute {
     pub(super) relay: RelayName,
     pub(super) program: CompiledProgramWithMaterializedInterest,
     pub(super) parametrization: BoundRouteParametrization,
-    pub(super) message_error_policy: MessageErrorPolicy,
 }
 
 /// The output routes of one running ingestor, compiled once when it starts and shared by every
@@ -335,7 +334,6 @@ impl ExecutionBuildDeps<'_> {
                 relay: relay.clone(),
                 program,
                 parametrization,
-                message_error_policy: route.message_error_policy().clone(),
             });
         }
         let metadata = Self::metadata_projection(ingestor, &routes).map_err(|error| {
@@ -582,7 +580,6 @@ impl ExecutionBuildDeps<'_> {
                     relay: relay.clone(),
                     program,
                     parametrization,
-                    message_error_policy: route.message_error_policy().clone(),
                 },
                 flush_policy,
             });

@@ -37,7 +37,6 @@ Feature: Recovery from a rejected WASM guest snapshot
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR recovering_guest FROM limited_input_events
         USING RESOURCE wasm_recovering_guest VERSION 1
@@ -49,7 +48,6 @@ Feature: Recovery from a rejected WASM guest snapshot
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON MESSAGE ERROR LOG
         ON REJECTED STATE PRESERVE
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
@@ -137,7 +135,6 @@ Feature: Recovery from a rejected WASM guest snapshot
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR recovering_guest FROM limited_input_events
         USING RESOURCE wasm_recovering_guest VERSION 1
@@ -149,7 +146,6 @@ Feature: Recovery from a rejected WASM guest snapshot
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON MESSAGE ERROR LOG
         ON REJECTED STATE RESET
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
@@ -236,7 +232,6 @@ Feature: Recovery from a rejected WASM guest snapshot
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR recovering_guest FROM limited_input_events
         USING RESOURCE wasm_recovering_guest VERSION 1
@@ -248,7 +243,6 @@ Feature: Recovery from a rejected WASM guest snapshot
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON MESSAGE ERROR LOG
         ON REJECTED STATE RESET
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;

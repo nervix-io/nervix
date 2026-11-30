@@ -1089,7 +1089,7 @@ mod tests {
     use crate::create_dialog::{
         SelectedReference,
         ingestor_draft::{IngestorDraft, TimestampDraft},
-        ingestor_route_draft::{FlushDraft, InheritDraft, MessageErrorDraft},
+        ingestor_route_draft::{FlushDraft, InheritDraft},
     };
 
     #[test]
@@ -1599,7 +1599,6 @@ mod tests {
             ingestor.routes[0].inherit = InheritDraft::All;
             ingestor.routes[0].parametrization.choose_unparametrized();
             ingestor.routes[0].flush = FlushDraft::Immediate;
-            ingestor.routes[0].message_error = MessageErrorDraft::Log;
             ingestor.general_error = Some(GeneralErrorPolicy::Log);
             let statement = Statement::Create(CreateStatement::new(
                 Box::new(Model::<RequestedResourceVersion>::Ingestor(

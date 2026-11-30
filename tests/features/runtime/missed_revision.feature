@@ -46,7 +46,6 @@ Feature: A node plans each domain's change from the revision that domain runs
           PARAMETRIZED BY by_lag_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR lag_unacked
         FROM lag_kafka TOPIC 'lag_unacked_{{test_id}}'
@@ -58,16 +57,15 @@ Feature: A node plans each domain's change from the revision that domain runs
           PARAMETRIZED BY by_lag_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION lag_check FROM lag_events
         PARAMETRIZED BY by_lag_tenant
-        TO lag_checked_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO lag_checked_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR lag_dedup FROM lag_checked_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
         PARAMETRIZED BY by_lag_tenant
-        TO lag_unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO lag_unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER lag_output
         FROM lag_unique_events
         ATTACHED
@@ -77,7 +75,6 @@ Feature: A node plans each domain's change from the revision that domain runs
           ENCODE USING lag_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -95,7 +92,7 @@ Feature: A node plans each domain's change from the revision that domain runs
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
         UNPARAMETRIZED
-        TO late_unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO late_unique_events INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given the active domain is "{{flowing_domain}}"

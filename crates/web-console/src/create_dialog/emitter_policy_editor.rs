@@ -2,7 +2,7 @@
 //!
 //! Layer: edges.
 //! - **Owns.** Explicit policy choices and presentation of each entity's declared envelope.
-//! - **Depends on.** Vocabulary declarations, policy drafts and typed relay choices.
+//! - **Depends on.** Vocabulary declarations, policy drafts and the shared error arm editor.
 //! - **Must not know.** Confirmation windows, runtime retries or connector error handling.
 
 #![cfg_attr(
@@ -14,11 +14,12 @@ use leptos::prelude::*;
 use nervix_models::{EmitterBatchLegality, EmitterPublishingModeKind, GeneralErrorPolicy};
 
 use super::{
-    ChoiceControl, ChoiceGroup, CreateSignals, RequestSender,
+    CreateSignals, RequestSender,
     emitter_publication_draft::WindowDraft,
-    emitter_rows::{AssignmentArea, AssignmentRows, EmitterText, ValueArea, ValueRows},
+    emitter_rows::{EmitterText, ValueArea, ValueRows},
+    error_arms_editor::{ErrorArmsEditor, ErrorArmsOwner},
     event_target_checked, event_target_textarea_value,
-    ingestor_route_draft::{FlushDraft, MessageErrorDraft},
+    ingestor_route_draft::FlushDraft,
 };
 
 #[component]
@@ -109,16 +110,7 @@ pub(super) fn EmitterPolicyEditor(
             <EmitterText label="Flush interval" class_name="create-emitter-flush-interval" signals=signals read=|draft| match &draft.flush { FlushDraft::Each { interval, .. } => interval.clone(), _ => String::new() } write=|draft, value| { if let FlushDraft::Each { interval, .. } = &mut draft.flush { *interval = value; } } />
             <EmitterText label="Maximum flushed batch size" class_name="create-emitter-flush-size" signals=signals read=|draft| match &draft.flush { FlushDraft::Each { max_batch_size, .. } => max_batch_size.clone(), _ => String::new() } write=|draft, value| { if let FlushDraft::Each { max_batch_size, .. } = &mut draft.flush { *max_batch_size = value; } } />
         </Show>
-        <fieldset class="create-field create-emitter-message-error"><legend>"ON MESSAGE ERROR"</legend>
-            <button type="button" data-error="ignore" class:active=move || signals.emitter.get().message_error == MessageErrorDraft::Ignore disabled=pending on:click=move |_| { signals.emitter.update(|draft| draft.message_error = MessageErrorDraft::Ignore); signals.edit(); }>"IGNORE"</button>
-            <button type="button" data-error="log" class:active=move || signals.emitter.get().message_error == MessageErrorDraft::Log disabled=pending on:click=move |_| { signals.emitter.update(|draft| draft.message_error = MessageErrorDraft::Log); signals.edit(); }>"LOG"</button>
-            <button type="button" data-error="send-to" class:active=move || matches!(signals.emitter.get().message_error, MessageErrorDraft::SendTo { .. }) disabled=pending on:click=move |_| { signals.emitter.update(|draft| draft.message_error = MessageErrorDraft::SendTo { relay: None, assignments: Vec::new() }); signals.edit(); }>"SEND TO"</button>
-        </fieldset>
-        <Show when=move || matches!(signals.emitter.get().message_error, MessageErrorDraft::SendTo { .. }) fallback=|| ()>
-            <ChoiceGroup class_name="create-emitter-error-relay" label="Error relay" control=ChoiceControl::EmitterErrorRelay signals=signals request_tx=request_tx session_generation=session_generation show_detail=true />
-            <ChoiceGroup class_name="create-emitter-error-field" label="Add error field" control=ChoiceControl::EmitterErrorField signals=signals request_tx=request_tx session_generation=session_generation show_detail=true />
-            <AssignmentRows signals=signals area=AssignmentArea::Error />
-        </Show>
+        <ErrorArmsEditor owner=ErrorArmsOwner::Emitter signals=signals request_tx=request_tx session_generation=session_generation />
         <fieldset class="create-field create-emitter-general-error"><legend>"ON GENERAL ERROR"</legend>
             <button type="button" data-error="ignore" class:active=move || signals.emitter.get().general_error == Some(GeneralErrorPolicy::Ignore) disabled=pending on:click=move |_| { signals.emitter.update(|draft| draft.general_error = Some(GeneralErrorPolicy::Ignore)); signals.edit(); }>"IGNORE"</button>
             <button type="button" data-error="log" class:active=move || signals.emitter.get().general_error == Some(GeneralErrorPolicy::Log) disabled=pending on:click=move |_| { signals.emitter.update(|draft| draft.general_error = Some(GeneralErrorPolicy::Log)); signals.edit(); }>"LOG"</button>

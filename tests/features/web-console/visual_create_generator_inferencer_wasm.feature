@@ -24,7 +24,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE HTTP ENDPOINT INGESTOR visual_generator_ingestor FROM visual_generator_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_generator_codec TIMESTAMP NOW
         TO visual_generator_state INHERIT ALL PARAMETRIZED BY visual_generator_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -65,9 +65,8 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-generator-state-fields [data-value='amount']" exists
     When selector ".create-generator-state-fields [data-value='amount']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE GENERATOR visual_generator_stage USING MATERIALIZED STATE visual_generator_state EACH 100ms PARAMETRIZED BY visual_generator_tenant"
-    And selector ".create-preview" contains "SET tenant = branch.tenant, total = relay_state.visual_generator_state.amount FLUSH IMMEDIATE ON MESSAGE ERROR LOG"
+    And selector ".create-preview" contains "SET tenant = branch.tenant, total = relay_state.visual_generator_state.amount FLUSH IMMEDIATE"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -134,7 +133,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE HTTP ENDPOINT INGESTOR visual_infer_ingestor FROM visual_infer_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_infer_codec
         TO visual_infer_features INHERIT ALL PARAMETRIZED BY visual_infer_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -186,9 +185,8 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     When selector ".create-processor-output-fields [data-value='score']" is clicked
     And selector ".create-inferencer-generated [data-tensor='score']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE INFERENCER visual_infer_stage FROM visual_infer_features ATTACHED USING RESOURCE visual_infer_model VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RETAINED INPUTS { 'features' <tensor_type>[2] = input.vector } OUTPUT SCHEMA { 'score' <tensor_type>[1] } PARAMETRIZED BY visual_infer_tenant"
-    And selector ".create-preview" contains "SET tenant = branch.tenant, score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG"
+    And selector ".create-preview" contains "SET tenant = branch.tenant, score = score FLUSH IMMEDIATE"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -265,7 +263,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE HTTP ENDPOINT INGESTOR visual_wasm_ingestor FROM visual_wasm_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_wasm_codec
         TO visual_wasm_events INHERIT ALL PARAMETRIZED BY visual_wasm_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -320,9 +318,8 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-wasm-guest-fields .create-choice-search" is filled with "bucket"
     Then selector ".create-wasm-guest-fields [data-value='bucket']" exists
     When selector ".create-wasm-guest-fields [data-value='bucket']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "USING RESOURCE visual_wasm_bundle VERSION LATEST FILE 'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 PARAMETRIZED BY visual_wasm_tenant"
-    And selector ".create-preview" contains "SET value = value, tenant = tenant, bucket = bucket ON MESSAGE ERROR LOG ON REJECTED STATE RESET ON GLOBAL ERROR LOG"
+    And selector ".create-preview" contains "SET value = value, tenant = tenant, bucket = bucket ON REJECTED STATE RESET ON GLOBAL ERROR LOG"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -407,7 +404,6 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-processor-route-relay [data-value='visual_check_totals']" exists
     When selector ".create-processor-route-relay [data-value='visual_check_totals']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "SET assignment"
     # A generator has no live input scope; validation refuses it and the draft survives the refusal.
@@ -490,7 +486,6 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-generator-state-fields [data-value='amount']" exists
     When selector ".create-generator-state-fields [data-value='amount']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE GENERATOR visual_tx_generator USING MATERIALIZED STATE visual_tx_staged_state EACH 250ms UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
@@ -582,7 +577,6 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     When selector ".create-processor-output-fields [data-value='score']" is clicked
     And selector ".create-inferencer-generated [data-tensor='score']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     # The model file is read when the inferencer is created; the refusal keeps the draft.
     Then selector ".create-status" contains "Failed"
@@ -667,8 +661,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-wasm-guest-fields [data-value='value']" exists
     When selector ".create-wasm-guest-fields [data-value='value']" is clicked
     Then selector ".create-processor-assignment-expression" has value "value"
-    When selector ".create-processor-message-error [data-error='log']" is clicked
-    And selector ".create-submit" is clicked
+    When selector ".create-submit" is clicked
     Then selector ".create-validation" contains "ON GLOBAL ERROR"
     When selector ".create-wasm-global-error [data-error='ignore']" is clicked
     And selector ".create-submit" is clicked
@@ -764,7 +757,6 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     When selector ".create-processor-output-fields [data-value='score']" is clicked
     And selector ".create-inferencer-generated [data-tensor='score']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE INFERENCER visual_stale_inferencer"
     When selector ".create-close" is clicked
     And selector ".domain-select" is clicked

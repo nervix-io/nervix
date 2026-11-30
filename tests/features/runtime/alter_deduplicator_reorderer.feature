@@ -20,7 +20,7 @@ Feature: Altering deduplicators and reorderers
         DEDUPLICATE ON input.key
         MAX TIME 10m
         UNPARAMETRIZED
-        TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outgoing INHERIT ALL FLUSH IMMEDIATE;
 
       ALTER DEDUPLICATOR dedup_events
         ADD FROM incoming_b WHERE input.key > 0,
@@ -30,7 +30,7 @@ Feature: Altering deduplicators and reorderers
         SET MAX TIME 20m,
         SET DETACHED,
         ADD MATERIALIZED STATE state_events REQUIRED SKIP,
-        ADD ROUTE TO audit INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        ADD ROUTE TO audit INHERIT ALL FLUSH IMMEDIATE;
       SHOW CREATE DEDUPLICATOR dedup_events;
       """
     Then the last command output contains
@@ -46,11 +46,9 @@ Feature: Altering deduplicators and reorderers
         TO outgoing
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO audit
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -79,7 +77,7 @@ Feature: Altering deduplicators and reorderers
         BY input.primary_key
         MAX TIME 10m
         UNPARAMETRIZED
-        TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outgoing INHERIT ALL FLUSH IMMEDIATE;
 
       ALTER REORDERER order_events
         ADD FROM incoming_b WHERE input.primary_key > 0,
@@ -89,7 +87,7 @@ Feature: Altering deduplicators and reorderers
         SET MAX TIME 20m,
         SET DETACHED,
         ADD MATERIALIZED STATE state_events REQUIRED SKIP,
-        ADD ROUTE TO audit INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        ADD ROUTE TO audit INHERIT ALL FLUSH IMMEDIATE;
       SHOW CREATE REORDERER order_events;
       """
     Then the last command output contains
@@ -105,11 +103,9 @@ Feature: Altering deduplicators and reorderers
         TO outgoing
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO audit
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -138,13 +134,13 @@ Feature: Altering deduplicators and reorderers
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_events
         FROM incoming
         DEDUPLICATE ON input.key
         MAX TIME 1h
         UNPARAMETRIZED
-        TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """
@@ -201,13 +197,13 @@ Feature: Altering deduplicators and reorderers
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_events
         FROM incoming
         DEDUPLICATE ON input.key
         MAX TIME 1h
         UNPARAMETRIZED
-        TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """
@@ -267,13 +263,13 @@ Feature: Altering deduplicators and reorderers
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER order_events
         FROM incoming
         BY input.primary_key
         MAX TIME 1h
         UNPARAMETRIZED
-        TO outgoing INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        TO outgoing INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """
@@ -322,13 +318,13 @@ Feature: Altering deduplicators and reorderers
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER order_events
         FROM incoming
         BY input.primary_key
         MAX TIME 1s
         UNPARAMETRIZED
-        TO outgoing INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        TO outgoing INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """

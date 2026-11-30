@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use ahash::HashMap;
 use nervix_models::{
-    CommandExecutionReference, CreateSchema, ErrorPolicies, MessageErrorPolicy, ModelKind,
-    ModelName, NodeRef, ParseAsType, RelayName, SchemaField,
+    CommandExecutionReference, CreateSchema, GeneralErrorPolicy, ModelKind, ModelName, NodeRef,
+    ParseAsType, RelayName, SchemaField,
 };
 use nervix_primitives::{
     sync::{
@@ -40,7 +40,7 @@ fn reset_target_template(entity_kind: ModelKind, parametrized: bool) -> BranchTe
         parametrizer: parametrized.then(|| named("by_tenant")),
         branch_ttl: None,
         branch_max_branches: None,
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         relays: HashMap::default(),
         processors: HashMap::default(),
         wasm_state_reset: None,
@@ -425,7 +425,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
         parametrizer: None,
         branch_ttl: None,
         branch_max_branches: None,
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         relays: [(
             named("projected_orders"),
             RelayProcessorRelayTemplate {
@@ -441,7 +441,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
                 processor: named("dedup_users"),
                 input_relays: vec![named("orders")],
                 input_collect_policies: HashMap::default(),
-                error_policies: ErrorPolicies::handled_by_log(),
+                general_error_policy: GeneralErrorPolicy::Log,
                 from_where: HashMap::default(),
                 compiled_from_where: HashMap::default(),
                 filter_where: None,
@@ -459,7 +459,6 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
                                 minimum: nervix_models::DataPlaneSettings::default()
                                     .immediate_flush_minimum(),
                             }),
-                            message_error_policy: MessageErrorPolicy::Log,
                             compiled_program: None,
                         }],
                     },
@@ -760,7 +759,6 @@ async fn detached_branch_publishes_buffered_route_output_before_it_stops() {
             interval: Duration::from_secs(3600),
             max_batch_size: 1024 * 1024,
         }),
-        message_error_policy: MessageErrorPolicy::Log,
         compiled_program: None,
     });
     let domain_clock = runtime
@@ -893,7 +891,6 @@ async fn junction_branch_holding(
             interval: Duration::from_secs(3600),
             max_batch_size: 1024 * 1024,
         }),
-        message_error_policy: MessageErrorPolicy::Log,
         compiled_program: None,
     });
     let domain_clock = runtime

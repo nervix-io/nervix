@@ -121,7 +121,7 @@ Feature: Domain entity labels
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT publication_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -129,7 +129,7 @@ Feature: Domain entity labels
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO publication_api METHOD 'POST' PATH concat('/orders/', input.tenant, '/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -163,7 +163,7 @@ Feature: Domain entity labels
       SET LABELS ON INGESTOR orders_in { 'owner' = 'Operations' };
       ALTER CLIENT PRODUCER INGESTOR orders_in REPLACE ROUTE TO orders
         INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH EACH 10ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        FLUSH EACH 10ms MAX BATCH SIZE 1MiB;
       COMMIT;
       """
     Then batch "buffered" completes
@@ -282,11 +282,11 @@ Feature: Domain entity labels
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR distinct_ids FROM orders
         DEDUPLICATE ON input.id MAX TIME 5m PARAMETRIZED BY tenants
-        TO distinct_orders INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO distinct_orders INHERIT ALL FLUSH IMMEDIATE;
       CREATE HTTP CLIENT publication_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -294,7 +294,7 @@ Feature: Domain entity labels
         INSTANCES 3
         TO publication_api METHOD 'POST' PATH concat('/orders/', input.tenant, '/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "app" is connected to the leader node
@@ -1176,11 +1176,11 @@ Feature: Domain entity labels
       CREATE HTTP ENDPOINT INGESTOR intake FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG
         LABELS { 'kind' = 'ingestor' };
       CREATE REORDERER reorder FROM incoming BY input.sequence MAX TIME 10m
         PARAMETRIZED BY by_region
-        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB
         LABELS { 'kind' = 'reorderer' };
       CREATE CORRELATOR settle
         LEFT FROM incoming
@@ -1191,27 +1191,26 @@ Feature: Domain entity labels
         ON CORRELATION TIMEOUT DROP, DROP
         PARAMETRIZED BY by_region
         TO settled SET region = left.region, sequence = left.sequence
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         LABELS { 'kind' = 'correlator' };
       CREATE JUNCTION route FROM incoming PARAMETRIZED BY by_region
-        TO routed INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO routed INHERIT ALL FLUSH IMMEDIATE
         LABELS { 'kind' = 'junction' };
       CREATE DEDUPLICATOR deduplicate FROM incoming
         DEDUPLICATE ON input.sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE
         LABELS { 'kind' = 'deduplicator' };
       CREATE WINDOW PROCESSOR count_events FROM incoming
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
         PARAMETRIZED BY by_region
         TO counted SET region = FIRST(input.region), sequence = COUNT(input.sequence)
-          ON MESSAGE ERROR LOG
         LABELS { 'kind' = 'window processor' };
       CREATE REINGESTOR regroup FROM unkeyed
         TO regrouped INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        FLUSH IMMEDIATE
         LABELS { 'kind' = 'reingestor' };
       CREATE HTTP CLIENT api CONFIG { 'endpoint' = 'http://127.0.0.1:1', 'timeout_ms' = 5000 }
         LABELS { 'kind' = 'client' };
@@ -1219,7 +1218,7 @@ Feature: Domain entity labels
         ATTACHED
         TO api METHOD 'POST' PATH concat('/events/', input.region)
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG
         LABELS { 'kind' = 'emitter' };
       CREATE UDF add_one WITH ROTO_0_13 ARGS (value I64) RETURNS I64
         CODE $roto$ fn add_one(value: I64Column) -> I64Column { value.add_s(1) } $roto$
@@ -1246,7 +1245,7 @@ Feature: Domain entity labels
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED
-        TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO scored SET score = score FLUSH IMMEDIATE
         LABELS { 'kind' = 'inferencer' };
       CREATE SCHEMA metric ( value I32 );
       CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
@@ -1259,7 +1258,6 @@ Feature: Domain entity labels
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics SET value = value
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG
         LABELS { 'kind' = 'wasm processor' };
       """
