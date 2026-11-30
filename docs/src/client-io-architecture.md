@@ -50,7 +50,7 @@ The data plane executes plans without reading Models or reparsing executable Ple
 | Vocabulary | Schemas, domain generations, endpoint contracts, typed attachment/delivery identities, limits and outcomes |
 | Language | `CLIENT PRODUCER INGESTOR` and `TO CLIENT` grammar, semantic Models, canonical rendering and composed completion |
 | Decisions | Validate the candidate graph and produce typed ingestor, route, emitter and message-error plans |
-| Data plane | One ingestor endpoint/admission owner; concrete branch route tasks; relay ownership; emitter host and competing-consumer attempt owner |
+| Data plane | One ingestor endpoint/admission owner; branch route tasks; relay ownership; emitter host and competing-consumer attempt owner |
 | Control plane | Commit configuration, install revisions, establish generations, coordinate scoped holds and ownership handoff |
 | Edges | Authenticate sessions, reserve attachment capacity, correlate requests, route control/data and forward to the scheduled owner |
 | Application client | Retain desired handles and pending results, process output concurrently, decide replay and maintain application identities |
@@ -84,15 +84,15 @@ administrative commands retain their leader routing. A healthy native attachment
 a leader change that leaves its execution owner and session intact. A console leader change ends
 the WebSocket session and is a session gap.
 
-### Concrete Branches And Forwarding
+### Branches And Forwarding
 
 Each ingestor has one scheduled execution and a shared ingestor ACK window. Its routes construct
 outgoing branch keys. A producer cannot choose a relay, inject a branch key as transport metadata,
 or create another execution by connecting again. Route buffering and downstream execution remain
-local to each concrete branch. Unbranched work has an absent branch key.
+local to each branch. Unbranched work has an absent branch key.
 
 An emitter consumes all its configured source branches. Collection, flush, prepared payloads and
-ACK windows remain separate for each source relay and concrete branch. Equal keys from different
+ACK windows remain separate for each source relay and branch. Equal keys from different
 source relays never merge. Consumers receive the constructed schema plus a source-relay name,
 optional opaque branch fingerprint, member count, execution snapshot, delivery identity and attempt
 reference. The fingerprint exposes no branch-key values. Copy a required branch value into a schema
@@ -414,8 +414,8 @@ ingestor result does not cancel admitted work, which may still finish afterwards
 
 Consumers of one emitter compete fairly for available work. One attempt belongs to one worker;
 another worker receives it only after revocation. Consecutive batches of one branch may go to
-different consumers. Sequential mode permits one unresolved batch per source relay/concrete
-branch. Parallel mode permits up to its declared count on that stream across the whole pool and
+different consumers. Sequential mode permits one unresolved batch per source relay and branch.
+Parallel mode permits up to its declared count on that stream across the whole pool and
 allows effects and ACKs to complete out of order. Attaching more workers multiplies neither
 window. Separate emitters from the same relay provide independent fan-out, each with its own ACK
 share. There is no total order across sources or branches, or worker affinity.
@@ -557,7 +557,7 @@ For an alteration that pauses an ingestor and gates a shared downstream relay, t
 
 1. Engages an ingestor-only admission hold across the live nodes and stops new admission.
 2. Force-flushes existing route work and drains admitted ingestor ACK roots while relay gates stay
-   open. Partial batches from every concrete branch can reach their acknowledging emitters.
+   open. Partial batches from every branch can reach their acknowledging emitters.
 3. Engages the full subgraph hold before releasing the intake hold. Both holds own suspension, so
    releasing intake cannot briefly reopen admission.
 4. Publishes the validated replacement only after its required drain and engagement succeed, then

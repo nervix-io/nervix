@@ -387,7 +387,7 @@ client interfaces, with browser-specific behavior covered through the normal bro
 | Incomplete uploads do not invent content | Interrupt before the declared complete body. No completed upload is reported; retrying the identity with the complete body can finish. |
 | Definitions are immediately observable | Create a domain, user, or resource and immediately select, authenticate, or describe through another node. Test a stopped domain and an empty graph. |
 | Lookup initialization is part of creation | After successful hash map creation, immediately query a known key from each node while the domain is stopped. Malformed resource records fail the creating command. |
-| Runtime creation and alteration complete | Immediately use newly created or altered routes after success. Exercise dynamic changes, entity pause, domain pause, and existing concrete branches while preserving unaffected state. |
+| Runtime creation and alteration complete | Immediately use newly created or altered routes after success. Exercise dynamic changes, entity pause, domain pause, and existing branches while preserving unaffected state. |
 | Runtime removal completes | After successful `DROP`, a new observation and a new attempted use see the removal on every relevant node without a cleanup delay. |
 | START waits for source readiness | Hold a remote source before its subscription acknowledgement or listener activation. Once released and `START` succeeds, immediately send through the external source or every configured listener. |
 | STOP waits for remote stopping | Hold remote teardown. Release it and require immediate stopped observation and stopped intake following success, including when this is the last running domain. |

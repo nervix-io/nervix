@@ -25,7 +25,7 @@ impl Runtime {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "concrete branch eviction withdraws its exact window placement"
+            reason = "branch eviction withdraws its exact window placement"
         )
     )]
     pub(in crate::runtime) fn release_evicted_window_state(

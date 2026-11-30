@@ -365,7 +365,7 @@ polls and generators during quiescing do not stop or re-anchor the cadence.
 `COLLECT FOR`, `FLUSH EACH`, and the Iceberg `COMMIT EACH` are domain-logical durations, in
 emitters exactly as in every other flush-based node. A paced domain's `TIME RATE` therefore
 accelerates or slows them, and a stopped clock cannot silently turn any of them into a wall-clock
-wait. Each source relay and concrete branch owns its collection deadline; each concrete output
+wait. Each source relay and branch owns its collection deadline; each concrete output
 branch owns its route deadline. A deadline starts only when data enters an empty buffer and is
 cleared when that buffer is released by time, size, force flush, shutdown, or error handling. For
 `COMMIT EACH` that buffer is the Iceberg emitter's staged rows: its deadline starts when a flush

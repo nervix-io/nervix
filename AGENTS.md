@@ -782,7 +782,7 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 
 ### Branches
 
-- Unbranched execution is an absent branch key; a concrete branch key is non-empty and typed. Never
+- Unbranched execution is an absent branch key; a branch key is non-empty and typed. Never
   encode unbranched execution with an empty string, empty map, zero-field schema, synthetic root
   branch or reserved user identifier.
 - Ingestors construct outgoing branches route by route.
@@ -796,7 +796,7 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   ordering-group expressions may read each source branch's typed fields before that boundary;
   every input retains its own branch schema and partition count through evaluation and publication.
 - Normal processors never subscribe to a mixed logical relay, combine branch keys, share mutable
-  processing state across branches, or publish through a fallback that bypasses concrete branch
+  processing state across branches, or publish through a fallback that bypasses branch
   routing.
 - Error routes preserve the branch in which the failed operation executed, and their target relay
   has the same exact parametrizer; ingestor errors are unbranched.
@@ -927,7 +927,7 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
 - In async code, a loop whose body performs async work calls
   `nervix_primitives::task::consume_budget().await` once per iteration, near the top of the body.
 - State that changes for every record, row, batch, remote frame or acknowledgement has exactly one
-  mutable owner: a task, a concrete branch, a delivery channel or an ingestor attempt. The owner keeps
+  mutable owner: a task, a branch, a delivery channel or an ingestor attempt. The owner keeps
   it in ordinary collections and uses their `entry` API freely; exclusive ownership does not pin the
   task to an operating-system thread. Other tasks observe it only through an immutable value the
   owner publishes when it changes, never through the owner's collection.
@@ -1325,7 +1325,7 @@ at `tests/`, depends on `httparse`.
   the exact error type or return contract, naming the actual behavior and never inherited from an
   enclosing callable, module or package; no numeric allowance replaces it ([Errors And
   Diagnostics](docs/src/errors-and-diagnostics.md)).
-- Text naming a concrete branch uses the runtime's `BranchScope`, the key's fingerprint, never its
+- Text naming a branch uses the runtime's `BranchScope`, the key's fingerprint, never its
   field values. Parse errors report precise expected and found tokens with renderable source spans,
   and messages prefer semantic labels to generic ones.
 

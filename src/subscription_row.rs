@@ -34,7 +34,7 @@ use crate::{
     runtime_schema::{RuntimeValue, RuntimeValueTypeError},
 };
 
-/// The declared branch schema needed to describe concrete branch keys to a client.
+/// The declared branch schema needed to describe branch keys to a client.
 pub struct SubscriptionBranchSchema<'a> {
     pub name: &'a ParametrizerName,
     pub schema: SchemaRef<'a>,
@@ -485,7 +485,7 @@ pub mod benchmark {
     }
 
     impl SubscriptionRowBenchmark {
-        /// Builds the task 01 subscription workload with alternating concrete branches.
+        /// Builds the task 01 subscription workload with alternating branches.
         pub fn new(rows: NonZeroUsize, detail_bytes: NonZeroUsize) -> Self {
             Self::build(rows, detail_bytes, true, false)
         }

@@ -184,7 +184,7 @@ pub struct ProcessorStatePageDescriptor {
     pub sections: Vec<ProcessorStateSectionTransfer>,
 }
 
-/// Consecutive returned rows of one section and one concrete branch, or of the unbranched state.
+/// Consecutive returned rows of one section and one branch, or of the unbranched state.
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub struct ProcessorStateRunTransfer {
     pub section: ProcessorStateSection,

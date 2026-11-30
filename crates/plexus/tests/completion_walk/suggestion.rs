@@ -35,7 +35,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("invocation_number", "1"),
     ("max_fuel", "1000000"),
     ("max_in_flight", "10"),
-    ("max_instances", "16"),
+    ("max_branches", "16"),
     // Drawn so the pair is orderable: a walk that wrote a minimum above the maximum would report
     // the ordering check rather than the branch it set out to reach.
     ("max_pool_size", "8"),

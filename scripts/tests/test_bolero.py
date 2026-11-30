@@ -542,7 +542,7 @@ class InventoryTests(unittest.TestCase):
             "nervix-models",
             "nervix-duration-interchange",
             "nervix-backup",
-            "nervix-branch-instances",
+            "nervix-branches",
             "nervix-interconnect",
             "nervix-deadlock",
             "nervix-consensus",

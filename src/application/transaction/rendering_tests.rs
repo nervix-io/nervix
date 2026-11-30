@@ -452,7 +452,7 @@ fn every_kind_report() -> TransactionImpactReport {
             BranchKeyFingerprint::new([2; 32]),
         ],
     )
-    .assured("the fixture selects two concrete branch keys");
+    .assured("the fixture selects two branch keys");
     let operations = vec![
         OperationImpactReport {
             number: operation(1),

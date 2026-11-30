@@ -133,17 +133,17 @@ terminal decisions pass through unchanged.
 
 ## Lifecycle
 
-The host creates one guest instance per concrete branch. The SDK maps the ABI
+The host creates one guest instance per branch. The SDK maps the ABI
 callbacks onto the trait:
 
 | Trait method | When the host calls it |
 | --- | --- |
-| `create` | Branch initialization, with the decoded `BranchInit` payload as a `BranchContext`: domain, the concrete branch key, which is absent for the unbranched instance of an unbranched processor, and the exact input and output schemas. |
+| `create` | Branch initialization, with the decoded `BranchInit` payload as a `BranchContext`: domain, the branch key, which is absent for the unbranched instance of an unbranched processor, and the exact input and output schemas. |
 | `process_batch` | One input envelope, decoded into an `InputBatch`: Arrow record batches and the ACK sidecar. |
 | `on_timeout` | A previously requested domain-clock timeout fired. |
 | `flush` | The runtime is quiescing this branch: for an entity or domain pause, an ownership move, a coordinated reset, or a shutdown. Emit everything the processor still buffers; whatever it keeps stays unacknowledged until the branch resumes. |
 | `save_state` | After every `process_batch` and `on_timeout` call, whether it succeeded or failed, unless it exhausted a limit or requested a new state lifetime; after a `flush` that emitted output; and when the host checkpoints the branch for an ownership handoff. Return the processor's durable computation state, or an error when it cannot be serialized. |
-| `restore` | The host recreates the branch instance, for example after a restart or on the node a branch moved to, and hands it the application state of the checkpoint the branch continues from. |
+| `restore` | The host recreates the branch, for example after a restart or on the node a branch moved to, and hands it the application state of the checkpoint the branch continues from. |
 | `describe_state` | A state inspection reads the branch, on a scratch instance restored from the committed checkpoint that the host discards afterwards. Return the [description of the processor's state](#describing-state). |
 
 Keep all state branch-local. Never aggregate across branch keys inside one
@@ -223,12 +223,11 @@ surface as Wasmtime traps, which the host also treats as global errors.
 
 ## Guest State
 
-The runtime persists and replicates guest state so it can recreate a branch
-instance; [WASM State And Recovery](./wasm-state.md) describes how. `save_state`
-returns the processor's durable computation state:
-whatever a recreated instance needs to continue the computation, such as
+The runtime persists and replicates guest state so it can recreate the guest for a branch.
+[WASM State And Recovery](./wasm-state.md) describes how. `save_state` returns the processor's
+durable computation state. It includes everything the recreated guest needs to continue, such as
 counters, aggregates, or open windows. The SDK stores those application bytes
-in its snapshot together with the branch configuration the instance was
+in its snapshot together with the branch configuration the guest was
 initialized with, and `restore` receives the application bytes back.
 
 Save computation state, never execution state. The input a processor still
@@ -358,7 +357,7 @@ timeout callback is routed exactly like batch output. WASM processors have no
 `FLUSH` clause — guest-requested timeouts and emitted envelopes own the output
 cadence.
 
-Timeouts belong to the branch instance that requested them and are never part
+Timeouts belong to the branch that requested them and are never part
 of its saved state. A recreated instance starts without pending timeouts, so a
 processor whose restored state needs a timer requests it again from its next
 `process_batch` or `on_timeout` call.

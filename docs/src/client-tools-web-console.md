@@ -249,8 +249,8 @@ canonical renderer, just as they do for the earlier forms.
 
 A parametrizer form selects an internal key schema from a server-backed, searchable, paged list,
 then requires a TTL. Its partition count starts at 1 and accepts a whole number from 1 through 65535; the
-preview omits `PARTITIONS 1` as `SHOW CREATE PARAMETRIZER` does. It may set a positive maximum instance
-count with LRU eviction. The schema list
+preview omits `PARTITIONS 1` as `SHOW CREATE PARAMETRIZER` does. The form accepts a positive maximum
+branch count with LRU eviction. The schema list
 uses the draft's captured domain and the session's attached transaction prefix, so a schema staged
 earlier in the same transaction is selectable. Changing the captured domain keeps a previous
 selection visible but marks it invalid until it is selected again. An invalid branch key schema,
@@ -577,9 +577,9 @@ the same relay they are drawn as one edge, and hovering reports how many routes 
 Branch groups are drawn as a tinted region with a stacked outline around the part of the graph that
 runs per branch, containing exactly the items that run per branch and nothing else. Regions of
 different branches never touch, even where they share a column. The region is
-headed with the branch name, its key fields, and how many branch instances are currently live; the
+headed with the branch name, its key fields, and how many branches are currently live; the
 outline thickens with that count. The count comes from the per-branch statistics of the graph
-snapshot, which name each concrete branch by the lowercase hexadecimal fingerprint of its key, so a
+snapshot, which name each branch by the lowercase hexadecimal fingerprint of its key, so a
 snapshot never carries key values a branch schema may declare `SENSITIVE`. The ingestors and
 reingestors that construct the branch, and the emitters and reingestors that collapse it, sit on
 the region's border rather than inside it. Clicking the header opens the branch's key schema and

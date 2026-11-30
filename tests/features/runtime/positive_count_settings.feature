@@ -33,11 +33,11 @@ Feature: Positive count settings
       CREATE RELAY notifications SCHEMA notification UNBRANCHED CAPACITY 3;
       """
 
-  Scenario: Branch MAX INSTANCES must be a positive count
-    When these Plexus commands fail with "MAX INSTANCES must be greater than 0"
+  Scenario: Branch MAX BRANCHES must be a positive count
+    When these Plexus commands fail with "MAX BRANCHES must be greater than 0"
       """
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX INSTANCES 0 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 0 EVICT LRU;
       """
 
   Scenario: Ingest INSTANCES and confirmation windows must be positive counts

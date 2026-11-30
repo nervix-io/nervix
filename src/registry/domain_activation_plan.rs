@@ -263,7 +263,7 @@ impl DomainActivationPlan {
                                     }
                                 })?;
                             let branch_capacity = parametrizer.eviction.as_ref().map(|eviction| {
-                                NonZeroUsize::new(eviction.max_instances().get().arch_into())
+                                NonZeroUsize::new(eviction.max_branches().get().arch_into())
                                     .assured(
                                         "non-zero configured branch counts fit the supported \
                                          pointer width",
@@ -479,7 +479,7 @@ mod tests {
                 ttl: "7m".to_string(),
                 partitions: nervix_models::ParametrizerPartitions::ONE,
                 eviction: Some(ParametrizerEviction::Lru {
-                    max_instances: nonzero!(19u64),
+                    max_branches: nonzero!(19u64),
                 }),
             }),
             relay("plain", "payload"),

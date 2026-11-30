@@ -113,7 +113,7 @@ buffer and reset limits, the HTTP/1 header count and the WebSocket write buffer,
 acknowledgement timing of the alive interval, sweep interval and total relay timeout alone.
 
 `RESET WASM PROCESSOR ... STATE` statement generators draw a processor and an unbranched,
-all-branches or concrete-branch scope; the statement takes its domain from the transaction that
+all-branches or branch scope; the statement takes its domain from the transaction that
 keeps it. Consensus generators keep the same reset in a transaction's step effect and commit plan
 step, beside the planning inputs that name the domain.
 
@@ -221,7 +221,7 @@ allocation checks.
 - A runtime-state key holds its branch's exact text, and its decoder exposes the fingerprint of that
   text. The properties compare both the complete encoded key and this projection; a fingerprint does
   not reconstruct branch fields.
-- A concrete branch key holds only finite floats. A stored or remote key holding a non-finite float
+- A branch key holds only finite floats. A stored or remote key holding a non-finite float
   fails with `BranchKeyError::NonFiniteFloat`, and one holding a datetime that is not RFC 3339 text
   with `BranchKeyError::RemoteFieldValue`. Generated keys hold finite floats of every bit pattern,
   signed zeros and subnormals included, and datetimes with whole-minute offsets.

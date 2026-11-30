@@ -248,7 +248,7 @@ the upstream ingestor reacts according to its delivery mode and retry policy.
 
 WASM guest state is separate from ACK state. The runtime persists and replicates
 the guest-owned bytes returned from `nervix_dump_state`, then restores them with
-`nervix_load_state` when a branch instance is recreated. A guest that cannot
+`nervix_load_state` when a branch is recreated. A guest that cannot
 decode the snapshot envelope, or that finds it was taken under a different
 branch configuration, returns `-7`; a guest that decodes it but refuses the
 application state it carries returns `-8`. Both example guests put the reason
@@ -273,7 +273,7 @@ The shape is:
 }
 ```
 
-`branch_key` is the concrete branch key of the branch-local WASM instance as its
+`branch_key` is the branch key of the branch-local WASM instance as its
 canonical JSON text, for example `{"tenant":"alpha"}`. It is absent for the
 explicit unbranched instance of an unbranched processor.
 

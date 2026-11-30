@@ -165,7 +165,7 @@ impl WasmProcessorError {
     }
 }
 
-/// One operation the host runs on a guest branch instance, in the order an instance meets them.
+/// One operation the host runs on a guest branch, in the order an instance meets them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display)]
 pub enum WasmGuestOperation {
     /// Creating the branch store and its linear memory, instantiating the module, and resolving
@@ -379,7 +379,7 @@ impl WasmGuestCallError {
     }
 }
 
-/// A guest operation on one branch instance failed.
+/// A guest operation on one branch failed.
 ///
 /// A guest's verdict on the saved state it was asked to restore is its own variant, because it is
 /// the only failure that says the saved bytes are unusable. Everything else, including a trap or an
@@ -692,7 +692,7 @@ impl WasmRuntime {
         wasmtime_config.epoch_interruption(true);
         // Modules already compile independently on the node's bulk workers. Letting each
         // Cranelift invocation fan out across the global CPU pool can starve Raft and Tokio
-        // executor threads when several nodes or branch instances initialize together.
+        // executor threads when several nodes or branches initialize together.
         wasmtime_config.parallel_compilation(config.engine.parallel_compilation());
         // Every guest call runs on a stack of its own, which must hold the guest's stack and the
         // host functions the guest calls beside it.
@@ -1926,7 +1926,7 @@ impl BranchStore {
         self.next_timeout_handle = self
             .next_timeout_handle
             .checked_add(1)
-            .assured("a guest cannot request 2^64 timeouts within one branch instance");
+            .assured("a guest cannot request 2^64 timeouts within one branch");
         self.timeout_requests.push(WasmTimeoutRequest {
             handle,
             requested_at: self.now(),
@@ -1944,15 +1944,15 @@ pub struct CompiledWasmProcessor {
 }
 
 impl CompiledWasmProcessor {
-    /// Instantiates, initializes, and, when `restored_state` holds saved state, restores one branch
-    /// instance. The failure names which of those operations failed.
+    /// Instantiates and initializes the guest for a branch. When `restored_state` holds saved state,
+    /// it restores the guest too. A failure names the operation that failed.
     pub async fn instantiate_branch(
         &self,
         limits: WasmProcessorLimits,
         init: WasmBranchInit,
         context: WasmExecutionContext,
         restored_state: Option<&[u8]>,
-    ) -> StackResult<WasmBranchInstance, WasmGuestError> {
+    ) -> StackResult<BranchWasmGuest, WasmGuestError> {
         self.instantiate_branch_with_emitter(limits, init, context, restored_state, None)
             .await
     }
@@ -1964,7 +1964,7 @@ impl CompiledWasmProcessor {
         context: WasmExecutionContext,
         restored_state: Option<&[u8]>,
         emitted_batch_sender: Option<mpsc::UnboundedSender<WasmEnvelope>>,
-    ) -> StackResult<WasmBranchInstance, WasmGuestError> {
+    ) -> StackResult<BranchWasmGuest, WasmGuestError> {
         let instantiation = INVOCATION_NOW
             .scope(
                 context.now(),
@@ -1991,7 +1991,7 @@ impl CompiledWasmProcessor {
         &self,
         limits: WasmProcessorLimits,
         emitted_batch_sender: Option<mpsc::UnboundedSender<WasmEnvelope>>,
-    ) -> StackResult<WasmBranchInstance, WasmGuestCallError> {
+    ) -> StackResult<BranchWasmGuest, WasmGuestCallError> {
         let mut store = Store::new(&self.engine, BranchStore::new(limits, emitted_batch_sender));
         store.limiter(|state| &mut state.resource_limiter);
         store.set_fuel(limits.max_fuel.get()).map_err(|source| {
@@ -2007,11 +2007,11 @@ impl CompiledWasmProcessor {
             .instantiate_async(&mut store)
             .await
             .map_err(|source| WasmGuestCallError::instantiation(limits, source))?;
-        WasmBranchInstance::load_exports(store, instance, self.max_guest_buffer_bytes, limits)
+        BranchWasmGuest::load_exports(store, instance, self.max_guest_buffer_bytes, limits)
     }
 }
 
-pub struct WasmBranchInstance {
+pub struct BranchWasmGuest {
     store: Store<BranchStore>,
     memory: Memory,
     alloc: TypedFunc<i32, i32>,
@@ -2038,13 +2038,13 @@ struct WasmGlobalErrorExports {
     clear: TypedFunc<(), i32>,
 }
 
-impl std::fmt::Debug for WasmBranchInstance {
+impl std::fmt::Debug for BranchWasmGuest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WasmBranchInstance").finish_non_exhaustive()
+        f.debug_struct("BranchWasmGuest").finish_non_exhaustive()
     }
 }
 
-impl WasmBranchInstance {
+impl BranchWasmGuest {
     fn load_exports(
         mut store: Store<BranchStore>,
         instance: Instance,
@@ -3579,7 +3579,7 @@ mod tests {
                 restored_state,
             )
             .await
-            .expect_err("the branch instance must not come up")
+            .expect_err("the branch must not come up")
     }
 
     fn call_failure(
@@ -3652,7 +3652,7 @@ mod tests {
                 None,
             )
             .await
-            .expect("the branch instance must come up");
+            .expect("the branch must come up");
         branch
             .describe_state_in_context(WasmExecutionContext::new(Timestamp::from_unix_nanos(0)))
             .await
@@ -4015,7 +4015,7 @@ mod tests {
         )
     }
 
-    async fn state_reset_branch(wasm: String) -> WasmBranchInstance {
+    async fn state_reset_branch(wasm: String) -> BranchWasmGuest {
         let runtime = runtime();
         let compiled = runtime
             .compile_processor(&Executor::default(), wasm.as_bytes())
@@ -5429,7 +5429,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn branch_instances_reuse_compiled_module_with_isolated_stores() {
+    async fn branches_reuse_compiled_module_with_isolated_stores() {
         let runtime = runtime();
         let compiled = runtime
             .compile_processor(&Executor::default(), TEST_WASM)

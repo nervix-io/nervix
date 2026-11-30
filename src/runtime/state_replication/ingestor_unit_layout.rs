@@ -456,13 +456,11 @@ fn merge_checkpoints(
                 {
                     branches
                         .entry(entry.key.clone())
-                        .and_modify(
-                            |current: &mut BranchInstanceSnapshotEntry<Option<BranchKey>>| {
-                                current.last_ingestion =
-                                    current.last_ingestion.max(entry.last_ingestion);
-                                current.incarnation = current.incarnation.max(entry.incarnation);
-                            },
-                        )
+                        .and_modify(|current: &mut BranchSnapshotEntry<Option<BranchKey>>| {
+                            current.last_ingestion =
+                                current.last_ingestion.max(entry.last_ingestion);
+                            current.incarnation = current.incarnation.max(entry.incarnation);
+                        })
                         .or_insert(entry);
                 }
             }

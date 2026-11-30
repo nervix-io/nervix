@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sourced by run-baseline.sh after the external cluster, the baseline graph and the lifetimes graph
-# are ready. Drives interleaved concrete branches through a junction that waits for their
+# are ready. Drives interleaved branches through a junction that waits for their
 # materialized state, a generator, a window of sketches and a relay whose branches rotate through an
 # LRU bound; replaces materialized rows with higher, lower and equal timestamps; lets an expiring
 # branch expire; holds buffered route output until an alteration force-flushes it; makes an emitter

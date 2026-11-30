@@ -262,9 +262,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 A subscription delivers typed rows against the schema its subscribe reply announced. A cell is a
 `wire::CellView` of its field's exact type: a `DATETIME` is a `Timestamp`, and a `DURATION` a
 `DurationValue`, whose `nanoseconds()` is its signed 64-bit count.
-`SubscriptionRowsEvent::display_lines()` renders each row as one JSON object, prefixed with its
-concrete branch key as `key=<object> payload=<object>` on a branched relay; a sensitive field reads
-`"<masked>"`, and a duration its literal, such as `"1h 30m"`. The other subscription events report
+`SubscriptionRowsEvent::display_lines()` renders each row as one JSON object. On a branched relay,
+it prefixes the row with its branch key as `key=<object> payload=<object>`. A sensitive field reads
+`"<masked>"`, and a duration reads as its literal, such as `"1h 30m"`. The other subscription events report
 rows a dropping subscription could not deliver, rows it skipped, and the end of the subscription
 with its reason: `RelayChanged` when the relay was redefined, so the announced schema no longer
 describes its rows, or `RelayRemoved` when the relay or its domain no longer exists. The end is the

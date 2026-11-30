@@ -244,7 +244,7 @@ pub(super) struct BranchLifecycleCheckpoint {
 /// The branches one lifecycle checkpoint names.
 #[derive(Debug, Default)]
 pub(super) struct NamedBranches {
-    /// Whether the entity held unbranched work, which has no concrete branch key.
+    /// Whether the entity held unbranched work, which has no branch key.
     unbranched: bool,
     #[cfg_attr(
         nervix_lint,

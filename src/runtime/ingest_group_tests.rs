@@ -1206,7 +1206,7 @@ async fn branched_entrypoint_batch_groups_and_filters_each_branch() {
     assert_eq!(selections[1].rows, [1]);
 
     let acme = batch
-        .filter_branch(selections[0].clone(), BranchInstanceAckBoundary::Preserve)
+        .filter_branch(selections[0].clone(), BranchAckBoundary::Preserve)
         .expect("a valid branch selection must filter the batch");
     assert_eq!(acme.message_count(), 2);
     assert_eq!(
@@ -1223,7 +1223,7 @@ async fn branched_entrypoint_batch_groups_and_filters_each_branch() {
         rows: vec![3],
     };
     let invalid = expect_failure(
-        batch.filter_branch(invalid_selection, BranchInstanceAckBoundary::Preserve),
+        batch.filter_branch(invalid_selection, BranchAckBoundary::Preserve),
         "a branch selection cannot address a missing row",
     );
     assert_eq!(invalid.preserved.len(), 3);
@@ -1260,7 +1260,7 @@ async fn branched_entrypoint_batch_groups_and_filters_each_branch() {
         &executor,
         &SharedRemoteAckTiming::default(),
         two_tenants,
-        BranchInstanceAckBoundary::Preserve,
+        BranchAckBoundary::Preserve,
     )
     .await
     .expect("an admitted input must prepare its branches");
@@ -1293,10 +1293,7 @@ async fn branched_root_without_children_acks_success() {
             RelayRetention::default(),
         )
         .expect("a whole relay schedules its single unit");
-    let root_key = Some(concrete_branch_key([(
-        named("tenant"),
-        RuntimeValue::String("acme".to_string()),
-    )]));
+    let root_key = branch_key([(named("tenant"), RuntimeValue::String("acme".to_string()))]);
     let root_ingestor: IngestorName = named("metric_ingestor");
     let root_metrics = runtime
         .inner
@@ -1413,7 +1410,7 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
         runtime,
         domain,
         named("notifications_ingestor"),
-        BranchInstanceTemplate {
+        BranchTemplate {
             revision: ProcessorPlanRevision::new(),
             owner: NodeUnitRef::new(
                 NodeRef::new(
@@ -1425,7 +1422,7 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
             root_relay: root_relay.clone(),
             parametrizer: None,
             branch_ttl: None,
-            branch_max_instances: None,
+            branch_max_branches: None,
             error_policies: ErrorPolicies::handled_by_log(),
             relays: [(
                 root_relay,
@@ -1479,7 +1476,7 @@ struct UnreadRelay {
     domain: DomainName,
     fan_in: RelayRuntimeFanIn,
     owner_task: RelayOwnerTask,
-    template: BranchInstanceTemplate,
+    template: BranchTemplate,
 }
 
 impl UnreadRelay {
@@ -1509,7 +1506,7 @@ impl UnreadRelay {
                 RelayRetention::default(),
             )
             .expect("a whole relay schedules its single unit");
-        let template = BranchInstanceTemplate {
+        let template = BranchTemplate {
             revision: ProcessorPlanRevision::new(),
             owner: NodeUnitRef::new(
                 NodeRef::new(
@@ -1521,7 +1518,7 @@ impl UnreadRelay {
             root_relay: root_relay.clone(),
             parametrizer: None,
             branch_ttl: None,
-            branch_max_instances: None,
+            branch_max_branches: None,
             error_policies: ErrorPolicies::handled_by_log(),
             relays: [(root_relay, RelayProcessorRelayTemplate { services })]
                 .into_iter()
@@ -1733,7 +1730,7 @@ async fn an_enforced_route_stop_refuses_what_the_routes_flush_still_holds() {
         named("notifications_ingestor"),
         IngestorRouteTemplate {
             branch: template,
-            ack_boundary: BranchInstanceAckBoundary::Preserve,
+            ack_boundary: BranchAckBoundary::Preserve,
             // The route's flush never comes due within the test, so a row it took stays in its
             // buffer until the stop.
             flush_policy: RuntimeFlushPolicy::Each {
@@ -1774,12 +1771,12 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
     let cases = [
         (
             ModelKind::Ingestor,
-            BranchInstanceAckBoundary::Preserve,
+            BranchAckBoundary::Preserve,
             "notifications_ingestor",
         ),
         (
             ModelKind::Reingestor,
-            BranchInstanceAckBoundary::Reingestor(AckMode::Attached),
+            BranchAckBoundary::Reingestor(AckMode::Attached),
             "notifications_reingestor",
         ),
     ];
@@ -1836,7 +1833,7 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
             domain,
             named(source),
             IngestorRouteTemplate {
-                branch: BranchInstanceTemplate {
+                branch: BranchTemplate {
                     revision: ProcessorPlanRevision::new(),
                     owner: NodeUnitRef::new(
                         NodeRef::new(entity_kind, named::<ModelName>(source)),
@@ -1845,7 +1842,7 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
                     root_relay: root_relay.clone(),
                     parametrizer: None,
                     branch_ttl: None,
-                    branch_max_instances: None,
+                    branch_max_branches: None,
                     error_policies: ErrorPolicies::handled_by_log(),
                     relays: [(
                         root_relay,
@@ -1935,7 +1932,7 @@ async fn accepted_work_branched_input_waits_for_room_and_keeps_its_acknowledgeme
         &executor,
         &ack_timing,
         branched_input("acme", 10),
-        BranchInstanceAckBoundary::Preserve,
+        BranchAckBoundary::Preserve,
     ));
 
     assert!(
@@ -1975,7 +1972,7 @@ async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
         &executor,
         &ack_timing,
         input,
-        BranchInstanceAckBoundary::Preserve,
+        BranchAckBoundary::Preserve,
     ));
     for _ in 0..3 {
         nervix_primitives::task::consume_budget().await;

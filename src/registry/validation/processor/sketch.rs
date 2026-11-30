@@ -232,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn branched_sketch_window_requires_a_branch_instance_limit() {
+    fn branched_sketch_window_requires_a_branch_limit() {
         let (domain, models) = example_graph_models(
             "sketch branch limit",
             r#"
@@ -255,11 +255,11 @@ mod tests {
             .assured("the test fixture supplies a writable temporary registry path");
         let error = registry
             .apply_batch(&domain, models)
-            .expect_err("a branched sketch requires MAX INSTANCES");
+            .expect_err("a branched sketch requires MAX BRANCHES");
         assert!(
             error
                 .to_string()
-                .contains("requires its branch to declare MAX INSTANCES"),
+                .contains("requires its parametrizer to declare MAX BRANCHES"),
             "{error:#}"
         );
         fs::remove_dir_all(path).reported("remove sketch registry test directory");

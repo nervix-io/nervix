@@ -1060,7 +1060,7 @@ fn processor_instance_materialization_requires_an_input_relay() {
         },
         parametrizer: None,
         branch_ttl: None,
-        branch_max_instances: None,
+        branch_max_branches: None,
         binding: Default::default(),
     };
     let error = materialize_processor_instance_template(
@@ -1361,7 +1361,7 @@ fn branched_node_specs_capture_downstream_processing_tree() {
         Some(&named("by_orders"))
     );
     assert_eq!(dedup_orders.branch_ttl.as_deref(), Some("5m"));
-    assert_eq!(dedup_orders.branch_max_instances, None);
+    assert_eq!(dedup_orders.branch_max_branches, None);
     let BranchedProcessorOperationSpec::Deduplicator { output_routes, .. } =
         &dedup_orders.spec.operation
     else {
@@ -2181,7 +2181,7 @@ fn branched_node_specs_include_singleton_branch_for_empty_branching() {
     assert_eq!(specs.processors[0].spec.processor, named("dedup_orders"));
     assert_eq!(specs.processors[0].branch_ttl, None);
     assert_eq!(specs.processors[0].parametrizer, None);
-    assert_eq!(specs.processors[0].branch_max_instances, None);
+    assert_eq!(specs.processors[0].branch_max_branches, None);
 }
 
 #[test]

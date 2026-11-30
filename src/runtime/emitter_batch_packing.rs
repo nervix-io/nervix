@@ -7,7 +7,7 @@
 //!   encoding reached `MAX SIZE`, and the outcome every row ends with: a member of one payload,
 //!   rejected alone, or rejected together with the candidate it shared a failed container with.
 //! - **Depends on.** The emitter's compiled codec, which prepares members and encodes containers,
-//!   and its declared batching policy, with source relay and concrete branch identity.
+//!   and its declared batching policy, with source relay and branch identity.
 //! - **Must not know.** Which emitter publishes a payload, how its members are acknowledged, or when
 //!   the emitter flushes.
 //!
@@ -639,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn a_different_concrete_branch_seals_the_payload() {
+    fn a_different_branch_seals_the_payload() {
         let mut carriers = vec![
             carrier(1, 0, "source_a", "one"),
             carrier(2, 1, "source_a", "one"),
@@ -652,7 +652,7 @@ mod tests {
                         .assured("the fixed field satisfies the field name grammar"),
                     RuntimeValue::String(tenant.to_string()),
                 )])
-                .assured("the fixed field makes a concrete branch key"),
+                .assured("the fixed field makes a branch key"),
             );
         }
         let packed = pack_buffered_batches(&test_codec(), carriers, test_policy(3))
@@ -1171,7 +1171,7 @@ mod tests {
             FieldName::parse("tenant").assured("the fixed field satisfies the field name grammar"),
             RuntimeValue::String(tenant.to_string()),
         )])
-        .assured("the fixed field makes a concrete branch key")
+        .assured("the fixed field makes a branch key")
     }
 
     impl GeneratedCarrier {
@@ -1324,7 +1324,7 @@ mod tests {
     /// Packing the selected rows of generated carriers through a generated schemaful codec ends
     /// every row exactly once, in order: as a member of a payload whose bytes are the format's
     /// container of exactly its members' own encodings, at most `MAX SIZE` bytes and `MAX MESSAGES`
-    /// members, all from one source relay, one concrete branch and one envelope; or rejected alone
+    /// members, all from one source relay, one branch and one envelope; or rejected alone
     /// when even its own container exceeds `MAX SIZE`. A seal, a different relay, branch or envelope,
     /// and a rejected row end the open payload.
     #[test]

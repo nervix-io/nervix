@@ -13,8 +13,7 @@
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "materialized dependencies are read repeatedly by the concrete branch processing \
-                  path"
+        reason = "materialized dependencies are read repeatedly by the branch processing path"
     )
 )]
 
@@ -190,7 +189,7 @@ pub(crate) enum MaterializedReadError {
         branch: Option<BranchKey>,
         field: String,
     },
-    #[error("materialized relay '{relay}' in domain '{domain}' requires a concrete branch")]
+    #[error("materialized relay '{relay}' in domain '{domain}' requires a branch")]
     CurrentBranchRequired {
         domain: DomainName,
         relay: RelayName,
@@ -1900,12 +1899,12 @@ mod tests {
             ))
         );
 
-        let concrete_branch = string_branch_key("tenant", "acme");
+        let requested_branch = string_branch_key("tenant", "acme");
         let duplicate_error = runtime
             .resolve_materialized_dependencies(
                 &routing_snapshot,
                 &domain,
-                &concrete_branch,
+                &requested_branch,
                 &[default.clone(), default.clone()],
                 execution_now,
             )
@@ -1920,7 +1919,7 @@ mod tests {
                 branch,
             } if error_domain == &domain
                 && relay == &named("profiles")
-                && branch == &concrete_branch
+                && branch == &requested_branch
         ));
 
         let incomplete_default = nervix_models::MaterializedStateDependency {
@@ -1936,7 +1935,7 @@ mod tests {
             .resolve_materialized_dependencies(
                 &routing_snapshot,
                 &domain,
-                &concrete_branch,
+                &requested_branch,
                 &[incomplete_default],
                 execution_now,
             )
@@ -1952,7 +1951,7 @@ mod tests {
                 field,
             } if error_domain == &domain
                 && relay == &named("profiles")
-                && branch == &concrete_branch
+                && branch == &requested_branch
                 && field == "status"
         ));
 

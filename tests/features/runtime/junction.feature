@@ -105,7 +105,7 @@ Feature: Relay junction
       | 3            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: Junction preserves branch keys for interleaved concrete branches
+  Scenario Outline: Junction preserves branch keys for interleaved branches
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

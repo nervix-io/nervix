@@ -30,7 +30,7 @@ pub(super) fn ProcessorGeneratorEditor(
     let section = view! {
         <section class="create-generator-source">
             <h3>"Materialized state and cadence"</h3>
-            <p>"A generator reads the materialized state of one relay on exactly its own branch, and generates for each concrete branch on the domain clock: the first occurrence is immediate and later ones stay on the EACH schedule. Each route releases what it generates on its own declared flush."</p>
+            <p>"A generator reads the materialized state of one relay on exactly its own branch, and generates for each branch on the domain clock: the first occurrence is immediate and later ones stay on the EACH schedule. Each route releases what it generates on its own declared flush."</p>
             <ProcessorNodeBranch family=ProcessorFamily::Generator signals=signals request_tx=request_tx session_generation=session_generation />
             <ChoiceGroup class_name="create-generator-relay" label="Materialized relay"
                 control=ChoiceControl::GeneratorRelay signals=signals request_tx=request_tx

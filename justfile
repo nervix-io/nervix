@@ -853,7 +853,7 @@ test-inferencer-admission *args: build-deps build-plexus-format build-test-cli b
     cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/inferencer_admission*.feature") }} {{ quote(args) }}
 
 # Run the inferencer owner tests: the session and its model runs, tensor columns, carried state and
-# its publication, and admission through one concrete branch.
+# its publication, and admission through one branch.
 test-inferencer-owners filter="runtime::inferencer" *args: build-deps
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1564,7 +1564,7 @@ coverage-partitioning output *args: download-onnxruntime
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo llvm-cov --no-clean --package nervix-server --package nervix-models --package nervix-interconnect --package nervix-backup --package nervix-branch-instances --features nervix-server/testing --lib --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- {{ quote(args) }}
+    cargo llvm-cov --no-clean --package nervix-server --package nervix-models --package nervix-interconnect --package nervix-backup --package nervix-branches --features nervix-server/testing --lib --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- {{ quote(args) }}
 
 # Measure the WASM guest-state description owners through the configured compiler cache: the guest
 # protocol, SDK and host, the vocabulary, the page operation and the session wire with their unit
@@ -3998,7 +3998,7 @@ coverage-model-runner:
 bench *args: build-web-console
     cargo bench --package nervix-primitives --features native --bench ordinary_cost -- {{ args }}
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
-    cargo bench --package nervix-branch-instances --bench owned_branches -- {{ args }}
+    cargo bench --package nervix-branches --bench owned_branches -- {{ args }}
     cargo bench --package nervix-server --bench subscription_row_encoding --features benchmarks -- {{ args }}
     cargo bench --package nervix-server --bench wasm_checkpoint --features benchmarks -- {{ args }}
     cargo bench --package nervix-server --bench state_replication --features benchmarks -- {{ args }}
@@ -4017,7 +4017,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench relay_interaction --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench admitted_work --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench emitter_flush --features benchmarks -- --rows 1 --iterations 1 --trials 1 --warmup 0
-    cargo bench --profile dev --package nervix-branch-instances --bench owned_branches -- --test
+    cargo bench --profile dev --package nervix-branches --bench owned_branches -- --test
     cargo bench --profile dev --package nervix-server --bench subscription_row_encoding --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench wasm_checkpoint --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
@@ -4111,8 +4111,8 @@ bench-relay-interaction *args: build-web-console
 
 # Measure the branch owner a relay owner task holds: batches for established branches, which
 # publish nothing, and branch churn, which creates, evicts and publishes once per batch.
-bench-branch-instances *args:
-    cargo bench --package nervix-branch-instances --bench owned_branches -- {{ args }}
+bench-branches *args:
+    cargo bench --package nervix-branches --bench owned_branches -- {{ args }}
 
 # Build the SIMD kernel crate's optimized unit-test binary for the x86-64-v3 payload the Docker
 # image ships, in its own target directory, so the generated instructions of each dispatch level can
@@ -4409,7 +4409,7 @@ clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "
 clippy_foundation_packages_2 := [
     "nervix-arbitrary",
     "nervix-backup",
-    "nervix-branch-instances",
+    "nervix-branches",
     "nervix-checkpoint-replication",
     "nervix-client-wire",
     "nervix-columnar-json",

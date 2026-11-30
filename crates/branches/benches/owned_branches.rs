@@ -3,14 +3,14 @@
 //! Outside the layer order: a benchmark harness. Product code must not name it.
 //!
 //! - **Owns.** Established-branch and branch-churn admission workloads at fixed branch counts.
-//! - **Depends on.** The public branch owner and presence of `nervix-branch-instances`.
+//! - **Depends on.** The public branch owner and presence of `nervix-branches`.
 //! - **Must not know.** Relays, batches, metrics or how an owner task reaches its branches.
 
 use std::{hint::black_box, num::NonZeroUsize};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_branch_instances::{BranchPresence, OwnedBranches};
+use nervix_branches::{BranchPresence, OwnedBranches};
 use nervix_models::Timestamp;
 use nervix_primitives::sync::{Arc, StdArc};
 

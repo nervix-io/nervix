@@ -56,7 +56,7 @@ fn plan(processor: &str, input: &str) -> StdArc<PublishedProcessorPlan> {
             },
             parametrizer: None,
             branch_ttl: None,
-            branch_max_instances: None,
+            branch_max_branches: None,
             binding: Default::default(),
         }),
         unit_revision: ProcessorUnitRevision::Stateless,

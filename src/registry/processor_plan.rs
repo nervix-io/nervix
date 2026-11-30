@@ -31,7 +31,7 @@ pub(crate) struct BranchedProcessorNodeSpec {
     pub(crate) spec: BranchedProcessorSpec,
     pub(crate) parametrizer: Option<ParametrizerName>,
     pub(crate) branch_ttl: Option<String>,
-    pub(crate) branch_max_instances: Option<NonZeroU64>,
+    pub(crate) branch_max_branches: Option<NonZeroU64>,
     pub(crate) binding: ProcessorPlanBinding,
 }
 
@@ -349,7 +349,7 @@ fn processor_input_collect_policies(
 struct BranchPolicy {
     parametrizer: Option<ParametrizerName>,
     ttl: Option<String>,
-    max_instances: Option<NonZeroU64>,
+    max_branches: Option<NonZeroU64>,
 }
 
 fn branch_policy(
@@ -360,7 +360,7 @@ fn branch_policy(
         return BranchPolicy {
             parametrizer: None,
             ttl: None,
-            max_instances: None,
+            max_branches: None,
         };
     };
     let branch = branches.get(branch_ref).verified(
@@ -369,10 +369,10 @@ fn branch_policy(
     BranchPolicy {
         parametrizer: Some(branch_ref.clone()),
         ttl: Some(branch.ttl.clone()),
-        max_instances: branch
+        max_branches: branch
             .eviction
             .as_ref()
-            .map(|eviction| eviction.max_instances()),
+            .map(|eviction| eviction.max_branches()),
     }
 }
 
@@ -386,7 +386,7 @@ fn processor_node_spec(
         spec,
         parametrizer: policy.parametrizer,
         branch_ttl: policy.ttl,
-        branch_max_instances: policy.max_instances,
+        branch_max_branches: policy.max_branches,
         binding: ProcessorPlanBinding::default(),
     }
 }
@@ -677,7 +677,7 @@ mod tests {
                 ttl: branch_ttl.to_string(),
                 partitions: nervix_models::ParametrizerPartitions::ONE,
                 eviction: Some(ParametrizerEviction::Lru {
-                    max_instances: NonZeroU64::new(8)
+                    max_branches: NonZeroU64::new(8)
                         .assured("the fixture's branch capacity is a nonzero literal"),
                 }),
             }),
@@ -739,7 +739,7 @@ mod tests {
         );
         assert_eq!(plan.parametrizer.as_ref(), Some(&named("by_tenant")));
         assert_eq!(plan.branch_ttl.as_deref(), Some("5m"));
-        assert_eq!(plan.branch_max_instances, NonZeroU64::new(8));
+        assert_eq!(plan.branch_max_branches, NonZeroU64::new(8));
         assert_eq!(
             plan.binding.schema_fingerprint,
             Some(SchemaFingerprint::from_digest([7; 32]))
