@@ -28,6 +28,7 @@ use std::future::{self, Future};
 use async_trait::async_trait;
 use error_stack::ResultExt as _;
 use nervix_connector::{EmitterHost, PooledClient, RecordEmitter, RowEmitter, RowRequestEmitter};
+use nervix_models::EmitterBodyForm;
 
 use super::super::{
     emitter_http_requests::{HttpRequestBody, PreparedRequestEmitter},
@@ -90,7 +91,8 @@ pub(super) trait EmitterComposition: Sync {
 
 /// The input the host prepares for the connectors of one family.
 pub(super) trait EmitterInput<P: EmitterComposition + ?Sized>: Sized + Send {
-    /// Prepares the input before anything of the connector opens.
+    /// Prepares the input before anything of the connector opens. Preparing another input than the
+    /// body the entity of `P` declares fails to compile.
     fn prepare(plan: &P, unit: &EmitterUnit<'_>) -> EmitterRuntimeResult<Self>;
 
     /// Pairs the opened `connector` with the input the host publishes through it.
@@ -111,6 +113,12 @@ where
     P::Connector: RecordEmitter + 'static,
 {
     fn prepare(_plan: &P, _unit: &EmitterUnit<'_>) -> EmitterRuntimeResult<Self> {
+        const {
+            assert!(
+                matches!(declared_body::<P>(), EmitterBodyForm::Codec),
+                "the host encodes records for an entity whose declared body is a codec's"
+            );
+        }
         Ok(Self)
     }
 
@@ -147,6 +155,12 @@ where
     P::Connector: nervix_connector::HttpRequestEmitter + 'static,
 {
     fn prepare(_plan: &P, _unit: &EmitterUnit<'_>) -> EmitterRuntimeResult<Self> {
+        const {
+            assert!(
+                matches!(declared_body::<P>(), EmitterBodyForm::CodecOrWithoutBody),
+                "the host forms requests for an entity whose declared body may be absent"
+            );
+        }
         Ok(Self)
     }
 
@@ -166,6 +180,13 @@ where
     }
 }
 
+/// How the entity of `P` declares the body of its emitters.
+const fn declared_body<P: EmitterComposition>() -> EmitterBodyForm {
+    <P::Connector as nervix_connector::EmitterConnector>::KIND
+        .capabilities()
+        .body
+}
+
 /// A start plan whose statement maps its columns in `VALUES`.
 pub(super) trait MappedEmitter {
     fn mapping(&self) -> &MappedValuesPlan;
@@ -175,10 +196,16 @@ pub(super) trait MappedEmitter {
 ///
 /// A mapping that cannot compile never produces a column, so the emitter reports the failure the
 /// same way it reports a client it could not open and recompiles on its next attempt.
-fn projection(
-    plan: &impl MappedEmitter,
-    unit: &EmitterUnit<'_>,
-) -> EmitterRuntimeResult<MappedValuesProjection> {
+fn projection<P>(plan: &P, unit: &EmitterUnit<'_>) -> EmitterRuntimeResult<MappedValuesProjection>
+where
+    P: EmitterComposition + MappedEmitter,
+{
+    const {
+        assert!(
+            matches!(declared_body::<P>(), EmitterBodyForm::Values),
+            "the host maps columns for an entity whose declared body is VALUES"
+        );
+    }
     MappedValuesProjection::compile(MappedValuesProjectionInit {
         vm_settings: unit.context.runtime.inner.vm_settings,
         emitter: &unit.context.emitter,

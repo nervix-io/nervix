@@ -104,6 +104,7 @@ connector's plan, opens the connector, and pairs it with the host loop and the i
 declare fails compilation. An emitter's path prepares the input the host hands the connector, which
 is its codec, its request body or its compiled `VALUES` columns, takes the handle with the lease of a
 client its entity shares, converts its start plan, opens the connector, and pairs it with that input.
+A plan that prepares another input than the body its entity declares fails compilation too.
 A step that fails ends the composition before the next one runs, and an ingestor unit is registered
 only after the last, so one that cannot start leaves nothing running.
 
