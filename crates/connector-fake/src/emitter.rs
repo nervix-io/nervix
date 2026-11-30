@@ -368,6 +368,8 @@ pub struct FakeEmitter<F: EmitterFamily> {
     pub resume_results: VecDeque<EmitterLifecycleResult<EmitterResume>>,
     pub resume_started: Option<Arc<nervix_primitives::sync::Notify>>,
     pub resume_gate: Option<Arc<nervix_primitives::sync::Notify>>,
+    /// The refusal its open answers with, instead of opening.
+    pub open_refusal: Option<Report<EmitterOpenError>>,
     staging: Option<Staging>,
     /// The handle the emitter was opened with, which it keeps for as long as it lives.
     host: Option<EmitterHost>,
@@ -386,6 +388,7 @@ impl<F: EmitterFamily> FakeEmitter<F> {
             resume_results: VecDeque::new(),
             resume_started: None,
             resume_gate: None,
+            open_refusal: None,
             host: None,
             family: PhantomData,
         }
@@ -450,6 +453,9 @@ impl<F: EmitterFamily> EmitterConnector for FakeEmitter<F> {
             .lifecycle
             .push(EmitterLifecycleOperation::Open);
         let mut emitter = plan;
+        if let Some(refusal) = emitter.open_refusal.take() {
+            return Err(refusal);
+        }
         emitter.host = Some(host);
         Ok(emitter)
     }

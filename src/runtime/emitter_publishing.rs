@@ -1717,8 +1717,6 @@ mod tests {
         let projection = super::super::emitter_values::MappedValuesProjection::compile(
             super::super::emitter_values::MappedValuesProjectionInit {
                 vm_settings: nervix_vm::VmSettings::default(),
-                label: "ClickHouse",
-                namespace: "clickhouse",
                 emitter: &emitter,
                 mapping: &mapping,
                 input_schema: crate::runtime::test_fixtures::input_schema().arrow_schema(),
