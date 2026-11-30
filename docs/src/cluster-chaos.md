@@ -226,7 +226,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/paced.plexus`, `fixtures/generate-paced.jq` | The paced domain's graph and its two interleaved branches |
 | `fixtures/graceful-stop.plexus`, `fixtures/generate-graceful-stop.jq` | The [graceful-stop](#graceful-stop) domain's graph and its burst payloads: one JSON array of records per lane and source, on two interleaved branches |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
-| `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, branched WASM processor |
+| `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, parametrized WASM processor |
 | `fixtures/wasm/padded-state-wat.sh` | Writes the padded guest in WebAssembly text for a save size: each branch saves exactly that many pseudo-random bytes, restores only a save of that size, and emits nothing |
 | `fixtures/mixed-burst-loss-leader-peer.json` | An explicit one-step mixed-instability plan the soak suite runs |
 
@@ -235,7 +235,7 @@ The baseline graph has three parts:
 - the Kafka ingestor `chaos_ingestor`, which reads `chaos_input` with
   `OFFSET BY CONSUMER GROUP 'chaos_baseline' START AT EARLIEST`, `MODE ACK SEQUENTIAL` and
   `ACK TIMEOUT 30s`
-- the relay `chaos_records`, branched by `chaos_branch` with `TTL 5m MAX BRANCHES 16 EVICT LRU`
+- the relay `chaos_records`, parametrized by `chaos_branch` with `TTL 5m MAX BRANCHES 16 EVICT LRU`
 - the attached Kafka emitter `chaos_emitter`, which writes `chaos_output` with
   `MODE ACK PARALLEL MAX 16`
 
@@ -1054,7 +1054,7 @@ just chaos run backup-cycles --image nervix:debian --nodes 1
 
 This scenario alternates eight quiesced backups and restores with continuous acknowledged Kafka
 traffic. Beside the [backup graph](#backup-under-load), it installs `fixtures/backup-state.plexus`: an
-attached deduplicator and a detached window processor on the graph's branched relay, each with its
+attached deduplicator and a detached window processor on the graph's parametrized relay, each with its
 own output topic.
 
 - **The deduplicator** keys each branch's records by their sequence modulo 30. Exactly the records
@@ -1225,7 +1225,7 @@ The domain
 carries the graph of [Backup Cycles](#backup-cycles) and `fixtures/restore-state.plexus`:
 
 - a Kafka ingestor with domain-owned offsets, which reads `chaos_padded_input`
-- the detached WASM processor `chaos_padded`, branched like the baseline relay, whose guest
+- the detached WASM processor `chaos_padded`, parametrized like the baseline relay, whose guest
   `fixtures/wasm/padded-state-wat.sh` writes for the run. The guest saves exactly 2 MiB of
   pseudo-random bytes for every branch and emits nothing
 
@@ -2274,7 +2274,7 @@ just chaos run stateful --image nervix:debian --state-partitions 4 --fault owner
 state owner is killed and recovers. It applies only to the three-node `owner-crash`.
 
 **The graph.** `fixtures/stateful-inspection.plexus` adds the reorderer `chaos_reorderer` and the
-correlator `chaos_correlator` beside the stateful graph, branched by `chaos_state_branch` and placed
+correlator `chaos_correlator` beside the stateful graph, parametrized by `chaos_state_branch` and placed
 with it. Their own ingestor reads `chaos_inspect_input` in `MODE NO ACK`, so the rows they hold never
 hold back the stateful source. The reorderer orders by sequence and holds its rows for an hour. The
 correlator waits for a right side that never arrives, so every left row stays pending. Before the
@@ -2491,7 +2491,7 @@ just chaos run lifetimes --image nervix:debian --nodes 1 --fault cluster-restart
 which keeps its own traffic and exact ledger. A separate kcat container produces records to
 `chaos_life_input`, one every 500 ms. Four branches, red, blue, gold and green, interleave strictly,
 and every record carries its index within its branch. Three parametrizers govern lifetimes:
-one with a ten-minute TTL and a ceiling of 16 instances, which a branched window that computes
+one with a ten-minute TTL and a ceiling of 16 instances, which a parametrized window that computes
 sketches requires and four branches never reach, one that expires after 20 seconds without
 activity, and one bounded to two instances with `EVICT LRU`. The life ingestor's relay feeds four
 paths, each with its own attached Kafka emitter and output topic:
@@ -3071,7 +3071,7 @@ The baseline path keeps its own traffic in its own domain, and its ledger stays 
 
 **The graph.** `fixtures/alteration-handover.plexus` runs in its own domain, `chaos_alter`. A Kafka
 ingestor that acknowledges, in `MODE ACK SEQUENTIAL`, and one in `MODE NO ACK` each read their own
-topic into one branched relay. A deduplicator keyed on the event ID, branched by the record's branch
+topic into one parametrized relay. A deduplicator keyed on the event ID, parametrized by the record's branch
 name, feeds a Kafka emitter with an idempotent producer. Its branch has no instance limit, and its
 relays have room to spare.
 

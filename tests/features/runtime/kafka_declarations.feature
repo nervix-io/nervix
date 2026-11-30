@@ -12,7 +12,7 @@ Feature: Kafka topic declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:1' };
       """
     When these Plexus commands are executed on the leader node
@@ -23,7 +23,7 @@ Feature: Kafka topic declarations
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL
         SET tenant = coalesce(read_header('tenant'), 'absent')
-        UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR intake;
       """
     Then the last command output contains
@@ -71,7 +71,7 @@ Feature: Kafka topic declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -80,7 +80,7 @@ Feature: Kafka topic declarations
         FROM kafka_main TOPIC 'orders' <offsets>
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -107,7 +107,7 @@ Feature: Kafka topic declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -136,7 +136,7 @@ Feature: Kafka topic declarations
       CREATE SCHEMA event (tenant STRING, value STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:1' };
       """
     When these Plexus commands fail
@@ -144,7 +144,7 @@ Feature: Kafka topic declarations
       CREATE KAFKA TOPIC INGESTOR refused_intake
         FROM kafka_main TOPIC '<topic>' OFFSET BY CONSUMER GROUP 'readers' START AT LATEST
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains

@@ -141,6 +141,8 @@ Feature: Cluster licensing key rotation
     And command reconciliation of execution reference "lapsed-rotation-{{test_id}}" pauses on node "node-2"
     And command reconciliation of execution reference "lapsed-rotation-{{test_id}}" pauses on node "node-3"
     And node "{{rotation_leader}}" refuses its next "<refused>" proposal because it cannot confirm its lease
+    And on three nodes, node "{{rotation_leader}}" has a lease lapse before its armed "<refused>" refusal
+    And the next background command observes node "{{rotation_leader}}" refuse its "<refused>" proposal
     When this Plexus command request with execution reference "lapsed-rotation-{{test_id}}" begins executing in the background on the leader node
       """
       ROTATE LICENSE CLUSTER KEY;
@@ -175,6 +177,8 @@ Feature: Cluster licensing key rotation
     And command reconciliation of execution reference "lapsed-abandonment-{{test_id}}" pauses on node "node-2"
     And command reconciliation of execution reference "lapsed-abandonment-{{test_id}}" pauses on node "node-3"
     And node "{{rotation_leader}}" refuses its next "key rotation abandonment" proposal because it cannot confirm its lease
+    And on three nodes, node "{{rotation_leader}}" has a lease lapse before its armed "key rotation abandonment" refusal
+    And the next background command observes node "{{rotation_leader}}" refuse its "key rotation abandonment" proposal
     When this Plexus command request with execution reference "lapsed-abandonment-{{test_id}}" begins executing in the background on the leader node
       """
       ROTATE LICENSE CLUSTER KEY;
@@ -220,14 +224,32 @@ Feature: Cluster licensing key rotation
     Then the committed license decision is saved as placeholder "before_rotation"
     And the current leader node is saved as placeholder "rotation_leader"
     And a node other than placeholder "rotation_leader" is saved as placeholder "rotation_successor"
-    Given node "{{rotation_successor}}" refuses its next "key rotation start" proposal because it cannot confirm its lease
-    And leadership moves from node "{{rotation_leader}}" to node "{{rotation_successor}}" under its next durably admitted command
-    When these Plexus commands are executed on the leader node
+    Given command reconciliation of execution reference "admitted-rotation-{{test_id}}" pauses on node "node-1"
+    And command reconciliation of execution reference "admitted-rotation-{{test_id}}" pauses on node "node-2"
+    And command reconciliation of execution reference "admitted-rotation-{{test_id}}" pauses on node "node-3"
+    And command execution on node "{{rotation_leader}}" pauses after durable admission
+    When this Plexus command request with execution reference "admitted-rotation-{{test_id}}" begins executing in the background on the leader node
       """
       ROTATE LICENSE CLUSTER KEY;
       """
-    Then the leadership move under the durably admitted command completed
+    Then the durable command admission pause on node "{{rotation_leader}}" is reached
+    When leadership is transferred from node "{{rotation_leader}}" to node "{{rotation_successor}}"
+    And the durable command admission pause on node "{{rotation_leader}}" is released
+    Then the background command request reports an unknown outcome because leadership moved
+    Given node "{{rotation_successor}}" refuses its next "key rotation start" proposal because it cannot confirm its lease
+    And on three nodes, node "{{rotation_successor}}" has a lease lapse before its armed "key rotation start" refusal
+    And the next background command observes node "{{rotation_successor}}" refuse its "key rotation start" proposal
+    When this Plexus command request with execution reference "admitted-rotation-{{test_id}}" begins executing in the background on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then the background command request reports an unknown outcome because the leader could not confirm its lease
     And node "{{rotation_successor}}" refused its "key rotation start" proposal because it could not confirm its lease
+    When this Plexus command request with execution reference "admitted-rotation-{{test_id}}" is executed on the leader node
+      """
+      ROTATE LICENSE CLUSTER KEY;
+      """
+    Then the last command request succeeded
     And the rotation preserves identity and every signed deadline from placeholder "before_rotation"
     And the licensing service received one rotation request identity
 

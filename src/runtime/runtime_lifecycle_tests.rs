@@ -55,7 +55,7 @@ fn idle_execution(domain: &DomainName) -> DomainExecution {
         shutdown,
         routing: DomainRouting::new(DomainRoutingSnapshot::default()),
 
-        branched_entrypoints: HashMap::default(),
+        parametrized_entrypoints: HashMap::default(),
         endpoint_routes: HashMap::default(),
         node_tasks: HashMap::default(),
         emitter_tasks: HashMap::default(),

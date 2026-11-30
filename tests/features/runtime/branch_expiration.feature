@@ -1,7 +1,7 @@
-Feature: Branched branch expiration
+Feature: Parametrized branch expiration
   @slots_2
   Scenario Outline: Subscription survives reingestor branch expiration and re-creation
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -21,10 +21,10 @@ Feature: Branched branch expiration
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 500ms;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE IF NOT EXISTS PARAMETRIZER by_reproject_notifications SCHEMA user_id_branch TTL 500ms;
-        CREATE RELAY reingested_notifications SCHEMA notification BRANCHED BY by_reproject_notifications;
-        CREATE RELAY projected_notifications SCHEMA notification BRANCHED BY by_reproject_notifications;
+        CREATE RELAY reingested_notifications SCHEMA notification PARAMETRIZED BY by_reproject_notifications;
+        CREATE RELAY projected_notifications SCHEMA notification PARAMETRIZED BY by_reproject_notifications;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT http_notifications_endpoint
         ON edge
@@ -35,7 +35,7 @@ Feature: Branched branch expiration
         TIMESTAMP NOW
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -43,14 +43,14 @@ Feature: Branched branch expiration
         CREATE REINGESTOR reproject_notifications FROM notifications
         TO reingested_notifications
         INHERIT ALL
-        BRANCHED BY by_reproject_notifications
+        PARAMETRIZED BY by_reproject_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG;
         CREATE DEDUPLICATOR passthrough FROM reingested_notifications
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        BRANCHED BY by_reproject_notifications
+        PARAMETRIZED BY by_reproject_notifications
         TO projected_notifications
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -86,7 +86,7 @@ Feature: Branched branch expiration
       | 3            | 1             |
 
   Scenario Outline: Paced branch expiration follows domain logical time
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     # SKEW equals PERIOD, so every TIMESTAMP NOW row lies within SKEW of a reached tick center and
@@ -117,9 +117,9 @@ Feature: Branched branch expiration
 
       CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 200ms;
 
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
 
-      CREATE RELAY projected_notifications SCHEMA notification BRANCHED BY by_http_notifications;
+      CREATE RELAY projected_notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -133,7 +133,7 @@ Feature: Branched branch expiration
         TIMESTAMP NOW
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -142,7 +142,7 @@ Feature: Branched branch expiration
       CREATE DEDUPLICATOR passthrough FROM notifications
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         TO projected_notifications
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -169,7 +169,7 @@ Feature: Branched branch expiration
       | 3            | 1             |
 
   Scenario Outline: Correlator branch expiration drops pending correlation state
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -194,11 +194,11 @@ Feature: Branched branch expiration
 
       CREATE IF NOT EXISTS PARAMETRIZER by_correlated_users SCHEMA user_id_branch TTL 5s;
 
-      CREATE RELAY left_events SCHEMA notification BRANCHED BY by_correlated_users;
+      CREATE RELAY left_events SCHEMA notification PARAMETRIZED BY by_correlated_users;
 
-      CREATE RELAY right_events SCHEMA notification BRANCHED BY by_correlated_users;
+      CREATE RELAY right_events SCHEMA notification PARAMETRIZED BY by_correlated_users;
 
-      CREATE RELAY correlated_events SCHEMA notification BRANCHED BY by_correlated_users;
+      CREATE RELAY correlated_events SCHEMA notification PARAMETRIZED BY by_correlated_users;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -215,7 +215,7 @@ Feature: Branched branch expiration
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO left_events
         INHERIT ALL
-        BRANCHED BY by_correlated_users
+        PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -226,7 +226,7 @@ Feature: Branched branch expiration
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO right_events
         INHERIT ALL
-        BRANCHED BY by_correlated_users
+        PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -239,7 +239,7 @@ Feature: Branched branch expiration
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
-        BRANCHED BY by_correlated_users
+        PARAMETRIZED BY by_correlated_users
         TO correlated_events
         SET user_id = left.user_id
         FLUSH IMMEDIATE
@@ -303,7 +303,7 @@ Feature: Branched branch expiration
       | 3            |
 
   Scenario Outline: Deduplicator suppression survives branch expiration and re-creation
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -328,9 +328,9 @@ Feature: Branched branch expiration
 
       CREATE IF NOT EXISTS PARAMETRIZER by_suppressed_users SCHEMA user_id_branch TTL 500ms;
 
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_suppressed_users;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_suppressed_users;
 
-      CREATE RELAY projected_notifications SCHEMA notification BRANCHED BY by_suppressed_users;
+      CREATE RELAY projected_notifications SCHEMA notification PARAMETRIZED BY by_suppressed_users;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -343,7 +343,7 @@ Feature: Branched branch expiration
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_suppressed_users
+        PARAMETRIZED BY by_suppressed_users
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -352,7 +352,7 @@ Feature: Branched branch expiration
       CREATE DEDUPLICATOR suppress_users FROM notifications
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        BRANCHED BY by_suppressed_users
+        PARAMETRIZED BY by_suppressed_users
         TO projected_notifications
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
@@ -397,7 +397,7 @@ Feature: Branched branch expiration
       | 1            |
 
   Scenario Outline: Reorderer LRU eviction drops the least recently used branch task
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -422,9 +422,9 @@ Feature: Branched branch expiration
 
       CREATE IF NOT EXISTS PARAMETRIZER by_limited_users SCHEMA user_id_branch TTL 5m MAX BRANCHES 1 EVICT LRU;
 
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_limited_users;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_limited_users;
 
-      CREATE RELAY ordered_notifications SCHEMA notification BRANCHED BY by_limited_users;
+      CREATE RELAY ordered_notifications SCHEMA notification PARAMETRIZED BY by_limited_users;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -437,7 +437,7 @@ Feature: Branched branch expiration
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_limited_users
+        PARAMETRIZED BY by_limited_users
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -447,7 +447,7 @@ Feature: Branched branch expiration
         FROM notifications
         BY input.user_id
         MAX TIME 2s
-        BRANCHED BY by_limited_users
+        PARAMETRIZED BY by_limited_users
         TO ordered_notifications
         INHERIT ALL
         FLUSH IMMEDIATE

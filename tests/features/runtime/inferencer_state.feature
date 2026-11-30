@@ -17,21 +17,21 @@ Feature: Stateful inferencer tensors
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY by_tenant;
-      CREATE RELAY scored SCHEMA scored BRANCHED BY by_tenant;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-persist-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
-        TO features INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
@@ -104,21 +104,21 @@ Feature: Stateful inferencer tensors
       CREATE SCHEMA scored ( score ARRAY<F32, 1> SENSITIVE );
       CREATE JAQ JSON CODEC features_codec TO SCHEMA features
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       CREATE VHOST edge infer-private-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
-        TO features INHERIT ALL UNBRANCHED
+        TO features INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/checked_running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
-        UNBRANCHED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION scores TO scored;
       START;
       """
@@ -144,21 +144,21 @@ Feature: Stateful inferencer tensors
       CREATE SCHEMA scored ( score <score_type> <sensitivity> );
       CREATE JAQ JSON CODEC features_codec TO SCHEMA features
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       CREATE VHOST edge infer-sensitive-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
-        TO features INHERIT ALL UNBRANCHED
+        TO features INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE '<model_file>' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = <mapping> }
         <state_clause>
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        UNBRANCHED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -191,8 +191,8 @@ Feature: Stateful inferencer tensors
       UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
       CREATE SCHEMA features ( vector <vector_type> SENSITIVE );
       CREATE SCHEMA scored ( score <score_type> );
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       """
     When these Plexus commands fail with "would store sensitive data in a non-sensitive output field"
       """
@@ -201,7 +201,7 @@ Feature: Stateful inferencer tensors
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         <state_clause>
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        UNBRANCHED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
 
     @inferencer_sensitivity_stateless
@@ -232,15 +232,15 @@ Feature: Stateful inferencer tensors
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY by_tenant;
-      CREATE RELAY scored SCHEMA scored BRANCHED BY by_tenant;
-      CREATE RELAY audited SCHEMA audited BRANCHED BY by_tenant;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
+      CREATE RELAY audited SCHEMA audited PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
-        TO features INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
@@ -250,7 +250,7 @@ Feature: Stateful inferencer tensors
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         TO audited SET model_score = score
           FLUSH EACH 250ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
@@ -304,7 +304,7 @@ Feature: Stateful inferencer tensors
       | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
 
   @stateful_inferencer
-  Scenario Outline: Unbranched inference skips filtered and failed inputs without advancing its constant initial state
+  Scenario Outline: Unparametrized inference skips filtered and failed inputs without advancing its constant initial state
     Given a <cluster_size> node nervix cluster is started
     And node "node-1" has ONNX fixture resource directory "onnx_model"
     And the leader node is configured with these Plexus commands
@@ -317,15 +317,15 @@ Feature: Stateful inferencer tensors
       CREATE SCHEMA rejected ( failed_id STRING, message STRING );
       CREATE JAQ JSON CODEC features_codec TO SCHEMA features
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
-      CREATE RELAY rejected SCHEMA rejected UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
+      CREATE RELAY rejected SCHEMA rejected UNPARAMETRIZED;
       CREATE VHOST edge infer-inputs-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
-        TO features INHERIT ALL UNBRANCHED
+        TO features INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features FILTER WHERE input.wanted
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
@@ -333,7 +333,7 @@ Feature: Stateful inferencer tensors
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2]
           INITIAL [1 AS F32, 10 AS F32] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored SET score = score FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR SEND TO rejected
             SET failed_id = input.id, message = error.message;
@@ -375,8 +375,8 @@ Feature: Stateful inferencer tensors
       UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
       CREATE SCHEMA features ( vector <vector_type> );
       CREATE SCHEMA scored ( score <score_type> );
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       """
     When these Plexus commands fail with "<expected_error>"
       """
@@ -386,7 +386,7 @@ Feature: Stateful inferencer tensors
         STATE { '<state_input>' FROM '<state_output>' <tensor_type>[<state_dimensions>]
           INITIAL <initial> }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        UNBRANCHED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
 
     Examples:
@@ -416,22 +416,22 @@ Feature: Stateful inferencer tensors
       CREATE SCHEMA rejected ( failed_id STRING );
       CREATE JAQ JSON CODEC features_codec TO SCHEMA features
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
-      CREATE RELAY rejected SCHEMA rejected UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
+      CREATE RELAY rejected SCHEMA rejected UNPARAMETRIZED;
       CREATE VHOST edge infer-refusal-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
-        TO features INHERIT ALL UNBRANCHED
+        TO features INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/checked_running_sum.onnx' WORKING MEMORY RETAINED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        UNBRANCHED TO scored SET score = score FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        UNPARAMETRIZED TO scored SET score = score FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR SEND TO rejected SET failed_id = input.id;
       """
     When these Plexus commands are executed on the leader node
@@ -472,8 +472,8 @@ Feature: Stateful inferencer tensors
       UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
       CREATE SCHEMA features ( vector ARRAY<F32, 2> );
       CREATE SCHEMA scored ( score ARRAY<F32, 1> );
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       """
     When these Plexus commands fail with "state_in"
       """
@@ -481,7 +481,7 @@ Feature: Stateful inferencer tensors
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
-        UNBRANCHED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
 
   @stateful_inferencer
@@ -495,14 +495,14 @@ Feature: Stateful inferencer tensors
       UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
       CREATE SCHEMA features ( vector ARRAY<F32, 2> );
       CREATE SCHEMA scored ( score ARRAY<F32, 1> );
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2]
           INITIAL [1 AS F32, 10 AS F32] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
-        UNBRANCHED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     Then inferencer "running" is recreated from SHOW CREATE as "running_copy" with its state declaration intact

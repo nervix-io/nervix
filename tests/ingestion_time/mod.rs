@@ -96,7 +96,7 @@ impl IngestionProbe {
             .try_next_subscription(wait)
             .await
             .assured("the public subscription remains connected")?;
-        Some(serde_json::from_str(&event.payload).assured("the unbranched observation is JSON"))
+        Some(serde_json::from_str(&event.payload).assured("the unparametrized observation is JSON"))
     }
 
     async fn clock(&self, world: &mut ScenarioWorld) -> Timestamp {

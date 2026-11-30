@@ -65,21 +65,21 @@ macro_rules! hosted {
     }};
 }
 
-/// Runs `$check` for the entity of every connector the host's broker loop drives, with the intake a
-/// unit of it has in a mode that acknowledges nothing.
+/// Asserts the intake of every entity the host's broker loop drives in a mode that acknowledges
+/// nothing.
 macro_rules! for_every_read_entity {
-    ($check:ident) => {
-        $check!(FakeKafkaTopic, Dispatched, false);
-        $check!(FakePulsarTopic, Dispatched, false);
-        $check!(FakeRabbitMqQueue, Dispatched, false);
-        $check!(FakeSqsQueue, Dispatched, false);
-        $check!(FakeMqttTopic, Decided, false);
-        $check!(FakeNatsSubject, Decided, false);
-        $check!(FakeNatsStream, Decided, false);
-        $check!(FakeRedisPubSub, Decided, false);
-        $check!(FakeZeroMqPull, Decided, false);
-        $check!(FakeSyslogListener, Decided, false);
-        $check!(FakeWebsocketsConnection, Decided, true);
+    ($assert_entity:ident) => {
+        $assert_entity!(FakeKafkaTopic, Dispatched, false);
+        $assert_entity!(FakePulsarTopic, Dispatched, false);
+        $assert_entity!(FakeRabbitMqQueue, Dispatched, false);
+        $assert_entity!(FakeSqsQueue, Dispatched, false);
+        $assert_entity!(FakeMqttTopic, Decided, false);
+        $assert_entity!(FakeNatsSubject, Decided, false);
+        $assert_entity!(FakeNatsStream, Decided, false);
+        $assert_entity!(FakeRedisPubSub, Decided, false);
+        $assert_entity!(FakeZeroMqPull, Decided, false);
+        $assert_entity!(FakeSyslogListener, Decided, false);
+        $assert_entity!(FakeWebsocketsConnection, Decided, true);
     };
 }
 
@@ -264,7 +264,7 @@ async fn an_acknowledging_mqtt_unit_replays_each_retained_publish_as_a_group_of_
 #[nervix_primitives::test]
 async fn a_node_without_its_resolver_refuses_exactly_the_entities_that_declare_they_need_it() {
     let node = ComposingNode::without_resolver();
-    macro_rules! check {
+    macro_rules! assert_declared_resolver {
         ($entity:ident, $loop:ident) => {{
             type Plan = FakeStartPlan<$entity, $loop>;
             let (_messages, ingestor) = channel();
@@ -297,19 +297,19 @@ async fn a_node_without_its_resolver_refuses_exactly_the_entities_that_declare_t
             assert_eq!(observations.lock().resumes, 0, "{}", $entity::KIND);
         }};
     }
-    check!(FakeHttpRequest, PacedLoop);
-    check!(FakePrometheusQuery, PacedLoop);
-    check!(FakeKafkaTopic, BrokerLoop);
-    check!(FakePulsarTopic, BrokerLoop);
-    check!(FakeMqttTopic, BrokerLoop);
-    check!(FakeNatsSubject, BrokerLoop);
-    check!(FakeNatsStream, BrokerLoop);
-    check!(FakeRabbitMqQueue, BrokerLoop);
-    check!(FakeRedisPubSub, BrokerLoop);
-    check!(FakeZeroMqPull, BrokerLoop);
-    check!(FakeSqsQueue, BrokerLoop);
-    check!(FakeWebsocketsConnection, BrokerLoop);
-    check!(FakeSyslogListener, BrokerLoop);
+    assert_declared_resolver!(FakeHttpRequest, PacedLoop);
+    assert_declared_resolver!(FakePrometheusQuery, PacedLoop);
+    assert_declared_resolver!(FakeKafkaTopic, BrokerLoop);
+    assert_declared_resolver!(FakePulsarTopic, BrokerLoop);
+    assert_declared_resolver!(FakeMqttTopic, BrokerLoop);
+    assert_declared_resolver!(FakeNatsSubject, BrokerLoop);
+    assert_declared_resolver!(FakeNatsStream, BrokerLoop);
+    assert_declared_resolver!(FakeRabbitMqQueue, BrokerLoop);
+    assert_declared_resolver!(FakeRedisPubSub, BrokerLoop);
+    assert_declared_resolver!(FakeZeroMqPull, BrokerLoop);
+    assert_declared_resolver!(FakeSqsQueue, BrokerLoop);
+    assert_declared_resolver!(FakeWebsocketsConnection, BrokerLoop);
+    assert_declared_resolver!(FakeSyslogListener, BrokerLoop);
 }
 
 /// An entity declares whether its first poll is due when its cadence binds or one period later, and
@@ -317,7 +317,7 @@ async fn a_node_without_its_resolver_refuses_exactly_the_entities_that_declare_t
 #[nervix_primitives::test]
 async fn the_first_poll_is_due_when_the_entity_declares_it() {
     let every: DomainClockPeriod = "200ms".parse().assured("a positive fixture cadence");
-    macro_rules! check {
+    macro_rules! assert_first_poll_due {
         ($entity:ident, $after:expr) => {{
             type Plan = FakeStartPlan<$entity, PacedLoop>;
             let mut node = ComposingNode::resolving().await;
@@ -370,8 +370,8 @@ async fn the_first_poll_is_due_when_the_entity_declares_it() {
             );
         }};
     }
-    check!(FakeHttpRequest, Duration::ZERO);
-    check!(FakePrometheusQuery, every.as_duration());
+    assert_first_poll_due!(FakeHttpRequest, Duration::ZERO);
+    assert_first_poll_due!(FakePrometheusQuery, every.as_duration());
 }
 
 /// Only the unit's own instance exists, so each unit opens the one its global index selects.

@@ -191,7 +191,7 @@ mod tests {
                     BranchKeyFingerprint::new(std::array::from_fn(|_| arbitrary.entropy().byte()));
                 original.selection = match arbitrary.entropy().byte() % 3 {
                     0 => StateInspectionBranchSelection::All,
-                    1 => StateInspectionBranchSelection::Unbranched,
+                    1 => StateInspectionBranchSelection::Unparametrized,
                     _ => StateInspectionBranchSelection::Branch(fingerprint),
                 };
                 original.position = if arbitrary.entropy().flag() {
@@ -282,7 +282,7 @@ mod wasm_tests {
                     control_revision: arbitrary.positive_u64().get(),
                     selection: match arbitrary.entropy().byte() % 3 {
                         0 => StateInspectionBranchSelection::All,
-                        1 => StateInspectionBranchSelection::Unbranched,
+                        1 => StateInspectionBranchSelection::Unparametrized,
                         _ => StateInspectionBranchSelection::Branch(fingerprint),
                     },
                     unit: if arbitrary.entropy().flag() {

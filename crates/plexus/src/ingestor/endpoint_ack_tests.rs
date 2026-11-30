@@ -15,7 +15,7 @@ use crate::conformance_support::{assert_offers_exactly, created_model, refused};
 fn statement(protocol: &str, clauses: &str) -> String {
     format!(
         "CREATE {protocol} ENDPOINT INGESTOR events FROM intake {clauses} DECODE USING \
-         event_codec TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON \
+         event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON \
          GENERAL ERROR LOG;"
     )
 }

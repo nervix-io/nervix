@@ -33,7 +33,7 @@ Feature: Emitter payload measurements
         WITH JAQ TRANSFORMATIONS
           ON EMITTING '{seq: .seq}'
           ON EMITTING BATCH '{count: length, records: .}';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC EMITTER measured FROM events
         TO kafka_main TOPIC 'inspection'
@@ -65,11 +65,11 @@ Feature: Emitter payload measurements
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR events_in
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
-        TIMESTAMP NOW TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG { 'addr' = '{{zeromq_emit_addr}}', 'bind' = false };
       CREATE ZEROMQ PUSH EMITTER measured FROM events TO destination
@@ -175,12 +175,12 @@ Feature: Emitter payload measurements
       CREATE SCHEMA rejected_event ( seq I64, error_code STRING, operation STRING );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR events_in
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
-        TIMESTAMP NOW TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG { 'addr' = '{{zeromq_emit_addr}}', 'bind' = false };
       CREATE ZEROMQ PUSH EMITTER measured FROM events TO destination

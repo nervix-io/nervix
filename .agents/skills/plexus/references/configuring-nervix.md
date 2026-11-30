@@ -291,7 +291,7 @@ current connection, retry and deadline limits.
   `Ingestor` for transport metadata and when a TLS connection exposes a verified client subject.
   Check its `Quiesce` section before promising retention and its `Emitter` section before sizing
   the complete codec payload or interpreting a local write as delivery.
-- Every relay declares a schema and explicit branch selection. Its `CAPACITY` is the cluster-wide
+- Every relay declares a schema and explicit parametrization. Its `CAPACITY` is the cluster-wide
   owner-buffer bound, once per partition when its parametrizer declares `PARTITIONS <n>`, not a
   per-branch or per-consumer bound; nonowner producer and remote consumer nodes each have one
   additional fixed dispatch slot. `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` changes the count on a
@@ -303,7 +303,7 @@ current connection, retry and deadline limits.
   count while discovery is pending or choose an external partition with a branch expression.
   On native 64-bit targets, its positive integer range ends at `18446744073709551615`, and stored,
   replicated, and restarted definitions retain the exact accepted capacity.
-- Every ordinary processor input/output uses the same parametrizer, or all are unbranched.
+- Every ordinary processor input/output uses the same parametrizer, or all are unparametrized.
 - Every multi-input emitter relay declares the same payload schema. Its inputs may use different
   parametrizers, but each input retains its own branch through collection and external publish;
   node-wide materialized dependencies and message-error relays match every input branch exactly.
@@ -338,7 +338,7 @@ current connection, retry and deadline limits.
   emitter's codec, and `BATCH MESSAGE` in a batching emitter's protobuf codec. A batching Kafka,
   Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS, Sentry or Syslog emitter publishes each run of
   compatible records from successive Arrow carriers in one flush, one source relay and one exact
-  branch (or unbranched source) as one container (array, TOML `batch` key, XML `batch`
+  branch (or unparametrized source) as one container (array, TOML `batch` key, XML `batch`
   root, protobuf `BATCH MESSAGE`, one syslog frame) or as its codec's `ON EMITTING BATCH` value, so
   consumers must read that container. `MAX SIZE` is the exact encoded payload length, including
   escaping, the container and any transformation expansion; an oversize candidate is halved, and a
@@ -619,7 +619,7 @@ current connection, retry and deadline limits.
   SUSPEND` and nothing else: no external connector client, codec, `DECODE USING`, headers, or `NO ACK`. The
   schema is the exact contract producers declare, including optionality and sensitivity, and a
   paced domain requires its timestamp source. Changing its schema, mode, timestamp, filter, routes
-  other than `FLUSH`, or branch declarations ends attached producers. The Rust client may restore a
+  other than `FLUSH`, or parametrizations ends attached producers. The Rust client may restore a
   producer handle with a fresh attachment after a session gap or relocation only when the domain
   `START` generation and endpoint contract still match; unresolved sent batches remain of unknown
   outcome. A row that fails on a route follows that route's `ON MESSAGE ERROR` policy, so under
@@ -782,7 +782,7 @@ Choose checks relevant to the configured graph:
   `nervix_branches` per domain, parametrizer, and physical node, plus
   `nervix_branch_evictions_total` split by `reason="lru"` or `reason="ttl"`.
 - A server error, negative acknowledgement or log names a branch as `branch <fingerprint>`
-  or `unbranched`, never by key values. Match the fingerprint to the one
+  or `unparametrized`, never by key values. Match the fingerprint to the one
   `SHOW WASM PROCESSOR <processor> STATE` and `DESCRIBE BACKUP` print, and read key values from a
   subscription, which masks `SENSITIVE` key fields.
 - `DESCRIBE RESOURCE` confirms uploads and reports `latest`, the completed version `VERSION LATEST`

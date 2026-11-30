@@ -23,8 +23,8 @@ Feature: Stateful inferencer acknowledgements
       CREATE WIRE JSON CODEC scored_codec FROM WIRE SCHEMA scored_wire TO SCHEMA scored;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY by_tenant;
-      CREATE RELAY scored SCHEMA scored BRANCHED BY by_tenant;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT infer_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -33,7 +33,7 @@ Feature: Stateful inferencer acknowledgements
           OFFSET BY CONSUMER GROUP 'infer_ack_group_{{test_id}}' START AT EARLIEST
           MODE ACK PARALLEL MAX 32 BATCH TIMEOUT 100ms ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING features_codec
-        TO features INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features
@@ -41,7 +41,7 @@ Feature: Stateful inferencer acknowledgements
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE KAFKA TOPIC EMITTER scored_emitter
         FROM scored
@@ -96,8 +96,8 @@ Feature: Stateful inferencer acknowledgements
       CREATE WIRE JSON CODEC scored_codec FROM WIRE SCHEMA scored_wire TO SCHEMA scored;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY by_tenant;
-      CREATE RELAY scored SCHEMA scored BRANCHED BY by_tenant;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT infer_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -106,7 +106,7 @@ Feature: Stateful inferencer acknowledgements
           OFFSET BY CONSUMER GROUP 'infer_ack_group_{{test_id}}' START AT EARLIEST
           MODE ACK PARALLEL MAX 32 BATCH TIMEOUT 100ms ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING features_codec
-        TO features INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features
@@ -114,7 +114,7 @@ Feature: Stateful inferencer acknowledgements
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE KAFKA TOPIC EMITTER scored_emitter
         FROM scored
@@ -195,8 +195,8 @@ Feature: Stateful inferencer acknowledgements
       CREATE WIRE JSON CODEC scored_codec FROM WIRE SCHEMA scored_wire TO SCHEMA scored;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY by_tenant;
-      CREATE RELAY scored SCHEMA scored BRANCHED BY by_tenant;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT infer_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -208,7 +208,7 @@ Feature: Stateful inferencer acknowledgements
           OFFSET BY CONSUMER GROUP 'infer_hold_group_{{test_id}}' START AT EARLIEST
           <ingestor_mode> ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING features_codec
-        TO features INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features
@@ -216,7 +216,7 @@ Feature: Stateful inferencer acknowledgements
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE KAFKA TOPIC EMITTER scored_emitter
         FROM scored

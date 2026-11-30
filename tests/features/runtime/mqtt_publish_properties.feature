@@ -14,7 +14,7 @@ Feature: MQTT publications carry the envelope the statement prepares
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_input CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'properties-in-{{test_id}}'
       };
@@ -22,7 +22,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM mqtt_input TOPIC 'mqtt_properties_in_{{test_id}}'
         SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE DROP
         DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_output CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'properties-out-{{test_id}}'
@@ -78,7 +78,7 @@ Feature: MQTT publications carry the envelope the statement prepares
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_output CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'properties-types-{{test_id}}'
       };
@@ -117,7 +117,7 @@ Feature: MQTT publications carry the envelope the statement prepares
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_input CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'retry-in-{{test_id}}'
       };
@@ -125,7 +125,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM mqtt_input TOPIC 'mqtt_properties_in_{{test_id}}'
         SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE DROP
         DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_output CONFIG {
         'addr' = '{{mqtt_publication_addr}}', 'client_id' = 'retry-out-{{test_id}}'
@@ -172,8 +172,8 @@ Feature: MQTT publications carry the envelope the statement prepares
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY rejections SCHEMA rejected_notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY rejections SCHEMA rejected_notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_input CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'size-in-{{test_id}}'
       };
@@ -181,7 +181,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM mqtt_input TOPIC 'mqtt_properties_in_{{test_id}}'
         SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE DROP
         DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_output CONFIG {
         'addr' = '{{mqtt_publication_addr}}', 'client_id' = 'size-out-{{test_id}}'

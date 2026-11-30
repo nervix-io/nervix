@@ -12,13 +12,13 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE PARAMETRIZER visual_dedup_tenant SCHEMA visual_dedup_key TTL 5m;
       CREATE WIRE JSON SCHEMA visual_dedup_wire MODE STRICT (tenant string, event_id string, message string, note string);
       CREATE WIRE JSON CODEC visual_dedup_codec FROM WIRE SCHEMA visual_dedup_wire TO SCHEMA visual_dedup_event;
-      CREATE RELAY visual_dedup_input SCHEMA visual_dedup_event BRANCHED BY visual_dedup_tenant;
-      CREATE RELAY visual_dedup_output SCHEMA visual_dedup_event BRANCHED BY visual_dedup_tenant;
+      CREATE RELAY visual_dedup_input SCHEMA visual_dedup_event PARAMETRIZED BY visual_dedup_tenant;
+      CREATE RELAY visual_dedup_output SCHEMA visual_dedup_event PARAMETRIZED BY visual_dedup_tenant;
       CREATE VHOST visual_dedup_host dedup-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_dedup_endpoint ON visual_dedup_host PATH '/dedup';
       CREATE HTTP ENDPOINT INGESTOR visual_dedup_ingestor FROM visual_dedup_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_dedup_codec
-        TO visual_dedup_input INHERIT ALL BRANCHED BY visual_dedup_tenant SET tenant = message.tenant
+        TO visual_dedup_input INHERIT ALL PARAMETRIZED BY visual_dedup_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
@@ -27,7 +27,7 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='deduplicator']" is clicked
     And selector ".create-name" is filled with "visual_dedup_stage"
-    And selector ".create-processor-branching [data-branch='named']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='parametrized']" is clicked
     And selector ".create-processor-parametrizer .create-choice-search" is filled with "visual_dedup_tenant"
     Then selector ".create-processor-parametrizer [data-value='visual_dedup_tenant']" exists
     When selector ".create-processor-parametrizer [data-value='visual_dedup_tenant']" is clicked
@@ -43,7 +43,7 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
     And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE DEDUPLICATOR visual_dedup_stage"
-    And selector ".create-preview" contains "DEDUPLICATE ON input.event_id MAX TIME 10m BRANCHED BY visual_dedup_tenant"
+    And selector ".create-preview" contains "DEDUPLICATE ON input.event_id MAX TIME 10m PARAMETRIZED BY visual_dedup_tenant"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -103,13 +103,13 @@ Feature: Web console visual deduplicator and reorderer creation
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA visual_reorder_key (tenant STRING);
       CREATE PARAMETRIZER visual_reorder_tenant SCHEMA visual_reorder_key TTL 5m;
-      CREATE RELAY visual_reorder_input SCHEMA visual_reorder_event BRANCHED BY visual_reorder_tenant;
-      CREATE RELAY visual_reorder_output SCHEMA visual_reorder_event BRANCHED BY visual_reorder_tenant;
+      CREATE RELAY visual_reorder_input SCHEMA visual_reorder_event PARAMETRIZED BY visual_reorder_tenant;
+      CREATE RELAY visual_reorder_output SCHEMA visual_reorder_event PARAMETRIZED BY visual_reorder_tenant;
       CREATE VHOST visual_reorder_host reorder-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_reorder_endpoint ON visual_reorder_host PATH '/reorder';
       CREATE HTTP ENDPOINT INGESTOR visual_reorder_ingestor FROM visual_reorder_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_reorder_codec
-        TO visual_reorder_input INHERIT ALL BRANCHED BY visual_reorder_tenant SET tenant = message.tenant
+        TO visual_reorder_input INHERIT ALL PARAMETRIZED BY visual_reorder_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
@@ -118,7 +118,7 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='reorderer']" is clicked
     And selector ".create-name" is filled with "visual_reorder_stage"
-    And selector ".create-processor-branching [data-branch='named']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='parametrized']" is clicked
     And selector ".create-processor-parametrizer .create-choice-search" is filled with "visual_reorder_tenant"
     Then selector ".create-processor-parametrizer [data-value='visual_reorder_tenant']" exists
     When selector ".create-processor-parametrizer [data-value='visual_reorder_tenant']" is clicked
@@ -134,7 +134,7 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
     And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE REORDERER visual_reorder_stage"
-    And selector ".create-preview" contains "BY input.sequence MAX TIME 10s BRANCHED BY visual_reorder_tenant"
+    And selector ".create-preview" contains "BY input.sequence MAX TIME 10s PARAMETRIZED BY visual_reorder_tenant"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -179,34 +179,34 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE SCHEMA visual_check_other (tenant STRING, message STRING);
       CREATE SCHEMA visual_check_key (tenant STRING);
       CREATE PARAMETRIZER visual_check_tenant SCHEMA visual_check_key TTL 5m;
-      CREATE RELAY visual_check_input SCHEMA visual_check_event BRANCHED BY visual_check_tenant;
-      CREATE RELAY visual_check_second SCHEMA visual_check_event BRANCHED BY visual_check_tenant;
-      CREATE RELAY visual_check_wrong_schema SCHEMA visual_check_other BRANCHED BY visual_check_tenant;
-      CREATE RELAY visual_check_unbranched SCHEMA visual_check_event UNBRANCHED;
-      CREATE RELAY visual_check_output SCHEMA visual_check_event BRANCHED BY visual_check_tenant;
+      CREATE RELAY visual_check_input SCHEMA visual_check_event PARAMETRIZED BY visual_check_tenant;
+      CREATE RELAY visual_check_second SCHEMA visual_check_event PARAMETRIZED BY visual_check_tenant;
+      CREATE RELAY visual_check_wrong_schema SCHEMA visual_check_other PARAMETRIZED BY visual_check_tenant;
+      CREATE RELAY visual_check_unparametrized SCHEMA visual_check_event UNPARAMETRIZED;
+      CREATE RELAY visual_check_output SCHEMA visual_check_event PARAMETRIZED BY visual_check_tenant;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='deduplicator']" is clicked
     And selector ".create-name" is filled with "visual_check_dedup"
-    And selector ".create-processor-branching [data-branch='named']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='parametrized']" is clicked
     And selector ".create-processor-parametrizer .create-choice-search" is filled with "visual_check_tenant"
     Then selector ".create-processor-parametrizer [data-value='visual_check_tenant']" exists
     When selector ".create-processor-parametrizer [data-value='visual_check_tenant']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_check"
     Then selector ".create-processor-input [data-value='visual_check_input']" exists
-    And selector ".create-processor-input [data-value='visual_check_unbranched']" does not exist
+    And selector ".create-processor-input [data-value='visual_check_unparametrized']" does not exist
     When selector ".create-processor-input [data-value='visual_check_input']" is clicked
     And selector ".create-processor-add-input" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_check_"
     Then selector ".create-processor-input [data-value='visual_check_second']" exists
     And selector ".create-processor-input [data-value='visual_check_wrong_schema']" does not exist
-    And selector ".create-processor-input [data-value='visual_check_unbranched']" does not exist
+    And selector ".create-processor-input [data-value='visual_check_unparametrized']" does not exist
     When selector ".create-processor-input [data-value='visual_check_second']" is clicked
     And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_check"
     Then selector ".create-processor-route-relay [data-value='visual_check_output']" exists
-    And selector ".create-processor-route-relay [data-value='visual_check_unbranched']" does not exist
+    And selector ".create-processor-route-relay [data-value='visual_check_unparametrized']" does not exist
     When selector ".create-processor-route-relay [data-value='visual_check_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-submit" is clicked
@@ -251,15 +251,15 @@ Feature: Web console visual deduplicator and reorderer creation
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_bound_event (sequence I64, message STRING);
-      CREATE RELAY visual_bound_input SCHEMA visual_bound_event UNBRANCHED;
-      CREATE RELAY visual_bound_output SCHEMA visual_bound_event UNBRANCHED;
+      CREATE RELAY visual_bound_input SCHEMA visual_bound_event UNPARAMETRIZED;
+      CREATE RELAY visual_bound_output SCHEMA visual_bound_event UNPARAMETRIZED;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='reorderer']" is clicked
     And selector ".create-name" is filled with "visual_bound_reorderer"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_bound_input"
     Then selector ".create-processor-input [data-value='visual_bound_input']" exists
     When selector ".create-processor-input [data-value='visual_bound_input']" is clicked
@@ -294,12 +294,12 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".prompt-row input" is filled with "BEGIN;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".prompt-row" contains "{{domain}} tx"
-    When selector ".prompt-row input" is filled with "CREATE RELAY visual_staged_events SCHEMA visual_staged_event UNBRANCHED;"
+    When selector ".prompt-row input" is filled with "CREATE RELAY visual_staged_events SCHEMA visual_staged_event UNPARAMETRIZED;"
     And selector ".prompt-row input" is pressed with "Enter"
     And selector ".transaction-indicator" is clicked
     Then selector ".transaction-inspector .inspector-summary" contains "1 accepted"
     When selector ".transaction-inspector button[aria-label='Close transaction inspector']" is clicked
-    And selector ".prompt-row input" is filled with "CREATE RELAY visual_staged_ordered SCHEMA visual_staged_event UNBRANCHED;"
+    And selector ".prompt-row input" is filled with "CREATE RELAY visual_staged_ordered SCHEMA visual_staged_event UNPARAMETRIZED;"
     And selector ".prompt-row input" is pressed with "Enter"
     And selector ".transaction-indicator" is clicked
     Then selector ".transaction-inspector .inspector-summary" contains "2 accepted"
@@ -307,7 +307,7 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='reorderer']" is clicked
     And selector ".create-name" is filled with "visual_staged_reorderer"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_staged_events"
     Then selector ".create-processor-input [data-value='visual_staged_events']" exists
     When selector ".create-processor-input [data-value='visual_staged_events']" is clicked
@@ -322,7 +322,7 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
     And selector ".create-processor-message-error [data-error='log']" is clicked
-    Then selector ".create-preview" contains "BY input.priority, input.sequence MAX TIME 30s UNBRANCHED"
+    Then selector ".create-preview" contains "BY input.priority, input.sequence MAX TIME 30s UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
     When selector ".create-close" is clicked
@@ -350,15 +350,15 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE UNPACED DOMAIN {{domain}};
       CREATE UNPACED DOMAIN {{domain}}_other;
       CREATE SCHEMA visual_scope_event (event_id STRING, message STRING);
-      CREATE RELAY visual_scope_input SCHEMA visual_scope_event UNBRANCHED;
-      CREATE RELAY visual_scope_output SCHEMA visual_scope_event UNBRANCHED;
+      CREATE RELAY visual_scope_input SCHEMA visual_scope_event UNPARAMETRIZED;
+      CREATE RELAY visual_scope_output SCHEMA visual_scope_event UNPARAMETRIZED;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='deduplicator']" is clicked
     And selector ".create-name" is filled with "visual_scope_dedup"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_scope_input"
     Then selector ".create-processor-input [data-value='visual_scope_input']" exists
     When selector ".create-processor-input [data-value='visual_scope_input']" is clicked
@@ -393,8 +393,8 @@ Feature: Web console visual deduplicator and reorderer creation
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_reconnect_event (sequence I64, message STRING);
-      CREATE RELAY visual_reconnect_input SCHEMA visual_reconnect_event UNBRANCHED;
-      CREATE RELAY visual_reconnect_output SCHEMA visual_reconnect_event UNBRANCHED;
+      CREATE RELAY visual_reconnect_input SCHEMA visual_reconnect_event UNPARAMETRIZED;
+      CREATE RELAY visual_reconnect_output SCHEMA visual_reconnect_event UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "old_leader"
     And a node other than placeholder "old_leader" is saved as placeholder "new_leader"
@@ -405,7 +405,7 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='reorderer']" is clicked
     And selector ".create-name" is filled with "visual_reconnected_reorderer"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_reconnect_input"
     Then selector ".create-processor-input [data-value='visual_reconnect_input']" exists
     When selector ".create-processor-input [data-value='visual_reconnect_input']" is clicked

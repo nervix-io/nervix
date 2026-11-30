@@ -22,7 +22,7 @@ Feature: SQS emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -33,7 +33,7 @@ Feature: SQS emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -104,8 +104,8 @@ Feature: SQS emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY emitter_errors SCHEMA emitter_error UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -116,7 +116,7 @@ Feature: SQS emission
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -191,8 +191,8 @@ Feature: SQS emission
       CREATE WIRE JSON CODEC note_codec
       FROM WIRE SCHEMA note_wire
       TO SCHEMA note_event;
-      CREATE RELAY notes SCHEMA note_event UNBRANCHED;
-      CREATE RELAY emitter_errors SCHEMA emitter_error UNBRANCHED;
+      CREATE RELAY notes SCHEMA note_event UNPARAMETRIZED;
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -203,7 +203,7 @@ Feature: SQS emission
       ON QUIESCE DROP DECODE USING note_codec
       TO notes
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -276,7 +276,7 @@ Feature: SQS emission
       TO SCHEMA order_event;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY orders SCHEMA order_event BRANCHED BY by_tenant;
+      CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -288,7 +288,7 @@ Feature: SQS emission
       TIMESTAMP NOW
       TO orders
       INHERIT ALL
-      BRANCHED BY by_tenant
+      PARAMETRIZED BY by_tenant
       SET tenant = message.tenant
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
@@ -365,7 +365,7 @@ Feature: SQS emission
       TO SCHEMA order_event;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY orders SCHEMA order_event BRANCHED BY by_tenant;
+      CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -377,7 +377,7 @@ Feature: SQS emission
       TIMESTAMP NOW
       TO orders
       INHERIT ALL
-      BRANCHED BY by_tenant
+      PARAMETRIZED BY by_tenant
       SET tenant = message.tenant
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
@@ -455,8 +455,8 @@ Feature: SQS emission
       CREATE WIRE JSON CODEC order_codec
       FROM WIRE SCHEMA order_wire
       TO SCHEMA order_event;
-      CREATE RELAY orders SCHEMA order_event UNBRANCHED;
-      CREATE RELAY rejected_orders SCHEMA rejected_order UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
+      CREATE RELAY rejected_orders SCHEMA rejected_order UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -468,7 +468,7 @@ Feature: SQS emission
       TIMESTAMP NOW
       TO orders
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -555,7 +555,7 @@ Feature: SQS emission
       CREATE WIRE JSON CODEC reading_codec
       FROM WIRE SCHEMA reading_wire
       TO SCHEMA reading;
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -566,7 +566,7 @@ Feature: SQS emission
       ON QUIESCE DROP DECODE USING reading_codec
       TO readings
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -637,7 +637,7 @@ Feature: SQS emission
       CREATE WIRE JSON CODEC order_codec
       FROM WIRE SCHEMA order_wire
       TO SCHEMA order_event;
-      CREATE RELAY orders SCHEMA order_event UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -648,7 +648,7 @@ Feature: SQS emission
       ON QUIESCE DROP DECODE USING order_codec
       TO orders
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -712,7 +712,7 @@ Feature: SQS emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -723,7 +723,7 @@ Feature: SQS emission
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -783,8 +783,8 @@ Feature: SQS emission
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY failed_events SCHEMA failed_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
       CREATE VHOST edge sqs-give-up-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -792,7 +792,7 @@ Feature: SQS emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

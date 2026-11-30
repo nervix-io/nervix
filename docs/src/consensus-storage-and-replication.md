@@ -184,6 +184,11 @@ A crash or lost connection after durable application but before delivery of the 
 the client uncertain even though the command took effect; persistent administrative requests use
 their stable execution reference to join or retrieve that result.
 
+An activation log entry carries its admitted command reference. The state machine reads the
+signed decision and binding from that execution and stores the activation and the completed
+effect together. Consensus recovery and snapshot installation preserve that effect even when
+the license is later released and the activation's final reply is still being recorded.
+
 Transaction tombstone removal evaluates age and the current applying command records together in
 the state machine. An applying transaction request retains its finished target, and an applying
 ordinary command retains its internal transactions, including planning refresh attempts, by their
@@ -600,8 +605,8 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_26aaf598864f73e6_logs`, `raft_26aaf598864f73e6_meta`, `raft_26aaf598864f73e6_state` and
-`raft_26aaf598864f73e6_snapshots`, named by the stored-shape marker `26aaf598864f73e6` ([Keyspace
+`raft_302aed23ffcc425a_logs`, `raft_302aed23ffcc425a_meta`, `raft_302aed23ffcc425a_state` and
+`raft_302aed23ffcc425a_snapshots`, named by the stored-shape marker `302aed23ffcc425a` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -627,7 +632,7 @@ an ingestor body writes, an emitter's `INSTANCES` declaration, the `DURATION` ty
 duration literals expressions, subscription bindings and branch selections hold,
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
 whose signaling data exists only on its WebSockets variant, the branch partition count every
-resolved branch declaration of the committed schedule carries, and the partition epoch the
+resolved parametrization of the committed schedule carries, and the partition epoch the
 committed schedule records for every branch whose count changed. It identifies
 the current statement shape as well, which the statements a transaction keeps are stored in:
 `ALTER PARAMETRIZER` and `DESCRIBE INFERENCER` among those statements, a `SET LABELS` whose one edit
@@ -642,7 +647,7 @@ host, membership, runtime, shutdown, operational (trace export and web console p
 announcement keeps unrelated command variants within the inline payload-size bound. Record-family tag
 `g` holds the verdict about each lost run under its node's name: the run, the time it was recorded
 and the leader term that recorded it. Its state metadata
-requires the current `ClusterState` encoding, 66. The state carries the runtime publication
+requires the current `ClusterState` encoding, 68. The state carries the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster

@@ -7,7 +7,7 @@ Feature: MongoDB collection declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (value I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'mongodb://127.0.0.1:27017/events'
       };
@@ -32,7 +32,7 @@ Feature: MongoDB collection declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (value I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'mongodb://127.0.0.1:27017/events'
       };
@@ -68,7 +68,7 @@ Feature: MongoDB collection declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (value I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'mongodb://127.0.0.1:27017/events'
       };
@@ -117,7 +117,7 @@ Feature: MongoDB collection declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (value I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'mongodb://127.0.0.1:27017/events'
       };

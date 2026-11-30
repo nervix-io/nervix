@@ -17,7 +17,7 @@ Feature: Remote relay senders held back while relay memory is full
       CREATE WIRE JSON SCHEMA grant_hold_wire MODE STRICT ( event_id string );
       CREATE WIRE JSON CODEC grant_hold_codec
         FROM WIRE SCHEMA grant_hold_wire TO SCHEMA grant_hold_event;
-      CREATE RELAY grant_hold_records SCHEMA grant_hold_event UNBRANCHED;
+      CREATE RELAY grant_hold_records SCHEMA grant_hold_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT grant_hold_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -27,7 +27,7 @@ Feature: Remote relay senders held back while relay memory is full
           INSTANCES 1
           MODE NO ACK
           ON QUIESCE SUSPEND DECODE USING grant_hold_codec
-        TO grant_hold_records INHERIT ALL UNBRANCHED
+        TO grant_hold_records INHERIT ALL UNPARAMETRIZED
           FLUSH EACH 1s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER grant_hold_emitter
@@ -118,7 +118,7 @@ Feature: Remote relay senders held back while relay memory is full
       CREATE WIRE JSON SCHEMA storage_hold_wire MODE STRICT ( event_id string );
       CREATE WIRE JSON CODEC storage_hold_codec
         FROM WIRE SCHEMA storage_hold_wire TO SCHEMA storage_hold_event;
-      CREATE RELAY storage_hold_records SCHEMA storage_hold_event UNBRANCHED;
+      CREATE RELAY storage_hold_records SCHEMA storage_hold_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT storage_hold_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -128,7 +128,7 @@ Feature: Remote relay senders held back while relay memory is full
           INSTANCES 1
           MODE NO ACK
           ON QUIESCE SUSPEND DECODE USING storage_hold_codec
-        TO storage_hold_records INHERIT ALL UNBRANCHED
+        TO storage_hold_records INHERIT ALL UNPARAMETRIZED
           FLUSH EACH 1s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER storage_hold_emitter

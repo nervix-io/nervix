@@ -40,10 +40,10 @@ Feature: An emitter's error route reads the source row its route built the recor
       );
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY orders SCHEMA order BRANCHED BY tenants;
-      CREATE RELAY settings SCHEMA tenant_setting BRANCHED BY tenants
+      CREATE RELAY orders SCHEMA order PARAMETRIZED BY tenants;
+      CREATE RELAY settings SCHEMA tenant_setting PARAMETRIZED BY tenants
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY failed_orders SCHEMA failed_order BRANCHED BY tenants;
+      CREATE RELAY failed_orders SCHEMA failed_order PARAMETRIZED BY tenants;
       CREATE VHOST edge error-route-input-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT orders_endpoint ON edge PATH '/orders';
       CREATE HTTP ENDPOINT settings_endpoint ON edge PATH '/settings';
@@ -51,14 +51,14 @@ Feature: An emitter's error route reads the source row its route built the recor
         FROM orders_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING orders_codec
         TIMESTAMP NOW
-        TO orders INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR settings_in
         FROM settings_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING settings_codec
         TIMESTAMP NOW
-        TO settings INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO settings INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT push_out CONFIG {
@@ -159,15 +159,15 @@ Feature: An emitter's error route reads the source row its route built the recor
       );
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY orders SCHEMA order BRANCHED BY tenants;
-      CREATE RELAY failed_orders SCHEMA failed_order BRANCHED BY tenants;
+      CREATE RELAY orders SCHEMA order PARAMETRIZED BY tenants;
+      CREATE RELAY failed_orders SCHEMA failed_order PARAMETRIZED BY tenants;
       CREATE VHOST edge error-route-give-up-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT orders_endpoint ON edge PATH '/orders';
       CREATE HTTP ENDPOINT INGESTOR orders_in
         FROM orders_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING orders_codec
         TIMESTAMP NOW
-        TO orders INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_down CONFIG {
@@ -239,15 +239,15 @@ Feature: An emitter's error route reads the source row its route built the recor
       );
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY orders SCHEMA order BRANCHED BY tenants;
-      CREATE RELAY failed_orders SCHEMA failed_order BRANCHED BY tenants;
+      CREATE RELAY orders SCHEMA order PARAMETRIZED BY tenants;
+      CREATE RELAY failed_orders SCHEMA failed_order PARAMETRIZED BY tenants;
       CREATE VHOST edge error-route-refusal-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT orders_endpoint ON edge PATH '/orders';
       CREATE HTTP ENDPOINT INGESTOR orders_in
         FROM orders_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING orders_codec
         TIMESTAMP NOW
-        TO orders INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_out CONFIG {
@@ -316,14 +316,14 @@ Feature: An emitter's error route reads the source row its route built the recor
       );
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY orders SCHEMA incoming BRANCHED BY tenants;
-      CREATE RELAY failed_orders SCHEMA failed_order BRANCHED BY tenants;
+      CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
+      CREATE RELAY failed_orders SCHEMA failed_order PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders

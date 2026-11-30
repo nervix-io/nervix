@@ -39,9 +39,9 @@ Feature: IP address, network and URL functions
       CREATE JAQ JSON CODEC raw_endpoint_batch_codec
         TO SCHEMA raw_endpoint
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY raw_endpoints SCHEMA raw_endpoint UNBRANCHED;
-      CREATE RELAY address_views SCHEMA address_view UNBRANCHED;
-      CREATE RELAY url_views SCHEMA url_view UNBRANCHED;
+      CREATE RELAY raw_endpoints SCHEMA raw_endpoint UNPARAMETRIZED;
+      CREATE RELAY address_views SCHEMA address_view UNPARAMETRIZED;
+      CREATE RELAY url_views SCHEMA url_view UNPARAMETRIZED;
       CREATE VHOST edge network-values-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT endpoint_ingress ON edge PATH '/endpoints';
       CREATE HTTP ENDPOINT INGESTOR endpoint_ingestor
@@ -49,13 +49,13 @@ Feature: IP address, network and URL functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING raw_endpoint_batch_codec
         TO raw_endpoints
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION inspect_endpoints
         FROM raw_endpoints
-        UNBRANCHED
+        UNPARAMETRIZED
         TO address_views
           SET id = input.id,
               address = ip_from_string(input.address),
@@ -133,8 +133,8 @@ Feature: IP address, network and URL functions
       CREATE JAQ JSON CODEC raw_client_batch_codec
         TO SCHEMA raw_client
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY raw_clients SCHEMA raw_client UNBRANCHED;
-      CREATE RELAY internal_clients SCHEMA internal_client UNBRANCHED;
+      CREATE RELAY raw_clients SCHEMA raw_client UNPARAMETRIZED;
+      CREATE RELAY internal_clients SCHEMA internal_client UNPARAMETRIZED;
       CREATE VHOST edge network-filter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT client_ingress ON edge PATH '/clients';
       CREATE HTTP ENDPOINT INGESTOR client_ingestor
@@ -142,13 +142,13 @@ Feature: IP address, network and URL functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING raw_client_batch_codec
         TO raw_clients
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION select_internal_clients
         FROM raw_clients
-        UNBRANCHED
+        UNPARAMETRIZED
         TO internal_clients
           SET id = input.id,
               client = ip_from_string(input.client)
@@ -215,10 +215,10 @@ Feature: IP address, network and URL functions
       CREATE JAQ JSON CODEC raw_probe_batch_codec
         TO SCHEMA raw_probe
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY raw_probes SCHEMA raw_probe UNBRANCHED;
-      CREATE RELAY strict_probes SCHEMA strict_probe UNBRANCHED;
-      CREATE RELAY guarded_probes SCHEMA guarded_probe UNBRANCHED;
-      CREATE RELAY probe_errors SCHEMA probe_error UNBRANCHED;
+      CREATE RELAY raw_probes SCHEMA raw_probe UNPARAMETRIZED;
+      CREATE RELAY strict_probes SCHEMA strict_probe UNPARAMETRIZED;
+      CREATE RELAY guarded_probes SCHEMA guarded_probe UNPARAMETRIZED;
+      CREATE RELAY probe_errors SCHEMA probe_error UNPARAMETRIZED;
       CREATE VHOST edge network-errors-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT probe_ingress ON edge PATH '/probes';
       CREATE HTTP ENDPOINT INGESTOR probe_ingestor
@@ -226,13 +226,13 @@ Feature: IP address, network and URL functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING raw_probe_batch_codec
         TO raw_probes
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION probe_networks
         FROM raw_probes
-        UNBRANCHED
+        UNPARAMETRIZED
         TO strict_probes
           SET id = input.id,
               subnet = ip_trunc(ip_from_string(input.address), input.prefix),
@@ -316,8 +316,8 @@ Feature: IP address, network and URL functions
       CREATE JAQ JSON CODEC secret_visit_codec
         TO SCHEMA secret_visit
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY secret_visits SCHEMA secret_visit UNBRANCHED;
-      CREATE RELAY visit_facts SCHEMA visit_facts UNBRANCHED;
+      CREATE RELAY secret_visits SCHEMA secret_visit UNPARAMETRIZED;
+      CREATE RELAY visit_facts SCHEMA visit_facts UNPARAMETRIZED;
       CREATE VHOST edge network-sensitive-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visit_ingress ON edge PATH '/visits';
       CREATE HTTP ENDPOINT INGESTOR visit_ingestor
@@ -325,13 +325,13 @@ Feature: IP address, network and URL functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING secret_visit_codec
         TO secret_visits
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION summarize_visits
         FROM secret_visits
-        UNBRANCHED
+        UNPARAMETRIZED
         TO visit_facts
           SET id = input.id,
               subnet = ip_to_string(ip_trunc(ip_from_string(input.client), 24)),
@@ -377,11 +377,11 @@ Feature: IP address, network and URL functions
         id STRING,
         internal BOOL
       );
-      CREATE RELAY raw_clients SCHEMA raw_client UNBRANCHED;
-      CREATE RELAY client_classes SCHEMA client_class UNBRANCHED;
+      CREATE RELAY raw_clients SCHEMA raw_client UNPARAMETRIZED;
+      CREATE RELAY client_classes SCHEMA client_class UNPARAMETRIZED;
       CREATE JUNCTION classify_clients
         FROM raw_clients
-        UNBRANCHED
+        UNPARAMETRIZED
         TO client_classes
           SET id = input.id,
               internal = <membership>

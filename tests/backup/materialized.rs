@@ -26,14 +26,14 @@ async fn when_materialized_workload_is_created(world: &mut ScenarioWorld, relays
          CREATE SCHEMA tenant_key ( tenant STRING );
          CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
          CREATE SCHEMA summary ( tenant STRING, relay STRING, length I64, round I64 );
-         CREATE RELAY summaries SCHEMA summary BRANCHED BY by_tenant;"
+         CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;"
     );
     for index in 0..relays {
         commands.push_str(&format!(
-            "CREATE RELAY state_{index} SCHEMA event BRANCHED BY by_tenant WITH MATERIALIZED \
+            "CREATE RELAY state_{index} SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED \
              STATE LAST BY TIMESTAMP;
              CREATE GENERATOR produce_{index} USING MATERIALIZED STATE state_{index} EACH 100ms \
-             BRANCHED BY by_tenant
+             PARAMETRIZED BY by_tenant
                TO summaries SET tenant = branch.tenant, relay = \"state_{index}\", length = \
              octet_length(relay_state.state_{index}.value), round = \
              relay_state.state_{index}.round
@@ -46,8 +46,8 @@ async fn when_materialized_workload_is_created(world: &mut ScenarioWorld, relays
     );
     for index in 0..relays {
         commands.push_str(&format!(
-            "TO state_{index} INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG "
+            "TO state_{index} INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant \
+             FLUSH IMMEDIATE ON MESSAGE ERROR LOG "
         ));
     }
     commands.push_str("ON GENERAL ERROR LOG; START;");

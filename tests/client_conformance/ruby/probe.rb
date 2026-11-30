@@ -992,7 +992,7 @@ module Probe
     license.units.fetch(0).sections.each do |section|
       fields(section.schema, PART_ROWS).each { |field| report(field.line("INSPECTION license #{section.name}")) }
     end
-    execution = session.native.prepare('SHOW RELAY events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;')
+    execution = session.native.prepare('SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;')
     outcome = session.native.execute(execution)
     inspection = outcome.state_inspection
     raise 'inspection domain' unless inspection.domain == ENV.fetch('NERVIX_PROBE_DOMAIN')
@@ -1026,7 +1026,7 @@ module Probe
     second = session.native.execute(session.native.prepare(query + " AFTER '#{token}' FORMAT JSON;")).state_inspection
     raise 'continuation page' unless second.continuation.nil? && second.counts.rows == 2 && second.units.fetch(0).sections.fetch(0).frames.fetch(0).row_count == 1
     raise 'distinct redacted pages' unless first.json != second.json && !first.json.include?('alpha-private') && !first.json.include?('first-private')
-    report('INSPECTION branched rows=2 pages=2')
+    report('INSPECTION parametrized rows=2 pages=2')
     session.close
     outcome = refused_outcome = first = second = unit = section = frame = nil
     GC.start

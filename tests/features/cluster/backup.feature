@@ -7,7 +7,7 @@ Feature: Configuration backup into a public archive
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -101,12 +101,12 @@ Feature: Configuration backup into a public archive
       CREATE SCHEMA event ( id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge backup-other-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
@@ -150,13 +150,13 @@ Feature: Configuration backup into a public archive
       CREATE SCHEMA event ( id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT drop_nats CONFIG { 'addr' = '{{nats_addr}}' };
       CREATE NATS SUBJECT INGESTOR event_ingestor FROM drop_nats
         SUBJECT 'backup_drop_{{test_id}}' QUEUE GROUP 'backup_drop_group_{{test_id}}'
         INSTANCES 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION events_subscription TO events;
@@ -200,10 +200,10 @@ Feature: Configuration backup into a public archive
       CREATE SCHEMA wait_event ( id I64, source STRING );
       CREATE WIRE JSON SCHEMA wait_event_wire MODE STRICT ( id integer, source string );
       CREATE WIRE JSON CODEC wait_event_codec FROM WIRE SCHEMA wait_event_wire TO SCHEMA wait_event;
-      CREATE RELAY wait_state SCHEMA wait_event UNBRANCHED
+      CREATE RELAY wait_state SCHEMA wait_event UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY waiting_input SCHEMA wait_event UNBRANCHED;
-      CREATE RELAY waiting_output SCHEMA wait_event UNBRANCHED;
+      CREATE RELAY waiting_input SCHEMA wait_event UNPARAMETRIZED;
+      CREATE RELAY waiting_output SCHEMA wait_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT wait_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -212,7 +212,7 @@ Feature: Configuration backup into a public archive
           OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 5m
             RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING wait_event_codec
-        TO waiting_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO waiting_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE VHOST edge backup-wait-{{test_id}}.example.com;
@@ -220,10 +220,10 @@ Feature: Configuration backup into a public archive
       CREATE HTTP ENDPOINT INGESTOR wait_state_ingestor
         FROM wait_state_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wait_event_codec
-        TO wait_state INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO wait_state INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION wait_for_state FROM waiting_input UNBRANCHED
+      CREATE JUNCTION wait_for_state FROM waiting_input UNPARAMETRIZED
         USING MATERIALIZED STATE wait_state REQUIRED WAIT
         TO waiting_output INHERIT ALL
           SET source = relay_state.wait_state.source
@@ -280,10 +280,10 @@ Feature: Configuration backup into a public archive
       CREATE SCHEMA wait_event ( id I64, source STRING );
       CREATE WIRE JSON SCHEMA wait_event_wire MODE STRICT ( id integer, source string );
       CREATE WIRE JSON CODEC wait_event_codec FROM WIRE SCHEMA wait_event_wire TO SCHEMA wait_event;
-      CREATE RELAY wait_state SCHEMA wait_event UNBRANCHED
+      CREATE RELAY wait_state SCHEMA wait_event UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY waiting_input SCHEMA wait_event UNBRANCHED;
-      CREATE RELAY waiting_output SCHEMA wait_event UNBRANCHED;
+      CREATE RELAY waiting_input SCHEMA wait_event UNPARAMETRIZED;
+      CREATE RELAY waiting_output SCHEMA wait_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT wait_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -292,7 +292,7 @@ Feature: Configuration backup into a public archive
           OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 5m
             RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING wait_event_codec
-        TO waiting_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO waiting_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE VHOST edge backup-slow-wait-{{test_id}}.example.com;
@@ -300,10 +300,10 @@ Feature: Configuration backup into a public archive
       CREATE HTTP ENDPOINT INGESTOR wait_state_ingestor
         FROM wait_state_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wait_event_codec
-        TO wait_state INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO wait_state INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION wait_for_state FROM waiting_input UNBRANCHED
+      CREATE JUNCTION wait_for_state FROM waiting_input UNPARAMETRIZED
         USING MATERIALIZED STATE wait_state REQUIRED WAIT
         TO waiting_output INHERIT ALL
           SET source = relay_state.wait_state.source
@@ -350,17 +350,17 @@ Feature: Configuration backup into a public archive
       CREATE SCHEMA held_event ( id I64, source STRING );
       CREATE WIRE JSON SCHEMA held_event_wire MODE STRICT ( id integer, source string );
       CREATE WIRE JSON CODEC held_event_codec FROM WIRE SCHEMA held_event_wire TO SCHEMA held_event;
-      CREATE RELAY held_input SCHEMA held_event UNBRANCHED;
-      CREATE RELAY held_output SCHEMA held_event UNBRANCHED;
+      CREATE RELAY held_input SCHEMA held_event UNPARAMETRIZED;
+      CREATE RELAY held_output SCHEMA held_event UNPARAMETRIZED;
       CREATE VHOST edge backup-held-installation-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT held_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR held_ingestor
         FROM held_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING held_event_codec
-        TO held_input INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO held_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION held_forward FROM held_input UNBRANCHED
+      CREATE JUNCTION held_forward FROM held_input UNPARAMETRIZED
         TO held_output INHERIT ALL
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION held_output_seen TO held_output;
@@ -407,12 +407,12 @@ Feature: Configuration backup into a public archive
       CREATE SCHEMA event (event_id STRING);
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge backup-stalled-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api_client CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
@@ -468,12 +468,12 @@ Feature: Configuration backup into a public archive
       CREATE SCHEMA event (event_id STRING);
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge backup-slow-pause-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api_client CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
@@ -516,7 +516,7 @@ Feature: Configuration backup into a public archive
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( id I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -551,7 +551,7 @@ Feature: Configuration backup into a public archive
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( id I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -588,7 +588,7 @@ Feature: Configuration backup into a public archive
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( id I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -627,8 +627,8 @@ Feature: Configuration backup into a public archive
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY raw_metrics SCHEMA metric BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY filtered_metrics SCHEMA metric BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -639,7 +639,7 @@ Feature: Configuration backup into a public archive
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO raw_metrics
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -650,7 +650,7 @@ Feature: Configuration backup into a public archive
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET value = value, tenant = tenant
         ON MESSAGE ERROR LOG
@@ -741,7 +741,7 @@ Feature: Configuration backup into a public archive
     And backup archives "before-stale.nvxb" and "after-stale.nvxb" have identical materialized generations
 
   Scenario Outline: A quiesced backup omits guest checkpoints after WASM branch TTL eviction
-    Given branched relay expiration scan interval is configured as "100ms"
+    Given branch expiration scan interval is configured as "100ms"
     And Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "10m"
     And a <cluster_size> node nervix cluster is started
@@ -761,8 +761,8 @@ Feature: Configuration backup into a public archive
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5s;
-      CREATE RELAY raw_metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY filtered_metrics SCHEMA metric BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -773,7 +773,7 @@ Feature: Configuration backup into a public archive
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO raw_metrics
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -784,7 +784,7 @@ Feature: Configuration backup into a public archive
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET value = value, tenant = tenant
         ON MESSAGE ERROR LOG
@@ -865,8 +865,8 @@ Feature: Configuration backup into a public archive
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY raw_metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY filtered_metrics SCHEMA metric BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -877,7 +877,7 @@ Feature: Configuration backup into a public archive
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO raw_metrics
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -888,7 +888,7 @@ Feature: Configuration backup into a public archive
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET value = value, tenant = tenant
         ON MESSAGE ERROR LOG
@@ -1056,9 +1056,9 @@ Feature: Configuration backup into a public archive
       CREATE RESOURCE proto;
       UPLOAD RESOURCE proto VERSION '{{proto_dir}}';
       CREATE SCHEMA order_event ( id I64, amount F64 );
-      CREATE RELAY orders SCHEMA order_event UNBRANCHED;
-      CREATE RELAY large_orders SCHEMA order_event UNBRANCHED;
-      CREATE JUNCTION large_order_filter FROM orders UNBRANCHED TO large_orders INHERIT ALL WHERE output.amount > 100.0 FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
+      CREATE RELAY large_orders SCHEMA order_event UNPARAMETRIZED;
+      CREATE JUNCTION large_order_filter FROM orders UNPARAMETRIZED TO large_orders INHERIT ALL WHERE output.amount > 100.0 FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "cluster" from node "{{leader}}" into "cluster.nvxb" reporting JSON
@@ -1066,9 +1066,9 @@ Feature: Configuration backup into a public archive
     And backup archive "cluster.nvxb" holds for domain "{{domain}}" exactly the models these Plexus commands create
       """
       CREATE SCHEMA order_event ( id I64, amount F64 );
-      CREATE RELAY orders SCHEMA order_event UNBRANCHED;
-      CREATE RELAY large_orders SCHEMA order_event UNBRANCHED;
-      CREATE JUNCTION large_order_filter FROM orders UNBRANCHED TO large_orders INHERIT ALL WHERE output.amount > 100.0 FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
+      CREATE RELAY large_orders SCHEMA order_event UNPARAMETRIZED;
+      CREATE JUNCTION large_order_filter FROM orders UNPARAMETRIZED TO large_orders INHERIT ALL WHERE output.amount > 100.0 FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       """
     When the CLI describes backup archive "cluster.nvxb" as json
     Then the described backup lists the scenario user
@@ -1243,26 +1243,26 @@ Feature: Configuration backup into a public archive
     Given client "writer" is connected to the leader node
     When client "writer" begins executing these Plexus commands in the background
       """
-      CREATE RELAY burst_1 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_2 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_3 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_4 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_5 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_6 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_7 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_8 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_9 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_10 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_11 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_12 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_13 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_14 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_15 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_16 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_17 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_18 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_19 SCHEMA burst_event UNBRANCHED;
-      CREATE RELAY burst_20 SCHEMA burst_event UNBRANCHED;
+      CREATE RELAY burst_1 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_2 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_3 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_4 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_5 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_6 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_7 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_8 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_9 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_10 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_11 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_12 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_13 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_14 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_15 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_16 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_17 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_18 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_19 SCHEMA burst_event UNPARAMETRIZED;
+      CREATE RELAY burst_20 SCHEMA burst_event UNPARAMETRIZED;
       """
     And the CLI backs up "cluster --without-state" from node "{{leader}}" into "concurrent.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"

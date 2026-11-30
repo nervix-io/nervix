@@ -12,7 +12,7 @@ Feature: Altering emitters
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter_a CONFIG {
         'addr' = 'tcp://127.0.0.1:63001',
         'bind' = 'false'
@@ -66,13 +66,13 @@ Feature: Altering emitters
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-emitter-flush.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED
+        TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
@@ -122,13 +122,13 @@ Feature: Altering emitters
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-emitter-swap.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED
+        TO outgoing INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT emitter_a CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
@@ -189,15 +189,15 @@ Feature: Altering emitters
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
-      CREATE RELAY replacement SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY replacement SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-emitter-swap.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
-        TO replacement INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO replacement INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT emitter_a CONFIG {
         'addr' = '{{zeromq_emit_addr}}',

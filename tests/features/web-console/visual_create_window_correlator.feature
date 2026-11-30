@@ -13,13 +13,13 @@ Feature: Web console visual window processor and correlator creation
       CREATE PARAMETRIZER visual_window_tenant SCHEMA visual_window_key TTL 5m;
       CREATE JAQ JSON CODEC visual_window_codec TO SCHEMA visual_window_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY visual_window_input SCHEMA visual_window_event BRANCHED BY visual_window_tenant;
-      CREATE RELAY visual_window_output SCHEMA visual_window_summary BRANCHED BY visual_window_tenant;
+      CREATE RELAY visual_window_input SCHEMA visual_window_event PARAMETRIZED BY visual_window_tenant;
+      CREATE RELAY visual_window_output SCHEMA visual_window_summary PARAMETRIZED BY visual_window_tenant;
       CREATE VHOST visual_window_host window-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_window_endpoint ON visual_window_host PATH '/window';
       CREATE HTTP ENDPOINT INGESTOR visual_window_ingestor FROM visual_window_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_window_codec
-        TO visual_window_input INHERIT ALL BRANCHED BY visual_window_tenant SET tenant = message.tenant
+        TO visual_window_input INHERIT ALL PARAMETRIZED BY visual_window_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
@@ -28,7 +28,7 @@ Feature: Web console visual window processor and correlator creation
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='window-processor']" is clicked
     And selector ".create-name" is filled with "visual_window_stage"
-    And selector ".create-processor-branching [data-branch='named']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='parametrized']" is clicked
     And selector ".create-processor-parametrizer .create-choice-search" is filled with "visual_window_tenant"
     Then selector ".create-processor-parametrizer [data-value='visual_window_tenant']" exists
     When selector ".create-processor-parametrizer [data-value='visual_window_tenant']" is clicked
@@ -77,7 +77,7 @@ Feature: Web console visual window processor and correlator creation
     When selector ".create-window-input-fields [data-value='latency']" is clicked
     And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE WINDOW PROCESSOR visual_window_stage"
-    And selector ".create-preview" contains "WIDTH 3 MESSAGES STEP 3 MESSAGES BRANCHED BY visual_window_tenant"
+    And selector ".create-preview" contains "WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY visual_window_tenant"
     And selector ".create-preview" contains "SET tenant = first(input.tenant), samples = count(input.latency), total = sum(input.latency), spread = max(input.latency) - min(input.latency)"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
@@ -126,21 +126,21 @@ Feature: Web console visual window processor and correlator creation
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE JAQ JSON CODEC visual_payment_codec TO SCHEMA visual_payment_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY visual_orders SCHEMA visual_order_event BRANCHED BY visual_correlate_tenant;
-      CREATE RELAY visual_payments SCHEMA visual_payment_event BRANCHED BY visual_correlate_tenant;
-      CREATE RELAY visual_paid_orders SCHEMA visual_paid_order BRANCHED BY visual_correlate_tenant;
-      CREATE RELAY visual_unpaid_orders SCHEMA visual_order_event BRANCHED BY visual_correlate_tenant;
+      CREATE RELAY visual_orders SCHEMA visual_order_event PARAMETRIZED BY visual_correlate_tenant;
+      CREATE RELAY visual_payments SCHEMA visual_payment_event PARAMETRIZED BY visual_correlate_tenant;
+      CREATE RELAY visual_paid_orders SCHEMA visual_paid_order PARAMETRIZED BY visual_correlate_tenant;
+      CREATE RELAY visual_unpaid_orders SCHEMA visual_order_event PARAMETRIZED BY visual_correlate_tenant;
       CREATE VHOST visual_correlate_host correlate-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_orders_endpoint ON visual_correlate_host PATH '/orders';
       CREATE HTTP ENDPOINT visual_payments_endpoint ON visual_correlate_host PATH '/payments';
       CREATE HTTP ENDPOINT INGESTOR visual_orders_ingestor FROM visual_orders_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_order_codec
-        TO visual_orders INHERIT ALL BRANCHED BY visual_correlate_tenant SET tenant = message.tenant
+        TO visual_orders INHERIT ALL PARAMETRIZED BY visual_correlate_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR visual_payments_ingestor FROM visual_payments_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_payment_codec
-        TO visual_payments INHERIT ALL BRANCHED BY visual_correlate_tenant SET tenant = message.tenant
+        TO visual_payments INHERIT ALL PARAMETRIZED BY visual_correlate_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
@@ -151,7 +151,7 @@ Feature: Web console visual window processor and correlator creation
     And selector ".create-name" is filled with "visual_correlate_stage"
     # A correlator filters each side on its own and has no node-wide filter.
     Then selector ".create-processor-filter" does not exist
-    When selector ".create-processor-branching [data-branch='named']" is clicked
+    When selector ".create-processor-parametrization [data-parametrization='parametrized']" is clicked
     And selector ".create-processor-parametrizer .create-choice-search" is filled with "visual_correlate_tenant"
     Then selector ".create-processor-parametrizer [data-value='visual_correlate_tenant']" exists
     When selector ".create-processor-parametrizer [data-value='visual_correlate_tenant']" is clicked
@@ -211,7 +211,7 @@ Feature: Web console visual window processor and correlator creation
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
     And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE CORRELATOR visual_correlate_stage"
-    And selector ".create-preview" contains "LEFT FROM visual_orders RIGHT FROM visual_payments ATTACHED CORRELATE WHERE left.order_id = right.order_id MATCH EARLIEST MAX TIME 10s ON CORRELATION TIMEOUT SEND TO visual_unpaid_orders, DROP BRANCHED BY visual_correlate_tenant"
+    And selector ".create-preview" contains "LEFT FROM visual_orders RIGHT FROM visual_payments ATTACHED CORRELATE WHERE left.order_id = right.order_id MATCH EARLIEST MAX TIME 10s ON CORRELATION TIMEOUT SEND TO visual_unpaid_orders, DROP PARAMETRIZED BY visual_correlate_tenant"
     And selector ".create-preview" contains "SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount FLUSH IMMEDIATE"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
@@ -260,15 +260,15 @@ Feature: Web console visual window processor and correlator creation
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_bounds_event (tenant STRING, latency I64);
       CREATE SCHEMA visual_bounds_summary (samples I64, total I64);
-      CREATE RELAY visual_bounds_input SCHEMA visual_bounds_event UNBRANCHED;
-      CREATE RELAY visual_bounds_output SCHEMA visual_bounds_summary UNBRANCHED;
+      CREATE RELAY visual_bounds_input SCHEMA visual_bounds_event UNPARAMETRIZED;
+      CREATE RELAY visual_bounds_output SCHEMA visual_bounds_summary UNPARAMETRIZED;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='window-processor']" is clicked
     And selector ".create-name" is filled with "visual_bounds_window"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_bounds_input"
     Then selector ".create-processor-input [data-value='visual_bounds_input']" exists
     When selector ".create-processor-input [data-value='visual_bounds_input']" is clicked
@@ -315,7 +315,7 @@ Feature: Web console visual window processor and correlator creation
     Then selector ".create-window-input-fields [data-value='latency']" exists
     When selector ".create-window-input-fields [data-value='latency']" is clicked
     And selector ".create-processor-route-where" is filled with "output.samples > 1"
-    Then selector ".create-preview" contains "WIDTH 10s DURATION STEP 5s DURATION MAX STATE SIZE 1048576B UNBRANCHED"
+    Then selector ".create-preview" contains "WIDTH 10s DURATION STEP 5s DURATION MAX STATE SIZE 1048576B UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -334,18 +334,18 @@ Feature: Web console visual window processor and correlator creation
       CREATE SCHEMA visual_check_order (order_id STRING, item STRING);
       CREATE SCHEMA visual_check_payment (order_id STRING, amount I64);
       CREATE SCHEMA visual_check_paid (order_id STRING, amount I64);
-      CREATE RELAY visual_check_orders SCHEMA visual_check_order UNBRANCHED;
-      CREATE RELAY visual_check_payments SCHEMA visual_check_payment UNBRANCHED;
-      CREATE RELAY visual_check_refunds SCHEMA visual_check_payment UNBRANCHED;
-      CREATE RELAY visual_check_unmatched SCHEMA visual_check_payment UNBRANCHED;
-      CREATE RELAY visual_check_paid_orders SCHEMA visual_check_paid UNBRANCHED;
+      CREATE RELAY visual_check_orders SCHEMA visual_check_order UNPARAMETRIZED;
+      CREATE RELAY visual_check_payments SCHEMA visual_check_payment UNPARAMETRIZED;
+      CREATE RELAY visual_check_refunds SCHEMA visual_check_payment UNPARAMETRIZED;
+      CREATE RELAY visual_check_unmatched SCHEMA visual_check_payment UNPARAMETRIZED;
+      CREATE RELAY visual_check_paid_orders SCHEMA visual_check_paid UNPARAMETRIZED;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='correlator']" is clicked
     And selector ".create-name" is filled with "visual_check_correlator"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_check_orders"
     Then selector ".create-processor-input [data-value='visual_check_orders']" exists
     When selector ".create-processor-input [data-value='visual_check_orders']" is clicked
@@ -405,7 +405,7 @@ Feature: Web console visual window processor and correlator creation
     Then selector ".create-status" contains "Failed"
     And selector ".create-error" contains "visual_check_correlator"
     When selector ".create-processor-output-assignments .create-processor-assignment-row:first-of-type .create-processor-assignment-expression" is filled with "left.order_id"
-    Then selector ".create-preview" contains "RIGHT FROM visual_check_payments, visual_check_refunds ATTACHED CORRELATE WHERE left.order_id = right.order_id MATCH LATEST MAX TIME 30s ON CORRELATION TIMEOUT DROP, SEND TO visual_check_unmatched UNBRANCHED"
+    Then selector ".create-preview" contains "RIGHT FROM visual_check_payments, visual_check_refunds ATTACHED CORRELATE WHERE left.order_id = right.order_id MATCH LATEST MAX TIME 30s ON CORRELATION TIMEOUT DROP, SEND TO visual_check_unmatched UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -429,12 +429,12 @@ Feature: Web console visual window processor and correlator creation
     When selector ".prompt-row input" is filled with "BEGIN;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".prompt-row" contains "{{domain}} tx"
-    When selector ".prompt-row input" is filled with "CREATE RELAY visual_staged_events SCHEMA visual_staged_event UNBRANCHED;"
+    When selector ".prompt-row input" is filled with "CREATE RELAY visual_staged_events SCHEMA visual_staged_event UNPARAMETRIZED;"
     And selector ".prompt-row input" is pressed with "Enter"
     And selector ".transaction-indicator" is clicked
     Then selector ".transaction-inspector .inspector-summary" contains "1 accepted"
     When selector ".transaction-inspector button[aria-label='Close transaction inspector']" is clicked
-    And selector ".prompt-row input" is filled with "CREATE RELAY visual_staged_summaries SCHEMA visual_staged_summary UNBRANCHED;"
+    And selector ".prompt-row input" is filled with "CREATE RELAY visual_staged_summaries SCHEMA visual_staged_summary UNPARAMETRIZED;"
     And selector ".prompt-row input" is pressed with "Enter"
     And selector ".transaction-indicator" is clicked
     Then selector ".transaction-inspector .inspector-summary" contains "2 accepted"
@@ -442,7 +442,7 @@ Feature: Web console visual window processor and correlator creation
     And selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='window-processor']" is clicked
     And selector ".create-name" is filled with "visual_staged_window"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_staged_events"
     Then selector ".create-processor-input [data-value='visual_staged_events']" exists
     When selector ".create-processor-input [data-value='visual_staged_events']" is clicked
@@ -460,7 +460,7 @@ Feature: Web console visual window processor and correlator creation
     Then selector ".create-window-input-fields [data-value='latency']" exists
     When selector ".create-window-input-fields [data-value='latency']" is clicked
     And selector ".create-processor-message-error [data-error='log']" is clicked
-    Then selector ".create-preview" contains "WIDTH 10 MESSAGES 1m DURATION STEP 5 MESSAGES UNBRANCHED"
+    Then selector ".create-preview" contains "WIDTH 10 MESSAGES 1m DURATION STEP 5 MESSAGES UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
     When selector ".create-close" is clicked
@@ -486,20 +486,20 @@ Feature: Web console visual window processor and correlator creation
       CREATE UNPACED DOMAIN {{home}}_other;
       CREATE SCHEMA visual_stale_order (order_id STRING);
       CREATE SCHEMA visual_stale_payment (order_id STRING, amount I64);
-      CREATE RELAY visual_stale_orders SCHEMA visual_stale_order UNBRANCHED;
-      CREATE RELAY visual_stale_payments SCHEMA visual_stale_payment UNBRANCHED;
-      CREATE RELAY visual_stale_unpaid SCHEMA visual_stale_order UNBRANCHED;
-      CREATE RELAY visual_stale_paid SCHEMA visual_stale_payment UNBRANCHED;
+      CREATE RELAY visual_stale_orders SCHEMA visual_stale_order UNPARAMETRIZED;
+      CREATE RELAY visual_stale_payments SCHEMA visual_stale_payment UNPARAMETRIZED;
+      CREATE RELAY visual_stale_unpaid SCHEMA visual_stale_order UNPARAMETRIZED;
+      CREATE RELAY visual_stale_paid SCHEMA visual_stale_payment UNPARAMETRIZED;
       """
     Given the active domain is "{{home}}_other"
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA visual_stale_order (order_id STRING);
       CREATE SCHEMA visual_stale_payment (order_id STRING, amount I64);
-      CREATE RELAY visual_stale_orders SCHEMA visual_stale_order UNBRANCHED;
-      CREATE RELAY visual_stale_payments SCHEMA visual_stale_payment UNBRANCHED;
-      CREATE RELAY visual_stale_unpaid SCHEMA visual_stale_order UNBRANCHED;
-      CREATE RELAY visual_stale_paid SCHEMA visual_stale_payment UNBRANCHED;
+      CREATE RELAY visual_stale_orders SCHEMA visual_stale_order UNPARAMETRIZED;
+      CREATE RELAY visual_stale_payments SCHEMA visual_stale_payment UNPARAMETRIZED;
+      CREATE RELAY visual_stale_unpaid SCHEMA visual_stale_order UNPARAMETRIZED;
+      CREATE RELAY visual_stale_paid SCHEMA visual_stale_payment UNPARAMETRIZED;
       """
     Given the active domain is "{{home}}"
     When the web console is opened on the leader node
@@ -507,7 +507,7 @@ Feature: Web console visual window processor and correlator creation
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='correlator']" is clicked
     And selector ".create-name" is filled with "visual_stale_correlator"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_stale_orders"
     Then selector ".create-processor-input [data-value='visual_stale_orders']" exists
     When selector ".create-processor-input [data-value='visual_stale_orders']" is clicked
@@ -575,10 +575,10 @@ Feature: Web console visual window processor and correlator creation
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_follow_order (order_id STRING);
       CREATE SCHEMA visual_follow_payment (order_id STRING, amount I64);
-      CREATE RELAY visual_follow_orders SCHEMA visual_follow_order UNBRANCHED;
-      CREATE RELAY visual_follow_payments SCHEMA visual_follow_payment UNBRANCHED;
-      CREATE RELAY visual_follow_unpaid SCHEMA visual_follow_order UNBRANCHED;
-      CREATE RELAY visual_follow_paid SCHEMA visual_follow_payment UNBRANCHED;
+      CREATE RELAY visual_follow_orders SCHEMA visual_follow_order UNPARAMETRIZED;
+      CREATE RELAY visual_follow_payments SCHEMA visual_follow_payment UNPARAMETRIZED;
+      CREATE RELAY visual_follow_unpaid SCHEMA visual_follow_order UNPARAMETRIZED;
+      CREATE RELAY visual_follow_paid SCHEMA visual_follow_payment UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "old_leader"
     And a node other than placeholder "old_leader" is saved as placeholder "new_leader"
@@ -589,7 +589,7 @@ Feature: Web console visual window processor and correlator creation
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='correlator']" is clicked
     And selector ".create-name" is filled with "visual_follow_correlator"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_follow_orders"
     Then selector ".create-processor-input [data-value='visual_follow_orders']" exists
     When selector ".create-processor-input [data-value='visual_follow_orders']" is clicked

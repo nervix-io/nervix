@@ -59,7 +59,7 @@ pub(super) struct UnfoldingDomain {
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     delivered: RelaySubscriptionReceiver<RelayRecordBatch>,
-    /// The branched entrypoints the hosts this fixture made feed.
+    /// The parametrized entrypoints the hosts this fixture made feed.
     entrypoints: Vec<Arc<IngestorRouteRuntime>>,
 }
 
@@ -89,7 +89,7 @@ impl UnfoldingDomain {
                     sensitive: false,
                 }],
             })),
-            ResolvedBranching::unbranched(),
+            ResolvedParametrization::unparametrized(),
         );
         let delivered = runtime
             .subscribe_stream(&domain, &named("events"), &subscriber)
@@ -179,13 +179,13 @@ impl UnfoldingDomain {
             output_routes,
             filter_where,
             rate_limit,
-            branched_templates,
+            parametrized_templates,
             metrics,
         } = dependencies;
-        let entrypoints = self.runtime.start_branched_entrypoint_runtimes(
+        let entrypoints = self.runtime.start_parametrized_entrypoint_runtimes(
             &self.domain,
             &ModelName::from(&self.ingestor),
-            branched_templates,
+            parametrized_templates,
         );
         self.entrypoints.extend(entrypoints.runtimes);
         RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
@@ -199,7 +199,7 @@ impl UnfoldingDomain {
             filter_where,
             codec,
             metrics,
-            branched_senders: entrypoints.senders,
+            parametrized_senders: entrypoints.senders,
             quiesce,
             shutdown,
             unit: Unit::SINGLE,

@@ -25,7 +25,7 @@ Feature: Postgres emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -37,7 +37,7 @@ Feature: Postgres emission
         TIMESTAMP NOW
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -104,7 +104,7 @@ Feature: Postgres emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -115,7 +115,7 @@ Feature: Postgres emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -189,8 +189,8 @@ Feature: Postgres emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY emitter_errors SCHEMA emitter_error UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -201,7 +201,7 @@ Feature: Postgres emission
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -305,10 +305,10 @@ Feature: Postgres emission
       );
       CREATE JAQ JSON CODEC notification_codec TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY first_notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY second_notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY emitter_errors SCHEMA emitter_error UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY first_notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY second_notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT poison_ingress ON edge PATH '/poison';
       CREATE HTTP ENDPOINT first_ingress ON edge PATH '/first';
@@ -316,17 +316,17 @@ Feature: Postgres emission
       CREATE HTTP ENDPOINT INGESTOR http_poison
         FROM poison_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
+        TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR http_first
         FROM first_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO first_notifications INHERIT ALL UNBRANCHED
+        TO first_notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR http_second
         FROM second_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO second_notifications INHERIT ALL UNBRANCHED
+        TO second_notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE POSTGRES CLIENT postgres_shared
         POOL SIZE MIN 1 MAX 1
@@ -438,8 +438,8 @@ Feature: Postgres emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY emitter_errors SCHEMA emitter_error UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -450,7 +450,7 @@ Feature: Postgres emission
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -520,7 +520,7 @@ Feature: Postgres emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-cucumber-postgres-batch-{{test_id}}'
@@ -530,7 +530,7 @@ Feature: Postgres emission
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;

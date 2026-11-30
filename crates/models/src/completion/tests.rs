@@ -7,7 +7,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use super::{CodecDirection, RelayQuestion, RelayRule};
 use crate::{
     CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateRelay, MaterializedRelayState,
-    ParametrizerName, RelayBranching, RelayName, SchemaName, WireSchemaName,
+    ParametrizerName, RelayName, RelayParametrization, SchemaName, WireSchemaName,
 };
 
 fn relay_name(name: &str) -> RelayName {
@@ -19,9 +19,9 @@ fn parametrizer_name(name: &str) -> ParametrizerName {
 }
 
 fn relay(name: &str, schema: &str, branch: Option<&str>, materialized: bool) -> CreateRelay {
-    let branching = match branch {
-        Some(branch) => RelayBranching::branched_by(parametrizer_name(branch)),
-        None => RelayBranching::unbranched(),
+    let parametrization = match branch {
+        Some(branch) => RelayParametrization::parametrized_by(parametrizer_name(branch)),
+        None => RelayParametrization::unparametrized(),
     };
     let materialized_state = if materialized {
         Some(MaterializedRelayState::LastByTimestamp)
@@ -33,7 +33,7 @@ fn relay(name: &str, schema: &str, branch: Option<&str>, materialized: bool) -> 
         name: relay_name(name),
         schema: SchemaName::parse(schema).assured("the test names a valid schema"),
         buffer: nonzero_ext::nonzero!(4usize),
-        branching,
+        parametrization,
         materialized_state,
     }
 }
@@ -54,8 +54,8 @@ fn jaq(on_ingestion: bool, on_emitting: bool) -> CodecWireFormat {
     }
 }
 
-/// One domain's relays: two unbranched `reading` relays, an unbranched `label` relay, a `reading`
-/// relay branched by `by_id`, and an unbranched and a branched `reading` relay with materialized
+/// One domain's relays: two unparametrized `reading` relays, an unparametrized `label` relay, a `reading`
+/// relay parametrized by `by_id`, and an unparametrized and a parametrized `reading` relay with materialized
 /// state.
 struct Relays {
     by_name: BTreeMap<String, CreateRelay>,
@@ -68,9 +68,9 @@ impl Relays {
             relay("first", "reading", None, false),
             relay("same", "reading", None, false),
             relay("labels", "label", None, false),
-            relay("branched", "reading", Some("by_id"), false),
+            relay("parametrized", "reading", Some("by_id"), false),
             relay("state", "reading", None, true),
-            relay("branched_state", "reading", Some("by_id"), true),
+            relay("parametrized_state", "reading", Some("by_id"), true),
         ] {
             by_name.insert(relay.name.to_string(), relay);
         }
@@ -126,66 +126,74 @@ fn processor_questions_compare_a_candidate_with_the_first_input() {
             first: relay_name("first"),
         }),
         ["first", "same", "state"],
-        "a further input keeps the first input's schema and exact branching"
+        "a further input keeps the first input's schema and exact parametrization"
     );
     assert_eq!(
         relays.admitted(&RelayQuestion::ProcessorBranch {
             source: relay_name("first"),
         }),
         ["first", "labels", "same", "state"],
-        "an output or error relay keeps only the source's branching"
+        "an output or error relay keeps only the source's parametrization"
     );
     assert_eq!(
         relays.admitted(&RelayQuestion::ProcessorBranch {
-            source: relay_name("branched_state"),
+            source: relay_name("parametrized_state"),
         }),
-        ["branched", "branched_state"]
+        ["parametrized", "parametrized_state"]
     );
     assert_eq!(
         relays.admitted(&RelayQuestion::ProcessorState {
             first: relay_name("first"),
         }),
         ["state"],
-        "materialized state sits on the first input's branching"
+        "materialized state sits on the first input's parametrization"
     );
 }
 
 #[test]
-fn emitter_questions_compare_a_candidate_with_the_schema_or_the_shared_branching() {
+fn emitter_questions_compare_a_candidate_with_the_schema_or_the_shared_parametrization() {
     let relays = Relays::new();
     assert_eq!(
         relays.admitted(&RelayQuestion::EmitterInput {
             first: relay_name("first"),
         }),
-        ["branched", "branched_state", "first", "same", "state"],
-        "an emitter's further input keeps the schema on any branching"
+        [
+            "first",
+            "parametrized",
+            "parametrized_state",
+            "same",
+            "state"
+        ],
+        "an emitter's further input keeps the schema on any parametrization"
     );
-    let unbranched = vec![relay_name("first"), relay_name("same")];
+    let unparametrized = vec![relay_name("first"), relay_name("same")];
     assert_eq!(
         relays.admitted(&RelayQuestion::EmitterState {
-            inputs: unbranched.clone(),
+            inputs: unparametrized.clone(),
         }),
         ["state"]
     );
     assert_eq!(
-        relays.admitted(&RelayQuestion::EmitterError { inputs: unbranched }),
+        relays.admitted(&RelayQuestion::EmitterError {
+            inputs: unparametrized
+        }),
         ["first", "labels", "same", "state"]
     );
     assert_eq!(
         relays.admitted(&RelayQuestion::EmitterState {
-            inputs: vec![relay_name("branched")],
+            inputs: vec![relay_name("parametrized")],
         }),
-        ["branched_state"]
+        ["parametrized_state"]
     );
 
-    let mixed = vec![relay_name("first"), relay_name("branched")];
+    let mixed = vec![relay_name("first"), relay_name("parametrized")];
     assert!(
         relays
             .admitted(&RelayQuestion::EmitterError {
                 inputs: mixed.clone(),
             })
             .is_empty(),
-        "inputs on different branchings share no branching to agree with"
+        "inputs on different parametrizations share no parametrization to agree with"
     );
     assert!(
         relays
@@ -203,7 +211,7 @@ fn branch_questions_compare_a_candidate_with_the_branch_alone() {
     );
     assert_eq!(
         relays.admitted(&RelayQuestion::OnBranch(Some(parametrizer_name("by_id")))),
-        ["branched", "branched_state"]
+        ["parametrized", "parametrized_state"]
     );
     assert_eq!(
         relays.admitted(&RelayQuestion::MaterializedOnBranch(None)),
@@ -213,7 +221,7 @@ fn branch_questions_compare_a_candidate_with_the_branch_alone() {
         relays.admitted(&RelayQuestion::MaterializedOnBranch(Some(
             parametrizer_name("by_id")
         ))),
-        ["branched_state"]
+        ["parametrized_state"]
     );
 }
 
@@ -228,7 +236,7 @@ fn a_generator_state_admits_what_its_form_offers_on_some_branch() {
     on_some_branch.sort_unstable();
     assert_eq!(
         relays.admitted(&RelayQuestion::GeneratorState),
-        ["branched_state", "state"]
+        ["parametrized_state", "state"]
     );
     assert_eq!(
         relays.admitted(&RelayQuestion::GeneratorState),

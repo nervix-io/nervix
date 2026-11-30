@@ -739,7 +739,7 @@ impl RelayProcessorNode {
                         trace!(
                             processor = self.processor.as_str(),
                             operator = "deduplicator",
-                            "branched relay operator received message"
+                            "parametrized relay operator received message"
                         );
 
                         let dedup_key = DeduplicatorKey::new(
@@ -760,7 +760,7 @@ impl RelayProcessorNode {
                         } else {
                             debug!(
                                 deduplicator = self.processor.as_str(),
-                                "branched deduplicator dropped duplicate message"
+                                "parametrized deduplicator dropped duplicate message"
                             );
                             acks.ack_success();
                         }

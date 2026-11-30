@@ -32,8 +32,8 @@ Feature: Roto user-defined functions
       CREATE WIRE JSON CODEC udf_input_codec
         FROM WIRE SCHEMA udf_input_wire
         TO SCHEMA udf_input;
-      CREATE RELAY udf_inputs SCHEMA udf_input UNBRANCHED;
-      CREATE RELAY udf_outputs SCHEMA udf_output UNBRANCHED;
+      CREATE RELAY udf_inputs SCHEMA udf_input UNPARAMETRIZED;
+      CREATE RELAY udf_outputs SCHEMA udf_output UNPARAMETRIZED;
       CREATE VHOST edge udf-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT udf_ingress ON edge PATH '/udf';
       CREATE HTTP ENDPOINT INGESTOR udf_ingestor
@@ -41,13 +41,13 @@ Feature: Roto user-defined functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING udf_input_codec
         TO udf_inputs
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION apply_udf
         FROM udf_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO udf_outputs
           SET id = LOWER(input.id),
               result = udf::add_one(ABS(input.value))
@@ -148,8 +148,8 @@ Feature: Roto user-defined functions
       CREATE WIRE JSON CODEC card_event_codec
         FROM WIRE SCHEMA card_event_wire
         TO SCHEMA card_event;
-      CREATE RELAY card_events SCHEMA card_event UNBRANCHED;
-      CREATE RELAY valid_cards SCHEMA card_event UNBRANCHED;
+      CREATE RELAY card_events SCHEMA card_event UNPARAMETRIZED;
+      CREATE RELAY valid_cards SCHEMA card_event UNPARAMETRIZED;
       CREATE VHOST card_edge luhn-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT card_ingress ON card_edge PATH '/cards';
       CREATE HTTP ENDPOINT INGESTOR card_ingestor
@@ -157,13 +157,13 @@ Feature: Roto user-defined functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING card_event_codec
         TO card_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION validate_cards
         FROM card_events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO valid_cards
           INHERIT ALL
           WHERE udf::luhn_valid(input.pan)

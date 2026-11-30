@@ -145,13 +145,13 @@ impl Schema {
         self.part(Part::Rows)
     }
 
-    /// The fields of the branch key, which an unbranched relay's rows do not have.
+    /// The fields of the branch key, which an unparametrized relay's rows do not have.
     #[getter]
     fn key_fields(&self) -> Vec<Field> {
         self.part(Part::BranchKey)
     }
 
-    /// The name of the parametrizer the rows' branch belongs to, or `None` for an unbranched relay.
+    /// The name of the parametrizer the rows' branch belongs to, or `None` for an unparametrized relay.
     #[getter]
     fn parametrizer(&self) -> Option<&str> {
         self.schema.parametrizer()

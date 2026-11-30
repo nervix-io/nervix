@@ -1,4 +1,4 @@
-# Capacity Planning For Branched Graphs
+# Capacity Planning For Parametrized Graphs
 
 Nervix bounds work; the operator sizes it. The runtime provides backpressure for message-batch
 processing through bounded [relay capacity](relay.md#capacity), and it bounds branch population

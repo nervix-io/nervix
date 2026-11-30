@@ -14,16 +14,16 @@ Feature: Materialized capture under bulk memory contention
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
-      CREATE RELAY state SCHEMA event BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY generated SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY state SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY generated SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge backup-bulk-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/state';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO state INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO state INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE GENERATOR produce USING MATERIALIZED STATE state EACH 100ms BRANCHED BY by_tenant
+      CREATE GENERATOR produce USING MATERIALIZED STATE state EACH 100ms PARAMETRIZED BY by_tenant
         TO generated SET tenant = branch.tenant, value = relay_state.state.value, source = relay_state.state.source
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;

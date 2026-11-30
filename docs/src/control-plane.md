@@ -449,7 +449,7 @@ rule claims and domain-wide coverage, applies rank resolution, rejects equal-ran
 conflicts, and validates the winning policy against each hop's unit correspondence. Identity and
 fiber hops admit colocation; single-to-many hops also admit separation; data-dependent hops admit
 only neutral policy. Exact unit bonds form the effective `REQUIRE COLOCATION` groups before the
-schedule is published. Instancing, branching, partition-count and route mutations all pass through
+schedule is published. Instancing, parametrization, partition-count and route mutations all pass through
 this same candidate-graph check. A rejected candidate writes nothing
 and leaves the prior models and schedule active.
 
@@ -565,7 +565,7 @@ operator `PAUSE` or `RESUME` statement.
   colocation group moves in one narrow activation, and a model batch applies its model and schedule
   changes together.
 - `DOMAIN_PAUSE` changes stop ingestion and generators across the domain and fully drain attached
-  work before commit. Relay schema or branching changes and schema or wire-schema definition
+  work before commit. Relay schema or parametrization changes and schema or wire-schema definition
   changes use this level. Changing the membership of an emitter's `FROM` relay list also uses this
   level because it changes graph topology. Configuration entities use this level too: codec,
   client, endpoint, signaling-protocol, hash-map, and UDF definitions, vhost hostnames, adding or
@@ -587,15 +587,15 @@ dependent node cannot observe a half-applied change through its input relay.
 ## Coordinated WASM Guest-State Reset
 
 The control plane owns one reset operation for a WASM processor. Its target is always one of three
-typed scopes: the explicit unbranched instance, one branch, or every branch. A
-request for an unbranched instance is rejected for a branched processor, and a concrete or
-all-branches request is rejected for an unbranched processor. The operation takes the domain's
+typed scopes: the explicit unparametrized instance, one branch, or every branch. A
+request for an unparametrized instance is rejected for a parametrized processor, and a concrete or
+all-branches request is rejected for an unparametrized processor. The operation takes the domain's
 exclusive alteration lock, so reset, lifecycle, model, placement, ownership-handoff, and resource
 rebinding decisions cannot publish competing schedules.
 
 The coordinator engages a branch-selective gate on every live node for each input relay of the
 processor. A one-branch gate waits for dispatches already admitted to that branch and leaves sibling
-branches open; the unbranched and all-branches forms select their complete declared scope. The owner
+branches open; the unparametrized and all-branches forms select their complete declared scope. The owner
 then drains accepted input and stops each selected branch task at its serialized callback boundary.
 Completed callbacks and their buffered output are finalized once through the ordinary output,
 checkpoint, and acknowledgement paths. Work still suspended on a materialized dependency is

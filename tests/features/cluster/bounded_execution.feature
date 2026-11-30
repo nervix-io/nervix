@@ -76,7 +76,7 @@ Feature: Bounded execution and transient memory
       CREATE JAQ JSON CODEC notification_out
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON EMITTING '{payload: .}';
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge transformed-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notification_ingestor
@@ -84,7 +84,7 @@ Feature: Bounded execution and transient memory
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_in
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -130,13 +130,13 @@ Feature: Bounded execution and transient memory
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE JAQ JSON CODEC delivery_codec TO SCHEMA retained_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY retained_events SCHEMA retained_event UNBRANCHED;
+      CREATE RELAY retained_events SCHEMA retained_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-retained-unfolding.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR retained_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retained_codec
-        TO retained_events INHERIT ALL UNBRANCHED
+        TO retained_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION retained_subscription TO retained_events;
       START;
@@ -190,7 +190,7 @@ Feature: Bounded execution and transient memory
       CREATE SCHEMA polled_event ( user_id I64 );
       CREATE JAQ JSON CODEC polled_codec TO SCHEMA polled_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY polled_events SCHEMA polled_event UNBRANCHED;
+      CREATE RELAY polled_events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT polled_http CONFIG {
         'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
         'timeout_ms' = 5000
@@ -198,7 +198,7 @@ Feature: Bounded execution and transient memory
       CREATE HTTP REQUEST INGESTOR polled_ingestor
         FROM polled_http METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled_events INHERIT ALL UNBRANCHED
+        TO polled_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION polled_subscription TO polled_events;
       """
@@ -284,13 +284,13 @@ Feature: Bounded execution and transient memory
       CREATE SCHEMA frame_event ( seq I64 );
       CREATE JAQ JSON CODEC frame_codec TO SCHEMA frame_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY frame_events SCHEMA frame_event UNBRANCHED;
+      CREATE RELAY frame_events SCHEMA frame_event UNPARAMETRIZED;
       CREATE VHOST edge ws-{{test_id}}-frame-unfolding.example.com;
       CREATE WEBSOCKETS ENDPOINT ingress ON edge PATH '/frames';
       CREATE WEBSOCKETS ENDPOINT INGESTOR frame_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING frame_codec
-        TO frame_events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO frame_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION frame_subscription TO frame_events;
       START;
@@ -340,7 +340,7 @@ Feature: Bounded execution and transient memory
       CREATE SCHEMA waiting_event ( user_id I64 );
       CREATE JAQ JSON CODEC waiting_codec TO SCHEMA waiting_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY waiting_events SCHEMA waiting_event UNBRANCHED;
+      CREATE RELAY waiting_events SCHEMA waiting_event UNPARAMETRIZED;
       CREATE MQTT CLIENT waiting_client CONFIG {
         'addr' = '{{mqtt_short_keepalive_addr}}',
         'client_id' = 'nervix-cucumber-unfolding-keepalive-{{test_id}}'
@@ -348,7 +348,7 @@ Feature: Bounded execution and transient memory
       CREATE MQTT TOPIC INGESTOR waiting_ingestor
         FROM waiting_client TOPIC 'unfolding_keepalive_{{test_id}}' SESSION CLEAN QOS 0
         MODE NO ACK ON QUIESCE DROP DECODE USING waiting_codec
-        TO waiting_events INHERIT ALL UNBRANCHED
+        TO waiting_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION waiting_subscription TO waiting_events;
       """
@@ -393,7 +393,7 @@ Feature: Bounded execution and transient memory
       CREATE SCHEMA waiting_event ( user_id I64 );
       CREATE JAQ JSON CODEC waiting_codec TO SCHEMA waiting_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY waiting_events SCHEMA waiting_event UNBRANCHED;
+      CREATE RELAY waiting_events SCHEMA waiting_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT waiting_client CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
         'session.timeout.ms' = '6000',
@@ -404,7 +404,7 @@ Feature: Bounded execution and transient memory
         FROM waiting_client TOPIC 'unfolding_group_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'unfolding_group_{{test_id}}' START AT EARLIEST
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING waiting_codec
-        TO waiting_events INHERIT ALL UNBRANCHED
+        TO waiting_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION waiting_subscription TO waiting_events;
       """
@@ -487,14 +487,14 @@ Feature: Bounded execution and transient memory
       CREATE SCHEMA waiting_event ( user_id I64 );
       CREATE JAQ JSON CODEC waiting_codec TO SCHEMA waiting_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY waiting_events SCHEMA waiting_event UNBRANCHED;
+      CREATE RELAY waiting_events SCHEMA waiting_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT waiting_client CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR waiting_ingestor
         FROM waiting_client TOPIC 'acknowledged_wait_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'acknowledged_wait_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING waiting_codec
-        TO waiting_events INHERIT ALL UNBRANCHED
+        TO waiting_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION waiting_subscription TO waiting_events;
       """
@@ -554,13 +554,13 @@ Feature: Bounded execution and transient memory
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing

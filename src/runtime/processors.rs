@@ -42,7 +42,7 @@ use super::{
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
-    registry::{BranchAckBoundary, BranchedProcessorNodeSpec},
+    registry::{BranchAckBoundary, ParametrizedProcessorNodeSpec},
     runtime_ack::AckSet,
     runtime_schema::{CompiledSchema, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeValue},
 };
@@ -77,7 +77,7 @@ impl ProcessorPlanRevision {
 /// One fully bound node plan published as part of a complete domain routing revision.
 #[derive(Debug, Clone)]
 pub(super) struct PublishedProcessorPlan {
-    pub(super) source: Arc<BranchedProcessorNodeSpec>,
+    pub(super) source: Arc<ParametrizedProcessorNodeSpec>,
     pub(super) unit_revision: ProcessorUnitRevision,
     pub(super) template: StdArc<BranchTemplate>,
 }

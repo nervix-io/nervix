@@ -11,8 +11,8 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-mod branching;
 mod codec_encoding;
+mod parametrization;
 
 use std::{
     num::{NonZeroU64, NonZeroUsize},
@@ -1844,7 +1844,7 @@ pub struct CreateGenerator {
     pub labels: crate::EntityLabels,
     pub name: GeneratorName,
     pub materialized_relay: RelayName,
-    pub branched_by: BranchSelection,
+    pub parametrized_by: NodeParametrization,
     pub each: DomainClockPeriod,
     pub output_routes: ProcessorOutputs,
 }
@@ -1861,12 +1861,24 @@ pub struct AlterGenerator {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum AlterGeneratorOperation {
-    SetMaterializedState { relay: RelayName },
-    SetEach { each: DomainClockPeriod },
-    SetBranching { branching: BranchSelection },
-    AddRoute { route: ProcessorOutput },
-    DropRoute { relay: RelayName },
-    ReplaceRoute { route: ProcessorOutput },
+    SetMaterializedState {
+        relay: RelayName,
+    },
+    SetEach {
+        each: DomainClockPeriod,
+    },
+    SetParametrization {
+        parametrization: NodeParametrization,
+    },
+    AddRoute {
+        route: ProcessorOutput,
+    },
+    DropRoute {
+        relay: RelayName,
+    },
+    ReplaceRoute {
+        route: ProcessorOutput,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1905,8 +1917,8 @@ impl CreateGenerator {
                 AlterGeneratorOperation::SetEach { each } => {
                     candidate.each = *each;
                 }
-                AlterGeneratorOperation::SetBranching { branching } => {
-                    candidate.branched_by = branching.clone();
+                AlterGeneratorOperation::SetParametrization { parametrization } => {
+                    candidate.parametrized_by = parametrization.clone();
                 }
                 AlterGeneratorOperation::AddRoute { route } => {
                     candidate.output_routes.routes.push(route.clone());
@@ -2119,58 +2131,58 @@ impl ParametrizerEviction {
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub enum BranchSelection {
-    BranchedBy { parametrizer: ParametrizerName },
-    Unbranched,
+pub enum NodeParametrization {
+    ParametrizedBy { parametrizer: ParametrizerName },
+    Unparametrized,
 }
 
-impl BranchSelection {
-    pub fn branched_by(parametrizer: ParametrizerName) -> Self {
-        Self::BranchedBy { parametrizer }
+impl NodeParametrization {
+    pub fn parametrized_by(parametrizer: ParametrizerName) -> Self {
+        Self::ParametrizedBy { parametrizer }
     }
 
-    pub fn unbranched() -> Self {
-        Self::Unbranched
+    pub fn unparametrized() -> Self {
+        Self::Unparametrized
     }
 
     pub fn parametrizer(&self) -> Option<&ParametrizerName> {
         match self {
-            Self::BranchedBy { parametrizer } => Some(parametrizer),
-            Self::Unbranched => None,
+            Self::ParametrizedBy { parametrizer } => Some(parametrizer),
+            Self::Unparametrized => None,
         }
     }
 
-    pub fn is_unbranched(&self) -> bool {
+    pub fn is_unparametrized(&self) -> bool {
         match self {
-            Self::BranchedBy { .. } => false,
-            Self::Unbranched => true,
+            Self::ParametrizedBy { .. } => false,
+            Self::Unparametrized => true,
         }
     }
 }
 
-impl std::fmt::Display for BranchSelection {
+impl std::fmt::Display for NodeParametrization {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BranchedBy { parametrizer } => write!(formatter, "{parametrizer}"),
-            Self::Unbranched => formatter.write_str("UNBRANCHED"),
+            Self::ParametrizedBy { parametrizer } => write!(formatter, "{parametrizer}"),
+            Self::Unparametrized => formatter.write_str("UNPARAMETRIZED"),
         }
     }
 }
 
 /// The branch contract after the registry has resolved every referenced model.
 ///
-/// A branched declaration retains both identities and the complete key schema so execution does
+/// A parametrized declaration retains both identities and the complete key schema so execution does
 /// not have to reconstruct branch semantics from parallel fields or model lookups.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub enum ResolvedBranching {
-    Unbranched,
+pub enum ResolvedParametrization {
+    Unparametrized,
     AwaitingTopology {
         parametrizer: ParametrizerName,
         schema: crate::SchemaDefinition,
     },
-    Branched {
+    Parametrized {
         parametrizer: ParametrizerName,
         schema: crate::SchemaDefinition,
         partitions: ResolvedParametrizerPartitions,
@@ -2803,7 +2815,7 @@ pub struct CreateRelay {
     #[serde(default = "default_relay_buffer")]
     #[rkyv(with = crate::CountAsU64)]
     pub buffer: NonZeroUsize,
-    pub branching: RelayBranching,
+    pub parametrization: RelayParametrization,
     #[serde(default)]
     pub materialized_state: Option<MaterializedRelayState>,
 }
@@ -2836,8 +2848,8 @@ impl CreateRelay {
             AlterRelayOperation::SetSchema { schema } => {
                 self.schema = schema.clone();
             }
-            AlterRelayOperation::SetBranching { branching } => {
-                self.branching = branching.clone();
+            AlterRelayOperation::SetParametrization { parametrization } => {
+                self.parametrization = parametrization.clone();
             }
             AlterRelayOperation::SetMaterializedState => {
                 self.materialized_state = Some(MaterializedRelayState::LastByTimestamp);
@@ -2871,8 +2883,8 @@ pub enum AlterRelayOperation {
     SetSchema {
         schema: SchemaName,
     },
-    SetBranching {
-        branching: RelayBranching,
+    SetParametrization {
+        parametrization: RelayParametrization,
     },
     SetMaterializedState,
     DropMaterializedState,
@@ -2896,31 +2908,31 @@ pub const fn default_relay_buffer() -> NonZeroUsize {
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub enum RelayBranching {
-    BranchedBy { parametrizer: ParametrizerName },
-    Unbranched,
+pub enum RelayParametrization {
+    ParametrizedBy { parametrizer: ParametrizerName },
+    Unparametrized,
 }
 
-impl RelayBranching {
-    pub fn branched_by(parametrizer: ParametrizerName) -> Self {
-        Self::BranchedBy { parametrizer }
+impl RelayParametrization {
+    pub fn parametrized_by(parametrizer: ParametrizerName) -> Self {
+        Self::ParametrizedBy { parametrizer }
     }
 
-    pub fn unbranched() -> Self {
-        Self::Unbranched
+    pub fn unparametrized() -> Self {
+        Self::Unparametrized
     }
 
     pub fn parametrizer(&self) -> Option<&ParametrizerName> {
         match self {
-            Self::BranchedBy { parametrizer } => Some(parametrizer),
-            Self::Unbranched => None,
+            Self::ParametrizedBy { parametrizer } => Some(parametrizer),
+            Self::Unparametrized => None,
         }
     }
 
-    pub fn is_unbranched(&self) -> bool {
+    pub fn is_unparametrized(&self) -> bool {
         match self {
-            Self::Unbranched => true,
-            Self::BranchedBy { .. } => false,
+            Self::Unparametrized => true,
+            Self::ParametrizedBy { .. } => false,
         }
     }
 }

@@ -23,7 +23,7 @@ Feature: Session subscription delivery options
         TO SCHEMA telemetry;
         CREATE IF NOT EXISTS SCHEMA device_branch ( device STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_telemetry_http SCHEMA device_branch TTL 5m;
-        CREATE RELAY telemetry SCHEMA telemetry BRANCHED BY by_telemetry_http;
+        CREATE RELAY telemetry SCHEMA telemetry PARAMETRIZED BY by_telemetry_http;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT telemetry_endpoint
         ON edge
@@ -34,7 +34,7 @@ Feature: Session subscription delivery options
         TIMESTAMP NOW
         TO telemetry
         INHERIT ALL
-        BRANCHED BY by_telemetry_http
+        PARAMETRIZED BY by_telemetry_http
         SET device = message.device
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -70,7 +70,7 @@ Feature: Session subscription delivery options
       CREATE WIRE JSON CODEC metric_codec
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
-      CREATE RELAY metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT metric_endpoint
         ON edge
@@ -81,7 +81,7 @@ Feature: Session subscription delivery options
         TIMESTAMP NOW
         TO metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 1s MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -121,7 +121,7 @@ Feature: Session subscription delivery options
       CREATE WIRE JSON CODEC ratio_codec
         FROM WIRE SCHEMA ratio_wire
         TO SCHEMA ratio;
-      CREATE RELAY ratios SCHEMA ratio UNBRANCHED;
+      CREATE RELAY ratios SCHEMA ratio UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ratio_endpoint
         ON edge
@@ -132,7 +132,7 @@ Feature: Session subscription delivery options
         TIMESTAMP NOW
         TO ratios
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -189,7 +189,7 @@ Feature: Session subscription delivery options
         TO SCHEMA telemetry;
         CREATE IF NOT EXISTS SCHEMA device_branch ( device STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_telemetry_http SCHEMA device_branch TTL 5m;
-        CREATE RELAY telemetry SCHEMA telemetry BRANCHED BY by_telemetry_http;
+        CREATE RELAY telemetry SCHEMA telemetry PARAMETRIZED BY by_telemetry_http;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT telemetry_endpoint
         ON edge
@@ -200,7 +200,7 @@ Feature: Session subscription delivery options
         TIMESTAMP NOW
         TO telemetry
         INHERIT ALL
-        BRANCHED BY by_telemetry_http
+        PARAMETRIZED BY by_telemetry_http
         SET device = message.device
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG

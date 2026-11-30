@@ -29,8 +29,8 @@ Feature: Route-local value construction
       CREATE WIRE JSON CODEC source_event_codec
         FROM WIRE SCHEMA source_event_wire
         TO SCHEMA source_event;
-      CREATE RELAY source_events SCHEMA source_event UNBRANCHED;
-      CREATE RELAY projected_events SCHEMA projected_event UNBRANCHED;
+      CREATE RELAY source_events SCHEMA source_event UNPARAMETRIZED;
+      CREATE RELAY projected_events SCHEMA projected_event UNPARAMETRIZED;
       CREATE VHOST edge value-construction-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -38,13 +38,13 @@ Feature: Route-local value construction
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_event_codec
         TO source_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION project_events
         FROM source_events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO projected_events
           INHERIT ALL EXCEPT raw
           SET amount = amount + 1,
@@ -107,8 +107,8 @@ Feature: Route-local value construction
       CREATE WIRE JSON CODEC header_calculation_codec
         FROM WIRE SCHEMA header_calculation_wire
         TO SCHEMA header_calculation;
-      CREATE RELAY header_calculation_results SCHEMA header_calculation_result UNBRANCHED;
-      CREATE RELAY header_calculation_errors SCHEMA header_calculation_error UNBRANCHED;
+      CREATE RELAY header_calculation_results SCHEMA header_calculation_result UNPARAMETRIZED;
+      CREATE RELAY header_calculation_errors SCHEMA header_calculation_error UNPARAMETRIZED;
       CREATE VHOST edge header-error-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT header_calculation_ingress ON edge PATH '/calculations';
       CREATE HTTP ENDPOINT INGESTOR header_calculation_ingestor
@@ -117,7 +117,7 @@ Feature: Route-local value construction
         TO header_calculation_results
           SET id = input.id,
               result = input.numerator / input.denominator
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 3s MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR SEND TO header_calculation_errors
           SET input_id = input.id,
@@ -184,9 +184,9 @@ Feature: Route-local value construction
       CREATE WIRE JSON CODEC calculation_codec
         FROM WIRE SCHEMA calculation_wire
         TO SCHEMA calculation;
-      CREATE RELAY calculations SCHEMA calculation UNBRANCHED;
-      CREATE RELAY calculation_results SCHEMA calculation_result UNBRANCHED;
-      CREATE RELAY calculation_errors SCHEMA calculation_error UNBRANCHED;
+      CREATE RELAY calculations SCHEMA calculation UNPARAMETRIZED;
+      CREATE RELAY calculation_results SCHEMA calculation_result UNPARAMETRIZED;
+      CREATE RELAY calculation_errors SCHEMA calculation_error UNPARAMETRIZED;
       CREATE VHOST edge error-construction-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT calculation_ingress ON edge PATH '/calculations';
       CREATE HTTP ENDPOINT INGESTOR calculation_ingestor
@@ -194,13 +194,13 @@ Feature: Route-local value construction
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING calculation_codec
         TO calculations
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION calculate
         FROM calculations
-        UNBRANCHED
+        UNPARAMETRIZED
         TO calculation_results
           SET id = input.id,
               result = input.numerator,

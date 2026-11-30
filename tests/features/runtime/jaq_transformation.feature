@@ -17,7 +17,7 @@ Feature: JAQ transformation
         WITH JAQ TRANSFORMATIONS ON INGESTION '.payload';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT http_notifications_endpoint
         ON edge
@@ -27,7 +27,7 @@ Feature: JAQ transformation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -70,7 +70,7 @@ Feature: JAQ transformation
         WITH JAQ TRANSFORMATIONS ON INGESTION '.payload';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -80,7 +80,7 @@ Feature: JAQ transformation
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -125,7 +125,7 @@ Feature: JAQ transformation
         WITH JAQ TRANSFORMATIONS ON INGESTION '.payload';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_rabbit_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_rabbit_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_rabbit_notifications;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
           'addr' = '{{rabbitmq_addr}}'
@@ -135,7 +135,7 @@ Feature: JAQ transformation
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_rabbit_notifications
+        PARAMETRIZED BY by_rabbit_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -179,7 +179,7 @@ Feature: JAQ transformation
         WITH JAQ TRANSFORMATIONS ON INGESTION '.payload';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_redis_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_redis_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_redis_notifications;
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
@@ -192,7 +192,7 @@ Feature: JAQ transformation
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_redis_notifications
+        PARAMETRIZED BY by_redis_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -235,7 +235,7 @@ Feature: JAQ transformation
         WITH JAQ TRANSFORMATIONS ON INGESTION '.payload';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -246,7 +246,7 @@ Feature: JAQ transformation
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -289,7 +289,7 @@ Feature: JAQ transformation
         WITH JAQ TRANSFORMATIONS ON INGESTION '.payload';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_nats_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
           'addr' = '{{nats_addr}}'
@@ -299,7 +299,7 @@ Feature: JAQ transformation
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_nats_notifications
+        PARAMETRIZED BY by_nats_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -341,7 +341,7 @@ Feature: JAQ transformation
         WITH JAQ TRANSFORMATIONS ON INGESTION '.payload';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_zeromq_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
@@ -352,7 +352,7 @@ Feature: JAQ transformation
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_zeromq_notifications
+        PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -396,7 +396,7 @@ Feature: JAQ transformation
         WITH JAQ TRANSFORMATIONS ON INGESTION '.payload';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_sqs_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_sqs_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_sqs_notifications;
         CREATE SQS CLIENT sqs_main
         CONFIG {
           'endpoint' = '{{sqs_endpoint}}',
@@ -409,7 +409,7 @@ Feature: JAQ transformation
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_sqs_notifications
+        PARAMETRIZED BY by_sqs_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -451,7 +451,7 @@ Feature: JAQ transformation
         WITH JAQ TRANSFORMATIONS ON INGESTION '.payload';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_ws_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_ws_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_ws_notifications;
         CREATE VHOST edge ws-{{test_id}}.example.com;
         CREATE WEBSOCKETS ENDPOINT ws_notifications_endpoint
         ON edge
@@ -461,7 +461,7 @@ Feature: JAQ transformation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_ws_notifications
+        PARAMETRIZED BY by_ws_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -504,7 +504,7 @@ Feature: JAQ transformation
         WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id, payload: "aligned"}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE HTTP CLIENT http_main
         CONFIG {
           'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
@@ -515,7 +515,7 @@ Feature: JAQ transformation
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -554,7 +554,7 @@ Feature: JAQ transformation
         WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id, payload: "aligned"}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_ws_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_ws_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_ws_notifications;
         CREATE WEBSOCKETS CLIENT ws_main
         CONFIG {
           'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
@@ -564,7 +564,7 @@ Feature: JAQ transformation
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_ws_notifications
+        PARAMETRIZED BY by_ws_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -604,7 +604,7 @@ Feature: JAQ transformation
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: .metric.source, value: (.value * 2), timestamp}';
         CREATE IF NOT EXISTS SCHEMA source_branch ( source STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_prom_samples SCHEMA source_branch TTL 5m;
-        CREATE RELAY samples SCHEMA sample BRANCHED BY by_prom_samples;
+        CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_prom_samples;
         CREATE PROMETHEUS CLIENT prom_main
         CONFIG {
           'addr' = '{{prometheus_addr}}',
@@ -615,7 +615,7 @@ Feature: JAQ transformation
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples
         INHERIT ALL
-        BRANCHED BY by_prom_samples
+        PARAMETRIZED BY by_prom_samples
         SET source = message.source
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG

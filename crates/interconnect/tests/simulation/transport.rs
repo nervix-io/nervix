@@ -389,7 +389,7 @@ fn state_frame_placement(generation: u64) -> StatePlacementEnvelope {
         kind: ModelKind::WasmProcessor,
         identifier: ModelName::parse("guest").assured("fixture processor is valid"),
         unit: nervix_models::Unit::SINGLE,
-        branch_key: nervix_models::RemoteBranchKey::Unbranched,
+        branch_key: nervix_models::RemoteBranchKey::Unparametrized,
     }
 }
 
@@ -570,7 +570,7 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                         domain: DomainName::parse("simulated").assured("fixture domain is valid"),
                         relay: RelayName::parse("records").assured("fixture relay is valid"),
                         unit: nervix_models::Unit::SINGLE,
-                        key: nervix_models::RemoteBranchKey::Unbranched,
+                        key: nervix_models::RemoteBranchKey::Unparametrized,
                         batch_ipc,
                         metadata: Vec::new(),
                         acks: Vec::new(),

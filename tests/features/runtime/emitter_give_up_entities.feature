@@ -22,14 +22,14 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY failed_events SCHEMA failed_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
       CREATE VHOST edge give-up-entities-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_down CONFIG {
         'bootstrap.servers' = '127.0.0.1:1', 'socket.timeout.ms' = '1000'
@@ -314,8 +314,8 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
       CREATE SCHEMA incoming (id STRING, amount I64);
       CREATE SCHEMA outgoing (id STRING, cents I64);
       CREATE SCHEMA failed_order (id STRING, amount I64, error_code STRING, operation STRING);
-      CREATE RELAY orders SCHEMA incoming UNBRANCHED;
-      CREATE RELAY failed_orders SCHEMA failed_order UNBRANCHED;
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
+      CREATE RELAY failed_orders SCHEMA failed_order UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -323,7 +323,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         TIMESTAMP NOW
         TO orders
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

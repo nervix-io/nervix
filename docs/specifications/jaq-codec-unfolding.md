@@ -134,7 +134,7 @@ Every message unfolded from a payload is an ordinary ingested message:
 
 - `FILTER WHERE` decides per message. Some messages of a payload may be filtered while others
   continue.
-- Each route's `INHERIT`, `SET`, and `WHERE` run per message, and `BRANCHED BY` constructs each
+- Each route's `INHERIT`, `SET`, and `WHERE` run per message, and `PARAMETRIZED BY` constructs each
   message's branch key from its own fields. Messages from one payload may reach different routes and
   different branches.
 - A construction failure is a message error of that message alone, handled by the route's

@@ -959,7 +959,7 @@ mod tests {
         storage::Registry,
         test_fixtures::{
             client_model, endpoint, full_graph_batch, ingestor, named, placement, relay,
-            relay_branched_like, scheduled_node, syslog_client, temp_db_path, vhost,
+            relay_parametrized_like, scheduled_node, syslog_client, temp_db_path, vhost,
         },
     };
 
@@ -1236,7 +1236,7 @@ mod tests {
         let domain = DomainName::parse("placement_materialized_state").expect("valid domain");
         let mut models = full_graph_batch();
         let Model::Relay(mut profiles) =
-            relay_branched_like("profiles", "event_schema", "notifications")
+            relay_parametrized_like("profiles", "event_schema", "notifications")
         else {
             unreachable!("relay helper must build a relay")
         };

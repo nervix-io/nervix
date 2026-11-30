@@ -13,17 +13,17 @@ Feature: Fixed arrays of retained window values
       CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_tenant;
-      CREATE RELAY histories SCHEMA history BRANCHED BY by_tenant;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY histories SCHEMA history PARAMETRIZED BY by_tenant;
       CREATE VHOST edge collect-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR history_window FROM readings
         COLLECT FOR 100ms MAX BATCH SIZE 1MiB
-        WIDTH 3 MESSAGES STEP 1 MESSAGES BRANCHED BY by_tenant
+        WIDTH 3 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
         TO histories SET tenant = FIRST(input.tenant), values = COLLECT_ARRAY(input.value),
           first_value = FIRST(input.value), last_value = LAST(input.value),
           head = nth(COLLECT_ARRAY(input.value), 0), mean_value = mean(COLLECT_ARRAY(input.value))
@@ -65,16 +65,16 @@ Feature: Fixed arrays of retained window values
       CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_tenant;
-      CREATE RELAY histories SCHEMA history BRANCHED BY by_tenant;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY histories SCHEMA history PARAMETRIZED BY by_tenant;
       CREATE VHOST edge collect-order-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec TIMESTAMP AT occurred_at
-        TO readings INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR history_window FROM readings
-        WIDTH 3 MESSAGES STEP 3 MESSAGES BRANCHED BY by_tenant
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO histories SET tenant = FIRST(input.tenant), pairs = COLLECT_ARRAY([input.value, input.value + 1]),
           secrets = COLLECT_ARRAY(input.secret), visible = leak_sensitive(COLLECT_ARRAY(input.secret)),
           first_value = FIRST(input.value), last_value = LAST(input.value)
@@ -109,13 +109,13 @@ Feature: Fixed arrays of retained window values
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA reading (value <input_type>);
       CREATE SCHEMA history (values <output_type>);
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY histories SCHEMA history UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY histories SCHEMA history UNPARAMETRIZED;
       """
     When these Plexus commands fail with "<error>"
       """
       CREATE WINDOW PROCESSOR invalid_collection FROM readings
-        WIDTH <width> STEP <step> UNBRANCHED
+        WIDTH <width> STEP <step> UNPARAMETRIZED
         TO histories SET values = COLLECT_ARRAY(input.value) ON MESSAGE ERROR LOG;
       """
 
@@ -161,8 +161,8 @@ Feature: Fixed arrays of retained window values
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_metric_ingestor;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_metric_ingestor;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
         CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -170,7 +170,7 @@ Feature: Fixed arrays of retained window values
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -178,7 +178,7 @@ Feature: Fixed arrays of retained window values
         CREATE WINDOW PROCESSOR restart_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_metric_ingestor
+        PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency), collected = COLLECT_ARRAY(input.latency)
         ON MESSAGE ERROR LOG;
@@ -250,30 +250,30 @@ Feature: Fixed arrays of retained window values
       CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY samples SCHEMA sample BRANCHED BY by_tenant;
-      CREATE RELAY histories SCHEMA history BRANCHED BY by_tenant;
-      CREATE RELAY scores SCHEMA scored BRANCHED BY by_tenant;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_tenant;
+      CREATE RELAY histories SCHEMA history PARAMETRIZED BY by_tenant;
+      CREATE RELAY scores SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge collect-sample-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE GENERATOR sampler USING MATERIALIZED STATE readings EACH 100ms
-        BRANCHED BY by_tenant TO samples
+        PARAMETRIZED BY by_tenant TO samples
         SET tenant = relay_state.readings.tenant, value = relay_state.readings.value,
           sampled_at = now()
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE WINDOW PROCESSOR sequence_window FROM samples
-        WIDTH 2 MESSAGES STEP 2 MESSAGES BRANCHED BY by_tenant
+        WIDTH 2 MESSAGES STEP 2 MESSAGES PARAMETRIZED BY by_tenant
         TO histories SET series = COLLECT_ARRAY(input.value),
           sampled_at = COLLECT_ARRAY(input.sampled_at) ON MESSAGE ERROR LOG;
       CREATE INFERENCER score_model FROM histories
         USING RESOURCE inference VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.series }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        BRANCHED BY by_tenant TO scores SET score = score
+        PARAMETRIZED BY by_tenant TO scores SET score = score
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION history_subscription TO histories;
       START;
@@ -319,18 +319,18 @@ Feature: Fixed arrays of retained window values
       CREATE WIRE JSON CODEC window_codec FROM WIRE SCHEMA window_wire TO SCHEMA window_input;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 2 EVICT LRU;
-      CREATE RELAY window_inputs SCHEMA window_input BRANCHED BY by_tenant;
-      CREATE RELAY window_outputs SCHEMA window_output BRANCHED BY by_tenant;
+      CREATE RELAY window_inputs SCHEMA window_input PARAMETRIZED BY by_tenant;
+      CREATE RELAY window_outputs SCHEMA window_output PARAMETRIZED BY by_tenant;
       CREATE VHOST edge window-move-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR window_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
-        TO window_inputs INHERIT ALL BRANCHED BY by_tenant
+        TO window_inputs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR moving_window FROM window_inputs
-        WIDTH 3 MESSAGES STEP 3 MESSAGES BRANCHED BY by_tenant
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO window_outputs
           SET tenant = FIRST(input.tenant),
               first_value = FIRST(input.value),

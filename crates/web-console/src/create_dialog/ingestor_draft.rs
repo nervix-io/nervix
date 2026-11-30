@@ -22,7 +22,7 @@ use thiserror::Error;
 
 use super::{
     SelectedReference,
-    ingestor_route_draft::{IngestRouteDraft, IngestRouteDraftError, RouteBranchDraft},
+    ingestor_route_draft::{IngestRouteDraft, IngestRouteDraftError, RouteParametrizationDraft},
     ingestor_source_draft::{IngestorEntityDraft, IngestorEntityDraftError},
 };
 
@@ -157,31 +157,34 @@ impl IngestorDraft {
         }
     }
 
-    pub(super) fn choose_route_unbranched(&mut self) {
+    pub(super) fn choose_route_unparametrized(&mut self) {
         if let Some(route) = self.active_route_mut() {
-            route.branch.choose_unbranched();
+            route.parametrization.choose_unparametrized();
             if let Some(relay) = &mut route.relay {
                 relay.invalidate();
             }
         }
     }
 
-    pub(super) fn choose_route_branched(&mut self) {
+    pub(super) fn choose_route_parametrized(&mut self) {
         if let Some(route) = self.active_route_mut()
-            && !matches!(route.branch, RouteBranchDraft::Branched { .. })
+            && !matches!(
+                route.parametrization,
+                RouteParametrizationDraft::Parametrized { .. }
+            )
         {
-            route.branch.choose_branched();
+            route.parametrization.choose_parametrized();
             if let Some(relay) = &mut route.relay {
                 relay.invalidate();
             }
         }
     }
 
-    pub(super) fn select_branch(&mut self, node: &NodeRef) {
+    pub(super) fn select_parametrizer(&mut self, node: &NodeRef) {
         if let Some(route) = self.active_route_mut() {
-            let current = route.branch.current_parametrizer().cloned();
-            route.branch.select_branch(node);
-            if route.branch.current_parametrizer() != current.as_ref()
+            let current = route.parametrization.current_parametrizer().cloned();
+            route.parametrization.select_parametrizer(node);
+            if route.parametrization.current_parametrizer() != current.as_ref()
                 && let Some(relay) = &mut route.relay
             {
                 relay.invalidate();
@@ -336,7 +339,7 @@ mod tests {
         draft.timestamp = TimestampDraft::Now;
         draft.routes[0].select_relay(&node(ModelKind::Relay, "first"));
         draft.routes[0].inherit = InheritDraft::All;
-        draft.routes[0].branch.choose_unbranched();
+        draft.routes[0].parametrization.choose_unparametrized();
         draft.routes[0].flush = FlushDraft::Immediate;
         draft.routes[0].message_error = MessageErrorDraft::Log;
         draft.general_error = Some(GeneralErrorPolicy::Log);
@@ -349,7 +352,7 @@ mod tests {
         draft.add_route();
         let route = draft.active_route_mut().assured("new route is active");
         route.select_relay(&node(ModelKind::Relay, "second"));
-        route.branch.choose_unbranched();
+        route.parametrization.choose_unparametrized();
         route.inherit.choose("fields");
         let field = FieldName::parse("secret").assured("valid field");
         route.inherit.add_field(field);

@@ -593,21 +593,21 @@ visual ingestor uses a distinct ingestor-reference target for each of the 15 con
 pairs that read an external system; a client producer ingestor selects its schema through the
 schema target instead. Each ingestor-reference target requires a domain and offers clients of its
 pair's connector, except the HTTP endpoint and WebSocket endpoint targets, which offer endpoints of
-that `TYPE`. Its decoding-codec target offers codecs that can decode. An unbranched-relay
-target needs a domain; a branched-relay target also needs the selected parametrizer and offers
-relays with exactly that parametrizer. Ingestor error relays use the unbranched target. A
+that `TYPE`. Its decoding-codec target offers codecs that can decode. An unparametrized-relay
+target needs a domain; a parametrized-relay target also needs the selected parametrizer and offers
+relays with exactly that parametrizer. Ingestor error relays use the unparametrized target. A
 branch-field target takes a domain and parametrizer reference. Ingestor decoded and output fields use the existing
 codec-field and relay-field targets. A junction, deduplicator, reorderer, or reingestor asks for
 another input relay with a domain and the first relay reference; candidates have that relay's exact named schema and branch.
 The same dependencies with the output-relay target select the input branch, and with the
 materialized-relay target select only relays with materialized state in that branch. A generator
 reads no input, so its materialized relay uses the generator-materialized-relay target: with a
-domain alone it offers unbranched relays with materialized state, and with a domain and a branch
-reference the relays with materialized state branched by exactly that branch. A placement form
+domain alone it offers unparametrized relays with materialized state, and with a domain and a branch
+reference the relays with materialized state parametrized by exactly that branch. A placement form
 asks the placement-member target with a domain for each `FROM` and `TO` member; it offers the
 placement-eligible runtime nodes, with the attached transaction prefix applied, and its page digest
 includes each candidate's definition. Route
-construction of an unbranched or named branch uses the ingestor relay targets, while branch keys
+construction of an unparametrized or named branch uses the ingestor relay targets, while branch keys
 and record fields use the branch-field and relay-field targets. These processor targets resolve
 against the attached transaction prefix, and their page digests include the selected input
 definition. The typed target and dependencies remain part of the cursor identity. A
@@ -1102,6 +1102,9 @@ Plane](./control-plane.md#replicated-plexus-transactions) owns the lifecycle, th
 and the limits, and [Transaction Quiescence And Impact Inspection](./transaction-quiescence.md) owns
 planning, previews, and reports. This section describes how a transaction travels over the protocol.
 
+The impact report uses `UnparametrizedCoverage` for the single execution of a node or relay that
+has no branch key.
+
 **Opening.** `BEGIN` is an ordinary `CommandRequest` for the selected domain, which must already
 exist, and every later request of the transaction names that domain. The outcome's
 `TransactionStatus` carries the transaction's identity, domain, state, and accepted and applied
@@ -1546,7 +1549,7 @@ or redacted. A null fixed array has no visible elements: physical child nulls ma
 validity are not encoded.
 
 A frame holds rows of one branch. Its branch key is written once per frame, with sensitive
-key fields redacted, and is absent exactly when the relay is unbranched. The encoder groups the
+key fields redacted, and is absent exactly when the relay is unparametrized. The encoder groups the
 selected rows of a relay batch into runs of adjacent rows with the same branch key, so interleaved
 branches produce one frame per run.
 
@@ -1608,7 +1611,7 @@ of queued subscription frames, it can reach the client after the new generation'
 The server ends a generation with `SubscriptionEnded`, its last frame, in two cases. `RelayChanged`
 means the relay was redefined, so the schema the subscription announced no longer describes its
 rows: a payload field's name, position, type, nullability, or sensitivity changed, the relay became
-branched or unbranched, or its branch or branch key schema changed. `RelayRemoved` means the relay,
+parametrized or unparametrized, or its branch or branch key schema changed. `RelayRemoved` means the relay,
 or its domain, no longer exists. The relay fan-out ends every subscriber before a batch of another
 definition can reach it, so no row of a redefined relay is ever read against the earlier schema.
 Stopping and starting the domain, a rebuild that keeps the definition, a capacity or
@@ -2773,6 +2776,10 @@ Placement-policy choices use `ChoiceTarget::PlacementPolicy` with no dependencie
 policies for named placement rules; the rule's scope and the candidate graph determine which
 policies are applicable. Domain pace is a separate domain-creation choice.
 
+Ingestor route choices use `ChoiceTarget::IngestParametrizedRelay` with the route's parametrizer
+reference or `ChoiceTarget::IngestUnparametrizedRelay` when the route has no parametrizer.
+The server matches the exact parametrization when it offers relays.
+
 ## Entity Label Inspection
 
 `CommandOutcome.entity_labels` carries one `EntityLabelsInspection`, independently of the display
@@ -2919,10 +2926,10 @@ ordinary reply-transfer protocol when it needs more than one frame. The transfer
 record. A terminal reply after an interrupted transfer discards the incomplete record. The types
 describe the complete facts for each unit:
 the default generation, the latest reset as `WasmResetFacts` (request reference, the `WasmStateScope`
-union of `WasmUnbranchedScope`, `WasmBranchScope` with its 32-byte `Fingerprint` and
+union of `WasmUnparametrizedScope`, `WasmBranchScope` with its 32-byte `Fingerprint` and
 `WasmAllBranchesScope`, phase, reason, published generation and readiness), the complete entry
 count, `WasmCheckpointCounts` and `WasmRecoveryCounts`, and the returned `WasmBranchStateFacts` in
-strictly increasing branch order. An entry's absent `branch` is the unbranched execution; it carries
+strictly increasing branch order. An entry's absent `branch` is the unparametrized execution; it carries
 a `WasmCheckpointFacts` (generation, optional committed and latest revisions, stage and optional
 required and confirmed replica counts), a `WasmRecoveryFacts` (refused generation, rejection,
 request reference and outcome) or both, never neither. An entry with a checkpoint also carries a

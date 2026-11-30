@@ -6,7 +6,7 @@ Feature: Postgres declarations describe the table and client Nervix can execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG { 'addr' = 'postgres://127.0.0.1:5432/nervix?sslmode=disable' };
       """
@@ -35,7 +35,7 @@ Feature: Postgres declarations describe the table and client Nervix can execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64, note STRING );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG { 'addr' = 'postgres://127.0.0.1:5432/nervix?sslmode=disable' };
       """
@@ -187,7 +187,7 @@ Feature: Postgres declarations describe the table and client Nervix can execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64, note STRING );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG { 'addr' = 'postgres://127.0.0.1:5432/nervix?sslmode=disable&application_name=nervix' };
       """

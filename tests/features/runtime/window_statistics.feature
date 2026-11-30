@@ -13,16 +13,16 @@ Feature: Window statistics
       CREATE JAQ JSON CODEC overflow_codec TO SCHEMA overflow_reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA overflow_branch_schema (tenant STRING);
       CREATE PARAMETRIZER overflow_branch SCHEMA overflow_branch_schema TTL 5m;
-      CREATE RELAY overflow_readings SCHEMA overflow_reading BRANCHED BY overflow_branch;
-      CREATE RELAY overflow_summaries SCHEMA overflow_summary BRANCHED BY overflow_branch;
+      CREATE RELAY overflow_readings SCHEMA overflow_reading PARAMETRIZED BY overflow_branch;
+      CREATE RELAY overflow_summaries SCHEMA overflow_summary PARAMETRIZED BY overflow_branch;
       CREATE VHOST edge overflow-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR overflow_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING overflow_codec
-        TO overflow_readings INHERIT ALL BRANCHED BY overflow_branch SET tenant = message.tenant
+        TO overflow_readings INHERIT ALL PARAMETRIZED BY overflow_branch SET tenant = message.tenant
         FLUSH EACH 1s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR overflow_window FROM overflow_readings WIDTH 17 MESSAGES STEP 17 MESSAGES
-        BRANCHED BY overflow_branch TO overflow_summaries
+        PARAMETRIZED BY overflow_branch TO overflow_summaries
         SET tenant = FIRST(input.tenant), mean = AVG(input.value), variance = VAR_POP(input.value),
             covariance = COVAR_POP(input.value, input.companion), companion_mean = AVG(input.companion)
         ON MESSAGE ERROR LOG;
@@ -91,18 +91,18 @@ Feature: Window statistics
       CREATE JAQ JSON CODEC run_codec TO SCHEMA run_reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA run_branch_schema (tenant STRING);
       CREATE PARAMETRIZER run_branch SCHEMA run_branch_schema TTL 5m;
-      CREATE RELAY run_readings SCHEMA run_reading BRANCHED BY run_branch;
-      CREATE RELAY run_summaries SCHEMA run_summary BRANCHED BY run_branch;
+      CREATE RELAY run_readings SCHEMA run_reading PARAMETRIZED BY run_branch;
+      CREATE RELAY run_summaries SCHEMA run_summary PARAMETRIZED BY run_branch;
       CREATE VHOST edge run-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/runs';
       CREATE HTTP ENDPOINT INGESTOR run_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING run_codec
-        TO run_readings INHERIT ALL BRANCHED BY run_branch
+        TO run_readings INHERIT ALL PARAMETRIZED BY run_branch
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR run_window FROM run_readings WIDTH 4 MESSAGES STEP 4 MESSAGES
-        BRANCHED BY run_branch TO run_summaries
+        PARAMETRIZED BY run_branch TO run_summaries
         SET tenant = FIRST(input.tenant), total = SUM(input.amount),
             samples = COUNT(input.amount), healthy_samples = COUNT_IF(input.healthy),
             lowest = MIN(input.amount), highest = MAX(input.amount),
@@ -182,8 +182,8 @@ Feature: Window statistics
         TO SCHEMA reading;
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_reading_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_reading_tenant;
-      CREATE RELAY reading_statistics SCHEMA reading_statistics BRANCHED BY by_reading_tenant;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_reading_tenant;
+      CREATE RELAY reading_statistics SCHEMA reading_statistics PARAMETRIZED BY by_reading_tenant;
       CREATE VHOST edge statistics-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -191,7 +191,7 @@ Feature: Window statistics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings
         INHERIT ALL
-        BRANCHED BY by_reading_tenant
+        PARAMETRIZED BY by_reading_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -199,7 +199,7 @@ Feature: Window statistics
       CREATE WINDOW PROCESSOR sliding_statistics FROM readings
         WIDTH 3 MESSAGES
         STEP 1 MESSAGES
-        BRANCHED BY by_reading_tenant
+        PARAMETRIZED BY by_reading_tenant
         TO reading_statistics
           SET tenant = FIRST(input.tenant),
               healthy_samples = COUNT_IF(input.healthy),
@@ -309,8 +309,8 @@ Feature: Window statistics
         TO SCHEMA sparse_reading;
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_sparse_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY sparse_readings SCHEMA sparse_reading BRANCHED BY by_sparse_tenant;
-      CREATE RELAY sparse_summaries SCHEMA sparse_summary BRANCHED BY by_sparse_tenant;
+      CREATE RELAY sparse_readings SCHEMA sparse_reading PARAMETRIZED BY by_sparse_tenant;
+      CREATE RELAY sparse_summaries SCHEMA sparse_summary PARAMETRIZED BY by_sparse_tenant;
       CREATE VHOST edge sparse-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/sparse';
       CREATE HTTP ENDPOINT INGESTOR sparse_ingestor
@@ -318,7 +318,7 @@ Feature: Window statistics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sparse_reading_codec
         TO sparse_readings
         INHERIT ALL
-        BRANCHED BY by_sparse_tenant
+        PARAMETRIZED BY by_sparse_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -326,7 +326,7 @@ Feature: Window statistics
       CREATE WINDOW PROCESSOR sparse_window FROM sparse_readings
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_sparse_tenant
+        PARAMETRIZED BY by_sparse_tenant
         TO sparse_summaries
           SET tenant = FIRST(input.tenant),
               samples = COUNT(input.value),
@@ -434,8 +434,8 @@ Feature: Window statistics
         TO SCHEMA measurement;
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_measurement_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY measurements SCHEMA measurement BRANCHED BY by_measurement_tenant;
-      CREATE RELAY measurement_summaries SCHEMA measurement_summary BRANCHED BY by_measurement_tenant;
+      CREATE RELAY measurements SCHEMA measurement PARAMETRIZED BY by_measurement_tenant;
+      CREATE RELAY measurement_summaries SCHEMA measurement_summary PARAMETRIZED BY by_measurement_tenant;
       CREATE VHOST edge outlier-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/measurements';
       CREATE HTTP ENDPOINT INGESTOR measurement_ingestor
@@ -443,7 +443,7 @@ Feature: Window statistics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING measurement_codec
         TO measurements
         INHERIT ALL
-        BRANCHED BY by_measurement_tenant
+        PARAMETRIZED BY by_measurement_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -451,7 +451,7 @@ Feature: Window statistics
       CREATE WINDOW PROCESSOR outlier_window FROM measurements
         WIDTH 2 MESSAGES
         STEP 1 MESSAGES
-        BRANCHED BY by_measurement_tenant
+        PARAMETRIZED BY by_measurement_tenant
         TO measurement_summaries
           SET tenant = FIRST(input.tenant),
               total = SUM(input.reading),
@@ -519,15 +519,15 @@ Feature: Window statistics
       );
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_contract_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY tagged_readings SCHEMA tagged_reading BRANCHED BY by_contract_tenant;
-      CREATE RELAY contract_summaries SCHEMA contract_summary BRANCHED BY by_contract_tenant;
+      CREATE RELAY tagged_readings SCHEMA tagged_reading PARAMETRIZED BY by_contract_tenant;
+      CREATE RELAY contract_summaries SCHEMA contract_summary PARAMETRIZED BY by_contract_tenant;
       """
     When these Plexus commands fail with "<error>"
       """
       CREATE WINDOW PROCESSOR invalid_statistics FROM tagged_readings
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_contract_tenant
+        PARAMETRIZED BY by_contract_tenant
         TO contract_summaries
           SET <assignment>
           ON MESSAGE ERROR LOG;
@@ -579,8 +579,8 @@ Feature: Window statistics
         TO SCHEMA reading;
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_restart_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_restart_tenant;
-      CREATE RELAY reading_summaries SCHEMA reading_summary BRANCHED BY by_restart_tenant;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_restart_tenant;
+      CREATE RELAY reading_summaries SCHEMA reading_summary PARAMETRIZED BY by_restart_tenant;
       CREATE VHOST edge restart-statistics-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -588,7 +588,7 @@ Feature: Window statistics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings
         INHERIT ALL
-        BRANCHED BY by_restart_tenant
+        PARAMETRIZED BY by_restart_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -596,7 +596,7 @@ Feature: Window statistics
       CREATE WINDOW PROCESSOR restart_statistics FROM readings
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_restart_tenant
+        PARAMETRIZED BY by_restart_tenant
         TO reading_summaries
           SET tenant = FIRST(input.tenant),
               samples = COUNT(input.value),
@@ -683,12 +683,12 @@ Feature: Window statistics
       );
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_described_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_described_tenant;
-      CREATE RELAY described_statistics SCHEMA described_statistics BRANCHED BY by_described_tenant;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_described_tenant;
+      CREATE RELAY described_statistics SCHEMA described_statistics PARAMETRIZED BY by_described_tenant;
       CREATE WINDOW PROCESSOR described_statistics FROM readings
         WIDTH 3 MESSAGES
         STEP 1 MESSAGES
-        BRANCHED BY by_described_tenant
+        PARAMETRIZED BY by_described_tenant
         TO described_statistics
           SET tenant = FIRST(input.tenant),
               mean_value = AVG(input.value),

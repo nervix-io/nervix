@@ -106,7 +106,7 @@ mod inspection_clauses_tests {
     fn selectors_limits_continuations_and_formats_are_semantic_models() {
         for selector in [
             "FOR ALL BRANCHES",
-            "FOR UNBRANCHED",
+            "FOR UNPARAMETRIZED",
             "FOR BRANCH KEY { tenant = 'alpha', shard = -7 }",
         ] {
             let text = format!(
@@ -132,12 +132,12 @@ mod inspection_clauses_tests {
             );
         }
         let Statement::ShowRelayMaterializedState(show) = parse_statement(
-            "show relay events materialized state for unbranched limit 1 format text;",
+            "show relay events materialized state for unparametrized limit 1 format text;",
         )
         .assured("keywords are case insensitive") else {
             panic!("inspection");
         };
-        assert_eq!(show.selection, Some(StateBranchSelection::Unbranched));
+        assert_eq!(show.selection, Some(StateBranchSelection::Unparametrized));
         assert_eq!(show.format, InspectionFormat::Text);
     }
 
@@ -154,7 +154,7 @@ mod inspection_clauses_tests {
             "FOR BRANCH KEY { tenant = 'a', tenant = 'b' }",
             "FOR BRANCH KEY { tenant = null }",
             "FORMAT JSON LIMIT 1",
-            "FOR UNBRANCHED FOR ALL BRANCHES",
+            "FOR UNPARAMETRIZED FOR ALL BRANCHES",
             "FORMAT XML",
         ] {
             assert!(

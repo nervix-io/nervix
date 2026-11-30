@@ -13,7 +13,7 @@ Feature: Guest-rendered WASM state sections
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -110,8 +110,8 @@ Feature: Guest-rendered WASM state sections
       CREATE WIRE JSON CODEC limited_input_codec FROM WIRE SCHEMA limited_input_wire TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-description-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -119,7 +119,7 @@ Feature: Guest-rendered WASM state sections
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -130,7 +130,7 @@ Feature: Guest-rendered WASM state sections
         MAX FUEL 1000000000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
@@ -209,8 +209,8 @@ Feature: Guest-rendered WASM state sections
       CREATE WIRE JSON CODEC limited_input_codec FROM WIRE SCHEMA limited_input_wire TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-description-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -218,7 +218,7 @@ Feature: Guest-rendered WASM state sections
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -229,7 +229,7 @@ Feature: Guest-rendered WASM state sections
         MAX FUEL 1000000000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
@@ -279,7 +279,7 @@ Feature: Guest-rendered WASM state sections
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -350,7 +350,7 @@ Feature: Guest-rendered WASM state sections
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -423,7 +423,7 @@ Feature: Guest-rendered WASM state sections
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -456,7 +456,7 @@ Feature: Guest-rendered WASM state sections
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And a 3 node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -496,7 +496,7 @@ Feature: Guest-rendered WASM state sections
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -555,8 +555,8 @@ Feature: Guest-rendered WASM state sections
       CREATE WIRE JSON CODEC limited_input_codec FROM WIRE SCHEMA limited_input_wire TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-description-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -564,7 +564,7 @@ Feature: Guest-rendered WASM state sections
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -575,7 +575,7 @@ Feature: Guest-rendered WASM state sections
         MAX FUEL 1000000000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
@@ -618,8 +618,8 @@ Feature: Guest-rendered WASM state sections
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -627,7 +627,7 @@ Feature: Guest-rendered WASM state sections
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -637,7 +637,7 @@ Feature: Guest-rendered WASM state sections
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
         ON MESSAGE ERROR LOG
@@ -659,7 +659,7 @@ Feature: Guest-rendered WASM state sections
       """
     And within "30s" SHOW WASM PROCESSOR "filter_even_rows" STATE on the leader node contains
       """
-      guest section branch=unbranched name=progress rows=1 fields=processed_rows U64
+      guest section branch=unparametrized name=progress rows=1 fields=processed_rows U64
       """
     When these Plexus commands are executed on the leader node
       """

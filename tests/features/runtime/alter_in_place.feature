@@ -16,13 +16,13 @@ Feature: Altering an ingestor or an emitter in place
       CREATE SCHEMA order_event ( seq I64, note STRING );
       CREATE WIRE JSON SCHEMA order_event_wire MODE STRICT ( seq integer, note string );
       CREATE WIRE JSON CODEC order_event_codec FROM WIRE SCHEMA order_event_wire TO SCHEMA order_event;
-      CREATE RELAY orders SCHEMA order_event UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT primary_broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA CLIENT audit_broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9093' };
       CREATE KAFKA TOPIC INGESTOR order_ingestor
         FROM primary_broker TOPIC 'Orders' OFFSET BY DOMAIN
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING order_event_codec
-        TO orders INHERIT ALL UNBRANCHED
+        TO orders INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
 
       ALTER KAFKA TOPIC INGESTOR order_ingestor
@@ -58,7 +58,7 @@ Feature: Altering an ingestor or an emitter in place
               note = input.note,
               seq = input.seq
           WHERE input.seq > 0
-          UNBRANCHED
+          UNPARAMETRIZED
       """
     And the last command output contains
       """
@@ -112,7 +112,7 @@ Feature: Altering an ingestor or an emitter in place
           INHERIT ALL
           SET note = 'audited',
               note = input.note
-          UNBRANCHED
+          UNPARAMETRIZED
       """
 
     Examples:
@@ -129,12 +129,12 @@ Feature: Altering an ingestor or an emitter in place
       CREATE SCHEMA order_event ( seq I64 );
       CREATE WIRE JSON SCHEMA order_event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC order_event_codec FROM WIRE SCHEMA order_event_wire TO SCHEMA order_event;
-      CREATE RELAY orders SCHEMA order_event UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222' };
       CREATE NATS SUBJECT INGESTOR order_ingestor
         FROM nats_main SUBJECT 'orders.created' QUEUE GROUP 'workers' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING order_event_codec
-        TO orders INHERIT ALL UNBRANCHED
+        TO orders INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "found ACK"
@@ -176,7 +176,7 @@ Feature: Altering an ingestor or an emitter in place
       CREATE SCHEMA event ( tenant STRING, value STRING );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:1',
         'region' = 'eu-west-1',
@@ -288,7 +288,7 @@ Feature: Altering an ingestor or an emitter in place
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE WIRE JSON CODEC audit_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:1',
         'region' = 'eu-west-1',
@@ -343,7 +343,7 @@ Feature: Altering an ingestor or an emitter in place
       CREATE WIRE JSON SCHEMA altered_event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC altered_event_codec
         FROM WIRE SCHEMA altered_event_wire TO SCHEMA altered_event;
-      CREATE RELAY altered_events SCHEMA altered_event UNBRANCHED;
+      CREATE RELAY altered_events SCHEMA altered_event UNPARAMETRIZED;
       CREATE VHOST altered_edge http-{{test_id}}-alter-in-place.example.com;
       CREATE HTTP ENDPOINT altered_ingress ON altered_edge PATH '/alter-in-place';
       CREATE ZEROMQ CLIENT altered_sink CONFIG {
@@ -353,7 +353,7 @@ Feature: Altering an ingestor or an emitter in place
       CREATE HTTP ENDPOINT INGESTOR altered_ingestor
         FROM altered_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING altered_event_codec
-        TO altered_events INHERIT ALL UNBRANCHED
+        TO altered_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER altered_out FROM altered_events
         TO altered_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s

@@ -27,18 +27,18 @@ pub(crate) use entity_reference::model_ref;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AckMode, AckWindow, AlterProcessorOperation, AssignmentTargetScope, BranchSelection,
-    ClientConfigEntry, ClientName, ClusterNodeName, CodecName, ConstructionAlteration,
-    CorrelatorName, DeduplicatorName, DomainClockPeriod, DomainName, EmitterName,
-    EmitterRetryPolicy, EndpointName, Expression, ExternalName, FieldName, FlushPolicy,
-    GeneralErrorPolicy, GeneratorName, InferencerName, IngestorName, InputCollectPolicy,
-    InspectionFormat, JunctionName, LookupName, MaterializedStateDependency,
-    MaterializedStatePolicy, MessageErrorPolicy, ModelName, MqttQos, NameError, OutputBranch,
-    ParametrizerName, PayloadSizeLimit, PlacementName, ProcessorInputWhere, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, ReingestorName, RelayName, ReordererName,
-    RequestedResourceVersion, ResourceName, RetryPolicy, RouteConstruction, SchemaName,
-    SignalingProtocolName, SubscriptionName, TransactionOperationNumber, UdfName, UserName,
-    VhostName, WasmProcessorName, WindowProcessorName, WireSchemaName,
+    AckMode, AckWindow, AlterProcessorOperation, AssignmentTargetScope, ClientConfigEntry,
+    ClientName, ClusterNodeName, CodecName, ConstructionAlteration, CorrelatorName,
+    DeduplicatorName, DomainClockPeriod, DomainName, EmitterName, EmitterRetryPolicy, EndpointName,
+    Expression, ExternalName, FieldName, FlushPolicy, GeneralErrorPolicy, GeneratorName,
+    InferencerName, IngestorName, InputCollectPolicy, InspectionFormat, JunctionName, LookupName,
+    MaterializedStateDependency, MaterializedStatePolicy, MessageErrorPolicy, ModelName, MqttQos,
+    NameError, NodeParametrization, ParametrizerName, PayloadSizeLimit, PlacementName,
+    ProcessorInputWhere, ProcessorInputs, ProcessorOutput, ProcessorOutputs, ReingestorName,
+    RelayName, ReordererName, RequestedResourceVersion, ResourceName, RetryPolicy,
+    RouteConstruction, RouteParametrization, SchemaName, SignalingProtocolName, SubscriptionName,
+    TransactionOperationNumber, UdfName, UserName, VhostName, WasmProcessorName,
+    WindowProcessorName, WireSchemaName,
 };
 use sorted_vec::SortedSet;
 
@@ -432,7 +432,7 @@ pub fn word_raw<'src>()
 /// A word that is not a language keyword.
 ///
 /// Where a value is written as a bare word, accepting keywords too lets the value swallow whatever
-/// follows it: `STEP 1s UNBRANCHED` reads `UNBRANCHED` as the start of another bound, and the
+/// follows it: `STEP 1s UNPARAMETRIZED` reads `UNPARAMETRIZED` as the start of another bound, and the
 /// statement then fails somewhere far from the real mistake.
 pub fn unknown_word<'src>()
 -> impl Parser<'src, &'src [Token], String, extra::Err<ParseError<'src>>> + Clone {
@@ -605,20 +605,22 @@ pub fn parametrizer_definition_header<'src>()
         .boxed()
 }
 
-pub fn branch_selection<'src>()
--> impl Parser<'src, &'src [Token], BranchSelection, extra::Err<ParseError<'src>>> + Clone {
-    let branched = kw_phrase2(Identifier::Branched, Identifier::By)
-        .ignore_then(parametrizer_ref())
-        .map(BranchSelection::branched_by);
-    let unbranched = kw(Identifier::Unbranched).to(BranchSelection::unbranched());
-
-    choice((branched, unbranched)).boxed()
+pub(crate) fn named_parametrizer_clause<'src>()
+-> impl Parser<'src, &'src [Token], ParametrizerName, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase2(Identifier::Parametrized, Identifier::By).ignore_then(parametrizer_ref())
 }
 
-pub fn output_branch<'src>()
--> impl Parser<'src, &'src [Token], OutputBranch, extra::Err<ParseError<'src>>> + Clone {
-    let branched = kw_phrase2(Identifier::Branched, Identifier::By)
-        .ignore_then(parametrizer_ref())
+pub fn node_parametrization<'src>()
+-> impl Parser<'src, &'src [Token], NodeParametrization, extra::Err<ParseError<'src>>> + Clone {
+    let parametrized = named_parametrizer_clause().map(NodeParametrization::parametrized_by);
+    let unparametrized = kw(Identifier::Unparametrized).to(NodeParametrization::unparametrized());
+
+    choice((parametrized, unparametrized)).boxed()
+}
+
+pub fn route_parametrization<'src>()
+-> impl Parser<'src, &'src [Token], RouteParametrization, extra::Err<ParseError<'src>>> + Clone {
+    let parametrized = named_parametrizer_clause()
         .then(set_only_route_construction())
         .try_map(|(parametrizer, construction), span| {
             if construction.inherit.is_some()
@@ -636,14 +638,14 @@ pub fn output_branch<'src>()
                     "branch construction accepts SET assignments with bare or branch targets only",
                 ));
             }
-            Ok(OutputBranch::BranchedBy {
+            Ok(RouteParametrization::ParametrizedBy {
                 parametrizer,
                 assignments: construction.assignments,
             })
         });
-    let unbranched = kw(Identifier::Unbranched).to(OutputBranch::Unbranched);
+    let unparametrized = kw(Identifier::Unparametrized).to(RouteParametrization::Unparametrized);
 
-    choice((branched, unbranched)).boxed()
+    choice((parametrized, unparametrized)).boxed()
 }
 
 fn materialized_default_assignments<'src>()
@@ -1343,7 +1345,7 @@ pub fn alter_flushed_route_body<'src>()
                 construction: construction.unwrap_or_default(),
                 flush_policy: Some(flush_policy),
                 message_error_policy,
-                branch: None,
+                parametrization: None,
             },
         )
         .boxed()
@@ -1378,7 +1380,7 @@ pub fn alter_generator_route_body<'src>()
                 construction,
                 flush_policy: Some(flush_policy),
                 message_error_policy,
-                branch: None,
+                parametrization: None,
             },
         )
         .boxed()
@@ -1389,7 +1391,7 @@ pub fn alter_ingestor_route_body<'src>()
     kw(Identifier::To)
         .ignore_then(relay_ref())
         .then(alter_route_construction().or_not())
-        .then(output_branch())
+        .then(route_parametrization())
         .then(flush_each())
         .then(alter_message_error_policy())
         .map(
@@ -1399,7 +1401,7 @@ pub fn alter_ingestor_route_body<'src>()
                     construction: construction.unwrap_or_default(),
                     flush_policy: Some(flush_policy),
                     message_error_policy,
-                    branch: Some(branch),
+                    parametrization: Some(branch),
                 }
             },
         )
@@ -1418,7 +1420,7 @@ pub fn alter_reingestor_operation<'src>()
 
 fn alter_processor_operation_with_routes<'src, P>(
     route_body: P,
-    supports_node_branching: bool,
+    supports_node_parametrization: bool,
 ) -> impl Parser<'src, &'src [Token], AlterProcessorOperation, extra::Err<ParseError<'src>>> + Clone
 where
     P: Parser<'src, &'src [Token], ProcessorOutput, extra::Err<ParseError<'src>>> + Clone + 'src,
@@ -1470,9 +1472,9 @@ where
     let set_mode = kw(Identifier::Set)
         .ignore_then(ack_mode())
         .map(|mode| AlterProcessorOperation::SetMode { mode });
-    let set_branching = kw(Identifier::Set)
-        .ignore_then(branch_selection())
-        .map(|branching| AlterProcessorOperation::SetBranching { branching });
+    let set_parametrization = kw(Identifier::Set)
+        .ignore_then(node_parametrization())
+        .map(|parametrization| AlterProcessorOperation::SetParametrization { parametrization });
     let add_materialized = kw(Identifier::Add)
         .ignore_then(kw(Identifier::Materialized))
         .ignore_then(kw(Identifier::State))
@@ -1527,8 +1529,8 @@ where
     ))
     .boxed();
 
-    if supports_node_branching {
-        choice((common, set_branching)).boxed()
+    if supports_node_parametrization {
+        choice((common, set_parametrization)).boxed()
     } else {
         common
     }
@@ -1963,7 +1965,7 @@ fn explicit_processor_output_route<'src>()
                 construction,
                 flush_policy: None,
                 message_error_policy,
-                branch: None,
+                parametrization: None,
             },
         )
         .boxed()
@@ -1982,7 +1984,7 @@ fn flushed_processor_output_route<'src>()
                 construction: construction.unwrap_or_default(),
                 flush_policy: Some(flush_policy),
                 message_error_policy,
-                branch: None,
+                parametrization: None,
             },
         )
         .boxed()
@@ -2001,7 +2003,7 @@ fn flushed_explicit_processor_output_route<'src>()
                 construction,
                 flush_policy: Some(flush_policy),
                 message_error_policy,
-                branch: None,
+                parametrization: None,
             },
         )
         .boxed()
@@ -2012,7 +2014,7 @@ fn flushed_ingestor_output_route<'src>()
     kw(Identifier::To)
         .ignore_then(relay_ref())
         .then(route_construction().or_not())
-        .then(output_branch())
+        .then(route_parametrization())
         .then(flush_each())
         .then(message_error_policy())
         .map(
@@ -2022,7 +2024,7 @@ fn flushed_ingestor_output_route<'src>()
                     construction: construction.unwrap_or_default(),
                     flush_policy: Some(flush_policy),
                     message_error_policy,
-                    branch: Some(branch),
+                    parametrization: Some(branch),
                 }
             },
         )
@@ -2657,7 +2659,7 @@ mod tests {
     fn a_keyword_written_as_a_call_a_scope_or_a_field_stays_in_the_filter() {
         for (source, expected) in [
             (
-                "FILTER WHERE max(input.readings) > 10 UNBRANCHED",
+                "FILTER WHERE max(input.readings) > 10 UNPARAMETRIZED",
                 "max(input.readings) > 10",
             ),
             (
@@ -2691,7 +2693,7 @@ mod tests {
                 "by(input.total) > to",
             ),
             (
-                "FILTER WHERE `end` > input.end UNBRANCHED",
+                "FILTER WHERE `end` > input.end UNPARAMETRIZED",
                 "`end` > input.end",
             ),
         ] {
@@ -2706,10 +2708,10 @@ mod tests {
     #[test]
     fn a_filter_its_grammar_goes_on_with_and_then_rejects_is_malformed() {
         for source in [
-            "FILTER WHERE max(input.readings > 10 UNBRANCHED",
-            "FILTER WHERE input.total IS UNBRANCHED",
-            "FILTER WHERE input.status IN ('void', UNBRANCHED",
-            "FILTER WHERE end > 0 UNBRANCHED",
+            "FILTER WHERE max(input.readings > 10 UNPARAMETRIZED",
+            "FILTER WHERE input.total IS UNPARAMETRIZED",
+            "FILTER WHERE input.status IN ('void', UNPARAMETRIZED",
+            "FILTER WHERE end > 0 UNPARAMETRIZED",
         ] {
             assert!(
                 filter_before_the_last_word(source).is_none(),
@@ -2761,33 +2763,34 @@ mod tests {
                 standalone: expression("input.a > * 1"),
             },
             EmbeddedRejection {
-                statement: "CREATE JUNCTION peaks FROM sensors WHERE input.a < 1e3 UNBRANCHED TO \
-                            alerts INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+                statement: "CREATE JUNCTION peaks FROM sensors WHERE input.a < 1e3 UNPARAMETRIZED \
+                            TO alerts INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
                 token: "1e3",
                 standalone: expression("input.a < 1e3"),
             },
             EmbeddedRejection {
                 statement: "CREATE JUNCTION peaks FROM sensors FILTER WHERE input.a IS NOT 'x' \
-                            UNBRANCHED TO alerts INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+                            UNPARAMETRIZED TO alerts INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR \
+                            LOG;",
                 token: "'x'",
                 standalone: expression("input.a IS NOT 'x'"),
             },
             EmbeddedRejection {
-                statement: "CREATE JUNCTION j FROM r UNBRANCHED TO o SET total = input.a / * 2 \
-                            FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+                statement: "CREATE JUNCTION j FROM r UNPARAMETRIZED TO o SET total = input.a / * \
+                            2 FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
                 token: "*",
                 standalone: construction("SET total = input.a / * 2"),
             },
             EmbeddedRejection {
-                statement: "CREATE JUNCTION j FROM r UNBRANCHED TO o WHERE input.a % * 2 FLUSH \
-                            IMMEDIATE ON MESSAGE ERROR LOG;",
+                statement: "CREATE JUNCTION j FROM r UNPARAMETRIZED TO o WHERE input.a % * 2 \
+                            FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
                 token: "*",
                 standalone: construction("WHERE input.a % * 2"),
             },
             EmbeddedRejection {
                 statement: "CREATE DEDUPLICATOR d FROM sensors DEDUPLICATE ON input.id, 'a' 'b' \
-                            MAX TIME 10m UNBRANCHED TO o INHERIT ALL FLUSH IMMEDIATE ON MESSAGE \
-                            ERROR LOG;",
+                            MAX TIME 10m UNPARAMETRIZED TO o INHERIT ALL FLUSH IMMEDIATE ON \
+                            MESSAGE ERROR LOG;",
                 token: "'b'",
                 standalone: None,
             },
@@ -2798,16 +2801,16 @@ mod tests {
             },
             EmbeddedRejection {
                 statement: "CREATE DEDUPLICATOR d FROM sensors DEDUPLICATE ON input.id, * 1 MAX \
-                            TIME 10m UNBRANCHED TO o INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR \
-                            LOG;",
+                            TIME 10m UNPARAMETRIZED TO o INHERIT ALL FLUSH IMMEDIATE ON MESSAGE \
+                            ERROR LOG;",
                 token: "*",
                 standalone: list("input.id, * 1"),
             },
             EmbeddedRejection {
-                statement: "CREATE JUNCTION apply_defaults FROM ss1 BRANCHED BY by_default_state \
-                            USING MATERIALIZED STATE default_preferences DEFAULT { theme = 'x' \
-                            'y' } TO ss10 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON \
-                            MESSAGE ERROR LOG;",
+                statement: "CREATE JUNCTION apply_defaults FROM ss1 PARAMETRIZED BY \
+                            by_default_state USING MATERIALIZED STATE default_preferences DEFAULT \
+                            { theme = 'x' 'y' } TO ss10 INHERIT ALL FLUSH EACH 100ms MAX BATCH \
+                            SIZE 1MiB ON MESSAGE ERROR LOG;",
                 token: "'y'",
                 standalone: None,
             },
@@ -2868,19 +2871,20 @@ mod tests {
                 vec![
                     ",",
                     "ATTACHED",
-                    "BRANCHED BY",
                     "COLLECT FOR",
                     "DETACHED",
                     "FILTER",
-                    "UNBRANCHED",
+                    "PARAMETRIZED BY",
+                    "UNPARAMETRIZED",
                 ],
             ),
             (
                 "CREATE JUNCTION j FROM r FILTER WHERE input.a IS DISTINCT FROM 1 ",
-                vec!["BRANCHED BY", "UNBRANCHED"],
+                vec!["PARAMETRIZED BY", "UNPARAMETRIZED"],
             ),
             (
-                "CREATE JUNCTION j FROM r UNBRANCHED TO o SET x = CASE WHEN input.a THEN 1 END ",
+                "CREATE JUNCTION j FROM r UNPARAMETRIZED TO o SET x = CASE WHEN input.a THEN 1 \
+                 END ",
                 vec!["FLUSH EACH", "FLUSH IMMEDIATE"],
             ),
             (
@@ -2918,7 +2922,7 @@ mod tests {
     fn embedded_operands_keep_the_expression_grammars_function_expectation() {
         for input in [
             "CREATE SUBSCRIPTION s TO r WHERE CASE WHEN input.a THEN ",
-            "CREATE JUNCTION j FROM r UNBRANCHED TO o SET x = ",
+            "CREATE JUNCTION j FROM r UNPARAMETRIZED TO o SET x = ",
             "CREATE JUNCTION j FROM r FILTER WHERE coalesce(",
         ] {
             let suggestions = crate::client_statement::suggest_client_statement(input, input.len());

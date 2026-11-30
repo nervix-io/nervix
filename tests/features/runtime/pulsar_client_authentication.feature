@@ -26,7 +26,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE SCHEMA notification ( user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT authenticated
         MOUNT dev_tls VERSION 1
         CONFIG { <client_config> };
@@ -37,7 +37,7 @@ Feature: Pulsar clients authenticate to their broker
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -92,7 +92,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE SCHEMA notification ( user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT refused
         MOUNT dev_tls VERSION 1
         CONFIG { <client_config> };
@@ -141,7 +141,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE SCHEMA notification ( user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT checked
         MOUNT dev_tls VERSION 1
         CONFIG { <client_config> };
@@ -189,7 +189,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE SCHEMA notification ( user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT relaxed
         MOUNT dev_tls VERSION 1
         CONFIG { <client_config> };
@@ -200,7 +200,7 @@ Feature: Pulsar clients authenticate to their broker
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -243,7 +243,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE SCHEMA notification ( user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT pulsar_ingress CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC INGESTOR reconnecting
         FROM pulsar_ingress TOPIC 'reconnecting_{{test_id}}'
@@ -252,7 +252,7 @@ Feature: Pulsar clients authenticate to their broker
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -307,7 +307,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE SCHEMA notification ( user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT pulsar_ingress CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC INGESTOR returning
         FROM pulsar_ingress TOPIC 'returning_{{test_id}}'
@@ -316,7 +316,7 @@ Feature: Pulsar clients authenticate to their broker
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

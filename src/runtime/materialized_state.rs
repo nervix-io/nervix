@@ -614,7 +614,7 @@ impl MaterializedRelayStateRead {
         self.capture().records().to_vec()
     }
 
-    /// The record of exactly one branch. An absent key names the unbranched record, never every
+    /// The record of exactly one branch. An absent key names the unparametrized record, never every
     /// branch; a branch without a record simply has none.
     #[cfg_attr(
         nervix_lint,
@@ -1210,7 +1210,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn unbranched_materialized_state_snapshot_restores_entries() {
+    async fn unparametrized_materialized_state_snapshot_restores_entries() {
         let executor = Executor::new(nervix_execution::ExecutionConfig::default())
             .assured("the default execution configuration is internally consistent");
         let placement = test_placement("notifications");
@@ -1243,7 +1243,7 @@ mod tests {
             .read()
             .seal_after(&executor, &Runtime::new().inner.snapshot_staging, None)
             .await
-            .assured("unbranched materialized state should seal")
+            .assured("unparametrized materialized state should seal")
             .assured("a sealed generation should exist");
 
         let restored = RestoredMaterializedSnapshot::open_relay(

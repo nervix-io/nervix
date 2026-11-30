@@ -27,8 +27,8 @@ Feature: Window processor metrics
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_window_metrics_source SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY metrics_input SCHEMA metric BRANCHED BY by_window_metrics_source;
-        CREATE RELAY metrics_summary SCHEMA metric_summary BRANCHED BY by_window_metrics_source;
+        CREATE RELAY metrics_input SCHEMA metric PARAMETRIZED BY by_window_metrics_source;
+        CREATE RELAY metrics_summary SCHEMA metric_summary PARAMETRIZED BY by_window_metrics_source;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT window_metrics_ingress ON edge PATH '/window-metrics';
         CREATE HTTP ENDPOINT INGESTOR window_metrics_ingestor
@@ -36,7 +36,7 @@ Feature: Window processor metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics_input
         INHERIT ALL
-        BRANCHED BY by_window_metrics_source
+        PARAMETRIZED BY by_window_metrics_source
         SET tenant = message.tenant
         FLUSH EACH 2s MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -44,7 +44,7 @@ Feature: Window processor metrics
         CREATE WINDOW PROCESSOR window_metrics_node FROM metrics_input
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_window_metrics_source
+        PARAMETRIZED BY by_window_metrics_source
         TO metrics_summary
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), adjusted_total = SUM(input.latency * 2)
         ON MESSAGE ERROR LOG;

@@ -245,7 +245,7 @@ installs. A transaction view composes steps in order, so an entity created and d
 steps can be transient even if absent from the transaction's final graph.
 
 Nodes have typed model-kind and name identities. Execution nodes additionally state whether their
-coverage is all executions, the unbranched execution, every key of one parametrizer, or
+coverage is all executions, the unparametrized execution, every key of one parametrizer, or
 selected concrete keys. Selected key values are represented by fingerprints; the report does not
 expose raw, potentially sensitive branch fields. Configuration-only nodes have no execution
 coverage. Relations distinguish configuration dependency, dataflow, message-error, correlation-

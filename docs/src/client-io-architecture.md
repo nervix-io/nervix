@@ -41,7 +41,7 @@ Starting a domain needs no connected application. With no consumer, an emitter r
 pending work and applies graph backpressure.
 
 The language parses Plexus once into structured Models. The registry validates domain references,
-exact schemas, sensitivity, branch declarations, construction, policies and capabilities. Pure
+exact schemas, sensitivity, parametrizations, construction, policies and capabilities. Pure
 decisions lower those validated inputs into native ingestor and emitter plans in one execution revision.
 The data plane executes plans without reading Models or reparsing executable Plexus.
 
@@ -89,7 +89,7 @@ the WebSocket session and is a session gap.
 Each ingestor has one scheduled execution and a shared ingestor ACK window. Its routes construct
 outgoing branch keys. A producer cannot choose a relay, inject a branch key as transport metadata,
 or create another execution by connecting again. Route buffering and downstream execution remain
-local to each branch. Unbranched work has an absent branch key.
+local to each branch. Unparametrized work has an absent branch key.
 
 An emitter consumes all its configured source branches. Collection, flush, prepared payloads and
 ACK windows remain separate for each source relay and branch. Equal keys from different
@@ -151,7 +151,7 @@ CREATE SCHEMA application_output (
 CREATE SCHEMA tenant_key (tenant STRING);
 CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 10m;
 CREATE RELAY application_events
-  SCHEMA application_event BRANCHED BY by_tenant CAPACITY 16;
+  SCHEMA application_event PARAMETRIZED BY by_tenant CAPACITY 16;
 
 CREATE CLIENT PRODUCER INGESTOR submit_events
   FROM SCHEMA application_event
@@ -161,7 +161,7 @@ CREATE CLIENT PRODUCER INGESTOR submit_events
   TIMESTAMP NOW
   TO application_events
     INHERIT ALL
-    BRANCHED BY by_tenant SET tenant = input.tenant
+    PARAMETRIZED BY by_tenant SET tenant = input.tenant
     FLUSH EACH 10ms MAX BATCH SIZE 1MiB
     ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
@@ -236,7 +236,7 @@ owns conversion and leakage semantics.
 
 Ingestors cannot read materialized state. Emitters can declare ordered, node-wide dependencies
 after their source list and before `TO`. Each dependency names a materialized relay in the same
-domain with the exact branch declaration of every source. For example, the following additional
+domain with the exact parametrization of every source. For example, the following additional
 configuration runs in the `application` graph above, selected with `--domain application`. Its
 typed default works before a branch has materialized state; another source may later populate
 `tenant_limits`.
@@ -245,7 +245,7 @@ typed default works before a branch has materialized state; another source may l
 BEGIN;
 CREATE SCHEMA tenant_limit (maximum I64);
 CREATE RELAY tenant_limits
-  SCHEMA tenant_limit BRANCHED BY by_tenant
+  SCHEMA tenant_limit PARAMETRIZED BY by_tenant
   WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 CREATE CLIENT CONSUMER EMITTER receive_bounded_events
   FROM application_events
@@ -286,7 +286,7 @@ ingestor route, `IGNORE` acknowledges the failed row, `LOG` negatively acknowled
 `SEND TO` acknowledges it once its constructed error record is published to the error relay.
 An attached error emitter is therefore outside that ingestor ACK chain. Error records use the
 ordinary typed code, operation, affected fields, reference, occurrence time and non-sensitive
-message. Ingestor error targets are unbranched; other error targets preserve the failed execution's
+message. Ingestor error targets are unparametrized; other error targets preserve the failed execution's
 exact branch. Error construction never recursively invokes the same policy.
 
 ## Native Batches And Public APIs
@@ -546,7 +546,7 @@ lease that revokes already-admitted runtime work after every connectivity loss.
 ## ALTER, Failures And Restoration
 
 Endpoint fingerprints describe their effective public contract. Ingestor fingerprints cover input,
-mode, timestamps, filters, routes, errors and referenced branch declarations. Emitter fingerprints
+mode, timestamps, filters, routes, errors and referenced parametrizations. Emitter fingerprints
 cover their canonical contract and ordered output fields. Flush cadence is normalized out, so a
 flush-only change keeps attachments and pending delivery identities. Other effective contract
 changes require explicit application acceptance and a fresh open.
@@ -624,7 +624,7 @@ client clearance, unknown-outcome and restoration boundaries.
 
 ## Run The Paced Drivers
 
-The [Paced Simulation Drivers](./paced-simulation-drivers.md) publish the complete branched graph
+The [Paced Simulation Drivers](./paced-simulation-drivers.md) publish the complete parametrized graph
 and Rust/shared-binding Python programs. In a repository checkout with a running cluster, load
 that graph and start its domain, then run either application:
 

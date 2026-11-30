@@ -20,7 +20,8 @@ use super::*;
 use crate::registry::{
     storage::Registry,
     test_fixtures::{
-        TOO_LONG_DURATION_TEXT, example_graph_models, named, temp_db_path, unbranched_correlator,
+        TOO_LONG_DURATION_TEXT, example_graph_models, named, temp_db_path,
+        unparametrized_correlator,
     },
 };
 
@@ -39,24 +40,24 @@ fn assert_invalid_model_reason(error: &Report<RegistryError>, expected: &str) {
 fn apply_batch_says_why_a_retention_max_time_names_no_duration() {
     let deduplicator = r#"
         CREATE SCHEMA metric (value I64);
-        CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-        CREATE RELAY deduped_metrics SCHEMA metric UNBRANCHED;
+        CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+        CREATE RELAY deduped_metrics SCHEMA metric UNPARAMETRIZED;
         CREATE DEDUPLICATOR dedup_metrics
           FROM raw_metrics
           DEDUPLICATE ON input.value
           MAX TIME 10m
-          UNBRANCHED
+          UNPARAMETRIZED
           TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
         "#;
     let reorderer = r#"
         CREATE SCHEMA metric (value I64);
-        CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-        CREATE RELAY ordered_metrics SCHEMA metric UNBRANCHED;
+        CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+        CREATE RELAY ordered_metrics SCHEMA metric UNPARAMETRIZED;
         CREATE REORDERER order_metrics
           FROM raw_metrics
           BY input.value
           MAX TIME 10s
-          UNBRANCHED
+          UNPARAMETRIZED
           TO ordered_metrics INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
         "#;
     for (value, why) in [
@@ -134,7 +135,7 @@ fn processor_durations_say_why_their_text_names_no_duration() {
         );
 
         let Model::Correlator(mut correlator) =
-            unbranched_correlator("pairs", "left_events", "right_events", "paired_events")
+            unparametrized_correlator("pairs", "left_events", "right_events", "paired_events")
         else {
             panic!("the fixture builds a correlator");
         };

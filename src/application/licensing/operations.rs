@@ -51,7 +51,8 @@ impl SessionServiceImpl {
         };
         let outcome = match effect {
             CommandExecutionEffect::RotateLicenseClusterKey { outcome, .. }
-            | CommandExecutionEffect::ReleaseLicense { outcome, .. } => *outcome,
+            | CommandExecutionEffect::ReleaseLicense { outcome, .. }
+            | CommandExecutionEffect::ActivateLicense { outcome, .. } => *outcome,
             _ => None,
         }?;
         Some(match outcome {
@@ -523,6 +524,7 @@ mod tests {
             CommandExecutionEffect::ActivateLicense {
                 binding: Box::new(binding),
                 decision: Box::new(decision),
+                outcome: None,
             },
         ]
     }
@@ -594,9 +596,9 @@ mod tests {
                 CommandExecutionEffect::ReleaseLicense { binding, .. } => {
                     service.release_license(&reference, *binding).await
                 }
-                CommandExecutionEffect::ActivateLicense { binding, decision } => {
+                CommandExecutionEffect::ActivateLicense { decision, .. } => {
                     service
-                        .apply_license_activation(&reference, *binding, *decision)
+                        .apply_license_activation(&reference, decision.request_id)
                         .await
                 }
                 other => panic!("the fixture has no such command: {other:?}"),

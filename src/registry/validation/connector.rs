@@ -49,7 +49,6 @@ use crate::{
             RateLimitMeasureIssue, RegistryError,
         },
         validation::{
-            branching::relay_declared_branch_schema,
             expression::{
                 LookupHashMapRewriteResult, collect_program_field_refs, lookup_hash_map_bindings,
                 program_uses_header_reads, rewrite_lookup_hash_map_program,
@@ -58,6 +57,7 @@ use crate::{
                 expression_contains_nondeterministic_or_side_effect_call,
                 referenced_materialized_stream_bindings,
             },
+            parametrization::relay_branch_schema,
             processor::{ModelValidationContext, validate_where_program_for_internal_schemas},
             schema::{
                 arrow_schema_for_internal_schema, readonly_binding_for_internal_schema,
@@ -852,7 +852,7 @@ pub(in crate::registry) fn validate_sqs_fifo_group_expression(
         );
     }
     for relay in emitter.from.relays() {
-        let branch = relay_declared_branch_schema(domain, identifier, models, relay)?;
+        let branch = relay_branch_schema(domain, identifier, models, relay)?;
         validate_sqs_fifo_group_value(
             domain,
             identifier,
@@ -1246,7 +1246,7 @@ pub(in crate::registry) fn validate_emitter_envelope_expressions(
     }
 
     for relay in emitter.from.relays() {
-        let branch = relay_declared_branch_schema(domain, identifier, models, relay)?;
+        let branch = relay_branch_schema(domain, identifier, models, relay)?;
         if emitter.envelope.partition_from_branch && branch.is_none() {
             return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
                 domain: domain.clone(),

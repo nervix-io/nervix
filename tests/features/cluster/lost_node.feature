@@ -61,19 +61,19 @@ Feature: A node is lost only by the leader's recorded verdict
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/orders';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       UNCORDON NODE node-2;
@@ -145,18 +145,18 @@ Feature: A node is lost only by the leader's recorded verdict
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA met_event ( id I64 );
-      CREATE RELAY met_events_1 SCHEMA met_event UNBRANCHED;
-      CREATE RELAY met_events_2 SCHEMA met_event UNBRANCHED;
-      CREATE RELAY met_events_3 SCHEMA met_event UNBRANCHED;
-      CREATE RELAY met_events_4 SCHEMA met_event UNBRANCHED;
-      CREATE RELAY met_events_5 SCHEMA met_event UNBRANCHED;
-      CREATE RELAY met_events_6 SCHEMA met_event UNBRANCHED;
-      CREATE RELAY met_events_7 SCHEMA met_event UNBRANCHED;
-      CREATE RELAY met_events_8 SCHEMA met_event UNBRANCHED;
-      CREATE RELAY met_events_9 SCHEMA met_event UNBRANCHED;
-      CREATE RELAY met_events_10 SCHEMA met_event UNBRANCHED;
-      CREATE RELAY met_events_11 SCHEMA met_event UNBRANCHED;
-      CREATE RELAY met_events_12 SCHEMA met_event UNBRANCHED;
+      CREATE RELAY met_events_1 SCHEMA met_event UNPARAMETRIZED;
+      CREATE RELAY met_events_2 SCHEMA met_event UNPARAMETRIZED;
+      CREATE RELAY met_events_3 SCHEMA met_event UNPARAMETRIZED;
+      CREATE RELAY met_events_4 SCHEMA met_event UNPARAMETRIZED;
+      CREATE RELAY met_events_5 SCHEMA met_event UNPARAMETRIZED;
+      CREATE RELAY met_events_6 SCHEMA met_event UNPARAMETRIZED;
+      CREATE RELAY met_events_7 SCHEMA met_event UNPARAMETRIZED;
+      CREATE RELAY met_events_8 SCHEMA met_event UNPARAMETRIZED;
+      CREATE RELAY met_events_9 SCHEMA met_event UNPARAMETRIZED;
+      CREATE RELAY met_events_10 SCHEMA met_event UNPARAMETRIZED;
+      CREATE RELAY met_events_11 SCHEMA met_event UNPARAMETRIZED;
+      CREATE RELAY met_events_12 SCHEMA met_event UNPARAMETRIZED;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -171,7 +171,7 @@ Feature: A node is lost only by the leader's recorded verdict
     And within "10s" node "node-2" reports node "node-3" live
     And within "60s" these Plexus commands complete on node "node-2"
       """
-      CREATE RELAY met_canary SCHEMA met_event UNBRANCHED;
+      CREATE RELAY met_canary SCHEMA met_event UNPARAMETRIZED;
       """
     And within "60s" node "node-3" eventually reports status containing "name=met_canary"
     When gossip exchanges involving node "node-3" are restored
@@ -205,19 +205,19 @@ Feature: A node is lost only by the leader's recorded verdict
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/orders';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       UNCORDON NODE node-2;
@@ -287,19 +287,19 @@ Feature: A node is lost only by the leader's recorded verdict
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/orders';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       START;
       UNCORDON NODE node-3;

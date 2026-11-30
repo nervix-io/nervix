@@ -17,12 +17,12 @@
 use std::num::NonZeroU32;
 
 use nervix_models::{
-    BranchSelection, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
-    CreateDeduplicator, CreateInferencer, CreateJunction, CreateSchema, CreateWasmProcessor,
-    CreateWindowProcessor, DurationTextError, EmitterEntity, InferencerExecutionMode,
-    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorElementType,
-    InferencerTensorMapping, InferencerTensorRepresentation, InferencerTensorSchema, ParseAsType,
-    ProcessorOutput, ProcessorOutputs, RelayBranching, SchemaField, WasmProcessorLimits,
+    CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CreateDeduplicator,
+    CreateInferencer, CreateJunction, CreateSchema, CreateWasmProcessor, CreateWindowProcessor,
+    DurationTextError, EmitterEntity, InferencerExecutionMode, InferencerTensorDeclaration,
+    InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
+    InferencerTensorRepresentation, InferencerTensorSchema, NodeParametrization, ParseAsType,
+    ProcessorOutput, ProcessorOutputs, RelayParametrization, SchemaField, WasmProcessorLimits,
     WasmRejectedStatePolicy, WindowBound, ZeroMqEmitter, ZeroMqIngestMode, ZeroMqIngestor,
     ZeroMqPullIngestor, ZeroMqPushEmitter,
 };
@@ -47,8 +47,8 @@ fn inferencer_tensor_schema(size: NonZeroU32) -> InferencerTensorSchema {
     }
 }
 
-fn inferencer_node(input_relays: Vec<RelayName>) -> BranchedProcessorSpec {
-    BranchedProcessorSpec {
+fn inferencer_node(input_relays: Vec<RelayName>) -> ParametrizedProcessorSpec {
+    ParametrizedProcessorSpec {
         kind: ModelKind::Inferencer,
         processor: named("score_model"),
         input_relays,
@@ -58,9 +58,9 @@ fn inferencer_node(input_relays: Vec<RelayName>) -> BranchedProcessorSpec {
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
-        operation: BranchedProcessorOperationSpec::Inferencer {
-            output_routes: BranchedProcessorOutputsSpec {
-                routes: vec![BranchedProcessorOutputSpec {
+        operation: ParametrizedProcessorOperationSpec::Inferencer {
+            output_routes: ParametrizedProcessorOutputsSpec {
+                routes: vec![ParametrizedProcessorOutputSpec {
                     relay: named("scores"),
                     construction: RouteConstruction::default(),
                     flush_policy: Some(FlushPolicy::Immediate),
@@ -79,8 +79,8 @@ fn inferencer_node(input_relays: Vec<RelayName>) -> BranchedProcessorSpec {
     }
 }
 
-fn window_node(output_routes: BranchedProcessorOutputsSpec) -> BranchedProcessorSpec {
-    BranchedProcessorSpec {
+fn window_node(output_routes: ParametrizedProcessorOutputsSpec) -> ParametrizedProcessorSpec {
+    ParametrizedProcessorSpec {
         kind: ModelKind::WindowProcessor,
         processor: named("metric_window"),
         input_relays: vec![named("metrics")],
@@ -90,7 +90,7 @@ fn window_node(output_routes: BranchedProcessorOutputsSpec) -> BranchedProcessor
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
-        operation: BranchedProcessorOperationSpec::WindowProcessor {
+        operation: ParametrizedProcessorOperationSpec::WindowProcessor {
             output_routes,
             width: WindowBound::of_messages(10),
             step: WindowBound::of_messages(5),
@@ -103,8 +103,8 @@ fn output_spec(
     relay: &str,
     construction_text: &str,
     flush_policy: Option<FlushPolicy>,
-) -> BranchedProcessorOutputSpec {
-    BranchedProcessorOutputSpec {
+) -> ParametrizedProcessorOutputSpec {
+    ParametrizedProcessorOutputSpec {
         relay: named(relay),
         construction: construction(construction_text),
         flush_policy,
@@ -116,9 +116,9 @@ fn processor_spec(
     kind: ModelKind,
     processor: &str,
     input_relays: Vec<RelayName>,
-    operation: BranchedProcessorOperationSpec,
-) -> BranchedProcessorSpec {
-    BranchedProcessorSpec {
+    operation: ParametrizedProcessorOperationSpec,
+) -> ParametrizedProcessorSpec {
+    ParametrizedProcessorSpec {
         kind,
         processor: named(processor),
         input_relays,
@@ -194,7 +194,7 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
             sensitive: false,
         }],
     }));
-    let generic_output = |relay| BranchedProcessorOutputsSpec {
+    let generic_output = |relay| ParametrizedProcessorOutputsSpec {
         routes: vec![output_spec(
             relay,
             "INHERIT ALL WHERE value > 0",
@@ -206,7 +206,7 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
         ModelKind::Junction,
         "route_events",
         vec![input.clone()],
-        BranchedProcessorOperationSpec::Junction {
+        ParametrizedProcessorOperationSpec::Junction {
             output_routes: generic_output("junction_events"),
         },
     );
@@ -218,7 +218,7 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
         ModelKind::Deduplicator,
         "deduplicate_events",
         vec![input.clone()],
-        BranchedProcessorOperationSpec::Deduplicator {
+        ParametrizedProcessorOperationSpec::Deduplicator {
             output_routes: generic_output("unique_events"),
             deduplicate_on: vec![expression("input.key")],
             max_time: "1m".to_string(),
@@ -228,7 +228,7 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
         ModelKind::Reorderer,
         "reorder_events",
         vec![input.clone()],
-        BranchedProcessorOperationSpec::Reorderer {
+        ParametrizedProcessorOperationSpec::Reorderer {
             output_routes: generic_output("ordered_events"),
             order_by: vec![expression("input.value")],
             max_time: "1m".to_string(),
@@ -238,8 +238,8 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
         ModelKind::WindowProcessor,
         "window_events",
         vec![input.clone()],
-        BranchedProcessorOperationSpec::WindowProcessor {
-            output_routes: BranchedProcessorOutputsSpec {
+        ParametrizedProcessorOperationSpec::WindowProcessor {
+            output_routes: ParametrizedProcessorOutputsSpec {
                 routes: vec![output_spec(
                     "window_events_out",
                     "SET value = SUM(input.value) WHERE value > 0",
@@ -255,8 +255,8 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
         ModelKind::Inferencer,
         "score_events",
         vec![features.clone()],
-        BranchedProcessorOperationSpec::Inferencer {
-            output_routes: BranchedProcessorOutputsSpec {
+        ParametrizedProcessorOperationSpec::Inferencer {
+            output_routes: ParametrizedProcessorOutputsSpec {
                 routes: vec![output_spec(
                     "scored_events",
                     "SET score = score",
@@ -284,8 +284,8 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
         ModelKind::WasmProcessor,
         "transform_events",
         vec![input.clone()],
-        BranchedProcessorOperationSpec::WasmProcessor {
-            output_routes: BranchedProcessorOutputsSpec {
+        ParametrizedProcessorOperationSpec::WasmProcessor {
+            output_routes: ParametrizedProcessorOutputsSpec {
                 routes: vec![output_spec(
                     "transformed_events",
                     "SET id = id, value = value, key = key, vector = vector WHERE value > 0",
@@ -307,8 +307,8 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
         ModelKind::Correlator,
         "correlate_events",
         vec![left.clone(), right.clone()],
-        BranchedProcessorOperationSpec::Correlator {
-            output_routes: BranchedProcessorOutputsSpec {
+        ParametrizedProcessorOperationSpec::Correlator {
+            output_routes: ParametrizedProcessorOutputsSpec {
                 routes: vec![output_spec(
                     "correlated_events",
                     "SET id = left.id, value = right.value, key = left.key, vector = left.vector \
@@ -354,10 +354,10 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
     for relay in output_relays {
         relay_schemas.insert(named(relay), generic_schema.clone());
     }
-    let relay_branchings = relay_schemas
+    let relay_parametrizations = relay_schemas
         .keys()
         .cloned()
-        .map(|relay| (relay, ResolvedBranching::unbranched()))
+        .map(|relay| (relay, ResolvedParametrization::unparametrized()))
         .collect::<HashMap<_, _>>();
     let nodes = [
         junction,
@@ -385,7 +385,7 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
     bind_processor_template_programs(
         &mut template,
         &relay_schemas,
-        &relay_branchings,
+        &relay_parametrizations,
         &HashMap::default(),
         &HashMap::default(),
         None,
@@ -502,14 +502,14 @@ fn eager_binding_classifies_incomplete_published_inputs() {
     }
     let schema = test_schema(&[("value", ParseAsType::I64)]);
     let relay_schemas = [(input.clone(), schema)].into_iter().collect();
-    let relay_branchings = [(input.clone(), ResolvedBranching::unbranched())]
+    let relay_parametrizations = [(input.clone(), ResolvedParametrization::unparametrized())]
         .into_iter()
         .collect();
 
     let missing_input_schema = bind_processor_template_programs(
         &mut template.clone(),
         &HashMap::default(),
-        &relay_branchings,
+        &relay_parametrizations,
         &HashMap::default(),
         &HashMap::default(),
         None,
@@ -521,7 +521,7 @@ fn eager_binding_classifies_incomplete_published_inputs() {
         PlanningError::MissingInputSchema { relay, .. } if relay == &input
     ));
 
-    let missing_branching = bind_processor_template_programs(
+    let missing_parametrization = bind_processor_template_programs(
         &mut template.clone(),
         &relay_schemas,
         &HashMap::default(),
@@ -530,10 +530,10 @@ fn eager_binding_classifies_incomplete_published_inputs() {
         None,
         nervix_vm::VmSettings::default(),
     )
-    .expect_err("an input relay without resolved branching must fail binding");
+    .expect_err("an input relay without resolved parametrization must fail binding");
     assert!(matches!(
-        missing_branching.current_context(),
-        PlanningError::MissingInputBranching { relay, .. } if relay == &input
+        missing_parametrization.current_context(),
+        PlanningError::MissingInputParametrization { relay, .. } if relay == &input
     ));
 
     let secondary = named::<RelayName>("secondary");
@@ -547,7 +547,7 @@ fn eager_binding_classifies_incomplete_published_inputs() {
     let missing_secondary_schema = bind_processor_template_programs(
         &mut secondary_template.clone(),
         &relay_schemas,
-        &relay_branchings,
+        &relay_parametrizations,
         &HashMap::default(),
         &HashMap::default(),
         None,
@@ -567,19 +567,19 @@ fn eager_binding_classifies_incomplete_published_inputs() {
             .assured("the primary input schema was installed")
             .clone(),
     );
-    let missing_secondary_branching = bind_processor_template_programs(
+    let missing_secondary_parametrization = bind_processor_template_programs(
         &mut secondary_template,
         &secondary_schemas,
-        &relay_branchings,
+        &relay_parametrizations,
         &HashMap::default(),
         &HashMap::default(),
         None,
         nervix_vm::VmSettings::default(),
     )
-    .expect_err("every additional input relay must have resolved branching");
+    .expect_err("every additional input relay must have resolved parametrization");
     assert!(matches!(
-        missing_secondary_branching.current_context(),
-        PlanningError::MissingInputBranching { relay, .. } if relay == &secondary
+        missing_secondary_parametrization.current_context(),
+        PlanningError::MissingInputParametrization { relay, .. } if relay == &secondary
     ));
 
     let correlator_template = |left_relays: Vec<RelayName>, right_relays: Vec<RelayName>| {
@@ -610,7 +610,7 @@ fn eager_binding_classifies_incomplete_published_inputs() {
     let missing_left_relay = bind_processor_template_programs(
         &mut correlator_template(Vec::new(), vec![input.clone()]),
         &relay_schemas,
-        &relay_branchings,
+        &relay_parametrizations,
         &HashMap::default(),
         &HashMap::default(),
         None,
@@ -625,7 +625,7 @@ fn eager_binding_classifies_incomplete_published_inputs() {
     let missing_right_relay = bind_processor_template_programs(
         &mut correlator_template(vec![input.clone()], Vec::new()),
         &relay_schemas,
-        &relay_branchings,
+        &relay_parametrizations,
         &HashMap::default(),
         &HashMap::default(),
         None,
@@ -640,7 +640,7 @@ fn eager_binding_classifies_incomplete_published_inputs() {
     let missing_left_schema = bind_processor_template_programs(
         &mut correlator_template(vec![missing.clone()], vec![input.clone()]),
         &relay_schemas,
-        &relay_branchings,
+        &relay_parametrizations,
         &HashMap::default(),
         &HashMap::default(),
         None,
@@ -655,7 +655,7 @@ fn eager_binding_classifies_incomplete_published_inputs() {
     let missing_right_schema = bind_processor_template_programs(
         &mut correlator_template(vec![input.clone()], vec![missing.clone()]),
         &relay_schemas,
-        &relay_branchings,
+        &relay_parametrizations,
         &HashMap::default(),
         &HashMap::default(),
         None,
@@ -670,7 +670,7 @@ fn eager_binding_classifies_incomplete_published_inputs() {
     let missing_output_schema = bind_processor_template_programs(
         &mut template.clone(),
         &relay_schemas,
-        &relay_branchings,
+        &relay_parametrizations,
         &HashMap::default(),
         &HashMap::default(),
         None,
@@ -691,7 +691,7 @@ fn eager_binding_classifies_incomplete_published_inputs() {
     let missing_input = bind_processor_template_programs(
         &mut template,
         &relay_schemas,
-        &relay_branchings,
+        &relay_parametrizations,
         &HashMap::default(),
         &HashMap::default(),
         None,
@@ -723,7 +723,7 @@ fn planning_parsers_preserve_typed_contract_failures() {
         } if node == &processor
     ));
 
-    let output = BranchedProcessorOutputSpec {
+    let output = ParametrizedProcessorOutputSpec {
         relay: relay.clone(),
         construction: RouteConstruction::default(),
         flush_policy: Some(FlushPolicy::Each {
@@ -845,7 +845,7 @@ fn planning_parsers_keep_why_duration_text_is_too_long() {
         too_long
     );
 
-    let output = BranchedProcessorOutputSpec {
+    let output = ParametrizedProcessorOutputSpec {
         relay: relay.clone(),
         construction: RouteConstruction::default(),
         flush_policy: Some(FlushPolicy::Each {
@@ -925,7 +925,7 @@ fn planning_parsers_keep_why_duration_text_is_too_long() {
 #[test]
 fn window_materialization_classifies_output_contract_failures() {
     let missing_output = materialize_nodes(
-        &[window_node(BranchedProcessorOutputsSpec {
+        &[window_node(ParametrizedProcessorOutputsSpec {
             routes: Vec::new(),
         })],
         &HashMap::default(),
@@ -944,8 +944,8 @@ fn window_materialization_classifies_output_contract_failures() {
         ..RouteConstruction::default()
     };
     let invalid_construction = materialize_nodes(
-        &[window_node(BranchedProcessorOutputsSpec {
-            routes: vec![BranchedProcessorOutputSpec {
+        &[window_node(ParametrizedProcessorOutputsSpec {
+            routes: vec![ParametrizedProcessorOutputSpec {
                 relay: named("metric_summary"),
                 construction: inherited,
                 flush_policy: None,
@@ -965,8 +965,8 @@ fn window_materialization_classifies_output_contract_failures() {
     ));
 
     let compilation = materialize_nodes(
-        &[window_node(BranchedProcessorOutputsSpec {
-            routes: vec![BranchedProcessorOutputSpec {
+        &[window_node(ParametrizedProcessorOutputsSpec {
+            routes: vec![ParametrizedProcessorOutputSpec {
                 relay: named("metric_summary"),
                 construction: construction("SET count = COUNT(input.value)"),
                 flush_policy: None,
@@ -1043,8 +1043,8 @@ fn relay_template_resolution_fails_for_a_relay_without_boundary_services() {
 
 #[test]
 fn processor_instance_materialization_requires_an_input_relay() {
-    let node = BranchedProcessorNodeSpec {
-        spec: BranchedProcessorSpec {
+    let node = ParametrizedProcessorNodeSpec {
+        spec: ParametrizedProcessorSpec {
             kind: ModelKind::Junction,
             processor: named("orders_junction"),
             input_relays: Vec::new(),
@@ -1054,8 +1054,8 @@ fn processor_instance_materialization_requires_an_input_relay() {
             from_where: HashMap::default(),
             filter_where: None,
             materialized_state: Vec::new(),
-            operation: BranchedProcessorOperationSpec::Junction {
-                output_routes: BranchedProcessorOutputsSpec { routes: Vec::new() },
+            operation: ParametrizedProcessorOperationSpec::Junction {
+                output_routes: ParametrizedProcessorOutputsSpec { routes: Vec::new() },
             },
         },
         parametrizer: None,
@@ -1104,7 +1104,7 @@ fn inferencer_input_mappings_compile_when_template_is_materialized() {
             sensitive: false,
         }],
     }));
-    let node = BranchedProcessorSpec {
+    let node = ParametrizedProcessorSpec {
         kind: ModelKind::Inferencer,
         processor: processor.clone(),
         input_relays: vec![input_relay.clone()],
@@ -1114,9 +1114,9 @@ fn inferencer_input_mappings_compile_when_template_is_materialized() {
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
-        operation: BranchedProcessorOperationSpec::Inferencer {
-            output_routes: BranchedProcessorOutputsSpec {
-                routes: vec![BranchedProcessorOutputSpec {
+        operation: ParametrizedProcessorOperationSpec::Inferencer {
+            output_routes: ParametrizedProcessorOutputsSpec {
+                routes: vec![ParametrizedProcessorOutputSpec {
                     relay: named("scores"),
                     construction: RouteConstruction::default(),
                     flush_policy: Some(FlushPolicy::Immediate),
@@ -1164,7 +1164,7 @@ fn inferencer_input_mappings_compile_when_template_is_materialized() {
 fn missing_flush_policy_identifies_the_node_and_route() {
     let processor = named::<ModelName>("orders_deduplicator");
     let route = named::<RelayName>("deduplicated_orders");
-    let output = BranchedProcessorOutputSpec {
+    let output = ParametrizedProcessorOutputSpec {
         relay: route.clone(),
         construction: RouteConstruction::default(),
         flush_policy: None,
@@ -1196,7 +1196,7 @@ fn missing_flush_policy_identifies_the_node_and_route() {
 fn invalid_flush_interval_identifies_the_node_and_route() {
     let processor = named::<ModelName>("orders_reorderer");
     let route = named::<RelayName>("ordered_orders");
-    let output = BranchedProcessorOutputSpec {
+    let output = ParametrizedProcessorOutputSpec {
         relay: route.clone(),
         construction: RouteConstruction::default(),
         flush_policy: Some(FlushPolicy::Each {
@@ -1228,11 +1228,11 @@ fn invalid_flush_interval_identifies_the_node_and_route() {
 }
 
 #[test]
-fn branched_node_specs_capture_downstream_processing_tree() {
-    let specs = branched_node_specs_from_models(
+fn parametrized_node_specs_capture_downstream_processing_tree() {
+    let specs = parametrized_node_specs_from_models(
         [
-            branch_model("tenant", "orders", &["tenant"]),
-            branch_model("tenant", "projected_orders", &["tenant"]),
+            parametrizer_model("tenant", "orders", &["tenant"]),
+            parametrizer_model("tenant", "projected_orders", &["tenant"]),
             PlannedModel {
                 kind: ModelKind::Ingestor,
                 identifier: named("orders_ingestor"),
@@ -1244,7 +1244,7 @@ fn branched_node_specs_capture_downstream_processing_tree() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         })
-                        .with_branch(branched_by("orders", &["tenant"])),
+                        .with_parametrization(parametrized_by("orders", &["tenant"])),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::ZeroMq(ZeroMqIngestor::Pull(
@@ -1276,7 +1276,7 @@ fn branched_node_specs_capture_downstream_processing_tree() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: processor_branched_by("orders", &["tenant"]),
+                    parametrized_by: processor_parametrized_by("orders", &["tenant"]),
                     deduplicate_on: vec![expression("input.order_id")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -1296,7 +1296,7 @@ fn branched_node_specs_capture_downstream_processing_tree() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: processor_branched_by("projected_orders", &["tenant"]),
+                    parametrized_by: processor_parametrized_by("projected_orders", &["tenant"]),
                     deduplicate_on: vec![expression("input.order_id")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -1362,7 +1362,7 @@ fn branched_node_specs_capture_downstream_processing_tree() {
     );
     assert_eq!(dedup_orders.branch_ttl.as_deref(), Some("5m"));
     assert_eq!(dedup_orders.branch_max_branches, None);
-    let BranchedProcessorOperationSpec::Deduplicator { output_routes, .. } =
+    let ParametrizedProcessorOperationSpec::Deduplicator { output_routes, .. } =
         &dedup_orders.spec.operation
     else {
         panic!("expected deduplicator output");
@@ -1385,11 +1385,11 @@ fn branched_node_specs_capture_downstream_processing_tree() {
 }
 
 #[test]
-fn branched_node_specs_capture_window_processor_as_branch_node() {
-    let specs = branched_node_specs_from_models(
+fn parametrized_node_specs_capture_window_processor_as_branch_node() {
+    let specs = parametrized_node_specs_from_models(
         [
-            branch_model("host", "metrics", &["host"]),
-            branch_model("host", "metric_summary", &["host"]),
+            parametrizer_model("host", "metrics", &["host"]),
+            parametrizer_model("host", "metric_summary", &["host"]),
             PlannedModel {
                 kind: ModelKind::Ingestor,
                 identifier: named("metrics_ingestor"),
@@ -1401,7 +1401,7 @@ fn branched_node_specs_capture_window_processor_as_branch_node() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         })
-                        .with_branch(branched_by("metrics", &["host"])),
+                        .with_parametrization(parametrized_by("metrics", &["host"])),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::ZeroMq(ZeroMqIngestor::Pull(
@@ -1431,7 +1431,7 @@ fn branched_node_specs_capture_window_processor_as_branch_node() {
                         "metric_summary",
                         "SET count = COUNT(input.latency)",
                     ),
-                    branched_by: processor_branched_by("metrics", &["host"]),
+                    parametrized_by: processor_parametrized_by("metrics", &["host"]),
                     width: WindowBound {
                         messages: Some(100),
                         duration: None,
@@ -1458,7 +1458,7 @@ fn branched_node_specs_capture_window_processor_as_branch_node() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: processor_branched_by("metric_summary", &["host"]),
+                    parametrized_by: processor_parametrized_by("metric_summary", &["host"]),
                     deduplicate_on: vec![expression("input.count")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -1476,7 +1476,7 @@ fn branched_node_specs_capture_window_processor_as_branch_node() {
         .iter()
         .find(|node| node.spec.processor == named("metric_window"))
         .expect("window processor spec must exist");
-    let BranchedProcessorOperationSpec::WindowProcessor {
+    let ParametrizedProcessorOperationSpec::WindowProcessor {
         output_routes,
         width,
         step,
@@ -1503,11 +1503,11 @@ fn branched_node_specs_capture_window_processor_as_branch_node() {
 }
 
 #[test]
-fn branched_node_specs_capture_inferencer_as_branch_node() {
-    let specs = branched_node_specs_from_models(
+fn parametrized_node_specs_capture_inferencer_as_branch_node() {
+    let specs = parametrized_node_specs_from_models(
         [
-            branch_model("tenant", "features", &["tenant"]),
-            branch_model("tenant", "scores", &["tenant"]),
+            parametrizer_model("tenant", "features", &["tenant"]),
+            parametrizer_model("tenant", "scores", &["tenant"]),
             PlannedModel {
                 kind: ModelKind::Ingestor,
                 identifier: named("features_ingestor"),
@@ -1519,7 +1519,7 @@ fn branched_node_specs_capture_inferencer_as_branch_node() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         })
-                        .with_branch(branched_by("features", &["tenant"])),
+                        .with_parametrization(parametrized_by("features", &["tenant"])),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::ZeroMq(ZeroMqIngestor::Pull(
@@ -1547,7 +1547,7 @@ fn branched_node_specs_capture_inferencer_as_branch_node() {
                     from: ProcessorInputs::single(named("features")),
                     output_routes: (ProcessorOutputs::single(named("scores")))
                         .with_flush_policy(FlushPolicy::Immediate),
-                    branched_by: processor_branched_by("features", &["tenant"]),
+                    parametrized_by: processor_parametrized_by("features", &["tenant"]),
                     resource: named("fraud_model"),
                     resource_version: 3,
                     file: "models/fraud.onnx".to_string(),
@@ -1579,7 +1579,7 @@ fn branched_node_specs_capture_inferencer_as_branch_node() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: processor_branched_by("scores", &["tenant"]),
+                    parametrized_by: processor_parametrized_by("scores", &["tenant"]),
                     deduplicate_on: vec![expression("input.score")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -1597,7 +1597,7 @@ fn branched_node_specs_capture_inferencer_as_branch_node() {
         .iter()
         .find(|node| node.spec.processor == named("score_model"))
         .expect("inferencer spec must exist");
-    let BranchedProcessorOperationSpec::Inferencer {
+    let ParametrizedProcessorOperationSpec::Inferencer {
         output_routes,
         resource,
         resource_version,
@@ -1636,10 +1636,10 @@ fn branched_node_specs_capture_inferencer_as_branch_node() {
 }
 
 #[test]
-fn branched_node_specs_capture_the_processor_behind_a_reingestor() {
-    let specs = branched_node_specs_from_models(
+fn parametrized_node_specs_capture_the_processor_behind_a_reingestor() {
+    let specs = parametrized_node_specs_from_models(
         [
-            branch_model("tenant", "tenant_orders", &["tenant"]),
+            parametrizer_model("tenant", "tenant_orders", &["tenant"]),
             PlannedModel {
                 kind: ModelKind::Reingestor,
                 identifier: named("tenant_partition"),
@@ -1654,7 +1654,7 @@ fn branched_node_specs_capture_the_processor_behind_a_reingestor() {
                         interval: "100ms".to_string(),
                         max_batch_size: "1MiB".to_string(),
                     })
-                    .with_branch(branched_by("tenant_orders", &["tenant"])),
+                    .with_parametrization(parametrized_by("tenant_orders", &["tenant"])),
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
@@ -1672,7 +1672,7 @@ fn branched_node_specs_capture_the_processor_behind_a_reingestor() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: processor_branched_by("tenant_orders", &["tenant"]),
+                    parametrized_by: processor_parametrized_by("tenant_orders", &["tenant"]),
                     deduplicate_on: vec![expression("input.order_id")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -1698,12 +1698,12 @@ fn branched_node_specs_capture_the_processor_behind_a_reingestor() {
 }
 
 #[test]
-fn branched_node_specs_capture_processor_output_route_tree() {
-    let specs = branched_node_specs_from_models(
+fn parametrized_node_specs_capture_processor_output_route_tree() {
+    let specs = parametrized_node_specs_from_models(
         [
-            branch_model("tenant", "orders", &["tenant"]),
-            branch_model("tenant", "urgent_orders", &["tenant"]),
-            branch_model("tenant", "default_orders", &["tenant"]),
+            parametrizer_model("tenant", "orders", &["tenant"]),
+            parametrizer_model("tenant", "urgent_orders", &["tenant"]),
+            parametrizer_model("tenant", "default_orders", &["tenant"]),
             PlannedModel {
                 kind: ModelKind::Ingestor,
                 identifier: named("orders_ingestor"),
@@ -1715,7 +1715,7 @@ fn branched_node_specs_capture_processor_output_route_tree() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         })
-                        .with_branch(branched_by("orders", &["tenant"])),
+                        .with_parametrization(parametrized_by("orders", &["tenant"])),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::ZeroMq(ZeroMqIngestor::Pull(
@@ -1750,21 +1750,21 @@ fn branched_node_specs_capture_processor_output_route_tree() {
                             .expect("route construction must parse"),
                             flush_policy: None,
                             message_error_policy: MessageErrorPolicy::Log,
-                            branch: None,
+                            parametrization: None,
                         },
                         ProcessorOutput {
                             relay: named("default_orders"),
                             construction: nervix_models::RouteConstruction::default(),
                             flush_policy: None,
                             message_error_policy: MessageErrorPolicy::Log,
-                            branch: None,
+                            parametrization: None,
                         },
                     ]))
                     .with_flush_policy(FlushPolicy::Each {
                         interval: "100ms".to_string(),
                         max_batch_size: "1MiB".to_string(),
                     }),
-                    branched_by: processor_branched_by("orders", &["tenant"]),
+                    parametrized_by: processor_parametrized_by("orders", &["tenant"]),
                     deduplicate_on: vec![expression("input.order_id")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -1784,7 +1784,7 @@ fn branched_node_specs_capture_processor_output_route_tree() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: processor_branched_by("urgent_orders", &["tenant"]),
+                    parametrized_by: processor_parametrized_by("urgent_orders", &["tenant"]),
                     deduplicate_on: vec![expression("input.order_id")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -1804,7 +1804,7 @@ fn branched_node_specs_capture_processor_output_route_tree() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: processor_branched_by("default_orders", &["tenant"]),
+                    parametrized_by: processor_parametrized_by("default_orders", &["tenant"]),
                     deduplicate_on: vec![expression("input.order_id")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -1822,7 +1822,7 @@ fn branched_node_specs_capture_processor_output_route_tree() {
         .iter()
         .find(|node| node.spec.processor == named("orders_splitter"))
         .expect("splitter spec must exist");
-    let BranchedProcessorOperationSpec::Deduplicator { output_routes, .. } =
+    let ParametrizedProcessorOperationSpec::Deduplicator { output_routes, .. } =
         &splitter.spec.operation
     else {
         panic!("expected deduplicator output routes");
@@ -1852,12 +1852,12 @@ fn branched_node_specs_capture_processor_output_route_tree() {
 }
 
 #[test]
-fn branched_node_specs_capture_junction_as_single_branch_processor() {
-    let specs = branched_node_specs_from_models(
+fn parametrized_node_specs_capture_junction_as_single_branch_processor() {
+    let specs = parametrized_node_specs_from_models(
         [
-            branch_model("tenant", "left_stream", &["tenant"]),
-            branch_model("tenant", "right_stream", &["tenant"]),
-            branch_model("tenant", "joined_stream", &["tenant"]),
+            parametrizer_model("tenant", "left_stream", &["tenant"]),
+            parametrizer_model("tenant", "right_stream", &["tenant"]),
+            parametrizer_model("tenant", "joined_stream", &["tenant"]),
             PlannedModel {
                 kind: ModelKind::Ingestor,
                 identifier: named("left_ingestor"),
@@ -1869,7 +1869,7 @@ fn branched_node_specs_capture_junction_as_single_branch_processor() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         })
-                        .with_branch(branched_by("left_stream", &["tenant"])),
+                        .with_parametrization(parametrized_by("left_stream", &["tenant"])),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::ZeroMq(ZeroMqIngestor::Pull(
@@ -1900,7 +1900,7 @@ fn branched_node_specs_capture_junction_as_single_branch_processor() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         })
-                        .with_branch(branched_by("right_stream", &["tenant"])),
+                        .with_parametrization(parametrized_by("right_stream", &["tenant"])),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::ZeroMq(ZeroMqIngestor::Pull(
@@ -1935,7 +1935,7 @@ fn branched_node_specs_capture_junction_as_single_branch_processor() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: processor_branched_by("left_stream", &["tenant"]),
+                    parametrized_by: processor_parametrized_by("left_stream", &["tenant"]),
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
@@ -1953,7 +1953,7 @@ fn branched_node_specs_capture_junction_as_single_branch_processor() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: processor_branched_by("joined_stream", &["tenant"]),
+                    parametrized_by: processor_parametrized_by("joined_stream", &["tenant"]),
                     deduplicate_on: vec![expression("input.tenant")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -1982,7 +1982,8 @@ fn branched_node_specs_capture_junction_as_single_branch_processor() {
         junction.spec.input_relays,
         vec![named("left_stream"), named("right_stream")]
     );
-    let BranchedProcessorOperationSpec::Junction { output_routes, .. } = &junction.spec.operation
+    let ParametrizedProcessorOperationSpec::Junction { output_routes, .. } =
+        &junction.spec.operation
     else {
         panic!("expected junction processor");
     };
@@ -2000,11 +2001,11 @@ fn branched_node_specs_capture_junction_as_single_branch_processor() {
 }
 
 #[test]
-fn branched_node_specs_capture_single_processor_output_route_tree() {
-    let specs = branched_node_specs_from_models(
+fn parametrized_node_specs_capture_single_processor_output_route_tree() {
+    let specs = parametrized_node_specs_from_models(
         [
-            branch_model("tenant", "orders", &["tenant"]),
-            branch_model("tenant", "projected_orders", &["tenant"]),
+            parametrizer_model("tenant", "orders", &["tenant"]),
+            parametrizer_model("tenant", "projected_orders", &["tenant"]),
             PlannedModel {
                 kind: ModelKind::Ingestor,
                 identifier: named("orders_ingestor"),
@@ -2016,7 +2017,7 @@ fn branched_node_specs_capture_single_processor_output_route_tree() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         })
-                        .with_branch(branched_by("orders", &["tenant"])),
+                        .with_parametrization(parametrized_by("orders", &["tenant"])),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::ZeroMq(ZeroMqIngestor::Pull(
@@ -2054,7 +2055,7 @@ fn branched_node_specs_capture_single_processor_output_route_tree() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: processor_branched_by("orders", &["tenant"]),
+                    parametrized_by: processor_parametrized_by("orders", &["tenant"]),
                     deduplicate_on: vec![expression("input.order_id")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -2074,7 +2075,7 @@ fn branched_node_specs_capture_single_processor_output_route_tree() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: processor_branched_by("projected_orders", &["tenant"]),
+                    parametrized_by: processor_parametrized_by("projected_orders", &["tenant"]),
                     deduplicate_on: vec![expression("input.order_id")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -2098,7 +2099,7 @@ fn branched_node_specs_capture_single_processor_output_route_tree() {
             .get(&RelayName::from(&named::<ModelName>("orders"))),
         Some(&expression("input.active"))
     );
-    let BranchedProcessorOperationSpec::Deduplicator { output_routes, .. } =
+    let ParametrizedProcessorOperationSpec::Deduplicator { output_routes, .. } =
         &orders_filter.spec.operation
     else {
         panic!("expected processor output routes");
@@ -2119,8 +2120,8 @@ fn branched_node_specs_capture_single_processor_output_route_tree() {
 }
 
 #[test]
-fn branched_node_specs_include_singleton_branch_for_empty_branching() {
-    let specs = branched_node_specs_from_models(
+fn parametrized_node_specs_include_singleton_branch_for_empty_parametrization() {
+    let specs = parametrized_node_specs_from_models(
         [
             PlannedModel {
                 kind: ModelKind::Ingestor,
@@ -2133,7 +2134,7 @@ fn branched_node_specs_include_singleton_branch_for_empty_branching() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         })
-                        .with_branch(OutputBranch::Unbranched),
+                        .with_parametrization(RouteParametrization::Unparametrized),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::ZeroMq(ZeroMqIngestor::Pull(
@@ -2165,7 +2166,7 @@ fn branched_node_specs_include_singleton_branch_for_empty_branching() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: processor_branched_by("orders", &[]),
+                    parametrized_by: processor_parametrized_by("orders", &[]),
                     deduplicate_on: vec![expression("input.order_id")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -2185,8 +2186,8 @@ fn branched_node_specs_include_singleton_branch_for_empty_branching() {
 }
 
 #[test]
-fn branched_processor_specs_do_not_require_an_entrypoint() {
-    let specs = branched_node_specs_from_models(
+fn parametrized_processor_specs_do_not_require_an_entrypoint() {
+    let specs = parametrized_node_specs_from_models(
         [
             PlannedModel {
                 kind: ModelKind::Relay,
@@ -2196,7 +2197,7 @@ fn branched_processor_specs_do_not_require_an_entrypoint() {
                     name: named("orders"),
                     schema: named("order_event"),
                     buffer: nonzero!(1usize),
-                    branching: RelayBranching::unbranched(),
+                    parametrization: RelayParametrization::unparametrized(),
                     materialized_state: None,
                 }),
             },
@@ -2212,7 +2213,7 @@ fn branched_processor_specs_do_not_require_an_entrypoint() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                    branched_by: BranchSelection::unbranched(),
+                    parametrized_by: NodeParametrization::unparametrized(),
                     deduplicate_on: vec![expression("input.order_id")],
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
@@ -2231,8 +2232,8 @@ fn branched_processor_specs_do_not_require_an_entrypoint() {
 }
 
 #[test]
-fn branched_wasm_processor_specs_preserve_global_error_policy() {
-    let specs = branched_node_specs_from_models(
+fn parametrized_wasm_processor_specs_preserve_global_error_policy() {
+    let specs = parametrized_node_specs_from_models(
         [
             PlannedModel {
                 kind: ModelKind::Relay,
@@ -2242,7 +2243,7 @@ fn branched_wasm_processor_specs_preserve_global_error_policy() {
                     name: named("orders"),
                     schema: named("order_event"),
                     buffer: nonzero!(1usize),
-                    branching: RelayBranching::unbranched(),
+                    parametrization: RelayParametrization::unparametrized(),
                     materialized_state: None,
                 }),
             },
@@ -2254,7 +2255,7 @@ fn branched_wasm_processor_specs_preserve_global_error_policy() {
                     name: named("filter_orders"),
                     from: ProcessorInputs::single(named("orders")),
                     output_routes: ProcessorOutputs::single(named("filtered_orders")),
-                    branched_by: BranchSelection::unbranched(),
+                    parametrized_by: NodeParametrization::unparametrized(),
                     resource: named("filter_resource"),
                     resource_version: 1,
                     file: "filter.wasm".to_string(),
@@ -2366,7 +2367,7 @@ fn window_route_demands_are_offset_by_the_routes_written_before_them() {
                       first_latency = FIRST(input.latency), total_latency = SUM(input.latency)";
     let extremes_set = "SET tenant = LAST(input.tenant), max_latency = MAX(input.latency), \
                         min_latency = MIN(input.latency)";
-    let node = BranchedProcessorSpec {
+    let node = ParametrizedProcessorSpec {
         kind: ModelKind::WindowProcessor,
         processor: named("route_scoped_latency"),
         input_relays: vec![input_relay.clone()],
@@ -2376,16 +2377,16 @@ fn window_route_demands_are_offset_by_the_routes_written_before_them() {
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
-        operation: BranchedProcessorOperationSpec::WindowProcessor {
-            output_routes: BranchedProcessorOutputsSpec {
+        operation: ParametrizedProcessorOperationSpec::WindowProcessor {
+            output_routes: ParametrizedProcessorOutputsSpec {
                 routes: vec![
-                    BranchedProcessorOutputSpec {
+                    ParametrizedProcessorOutputSpec {
                         relay: totals_relay.clone(),
                         construction: construction(totals_set),
                         flush_policy: Some(FlushPolicy::Immediate),
                         message_error_policy: MessageErrorPolicy::Log,
                     },
-                    BranchedProcessorOutputSpec {
+                    ParametrizedProcessorOutputSpec {
                         relay: extremes_relay.clone(),
                         construction: construction(extremes_set),
                         flush_policy: Some(FlushPolicy::Immediate),

@@ -18,7 +18,7 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-cucumber-iceberg-dns-{{test_id}}'
@@ -28,7 +28,7 @@ Feature: Iceberg emission
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -85,7 +85,7 @@ Feature: Iceberg emission
         action STRING
       );
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
 
       CREATE GCS CLIENT gcs_main
         CONFIG {
@@ -132,13 +132,13 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-gcs-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notification_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notification_input
         FROM notification_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
+        TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE GCS CLIENT gcs_main CONFIG {
         'service_path' = '{{http_receiver.gcs_objects}}',
@@ -209,8 +209,8 @@ Feature: Iceberg emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY emitter_errors SCHEMA emitter_error UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -222,7 +222,7 @@ Feature: Iceberg emission
       TIMESTAMP NOW
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -305,7 +305,7 @@ Feature: Iceberg emission
         action STRING
       );
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
 
       CREATE AZURE_BLOB CLIENT azure_main
         CONFIG {
@@ -368,7 +368,7 @@ Feature: Iceberg emission
         ENCODE created_at AS RFC3339;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -379,7 +379,7 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -452,7 +452,7 @@ Feature: Iceberg emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-batch-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notification_ingress
       ON edge
@@ -462,7 +462,7 @@ Feature: Iceberg emission
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -528,13 +528,13 @@ Feature: Iceberg emission
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification (user_id I64, action STRING);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR notifications_in
         FROM SCHEMA notification
           MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main CONFIG {
@@ -602,14 +602,14 @@ Feature: Iceberg emission
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE SCHEMA emitter_error (error_code STRING, error_operation STRING, source_user_id I64);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY emitter_errors SCHEMA emitter_error UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR notifications_in
         FROM SCHEMA notification
           MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main CONFIG {
@@ -674,13 +674,13 @@ Feature: Iceberg emission
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification (user_id I64, action STRING);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR notifications_in
         FROM SCHEMA notification
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main CONFIG {
@@ -771,7 +771,7 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64, observed <nested_type>);
       CREATE JAQ JSON CODEC notification_codec TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-cucumber-iceberg-nested-{{test_id}}'
@@ -779,7 +779,7 @@ Feature: Iceberg emission
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'iceberg_nested_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
       ON QUIESCE DROP DECODE USING notification_codec
-      TO notifications INHERIT ALL UNBRANCHED
+      TO notifications INHERIT ALL UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -837,7 +837,7 @@ Feature: Iceberg emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-provisioning-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notification_ingress
       ON edge
@@ -847,7 +847,7 @@ Feature: Iceberg emission
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -924,7 +924,7 @@ Feature: Iceberg emission
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA notification (user_id STRING);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{rustfs_addr}}',
         'region' = 'us-east-1',
@@ -974,7 +974,7 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64, action STRING, attempts U16, readings <readings_type>);
       CREATE JAQ JSON CODEC notification_codec TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-cucumber-iceberg-by-name-{{test_id}}'
@@ -982,7 +982,7 @@ Feature: Iceberg emission
       CREATE MQTT TOPIC INGESTOR mqtt_notifications
       FROM mqtt_ingress TOPIC 'iceberg_by_name_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
       ON QUIESCE DROP DECODE USING notification_codec
-      TO notifications INHERIT ALL UNBRANCHED
+      TO notifications INHERIT ALL UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
@@ -1035,7 +1035,7 @@ Feature: Iceberg emission
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA notification (user_id <user_id_type>, action STRING);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{rustfs_addr}}',
         'region' = 'us-east-1',
@@ -1112,7 +1112,7 @@ Feature: Iceberg emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -1123,7 +1123,7 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -1211,7 +1211,7 @@ Feature: Iceberg emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -1222,7 +1222,7 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -1297,7 +1297,7 @@ Feature: Iceberg emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -1308,7 +1308,7 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -1379,7 +1379,7 @@ Feature: Iceberg emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -1390,7 +1390,7 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -1463,7 +1463,7 @@ Feature: Iceberg emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -1487,7 +1487,7 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON MESSAGE ERROR LOG
@@ -1543,13 +1543,13 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer, action string);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-memory-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
+        TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1616,13 +1616,13 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer, action string);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-encrypted-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
+        TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1693,7 +1693,7 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE SCHEMA user_key (user_id I64);
       CREATE PARAMETRIZER by_user SCHEMA user_key TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_user;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_user;
       CREATE CLIENT PRODUCER INGESTOR notifications_in
         FROM SCHEMA notification
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
@@ -1701,7 +1701,7 @@ Feature: Iceberg emission
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_user SET user_id = message.user_id
+          PARAMETRIZED BY by_user SET user_id = message.user_id
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
@@ -1793,12 +1793,12 @@ Feature: Iceberg emission
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA large_message (value I64, message STRING);
-      CREATE RELAY large_messages SCHEMA large_message UNBRANCHED;
+      CREATE RELAY large_messages SCHEMA large_message UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR large_messages_in
         FROM SCHEMA large_message MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO large_messages INHERIT ALL UNBRANCHED
+        TO large_messages INHERIT ALL UNPARAMETRIZED
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main
@@ -1863,7 +1863,7 @@ Feature: Iceberg emission
       CREATE SCHEMA notification (user_id I64, action STRING);
       CREATE SCHEMA user_key (user_id I64);
       CREATE PARAMETRIZER by_user SCHEMA user_key TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_user;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_user;
       CREATE CLIENT PRODUCER INGESTOR notifications_in
         FROM SCHEMA notification
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
@@ -1871,7 +1871,7 @@ Feature: Iceberg emission
         TIMESTAMP NOW
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_user SET user_id = message.user_id
+          PARAMETRIZED BY by_user SET user_id = message.user_id
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;

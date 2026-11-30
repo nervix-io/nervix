@@ -254,7 +254,7 @@ typedef enum nx_type {
 typedef enum nx_part {
     /* The rows' fields. */
     NX_PART_ROWS = 1,
-    /* The branch key's fields. A batch of a branched relay has exactly one branch key. */
+    /* The branch key's fields. A batch of a parametrized relay has exactly one branch key. */
     NX_PART_BRANCH_KEY = 2
 } nx_part;
 
@@ -824,7 +824,7 @@ void nx_outcome_free(nx_outcome *outcome);
 
 /* ---- Schemas ------------------------------------------------------------------------------ */
 
-/* The fields of one part. An unbranched relay's branch key has none. */
+/* The fields of one part. An unparametrized relay's branch key has none. */
 nx_error *nx_schema_field_count(const nx_schema *schema, int32_t part, size_t *count);
 nx_error *nx_schema_field(const nx_schema *schema, int32_t part, size_t index,
                           const uint8_t **name, size_t *name_len, nx_type *type, bool *nullable,
@@ -839,8 +839,8 @@ nx_error *nx_schema_field_levels(const nx_schema *schema, int32_t part, size_t i
    NX_ERROR_INVALID_ARGUMENT. */
 nx_error *nx_schema_field_level(const nx_schema *schema, int32_t part, size_t index, size_t level,
                                 nx_type *type, uint32_t *length);
-/* Whether the relay is branched, and its parametrizer's name when it is. An endpoint's schema is
-   never branched. */
+/* Whether the relay is parametrized, and its parametrizer's name when it is. An endpoint's schema is
+   never parametrized. */
 bool nx_schema_parametrizer(const nx_schema *schema, const uint8_t **name, size_t *name_len);
 void nx_schema_free(nx_schema *schema);
 

@@ -12,7 +12,7 @@ Feature: Syslog listener and collector declarations
       CREATE SCHEMA event (host STRING, message STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (host string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
         'protocol' = 'tcp', 'addr' = '127.0.0.1:5514', 'timeout_ms' = '1000'
       };
@@ -21,7 +21,7 @@ Feature: Syslog listener and collector declarations
       """
       CREATE SYSLOG LISTENER INGESTOR refused
         FROM syslog_main MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -42,7 +42,7 @@ Feature: Syslog listener and collector declarations
       CREATE SCHEMA event (host STRING, message STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (host string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
         'protocol' = 'tcp', 'addr' = '127.0.0.1:5514', <setting>
       };
@@ -73,7 +73,7 @@ Feature: Syslog listener and collector declarations
       CREATE SCHEMA event (host STRING, message STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (host string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT listening CONFIG {
         'protocol' = 'tcp', 'addr' = '127.0.0.1:5514', 'max_message_size' = '512'
       };
@@ -85,7 +85,7 @@ Feature: Syslog listener and collector declarations
       };
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM shared MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER publishing FROM events TO shared
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
@@ -168,7 +168,7 @@ Feature: Syslog listener and collector declarations
       CREATE SCHEMA event (host STRING, message STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (host string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT trusting MOUNT syslog_tls VERSION 1 CONFIG {
         'protocol' = 'tls', 'addr' = '127.0.0.1:6514',
         'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
@@ -186,7 +186,7 @@ Feature: Syslog listener and collector declarations
       """
       CREATE SYSLOG LISTENER INGESTOR refused
         FROM trusting MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -217,14 +217,14 @@ Feature: Syslog listener and collector declarations
       CREATE SCHEMA event (host STRING, message STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (host string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_main CONFIG { <config> };
       """
     When these Plexus commands fail
       """
       CREATE SYSLOG LISTENER INGESTOR refused
         FROM syslog_main MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -296,14 +296,14 @@ Feature: Syslog listener and collector declarations
       CREATE SCHEMA event (host STRING, message STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (host string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_main CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:5514' };
       """
     When these Plexus commands are executed on the leader node
       """
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM syslog_main MODE NO ACK ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR intake;
       """
@@ -346,14 +346,14 @@ Feature: Syslog listener and collector declarations
       CREATE SCHEMA event (host STRING, message STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (host string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_main CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:5514' };
       """
     When these Plexus commands fail
       """
       CREATE SYSLOG LISTENER INGESTOR refused
         FROM syslog_main <options>MODE <mode> ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -378,7 +378,7 @@ Feature: Syslog listener and collector declarations
       CREATE SCHEMA event (host STRING, message STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (host string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_main CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:5514' };
       """
     When these Plexus commands fail
@@ -407,7 +407,7 @@ Feature: Syslog listener and collector declarations
       CREATE SCHEMA event (host STRING, message STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (host string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_main CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:5514' };
       """
     When these Plexus commands fail
@@ -415,7 +415,7 @@ Feature: Syslog listener and collector declarations
       CREATE SYSLOG LISTENER INGESTOR reading
         FROM syslog_main MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL SET host = coalesce(read_header('host'), 'absent')
-        UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """
@@ -453,15 +453,15 @@ Feature: Syslog listener and collector declarations
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA syslog_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY events SCHEMA syslog_event UNBRANCHED;
-      CREATE RELAY outcomes SCHEMA outcome UNBRANCHED;
+      CREATE RELAY events SCHEMA syslog_event UNPARAMETRIZED;
+      CREATE RELAY outcomes SCHEMA outcome UNPARAMETRIZED;
       CREATE VHOST edge syslog-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL SET message = concat(repeat('x', 65483), input.message)
-          UNBRANCHED FLUSH IMMEDIATE
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
@@ -469,7 +469,7 @@ Feature: Syslog listener and collector declarations
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
-        TO outcomes SET size = octet_length(input.message) UNBRANCHED FLUSH IMMEDIATE
+        TO outcomes SET size = octet_length(input.message) UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
@@ -517,14 +517,14 @@ Feature: Syslog listener and collector declarations
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA syslog_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
-      CREATE RELAY events SCHEMA syslog_event UNBRANCHED;
-      CREATE RELAY outcomes SCHEMA outcome UNBRANCHED;
+      CREATE RELAY events SCHEMA syslog_event UNPARAMETRIZED;
+      CREATE RELAY outcomes SCHEMA outcome UNPARAMETRIZED;
       CREATE VHOST edge syslog-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}'
@@ -532,7 +532,7 @@ Feature: Syslog listener and collector declarations
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
-        TO outcomes SET message = input.message UNBRANCHED FLUSH IMMEDIATE
+        TO outcomes SET message = input.message UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}', 'framing' = 'non-transparent'

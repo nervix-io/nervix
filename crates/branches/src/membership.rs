@@ -61,8 +61,8 @@ impl OwnerLifetime {
 pub struct BranchMembership<K> {
     /// The owner lifetime that published this membership; absent before any owner claimed it.
     owner: Option<OwnerLifetime>,
-    /// Whether the owner admitted unbranched work, which has no branch.
-    unbranched: bool,
+    /// Whether the owner admitted unparametrized work, which has no branch.
+    unparametrized: bool,
     branches: BranchSet<K>,
 }
 
@@ -72,7 +72,7 @@ impl<K> fmt::Debug for BranchMembership<K> {
         formatter
             .debug_struct("BranchMembership")
             .field("owner", &self.owner)
-            .field("unbranched", &self.unbranched)
+            .field("unparametrized", &self.unparametrized)
             .field("branches", &self.branches.len())
             .finish()
     }
@@ -85,19 +85,19 @@ where
     fn empty(owner: Option<OwnerLifetime>) -> Self {
         Self {
             owner,
-            unbranched: false,
+            unparametrized: false,
             branches: BranchSet::with_hasher(ahash::RandomState::new()),
         }
     }
 
     fn is_empty(&self) -> bool {
-        !self.unbranched && self.branches.is_empty()
+        !self.unparametrized && self.branches.is_empty()
     }
 
-    /// Whether the owner holds the branch `key` names. An absent key names unbranched work.
+    /// Whether the owner holds the branch `key` names. An absent key names unparametrized work.
     pub fn contains(&self, key: Option<&K>) -> bool {
         match key {
-            None => self.unbranched,
+            None => self.unparametrized,
             Some(key) => self.branches.contains(key),
         }
     }
@@ -138,7 +138,7 @@ where
         self.published.load_full()
     }
 
-    /// Whether the current owner holds the branch `key` names. An absent key names unbranched
+    /// Whether the current owner holds the branch `key` names. An absent key names unparametrized
     /// work.
     pub fn contains(&self, key: Option<&K>) -> bool {
         self.published.load().contains(key)
@@ -201,7 +201,7 @@ where
 
 /// What admitting one batch did to an owner's branches.
 pub struct BranchAdmission<K, V> {
-    /// The state of the batch's branch. Unbranched work has none.
+    /// The state of the batch's branch. Unparametrized work has none.
     pub branch: Option<Arc<V>>,
     /// The branches released to stay within capacity, least recently used first.
     pub evicted: Vec<(K, Arc<V>)>,
@@ -239,7 +239,7 @@ where
             changed |= admitted.created;
             branch = Some(admitted.state);
         } else {
-            changed |= self.admit_unbranched();
+            changed |= self.admit_unparametrized();
         }
         let evicted = self.release_beyond(capacity);
         changed |= !evicted.is_empty();
@@ -284,12 +284,12 @@ where
         Ok(created)
     }
 
-    /// Record that this owner holds unbranched work, and whether that is new.
-    fn admit_unbranched(&mut self) -> bool {
-        if self.membership.unbranched {
+    /// Record that this owner holds unparametrized work, and whether that is new.
+    fn admit_unparametrized(&mut self) -> bool {
+        if self.membership.unparametrized {
             return false;
         }
-        self.membership.unbranched = true;
+        self.membership.unparametrized = true;
         true
     }
 

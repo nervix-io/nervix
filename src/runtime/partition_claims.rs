@@ -69,7 +69,7 @@ impl UnitPartitionTransition {
         Some(Self {
             parametrizer: transition.parametrizer.clone(),
             epoch: transition.epoch,
-            current: RelayPartitioning::of(node.resolved_branching.as_ref()),
+            current: RelayPartitioning::of(node.resolved_parametrization.as_ref()),
             previous: RelayPartitioning::of_partitions(transition.previous),
             unit,
         })

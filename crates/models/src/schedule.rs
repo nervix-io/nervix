@@ -29,7 +29,7 @@ use crate::{
     BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, CreateWasmProcessor,
     DomainName, DomainNodeRef, IngestorEntity, KafkaIngestor, KafkaOffsetMode, Model, ModelKind,
     ModelName, NodeRef, ParametrizerName, ParametrizerPartitionEpoch, PartitionEpochNumber,
-    PartitionTransition, ResolvedBranching, SchemaFingerprint, UniquelyKindedModel, Unit,
+    PartitionTransition, ResolvedParametrization, SchemaFingerprint, UniquelyKindedModel, Unit,
     WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations, WasmStateRecoveries,
     WasmStateRecoveryAdmission, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetPhase,
     WasmStateResetReason, WasmStateResetScope,
@@ -505,7 +505,7 @@ impl ScheduledUnit {
 pub struct ScheduledNode {
     pub identifier: ModelName,
     pub config: Box<Model>,
-    pub resolved_branching: Option<ResolvedBranching>,
+    pub resolved_parametrization: Option<ResolvedParametrization>,
     /// The fingerprint of the schemas this node's records are laid out by, as the registry computed
     /// it. Every scheduled node carries one; the runtime keys each of the node's schema-bound states
     /// by it.
@@ -524,20 +524,23 @@ impl ScheduledNode {
         Self {
             identifier: config.name(),
             config: Box::new(config),
-            resolved_branching: None,
+            resolved_parametrization: None,
             schema_fingerprint,
             units,
         }
     }
 
-    /// The complete branch declaration the registry resolved for this node, and the units it
+    /// The complete parametrization the registry resolved for this node, and the units it
     /// decides: a relay of a branch with several partitions is scheduled as one `Partition` unit
     /// per partition. Fixed-count ingestors declare `Instance` units; the registry supplies a
     /// transport-partition ingestor's resolved units with [`Self::with_units`]. Units are unplaced until
     /// [`Self::placed_on`] or [`Self::place_unit`] places them.
     #[must_use]
-    pub fn with_resolved_branching(mut self, branching: Option<ResolvedBranching>) -> Self {
-        let units = Self::units_for(&self.config, branching.as_ref());
+    pub fn with_resolved_parametrization(
+        mut self,
+        parametrization: Option<ResolvedParametrization>,
+    ) -> Self {
+        let units = Self::units_for(&self.config, parametrization.as_ref());
         if !units.iter().eq(self.units.keys()) {
             let config = self.config.as_ref();
             self.units = units
@@ -545,7 +548,7 @@ impl ScheduledNode {
                 .map(|unit| (unit, ScheduledUnit::for_model(config)))
                 .collect();
         }
-        self.resolved_branching = branching;
+        self.resolved_parametrization = parametrization;
         self
     }
 
@@ -566,9 +569,9 @@ impl ScheduledNode {
         self
     }
 
-    /// The units a node configured by `config` is scheduled as under `branching`.
-    fn units_for(config: &Model, branching: Option<&ResolvedBranching>) -> Vec<Unit> {
-        if let Some(units) = Self::branch_units_for(config, branching) {
+    /// The units a node configured by `config` is scheduled as under `parametrization`.
+    fn units_for(config: &Model, parametrization: Option<&ResolvedParametrization>) -> Vec<Unit> {
+        if let Some(units) = Self::branch_units_for(config, parametrization) {
             return units;
         }
         match config {
@@ -617,10 +620,10 @@ impl ScheduledNode {
 
     fn branch_units_for(
         config: &Model,
-        branching: Option<&ResolvedBranching>,
+        parametrization: Option<&ResolvedParametrization>,
     ) -> Option<Vec<Unit>> {
         if Self::uses_branch_units(config) {
-            branching.map(ResolvedBranching::units)
+            parametrization.map(ResolvedParametrization::units)
         } else {
             None
         }
@@ -637,11 +640,13 @@ impl ScheduledNode {
             Model::Emitter(emitter) if !emitter.instances.is_one() => return true,
             _ => {}
         }
-        let declared =
-            match Self::branch_units_for(self.config.as_ref(), self.resolved_branching.as_ref()) {
-                Some(units) => units,
-                None => vec![Unit::SINGLE],
-            };
+        let declared = match Self::branch_units_for(
+            self.config.as_ref(),
+            self.resolved_parametrization.as_ref(),
+        ) {
+            Some(units) => units,
+            None => vec![Unit::SINGLE],
+        };
         let Some(expected) = declared.len().checked_add(holding.len()) else {
             return false;
         };
@@ -669,7 +674,7 @@ impl ScheduledNode {
         if !Self::uses_branch_units(self.config.as_ref()) {
             return None;
         }
-        self.resolved_branching.as_ref()?.parametrizer()
+        self.resolved_parametrization.as_ref()?.parametrizer()
     }
 
     /// Adds `holding`, the units a partition transition keeps scheduled beyond the current count,
@@ -837,8 +842,8 @@ impl ScheduledNode {
         &self,
         epoch: Option<&ParametrizerPartitionEpoch>,
     ) -> bool {
-        if let Some(branching) = &self.resolved_branching
-            && let Some(partitions) = branching.partitions()
+        if let Some(parametrization) = &self.resolved_parametrization
+            && let Some(partitions) = parametrization.partitions()
             && partitions.is_inherited()
         {
             return true;
@@ -861,16 +866,16 @@ impl ScheduledNode {
         origin: Option<crate::InheritedPartitionOrigin>,
     ) -> Option<Unit> {
         if self
-            .resolved_branching
+            .resolved_parametrization
             .as_ref()
-            .is_some_and(|branching| branching.is_awaiting_topology())
+            .is_some_and(|parametrization| parametrization.is_awaiting_topology())
         {
             return None;
         }
         let unit = match self
-            .resolved_branching
+            .resolved_parametrization
             .as_ref()
-            .and_then(|branching| branching.partitions())
+            .and_then(|parametrization| parametrization.partitions())
         {
             Some(partitions) if partitions.is_inherited() => {
                 branch?;
@@ -901,7 +906,7 @@ impl ScheduledNode {
         self.units
             .keys()
             .copied()
-            .filter(|unit| scope.selects_unit(*unit, self.resolved_branching.as_ref()))
+            .filter(|unit| scope.selects_unit(*unit, self.resolved_parametrization.as_ref()))
             .collect()
     }
 
@@ -922,7 +927,7 @@ impl ScheduledNode {
             None => {
                 let branch = match &scope {
                     WasmStateResetScope::Branch(branch) => Some(branch),
-                    WasmStateResetScope::Unbranched => None,
+                    WasmStateResetScope::Unparametrized => None,
                     WasmStateResetScope::AllBranches => return None,
                 };
                 self.unit_of_branch(branch)?

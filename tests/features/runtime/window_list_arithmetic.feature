@@ -12,20 +12,20 @@ Feature: Explicit list arithmetic over retained window values
       CREATE SCHEMA window_result (values <vector_type>, centered <vector_type>, normalized <vector_type>, average F64, deviation F64);
       CREATE SCHEMA result (values <vector_type>, centered <vector_type>, normalized <vector_type>, magnitude <vector_type>, average F64, deviation F64);
       CREATE JAQ JSON CODEC source_codec TO SCHEMA source WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY sources SCHEMA source UNBRANCHED;
-      CREATE RELAY windows SCHEMA window_result UNBRANCHED;
-      CREATE RELAY results SCHEMA result UNBRANCHED;
+      CREATE RELAY sources SCHEMA source UNPARAMETRIZED;
+      CREATE RELAY windows SCHEMA window_result UNPARAMETRIZED;
+      CREATE RELAY results SCHEMA result UNPARAMETRIZED;
       CREATE VHOST edge window-arithmetic-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT source_ingress ON edge PATH '/samples';
       CREATE HTTP ENDPOINT INGESTOR ingestor_node
         FROM source_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
-        TO sources INHERIT ALL UNBRANCHED
+        TO sources INHERIT ALL UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR collect_samples FROM sources
         WIDTH 3 MESSAGES STEP 3 MESSAGES
-        UNBRANCHED
+        UNPARAMETRIZED
         TO windows
           SET values = COLLECT_VEC(input.value),
               centered = list_sub_scalar(COLLECT_VEC(input.value), AVG(input.value)),
@@ -33,7 +33,7 @@ Feature: Explicit list arithmetic over retained window values
               average = AVG(input.value),
               deviation = STDDEV_POP(input.value)
           ON MESSAGE ERROR LOG;
-      CREATE JUNCTION magnitudes FROM windows UNBRANCHED
+      CREATE JUNCTION magnitudes FROM windows UNPARAMETRIZED
         TO results INHERIT ALL
           SET magnitude = list_abs(input.centered)
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG;

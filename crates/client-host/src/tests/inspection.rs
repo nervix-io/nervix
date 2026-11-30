@@ -81,7 +81,7 @@ fn check(input: &[u8]) {
         .schema
         .branch
         .as_ref()
-        .assured("the fixture is branched");
+        .assured("the fixture is parametrized");
     assert_eq!(schema.parametrizer(), Some(branch.parametrizer().as_str()));
     assert_eq!(schema.fields(Part::BranchKey), branch.fields());
     let frame = inspection

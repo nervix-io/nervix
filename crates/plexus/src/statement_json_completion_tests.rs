@@ -16,7 +16,7 @@ use super::suggest_statement;
 
 #[test]
 fn json_extraction_body_does_not_change_route_completion_context() {
-    let literal = "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = 1 ";
+    let literal = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = 1 ";
     for expression in [
         "JSON_VALUE(input.doc, '$.count' AS I64)",
         "TRY_JSON_VALUE(input.doc, '$[\"odd key\"][0]' AS VEC<VEC<I64>>)",
@@ -24,7 +24,7 @@ fn json_extraction_body_does_not_change_route_completion_context() {
         "JSON_EXISTS(input.doc, '$.note')",
     ] {
         let input = format!(
-            "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = {expression} "
+            "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = {expression} "
         );
         assert_eq!(
             suggest_statement(literal, literal.len()),
@@ -39,7 +39,7 @@ fn json_extraction_body_does_not_change_route_completion_context() {
         "JSON_EXISTS(input.doc, ",
     ] {
         let input = format!(
-            "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = {unfinished}"
+            "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = {unfinished}"
         );
         assert_eq!(
             suggest_statement(&input, input.len()),
@@ -48,7 +48,7 @@ fn json_extraction_body_does_not_change_route_completion_context() {
         );
     }
     let operand =
-        "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = JSON_EXISTS(";
+        "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = JSON_EXISTS(";
     assert!(
         suggest_statement(operand, operand.len()).contains(&"ref:expression_function".to_string())
     );

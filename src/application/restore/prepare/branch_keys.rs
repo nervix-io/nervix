@@ -1,13 +1,13 @@
-//! Checking every archived branch key a restore installs against the branching its restored entity
+//! Checking every archived branch key a restore installs against the parametrization its restored entity
 //! declares.
 //!
 //! Layer: control plane.
-//! - **Owns.** Resolving, from a restored schedule, the branch declarations an archived key of one
+//! - **Owns.** Resolving, from a restored schedule, the parametrizations an archived key of one
 //!   entity may belong to, and admitting each archived lifecycle entry, descriptor and record
 //!   identity key as the runtime's typed key only when it is a key of one of them, naming the
 //!   archive section, the place in it and the field of the first key that is not.
 //! - **Depends on.** The verified archive description, the vocabulary's schedule and resolved
-//!   branch declarations, and the runtime's typed branch key.
+//!   parametrizations, and the runtime's typed branch key.
 //! - **Must not know.** Checkpoint encoding, staging, placement or publication.
 
 #![cfg_attr(
@@ -30,7 +30,7 @@ use nervix_backup::{DescribedRuntimeState, DescribedSection, StateField};
 use nervix_execution::{Cancellation, CpuClass, MemoryClass};
 use nervix_models::{
     DomainName, DomainSchedule, Model, ModelKind, ModelName, NodeRef, NodeUnitRef,
-    ParametrizerName, ProcessorOutput, ResolvedBranching, ScheduledNode, SchemaDefinition,
+    ParametrizerName, ProcessorOutput, ResolvedParametrization, ScheduledNode, SchemaDefinition,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -41,41 +41,41 @@ use crate::{
     runtime::{BranchKey, Runtime},
 };
 
-/// The branch declarations the archived branch keys of one restored entity may belong to.
+/// The parametrizations the archived branch keys of one restored entity may belong to.
 ///
 /// A processor runs every branch under its one declaration and a relay carries one. An ingestor
 /// or a reingestor keeps one branch lifecycle for all its routes, so a key it archived belongs to
-/// the branching of the relay one of its routes writes. A resolution that finds no declaration is
-/// refused, so a value always admits an unbranched key, a concrete one, or both.
+/// the parametrization of the relay one of its routes writes. A resolution that finds no declaration is
+/// refused, so a value always admits an unparametrized key, a concrete one, or both.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::application) struct RestoredBranchDeclarations {
-    /// Whether an archived key may be absent: the entity runs unbranched, or one of its routes
-    /// writes an unbranched relay.
-    unbranched: bool,
+pub(in crate::application) struct RestoredParametrizations {
+    /// Whether an archived key may be absent: the entity runs unparametrized, or one of its routes
+    /// writes an unparametrized relay.
+    unparametrized: bool,
     /// Every branch a concrete archived key may belong to, with the schema of its keys.
     parametrizers: BTreeMap<ParametrizerName, SchemaDefinition>,
 }
 
-/// Why the restored schedule gives an entity no branching its archived keys could belong to.
+/// Why the restored schedule gives an entity no parametrization its archived keys could belong to.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub(in crate::application) enum RestoredBranchDeclarationError {
+pub(in crate::application) enum RestoreParametrizationError {
     #[error("the restored schedule holds no {} '{entity}'", .kind.as_str())]
     NotScheduled { kind: ModelKind, entity: ModelName },
     #[error("{} entities keep no archived branch keys", .kind.as_str())]
     NotBranchKeyed { kind: ModelKind },
-    #[error("the restored schedule resolves no branching for {} '{entity}'", .kind.as_str())]
+    #[error("the restored schedule resolves no parametrization for {} '{entity}'", .kind.as_str())]
     Unresolved { kind: ModelKind, entity: ModelName },
 }
 
-/// Why one archived branch key does not belong to the branching of its restored entity. No variant
+/// Why one archived branch key does not belong to the parametrization of its restored entity. No variant
 /// carries a key value, which a branch schema may declare sensitive.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(in crate::application) enum ArchivedBranchKeyError {
     #[error("it is not a valid typed branch key")]
     NotABranchKey,
-    #[error("it is unbranched, where the entity runs under {parametrizers}")]
-    Unbranched { parametrizers: ParametrizerNames },
-    #[error("it names a branch, where the entity runs unbranched")]
+    #[error("it is unparametrized, where the entity runs under {parametrizers}")]
+    Unparametrized { parametrizers: ParametrizerNames },
+    #[error("it names a branch, where the entity runs unparametrized")]
     Concrete,
     #[error("it is not a key of parametrizer '{}'", .parametrizer.as_str())]
     NotOfParametrizer { parametrizer: ParametrizerName },
@@ -123,16 +123,16 @@ impl fmt::Display for ArchivedKeyPlace {
     }
 }
 
-impl RestoredBranchDeclarations {
-    /// The declarations of `entity` in `schedule`: the branching a processor runs in or a relay
-    /// carries, or the branching of every relay the routes of an ingestor or reingestor write.
+impl RestoredParametrizations {
+    /// The declarations of `entity` in `schedule`: the parametrization a processor runs in or a relay
+    /// carries, or the parametrization of every relay the routes of an ingestor or reingestor write.
     pub(in crate::application) fn of(
         schedule: &DomainSchedule,
         entity: &NodeRef,
-    ) -> Result<Self, Report<RestoredBranchDeclarationError>> {
+    ) -> Result<Self, Report<RestoreParametrizationError>> {
         let node = Self::scheduled(schedule, entity)?;
         let mut declarations = Self {
-            unbranched: false,
+            unparametrized: false,
             parametrizers: BTreeMap::new(),
         };
         match node.config.as_ref() {
@@ -146,9 +146,9 @@ impl RestoredBranchDeclarations {
                 declarations.add(entity, node)?;
             }
             _ => {
-                return Err(Report::new(
-                    RestoredBranchDeclarationError::NotBranchKeyed { kind: entity.kind },
-                ));
+                return Err(Report::new(RestoreParametrizationError::NotBranchKeyed {
+                    kind: entity.kind,
+                }));
             }
         }
         Ok(declarations)
@@ -157,9 +157,9 @@ impl RestoredBranchDeclarations {
     fn scheduled<'schedule>(
         schedule: &'schedule DomainSchedule,
         entity: &NodeRef,
-    ) -> Result<&'schedule ScheduledNode, Report<RestoredBranchDeclarationError>> {
+    ) -> Result<&'schedule ScheduledNode, Report<RestoreParametrizationError>> {
         let Some(node) = schedule.nodes.get(entity) else {
-            return Err(Report::new(RestoredBranchDeclarationError::NotScheduled {
+            return Err(Report::new(RestoreParametrizationError::NotScheduled {
                 kind: entity.kind,
                 entity: entity.identifier.clone(),
             }));
@@ -167,26 +167,26 @@ impl RestoredBranchDeclarations {
         Ok(node)
     }
 
-    /// Admits the keys of the branching the registry resolved for `node`.
+    /// Admits the keys of the parametrization the registry resolved for `node`.
     fn add(
         &mut self,
         entity: &NodeRef,
         node: &ScheduledNode,
-    ) -> Result<(), Report<RestoredBranchDeclarationError>> {
-        let Some(branching) = &node.resolved_branching else {
-            return Err(Report::new(RestoredBranchDeclarationError::Unresolved {
+    ) -> Result<(), Report<RestoreParametrizationError>> {
+        let Some(parametrization) = &node.resolved_parametrization else {
+            return Err(Report::new(RestoreParametrizationError::Unresolved {
                 kind: entity.kind,
                 entity: entity.identifier.clone(),
             }));
         };
-        match branching {
-            ResolvedBranching::Unbranched => self.unbranched = true,
-            ResolvedBranching::Branched {
+        match parametrization {
+            ResolvedParametrization::Unparametrized => self.unparametrized = true,
+            ResolvedParametrization::Parametrized {
                 parametrizer,
                 schema,
                 ..
             }
-            | ResolvedBranching::AwaitingTopology {
+            | ResolvedParametrization::AwaitingTopology {
                 parametrizer,
                 schema,
             } => {
@@ -197,13 +197,13 @@ impl RestoredBranchDeclarations {
         Ok(())
     }
 
-    /// Admits the keys of every relay `routes` write. A route writes exactly the branching of the
+    /// Admits the keys of every relay `routes` write. A route writes exactly the parametrization of the
     /// relay it targets, which the registry checked when it validated the route.
     fn add_routes<'route>(
         &mut self,
         schedule: &DomainSchedule,
         routes: impl Iterator<Item = &'route ProcessorOutput>,
-    ) -> Result<(), Report<RestoredBranchDeclarationError>> {
+    ) -> Result<(), Report<RestoreParametrizationError>> {
         for route in routes {
             let relay = NodeRef::new(ModelKind::Relay, route.relay.clone());
             let node = Self::scheduled(schedule, &relay)?;
@@ -213,7 +213,7 @@ impl RestoredBranchDeclarations {
     }
 
     /// The typed key `archived` names, when it is a key one of these declarations admits: absent
-    /// where the entity runs unbranched, or holding exactly the fields of one of its branches,
+    /// where the entity runs unparametrized, or holding exactly the fields of one of its branches,
     /// each with a value of the field's declared type.
     pub(in crate::application) fn admit(
         &self,
@@ -222,10 +222,10 @@ impl RestoredBranchDeclarations {
         let key = BranchKey::from_remote_key(remote_branch_key(archived))
             .change_context(ArchivedBranchKeyError::NotABranchKey)?;
         let Some(concrete) = &key else {
-            if self.unbranched {
+            if self.unparametrized {
                 return Ok(None);
             }
-            return Err(Report::new(ArchivedBranchKeyError::Unbranched {
+            return Err(Report::new(ArchivedBranchKeyError::Unparametrized {
                 parametrizers: self.parametrizer_names(),
             }));
         };
@@ -266,7 +266,7 @@ struct ArchivedKeyCheck {
     index: usize,
     entity: NodeRef,
     /// Shared by every archived state of the same entity, one per branch for a descriptor.
-    declarations: Arc<RestoredBranchDeclarations>,
+    declarations: Arc<RestoredParametrizations>,
 }
 
 impl ArchivedKeyCheck {
@@ -347,7 +347,7 @@ impl ArchivedKeyCheck {
 
 impl VerifiedArchive {
     /// Checks every branch key of archived domain `domain` that `schedule` installs against the
-    /// branching its restored entity declares: each branch lifecycle entry and the branch every
+    /// parametrization its restored entity declares: each branch lifecycle entry and the branch every
     /// WASM, deduplicator and window descriptor names. State whose entity the schedule does not hold,
     /// or holds under another schema fingerprint, is skipped by installation and is not checked.
     ///
@@ -372,7 +372,7 @@ impl VerifiedArchive {
             return Ok(());
         };
         let mut checks = Vec::new();
-        let mut resolved = HashMap::<NodeUnitRef, Arc<RestoredBranchDeclarations>>::default();
+        let mut resolved = HashMap::<NodeUnitRef, Arc<RestoredParametrizations>>::default();
         let states = &self.data.contents.description.domains[domain_index].state;
         for (index, archived) in states.iter().enumerate() {
             nervix_primitives::task::consume_budget().await;
@@ -418,8 +418,8 @@ impl VerifiedArchive {
             let declarations = match resolved.entry(NodeUnitRef::new(entity.clone(), unit)) {
                 Entry::Occupied(occupied) => occupied.get().clone(),
                 Entry::Vacant(vacant) => {
-                    let declarations = RestoredBranchDeclarations::of(schedule, &entity)
-                        .change_context_lazy(|| RestoreRefusal::UndeclaredBranching {
+                    let declarations = RestoredParametrizations::of(schedule, &entity)
+                        .change_context_lazy(|| RestoreRefusal::UndeclaredParametrization {
                             domain: domain.clone(),
                             kind: entity.kind,
                             entity: entity.identifier.clone(),
@@ -490,8 +490,8 @@ mod tests {
         }
     }
 
-    fn tenant_shard() -> ResolvedBranching {
-        ResolvedBranching::branched(
+    fn tenant_shard() -> ResolvedParametrization {
+        ResolvedParametrization::parametrized(
             parametrizer("by_tenant_shard"),
             key_schema(
                 "tenant_shard",
@@ -501,17 +501,20 @@ mod tests {
         )
     }
 
-    fn region() -> ResolvedBranching {
-        ResolvedBranching::branched(
+    fn region() -> ResolvedParametrization {
+        ResolvedParametrization::parametrized(
             parametrizer("by_region"),
             key_schema("region_key", &[("region", ParseAsType::String)]),
             nervix_models::ResolvedParametrizerPartitions::ONE,
         )
     }
 
-    /// The schedule of the models `text` creates, each carrying the branching `branchings` names
+    /// The schedule of the models `text` creates, each carrying the parametrization `parametrizations` names
     /// for it, as the registry resolves it for every relay and processor.
-    fn schedule(text: &str, branchings: &[(&str, ResolvedBranching)]) -> DomainSchedule {
+    fn schedule(
+        text: &str,
+        parametrizations: &[(&str, ResolvedParametrization)],
+    ) -> DomainSchedule {
         let models = super::super::parse_models(&domain(), text)
             .assured("the test models are canonical Plexus");
         let mut nodes = Vec::with_capacity(models.len());
@@ -520,14 +523,14 @@ mod tests {
                 .try_map_resource_versions(|_, _| Err::<u64, ()>(()))
                 .assured("the test models bind no resource");
             let mut resolved = None;
-            for (name, branching) in branchings {
+            for (name, parametrization) in parametrizations {
                 if model.name().as_str() == *name {
-                    resolved = Some(branching.clone());
+                    resolved = Some(parametrization.clone());
                 }
             }
             nodes.push(
                 ScheduledNode::new(model, SchemaFingerprint::from_digest([7; 32]))
-                    .with_resolved_branching(resolved),
+                    .with_resolved_parametrization(resolved),
             );
         }
         DomainSchedule::new(domain(), nodes, Vec::new())
@@ -537,13 +540,13 @@ mod tests {
         schedule: &DomainSchedule,
         kind: ModelKind,
         name: &str,
-    ) -> RestoredBranchDeclarations {
+    ) -> RestoredParametrizations {
         let entity = NodeRef::new(
             kind,
             ModelName::parse(name).assured("the test entity is a valid literal name"),
         );
-        RestoredBranchDeclarations::of(schedule, &entity)
-            .assured("the test schedule declares the entity's branching")
+        RestoredParametrizations::of(schedule, &entity)
+            .assured("the test schedule declares the entity's parametrization")
     }
 
     fn archived(fields: &[(&str, StateValue)]) -> nervix_models::BranchKeyFields<StateField> {
@@ -565,10 +568,11 @@ mod tests {
         ])
     }
 
-    const JUNCTION: &str =
-        "CREATE RELAY orders SCHEMA order_event BRANCHED BY by_tenant_shard;\nCREATE RELAY routed \
-         SCHEMA order_event BRANCHED BY by_tenant_shard;\nCREATE JUNCTION router FROM orders \
-         BRANCHED BY by_tenant_shard TO routed INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;\n";
+    const JUNCTION: &str = "CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY \
+                            by_tenant_shard;\nCREATE RELAY routed SCHEMA order_event PARAMETRIZED \
+                            BY by_tenant_shard;\nCREATE JUNCTION router FROM orders PARAMETRIZED \
+                            BY by_tenant_shard TO routed INHERIT ALL FLUSH IMMEDIATE ON MESSAGE \
+                            ERROR LOG;\n";
 
     /// A processor runs every branch under its one declaration, so an archived key must hold
     /// exactly that branch's fields, each with its declared type, and cannot be absent.
@@ -590,12 +594,12 @@ mod tests {
             .assured("a concrete archived key stays concrete");
         assert_eq!(admitted.as_str(), r#"{"shard":4,"tenant":"north"}"#);
 
-        let unbranched = router
-            .admit(&nervix_models::BranchKeyFields::Unbranched)
-            .expect_err("a branched processor holds no unbranched key");
+        let unparametrized = router
+            .admit(&nervix_models::BranchKeyFields::Unparametrized)
+            .expect_err("a parametrized processor holds no unparametrized key");
         assert_eq!(
-            unbranched.to_string(),
-            "it is unbranched, where the entity runs under parametrizer 'by_tenant_shard'"
+            unparametrized.to_string(),
+            "it is unparametrized, where the entity runs under parametrizer 'by_tenant_shard'"
         );
 
         let missing = router
@@ -635,31 +639,31 @@ mod tests {
         );
     }
 
-    /// An unbranched processor runs one unbranched execution, so only an absent key is admitted.
+    /// An unparametrized processor runs one unparametrized execution, so only an absent key is admitted.
     #[test]
-    fn an_unbranched_processor_admits_only_an_absent_key() {
-        let text = "CREATE RELAY orders SCHEMA order_event UNBRANCHED;\nCREATE RELAY routed \
-                    SCHEMA order_event UNBRANCHED;\nCREATE JUNCTION router FROM orders UNBRANCHED \
-                    TO routed INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;\n";
+    fn an_unparametrized_processor_admits_only_an_absent_key() {
+        let text = "CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;\nCREATE RELAY routed \
+                    SCHEMA order_event UNPARAMETRIZED;\nCREATE JUNCTION router FROM orders \
+                    UNPARAMETRIZED TO routed INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;\n";
         let schedule = schedule(
             text,
             &[
-                ("orders", ResolvedBranching::unbranched()),
-                ("routed", ResolvedBranching::unbranched()),
-                ("router", ResolvedBranching::unbranched()),
+                ("orders", ResolvedParametrization::unparametrized()),
+                ("routed", ResolvedParametrization::unparametrized()),
+                ("router", ResolvedParametrization::unparametrized()),
             ],
         );
         let router = declarations(&schedule, ModelKind::Junction, "router");
 
         assert_eq!(
             router
-                .admit(&nervix_models::BranchKeyFields::Unbranched)
-                .assured("an unbranched processor holds the absent key"),
+                .admit(&nervix_models::BranchKeyFields::Unparametrized)
+                .assured("an unparametrized processor holds the absent key"),
             None
         );
         let concrete = router
             .admit(&tenant(StateValue::I32(4)))
-            .expect_err("an unbranched processor holds no concrete key");
+            .expect_err("an unparametrized processor holds no concrete key");
         assert_eq!(
             concrete.current_context(),
             &ArchivedBranchKeyError::Concrete
@@ -667,24 +671,25 @@ mod tests {
     }
 
     /// An ingestor keeps one lifecycle for all its routes, so a key it archived belongs to the
-    /// branching of the relay one of its routes writes, including an unbranched one.
+    /// parametrization of the relay one of its routes writes, including an unparametrized one.
     #[test]
-    fn an_ingestor_admits_keys_of_every_branching_its_routes_write() {
-        let text = "CREATE RELAY orders SCHEMA order_event BRANCHED BY by_tenant_shard;\nCREATE \
-                    RELAY regions SCHEMA order_event BRANCHED BY by_region;\nCREATE RELAY audit \
-                    SCHEMA order_event UNBRANCHED;\nCREATE HTTP ENDPOINT INGESTOR source FROM \
-                    ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE \
-                    USING order_codec TO orders INHERIT ALL BRANCHED BY by_tenant_shard SET \
-                    tenant = message.tenant, shard = message.shard FLUSH IMMEDIATE ON MESSAGE \
-                    ERROR LOG TO regions INHERIT ALL BRANCHED BY by_region SET region = \
-                    message.tenant FLUSH IMMEDIATE ON MESSAGE ERROR LOG TO audit INHERIT ALL \
-                    UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;\n";
+    fn an_ingestor_admits_keys_of_every_parametrization_its_routes_write() {
+        let text = "CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY \
+                    by_tenant_shard;\nCREATE RELAY regions SCHEMA order_event PARAMETRIZED BY \
+                    by_region;\nCREATE RELAY audit SCHEMA order_event UNPARAMETRIZED;\nCREATE \
+                    HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX \
+                    SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec TO orders INHERIT ALL \
+                    PARAMETRIZED BY by_tenant_shard SET tenant = message.tenant, shard = \
+                    message.shard FLUSH IMMEDIATE ON MESSAGE ERROR LOG TO regions INHERIT ALL \
+                    PARAMETRIZED BY by_region SET region = message.tenant FLUSH IMMEDIATE ON \
+                    MESSAGE ERROR LOG TO audit INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON \
+                    MESSAGE ERROR LOG ON GENERAL ERROR LOG;\n";
         let schedule = schedule(
             text,
             &[
                 ("orders", tenant_shard()),
                 ("regions", region()),
-                ("audit", ResolvedBranching::unbranched()),
+                ("audit", ResolvedParametrization::unparametrized()),
             ],
         );
         let source = declarations(&schedule, ModelKind::Ingestor, "source");
@@ -699,8 +704,8 @@ mod tests {
             )]))
             .assured("a key of the second route's branch is admitted");
         source
-            .admit(&nervix_models::BranchKeyFields::Unbranched)
-            .assured("the unbranched route's absent key is admitted");
+            .admit(&nervix_models::BranchKeyFields::Unparametrized)
+            .assured("the unparametrized route's absent key is admitted");
         let foreign = source
             .admit(&archived(&[("zone", StateValue::I32(1))]))
             .expect_err("a key of no route's branch is refused");
@@ -711,16 +716,16 @@ mod tests {
     }
 
     /// Only an entity the schedule holds, whose kind keeps archived branch keys and whose
-    /// branching the registry resolved, declares a branching archived keys can belong to.
+    /// parametrization the registry resolved, declares a parametrization archived keys can belong to.
     #[test]
-    fn an_entity_without_a_resolved_branching_declares_none() {
+    fn an_entity_without_a_resolved_parametrization_declares_none() {
         let schedule = schedule(JUNCTION, &[("routed", tenant_shard())]);
         let refusal = |kind: ModelKind, name: &str| {
             let entity = NodeRef::new(
                 kind,
                 ModelName::parse(name).assured("the test entity is a valid literal name"),
             );
-            match RestoredBranchDeclarations::of(&schedule, &entity) {
+            match RestoredParametrizations::of(&schedule, &entity) {
                 Ok(declarations) => panic!("{name} declares {declarations:?}"),
                 Err(refusal) => refusal.current_context().clone(),
             }
@@ -728,14 +733,14 @@ mod tests {
 
         assert_eq!(
             refusal(ModelKind::Junction, "absent"),
-            RestoredBranchDeclarationError::NotScheduled {
+            RestoreParametrizationError::NotScheduled {
                 kind: ModelKind::Junction,
                 entity: ModelName::parse("absent").assured("a valid literal name"),
             }
         );
         assert_eq!(
             refusal(ModelKind::Junction, "router"),
-            RestoredBranchDeclarationError::Unresolved {
+            RestoreParametrizationError::Unresolved {
                 kind: ModelKind::Junction,
                 entity: ModelName::parse("router").assured("a valid literal name"),
             }
@@ -745,11 +750,11 @@ mod tests {
             ModelKind::Schema,
             ModelName::parse("order_event").assured("a valid literal name"),
         );
-        let not_keyed = RestoredBranchDeclarations::of(&schema_only, &entity)
+        let not_keyed = RestoredParametrizations::of(&schema_only, &entity)
             .expect_err("a schema keeps no archived branch keys");
         assert_eq!(
             not_keyed.current_context(),
-            &RestoredBranchDeclarationError::NotBranchKeyed {
+            &RestoreParametrizationError::NotBranchKeyed {
                 kind: ModelKind::Schema,
             }
         );

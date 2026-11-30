@@ -262,12 +262,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 A subscription delivers typed rows against the schema its subscribe reply announced. A cell is a
 `wire::CellView` of its field's exact type: a `DATETIME` is a `Timestamp`, and a `DURATION` a
 `DurationValue`, whose `nanoseconds()` is its signed 64-bit count.
-`SubscriptionRowsEvent::display_lines()` renders each row as one JSON object. On a branched relay,
-it prefixes the row with its branch key as `key=<object> payload=<object>`. A sensitive field reads
-`"<masked>"`, and a duration reads as its literal, such as `"1h 30m"`. The other subscription events report
-rows a dropping subscription could not deliver, rows it skipped, and the end of the subscription
-with its reason: `RelayChanged` when the relay was redefined, so the announced schema no longer
-describes its rows, or `RelayRemoved` when the relay or its domain no longer exists. The end is the
+`SubscriptionRowsEvent::display_lines()` renders each row as one JSON object, prefixed with its
+concrete branch key as `key=<object> payload=<object>` on a parametrized relay. A sensitive field
+reads `"<masked>"`, and a duration uses its literal, such as `"1h 30m"`. The other subscription
+events report rows a dropping subscription could not deliver, rows it skipped, and the end of the
+subscription with its reason. `RelayChanged` means the relay was redefined and the announced schema
+no longer describes its rows. `RelayRemoved` means the relay or its domain no longer exists. The end is the
 last event of that subscription, and the client never opens it again on its own, because a new
 session would not change why it ended. `Client::subscription_lifecycle(&name)` reads it as `Ended`
 from the moment the end arrives until you subscribe again under the same name, which opens a new
@@ -854,7 +854,7 @@ guest-state facts instead of row sections: the page's `wasm_binding` holds the p
 each unit's `wasm` holds its `WasmUnitStateInspection` with the default generation, the latest reset
 with its request reference, scope, phase, reason, generation and readiness, the complete counts of
 selected entries, checkpoint stages and recovery outcomes, and the returned `branches` in branch
-order. Each branch entry names its opaque fingerprint, absent for the unbranched execution, and
+order. Each branch entry names its opaque fingerprint, absent for the unparametrized execution, and
 carries its current-lifetime checkpoint, its recorded recovery, or both.
 
 Use `Client::execute_with_wasm_state_records` to consume each typed record as it arrives without

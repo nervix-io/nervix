@@ -39,9 +39,9 @@ Feature: Error classes, the producing node and the outside system's code
         TO SCHEMA reading;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_tenant;
-      CREATE RELAY ratios SCHEMA reading BRANCHED BY by_tenant;
-      CREATE RELAY scoring_errors SCHEMA scoring_error BRANCHED BY by_tenant;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY ratios SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY scoring_errors SCHEMA scoring_error PARAMETRIZED BY by_tenant;
       CREATE VHOST edge error-classes-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -49,14 +49,14 @@ Feature: Error classes, the producing node and the outside system's code
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION scorer
         FROM readings
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO ratios
           INHERIT ALL
           SET ratio = 10 / input.divisor
@@ -134,8 +134,8 @@ Feature: Error classes, the producing node and the outside system's code
       CREATE WIRE JSON CODEC reading_codec
         FROM WIRE SCHEMA reading_wire
         TO SCHEMA reading;
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY ratios SCHEMA reading UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY ratios SCHEMA reading UNPARAMETRIZED;
       CREATE VHOST edge error-notices-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -143,13 +143,13 @@ Feature: Error classes, the producing node and the outside system's code
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION scorer
         FROM readings
-        UNBRANCHED
+        UNPARAMETRIZED
         TO ratios
           INHERIT ALL
           SET ratio = 10 / input.divisor

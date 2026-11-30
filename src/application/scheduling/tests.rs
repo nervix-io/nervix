@@ -907,11 +907,11 @@ fn failover_starts_a_new_guest_state_lifetime_for_every_branch() {
 #[test]
 fn forced_recovery_preserves_the_complete_healthy_partition_inside_and_outside_a_hard_group() {
     use nervix_models::{
-        BranchSelection, CreateSchema, NodeUnitRef, ParseAsType, PlacementGroupSchedule,
-        ResolvedBranching, SchemaField, Unit,
+        CreateSchema, NodeParametrization, NodeUnitRef, ParseAsType, PlacementGroupSchedule,
+        ResolvedParametrization, SchemaField, Unit,
     };
 
-    let branching = ResolvedBranching::branched(
+    let parametrization = ResolvedParametrization::parametrized(
         named("tenants"),
         CreateSchema {
             labels: Default::default(),
@@ -927,15 +927,15 @@ fn forced_recovery_preserves_the_complete_healthy_partition_inside_and_outside_a
     );
     let partitioned = |name, kind| {
         let mut node = scheduled_node(name, kind);
-        let selection = BranchSelection::BranchedBy {
+        let selection = NodeParametrization::ParametrizedBy {
             parametrizer: named("tenants"),
         };
         match node.config.as_mut() {
-            Model::WasmProcessor(processor) => processor.branched_by = selection,
-            Model::Junction(processor) => processor.branched_by = selection,
+            Model::WasmProcessor(processor) => processor.parametrized_by = selection,
+            Model::Junction(processor) => processor.parametrized_by = selection,
             _ => panic!("this fixture declares a partitioned processor"),
         }
-        let mut node = node.with_resolved_branching(Some(branching.clone()));
+        let mut node = node.with_resolved_parametrization(Some(parametrization.clone()));
         assert!(node.place_unit(
             Unit::partition(0),
             Some(node_named("node-2")),

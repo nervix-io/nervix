@@ -29,8 +29,8 @@ Feature: Reingestor output flushing
       );
       CREATE PARAMETRIZER by_ingress SCHEMA tenant_seq_branch TTL 5m;
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_ingress;
-      CREATE RELAY repartitioned SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_ingress;
+      CREATE RELAY repartitioned SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge reingestor-flush-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor
@@ -38,7 +38,7 @@ Feature: Reingestor output flushing
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming
           INHERIT ALL
-          BRANCHED BY by_ingress
+          PARAMETRIZED BY by_ingress
           SET tenant = message.tenant, seq = message.seq
           FLUSH IMMEDIATE
           ON MESSAGE ERROR LOG
@@ -46,7 +46,7 @@ Feature: Reingestor output flushing
       CREATE REINGESTOR repartition FROM incoming
         TO repartitioned
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 500ms MAX BATCH SIZE 1MiB
           ON MESSAGE ERROR LOG;

@@ -721,7 +721,7 @@ mod tests {
         }));
         let materialized = HashMap::default();
         let lookups = HashMap::default();
-        let branching = ResolvedBranching::unbranched();
+        let parametrization = ResolvedParametrization::unparametrized();
         let lowered = lower_route_construction(
             &RouteConstruction::default(),
             SemanticScopePolicy::read_write("error_output", "error_output"),
@@ -736,7 +736,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &materialized,
                 available_lookups: &lookups,
-                current_branching: &branching,
+                current_parametrization: &parametrization,
                 udfs: None,
             },
         )
@@ -745,7 +745,7 @@ mod tests {
             key: route,
             schema,
             target,
-            branching,
+            parametrization,
             program,
             flush_policy: Some(flush_policy),
             delivery: Some(MessageErrorRouteRuntime::prepare()),

@@ -218,8 +218,8 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
     let location = locator_template(&declared_locators);
     let template = format!(
         "CREATE {} INGESTOR <name>\n  FROM {from}{location}{}\n  MODE <mode>\n  ON QUIESCE \
-         <quiesce>{decode}\n  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG\n  ON \
-         GENERAL ERROR LOG;",
+         <quiesce>{decode}\n  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG\n  \
+         ON GENERAL ERROR LOG;",
         kind.phrase(),
         option_template(declared_options),
     );

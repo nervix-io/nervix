@@ -31,8 +31,8 @@ with a 100 ms tick period and an equal admission skew, and this graph in it:
 | --- | --- |
 | `simulated_readings` | Client ingestor of `reading` with `TIMESTAMP AT occurred_at` |
 | `live_readings` | Client ingestor of the same schema with `TIMESTAMP NOW`, for comparison |
-| `readings` | Relay of `observed_reading`, branched by sensor |
-| `rejected_readings` | Unbranched relay of the rejection notices the ingestors' error routes publish |
+| `readings` | Relay of `observed_reading`, parametrized by sensor |
+| `rejected_readings` | Unparametrized relay of the rejection notices the ingestors' error routes publish |
 | `observed_readings` | Attached client emitter of the constructed readings |
 | `rejection_notices` | Attached client emitter of the rejection notices |
 
@@ -48,7 +48,7 @@ CREATE CLIENT PRODUCER INGESTOR simulated_readings
     INHERIT ALL
     SET admitted_at = now(),
         timestamp_source = 'at'
-    BRANCHED BY by_sensor SET sensor = message.sensor
+    PARAMETRIZED BY by_sensor SET sensor = message.sensor
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
     ON MESSAGE ERROR SEND TO rejected_readings SET reading_id = input.reading_id, occurred_at = input.occurred_at, error_code = error.class, error_message = error.message
   ON GENERAL ERROR LOG;
@@ -323,7 +323,7 @@ The clock and the data endpoints recover independently, and neither waits for th
   Clock and credit waits recheck the endpoint every 200ms, so a slow domain rate does not defer
   reopening until the next tick. Suspended admission pauses planning before it creates readings.
   An alteration drains admitted work before it publishes the changed contract. The example keeps
-  its buffered `FLUSH EACH 100ms` branched input route: an intake hold force-flushes partial batches
+  its buffered `FLUSH EACH 100ms` parametrized input route: an intake hold force-flushes partial batches
   through the open shared relay and waits for their ACK roots before the full alteration hold
   closes the relay gates. Admission stays suspended across both holds. An unsuccessful alteration
   keeps the committed contract and requires no reopen.

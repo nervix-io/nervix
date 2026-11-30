@@ -732,9 +732,9 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 - Sensitivity may be promoted but never downgraded implicitly. External emission of a sensitive
   value requires explicit leakage, including codec payloads, direct `VALUES`, inherited fields and
   written headers.
-- Multiple ordinary inputs to one processor reference the same declared schema Model, and they share
-  the exact parametrizer or are all unbranched. Correlators apply the same rule independently to the
-  left and right sides.
+- Multiple ordinary inputs to one processor reference the same declared schema Model, and they
+  share the exact parametrizer or are all unparametrized. Correlators apply the same rule
+  independently to the left and right sides.
 
 ### Wire schemas
 
@@ -782,11 +782,11 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 
 ### Branches
 
-- Unbranched execution is an absent branch key; a branch key is non-empty and typed. Never
-  encode unbranched execution with an empty string, empty map, zero-field schema, synthetic root
-  branch or reserved user identifier.
+- Unparametrized execution has no branch key. A branch key is non-empty and typed. Never encode
+  unparametrized execution with an empty string, empty map, zero-field schema, synthetic root branch
+  or reserved user identifier.
 - Ingestors construct outgoing branches route by route.
-- Reingestors are branch-boundary nodes. Each route becomes unbranched or constructs a key for a
+- Reingestors are branch-boundary nodes. Each route becomes unparametrized or constructs a key for a
   named parametrization distinct from every input relay's. Equal key schemas or values still
   require the route to evaluate the destination's key assignments.
 - Junctions, deduplicators, reorderers, window processors, inferencers, WASM processors, correlators
@@ -799,7 +799,7 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   processing state across branches, or publish through a fallback that bypasses branch
   routing.
 - Error routes preserve the branch in which the failed operation executed, and their target relay
-  has the same exact parametrizer; ingestor errors are unbranched.
+  has the same exact parametrizer; ingestor errors are unparametrized.
 
 ### A branch owns its runtime
 

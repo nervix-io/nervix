@@ -5,7 +5,7 @@
 //! - **Owns.** Deciding each branch's partition epoch from the schedule in force and the branch
 //!   declarations of the next one, the units a transition keeps scheduled for keys placed under
 //!   the previous count, and whether a branch is still in such a transition.
-//! - **Depends on.** Scheduled vocabulary, branch declarations and the active graph's nodes.
+//! - **Depends on.** Scheduled vocabulary, parametrizations and the active graph's nodes.
 //! - **Must not know.** Runtime tasks, how a key moves between units, how a transition is observed
 //!   or when it retires.
 

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{PartitionSeed, Unit};
 
-/// The partitioning a branch declaration requests. Inherited counts and their external
+/// The partitioning a parametrizer declaration requests. Inherited counts and their external
 /// grouping are resolved from a committed topology before execution units are started.
 #[derive(
     Debug,
@@ -137,7 +137,7 @@ impl ResolvedParametrizerPartitions {
 
     /// The units of a relay of this branch that instance `instance` of an emitter with `instances`
     /// instances serves: every partition `p` with `p mod instances = instance`, and the `Single`
-    /// unit of a branch of one partition, which instance 0 serves. An unbranched relay serves as a
+    /// unit of a branch of one partition, which instance 0 serves. An unparametrized relay serves as a
     /// branch of one partition.
     pub fn units_served_by(self, instance: u64, instances: std::num::NonZeroU64) -> Vec<Unit> {
         let mut served = Vec::new();

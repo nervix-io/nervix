@@ -367,7 +367,7 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
   command diagnostics and CLI output; that entity starts without the skipped checkpoint. A dry run
   reports no such warnings, because they are derived from the schedule an applied restore
   publishes.
-- Every other archived branch key must be a key of the branching its restored entity declares:
+- Every other archived branch key must be a key of the parametrization its restored entity declares:
   each branch lifecycle entry, the branch each WASM, deduplicator, window and inferencer descriptor names, and
   the branch of each materialized record identity. See
   [Archived Branch Keys](#archived-branch-keys).
@@ -467,15 +467,14 @@ instead, leave the domain stopped and use `START AT '<frontier>' TIME RATE <rate
 
 ### Archived Branch Keys
 
-A restore installs an archived branch key only when it is a key of the branching its restored
+A restore installs an archived branch key only when it is a key of the parametrization its restored
 entity declares in the schedule the restore publishes. A processor runs every branch under its one
 parametrizer, and a relay's materialized records carry its parametrizer. An ingestor or a
 reingestor keeps one branch lifecycle for all of its routes, and each route writes the branch of
-the relay it targets, so a key it archived may belong to the branching of any of those relays,
-unbranched included. A key belongs to a branching when it is absent exactly where the branching is
-unbranched, and otherwise holds exactly the fields of the parametrizer's key schema, each with a value of
-exactly the field's declared type: the same integer width, a float that is finite, a datetime that
-reads as RFC 3339 text, and an `ARRAY` of its declared length. A key lists its fields in field-name
+the relay it targets, so an archived key may belong to any of those relays. An unparametrized
+relay expects an absent key. A parametrized relay expects exactly the fields of its parametrizer's
+key schema, each with its declared type. Integer width, finite floats, RFC 3339 datetime text,
+and declared `ARRAY` lengths are all checked. A key lists its fields in field-name
 order, the order the archive reader requires. No value is converted to fit, and a key that does not
 belong is never staged, so no installed checkpoint names a branch the restored entity's branch
 routing could not reach.
@@ -492,7 +491,7 @@ shape, the field that is missing, undeclared or of another type. It never includ
 which a branch schema may declare `SENSITIVE`:
 
 ```text
-restore refused: the branch key of lifecycle entry 1 in archive section 'domains/payments/state/branch_lifecycle/deduplicator/unique_payment_filter/single/branches.rkyv' does not belong to the branching of deduplicator 'unique_payment_filter' in domain 'payments': it is not a key of parametrizer 'by_tenant': field 'tenant' does not hold a value of its declared type: expected STRING, found I64
+restore refused: the branch key of lifecycle entry 1 in archive section 'domains/payments/state/branch_lifecycle/deduplicator/unique_payment_filter/single/branches.rkyv' does not belong to the parametrization of deduplicator 'unique_payment_filter' in domain 'payments': it is not a key of parametrizer 'by_tenant': field 'tenant' does not hold a value of its declared type: expected STRING, found I64
 ```
 
 Installation checks the same keys against the schedule it installs under before it stages any
@@ -888,7 +887,7 @@ Within a descriptor, groups may appear in any order, and so may the two sections
 archive reader verifies both sections of every group, and rejects missing, duplicate or
 inconsistent current groups.
 Deduplicator and window groups use the same coordinates. `<branch>` is the branch key's
-fingerprint in hexadecimal, or `unbranched`. A deduplicator or window descriptor names at most as
+fingerprint in hexadecimal, or `unparametrized`. A deduplicator or window descriptor names at most as
 many groups as it has keys or rows, and none when it has none; every named group must be present,
 and a window group must hold both its input rows and its argument columns.
 
@@ -923,14 +922,16 @@ its format version, each a little-endian 16-bit integer. The rest is an
 | Kafka domain offsets | 6 | 5 | The scheduled unit, ingestor schema fingerprint, optional applied explicit-start generation, and ordered topic and partition positions, expressed as the next offset to consume |
 | Branch lifecycle | 7 | 5 | The scheduled unit, owner kind, schema fingerprint, branch keys, last ingestion times and incarnations in LRU order |
 | Materialized relay descriptor | 8 | 4 | Domain and relay names, scheduled unit, schema fingerprint, revision, ownership fence, branch generation, row count and group count |
-| Materialized record identities | 9 | 5 | The scheduled unit and ordered row identities: an unbranched identity or typed branch fields, and low/high ingestion watermarks |
+| Materialized record identities | 9 | 5 | The scheduled unit and ordered row identities: an unparametrized identity or typed branch fields, and low/high ingestion watermarks |
 | Deduplicator keyspace descriptor | 10 | 5 | Domain and deduplicator names, scheduled unit, schema fingerprint, branch fingerprint and typed branch fields, revision, key count and group count |
 | Window state descriptor | 11 | 5 | Domain and window processor names, scheduled unit, schema fingerprint, window model digest, branch fingerprint and typed branch fields, revision, branch incarnation, first and next admission sequence, each retained row's low/high ingestion watermarks, group count, and each aggregate's structure: rebuilt from the retained rows, or a linear histogram with its delayed removals as expiry time and bucket |
 | Inferencer state descriptor | 12 | 2 | Domain and inferencer names, scheduled unit, schema and pinned model fingerprints, typed branch key and fingerprint, nonzero branch incarnation, revision, ordered shapes and the exact raw section byte length and BLAKE3 digest |
 | Partition topology | 13 | 1 | The domain's captured external partition sets, each inherited branch's partition epoch and grouping, the units still holding keys of a previous count, and the installed intake count of each per-partition ingestor |
 
-The archive format major version is `9`. An archive with another major version fails before any
-state section can be skipped or installed; capture a new archive in the current instance-unit format. A reader refuses invalid record magic, an unsupported
+The archive format major version is `10`. Archives in this format use the current Plexus
+parametrization clauses in `models.plexus` and use `unparametrized` for state section paths without
+a branch key. An archive with another major version fails before any state section can be skipped
+or installed. Capture a new archive in the current format. A reader refuses invalid record magic, an unsupported
 manifest or required configuration record, an unknown record kind in the manifest, a first entry
 other than the manifest, and any section whose place, length or digest differs from what the
 manifest declares. A state record whose header names another state kind than the manifest declares,
@@ -1105,10 +1106,10 @@ reason, and changed nothing. The reasons are:
 - `RESUME` was given for a paced domain the archive holds no clock mapping for
 - a domain's models do not form a valid configuration, as the transaction planner finds, or do not
   give its deduplicator and window state an archive shape
-- an archived branch key the restore would install is not a key of the branching its restored
+- an archived branch key the restore would install is not a key of the parametrization its restored
   entity declares, naming the section, the lifecycle entry, descriptor or record identity, the
   entity, the branch and the field; see [Archived Branch Keys](#archived-branch-keys), or the
-  restored entity declares no branching its archived branch keys could belong to
+  restored entity declares no parametrization its archived branch keys could belong to
 - an archived materialized relay, deduplicator keyspace or window does not convert under the shape
   its restored model gives it, or its conversion cannot be admitted, naming the entity; a dry run
   runs the same conversion. A deduplicator or window conversion the node refuses only for room is

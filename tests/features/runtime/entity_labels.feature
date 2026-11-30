@@ -114,13 +114,13 @@ Feature: Domain entity labels
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY orders SCHEMA incoming BRANCHED BY tenants;
+      CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT publication_api CONFIG {
@@ -162,7 +162,7 @@ Feature: Domain entity labels
       SET LABELS ON SCHEMA tenant_key { 'owner' = 'Operations' };
       SET LABELS ON INGESTOR orders_in { 'owner' = 'Operations' };
       ALTER CLIENT PRODUCER INGESTOR orders_in REPLACE ROUTE TO orders
-        INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH EACH 10ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
       COMMIT;
       """
@@ -274,18 +274,18 @@ Feature: Domain entity labels
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY orders SCHEMA incoming BRANCHED BY tenants;
-      CREATE RELAY distinct_orders SCHEMA incoming BRANCHED BY tenants;
+      CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
+      CREATE RELAY distinct_orders SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
+        TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR distinct_ids FROM orders
-        DEDUPLICATE ON input.id MAX TIME 5m BRANCHED BY tenants
+        DEDUPLICATE ON input.id MAX TIME 5m PARAMETRIZED BY tenants
         TO distinct_orders INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE HTTP CLIENT publication_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -361,7 +361,7 @@ Feature: Domain entity labels
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA labelled_event ( value U32 ) LABELS { 'owner' = 'Operations', 'empty' = '' };
-      CREATE RELAY labelled_events SCHEMA labelled_event UNBRANCHED LABELS { 'purpose' = 'audit' };
+      CREATE RELAY labelled_events SCHEMA labelled_event UNPARAMETRIZED LABELS { 'purpose' = 'audit' };
       SET LABELS ON SCHEMA labelled_event { 'owner' = 'Platform', 'team/path' = ' Δ ' };
       """
     When the cluster is restarted
@@ -1160,26 +1160,26 @@ Feature: Domain entity labels
       CREATE SCHEMA region_key ( region STRING );
       CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m
         LABELS { 'kind' = 'parametrizer' };
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_region
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_region
         LABELS { 'kind' = 'relay' };
-      CREATE RELAY settlements SCHEMA event BRANCHED BY by_region;
-      CREATE RELAY ordered SCHEMA event BRANCHED BY by_region;
-      CREATE RELAY settled SCHEMA event BRANCHED BY by_region;
-      CREATE RELAY routed SCHEMA event BRANCHED BY by_region;
-      CREATE RELAY unique_events SCHEMA event BRANCHED BY by_region;
-      CREATE RELAY counted SCHEMA event BRANCHED BY by_region;
-      CREATE RELAY unkeyed SCHEMA event UNBRANCHED;
-      CREATE RELAY regrouped SCHEMA event BRANCHED BY by_region;
+      CREATE RELAY settlements SCHEMA event PARAMETRIZED BY by_region;
+      CREATE RELAY ordered SCHEMA event PARAMETRIZED BY by_region;
+      CREATE RELAY settled SCHEMA event PARAMETRIZED BY by_region;
+      CREATE RELAY routed SCHEMA event PARAMETRIZED BY by_region;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_region;
+      CREATE RELAY counted SCHEMA event PARAMETRIZED BY by_region;
+      CREATE RELAY unkeyed SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY regrouped SCHEMA event PARAMETRIZED BY by_region;
       CREATE VHOST edge described-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events'
         LABELS { 'kind' = 'endpoint' };
       CREATE HTTP ENDPOINT INGESTOR intake FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_region SET region = message.region
+        TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG
         LABELS { 'kind' = 'ingestor' };
       CREATE REORDERER reorder FROM incoming BY input.sequence MAX TIME 10m
-        BRANCHED BY by_region
+        PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
         LABELS { 'kind' = 'reorderer' };
       CREATE CORRELATOR settle
@@ -1189,28 +1189,28 @@ Feature: Domain entity labels
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
-        BRANCHED BY by_region
+        PARAMETRIZED BY by_region
         TO settled SET region = left.region, sequence = left.sequence
           FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         LABELS { 'kind' = 'correlator' };
-      CREATE JUNCTION route FROM incoming BRANCHED BY by_region
+      CREATE JUNCTION route FROM incoming PARAMETRIZED BY by_region
         TO routed INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         LABELS { 'kind' = 'junction' };
       CREATE DEDUPLICATOR deduplicate FROM incoming
         DEDUPLICATE ON input.sequence
         MAX TIME 10m
-        BRANCHED BY by_region
+        PARAMETRIZED BY by_region
         TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         LABELS { 'kind' = 'deduplicator' };
       CREATE WINDOW PROCESSOR count_events FROM incoming
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
-        BRANCHED BY by_region
+        PARAMETRIZED BY by_region
         TO counted SET region = FIRST(input.region), sequence = COUNT(input.sequence)
           ON MESSAGE ERROR LOG
         LABELS { 'kind' = 'window processor' };
       CREATE REINGESTOR regroup FROM unkeyed
-        TO regrouped INHERIT ALL BRANCHED BY by_region SET region = message.region
+        TO regrouped INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         LABELS { 'kind' = 'reingestor' };
       CREATE HTTP CLIENT api CONFIG { 'endpoint' = 'http://127.0.0.1:1', 'timeout_ms' = 5000 }
@@ -1238,26 +1238,26 @@ Feature: Domain entity labels
         LABELS { 'kind' = 'hash map' };
       CREATE SCHEMA features ( vector <vector_type> );
       CREATE SCHEMA scored ( score <score_type> );
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scored SCHEMA scored UNBRANCHED;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       CREATE INFERENCER score FROM features
         USING RESOURCE score_model VERSION 1
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        UNBRANCHED
+        UNPARAMETRIZED
         TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         LABELS { 'kind' = 'inferencer' };
       CREATE SCHEMA metric ( value I32 );
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE WASM PROCESSOR filter_even FROM raw_metrics
         USING RESOURCE wasm_filter VERSION 1
         FILE 'processors/filter_even.wasm'
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics SET value = value
         ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG

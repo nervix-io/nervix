@@ -528,8 +528,7 @@ pub enum ConsensusCommand {
         request_id: uuid::Uuid,
     },
     ActivateLicense {
-        binding: Box<ActivationBinding>,
-        decision: Box<ReceivedLicenseDecision>,
+        reference: nervix_models::CommandExecutionReference,
     },
     ApplyLicenseDecision {
         decision: Box<ReceivedLicenseDecision>,
@@ -2952,6 +2951,14 @@ impl ConsensusTestProbe {
         self.inner
             .lease_refusal
             .arm(NamedWrite::Licensing(write))
+            .await;
+    }
+
+    /// Simulate a lease lapse before the licensing refusal a scenario observes.
+    pub async fn refuse_licensing_write_after_unobserved_lapse(&self, write: LicensingWrite) {
+        self.inner
+            .lease_refusal
+            .arm_after_unobserved_lapse(NamedWrite::Licensing(write))
             .await;
     }
 

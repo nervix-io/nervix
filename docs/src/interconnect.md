@@ -310,7 +310,7 @@ not change an existing operation's scope to advance the drain.
 
 A coordinated WASM guest-state reset uses the same authenticated coordination identity and adds its
 typed reset scope to the entity-gate purpose. Engagement publishes a branch-selective relay fence:
-one concrete fingerprint, the explicit unbranched instance, or all branches. A retry must
+one concrete fingerprint, the explicit unparametrized instance, or all branches. A retry must
 match the complete domain, relay and entity set, purpose, and scope. It cannot widen a one-branch
 hold or release another reset's hold.
 
@@ -344,7 +344,7 @@ a reset generation was published.
 One more management request belongs to the same operation. A processor that declares
 `ON REJECTED STATE RESET` raises a refused guest-state lifetime from the node that owns the branch,
 and that node forwards it to the current leader as a typed recovery request naming the domain, the
-processor, the refused branch or the explicit unbranched instance, the generation whose snapshot was
+processor, the refused branch or the explicit unparametrized instance, the generation whose snapshot was
 refused, and which of the two guest verdicts it gave. It carries no reset reference: the leader
 derives one from that identity, so a request that is retried, forwarded again after a leadership
 change, or raised by a new owner drives the very same coordinated reset instead of a second one. A
@@ -537,7 +537,10 @@ feature, so creation and restore commands capture no domain quota, membership ve
 quota refusal and committed grace periods protect no member names. These shapes advance the same
 fingerprint as every other consensus and prerequisite shape.
 
-The current fingerprint also fences signed licensing activation and decision commands, retained trust documents, committed licensing time and transaction refusals projected without executable Models. These consensus request and snapshot shapes share the contract with emitter instance identities.
+The current fingerprint also fences license activation by admitted execution reference, its
+recorded effect, signed licensing decisions, retained trust documents, committed licensing time
+and transaction refusals projected without executable Models. These consensus request and
+snapshot shapes share the contract with emitter instance identities.
 
 It also fences the licensing stop gate: the stop cause a `StopDomain` command carries and a domain
 record retains, and the typed `LicensingStop` refusal of a change that would run a domain, the start
@@ -2124,7 +2127,7 @@ bounded Unicode paths, and capture/drain/inventory success and refusal responses
 remains an opaque byte stream. `backup-capture-wire-malformed` separately
 checks typed refusal or complete stable re-encoding of damaged and arbitrary message bytes, and
 release of management and bulk reservations. `restore-installation-wire` covers every installation
-action and response, with all eight runtime state kinds branched and unbranched. The server's
+action and response, with all eight runtime state kinds parametrized and unparametrized. The server's
 `backup-section-mapping` property checks the total, injective content mapping and distinct validated
 archive paths. These properties supply wire and mapping evidence; the transport simulations and
 public scenarios retain the authentication, fencing and recovery evidence described above. See

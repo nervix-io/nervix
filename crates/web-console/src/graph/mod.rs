@@ -169,7 +169,7 @@ mod tests {
 
     use super::*;
 
-    fn branched(role: DataflowNodeRole) -> DataflowNode {
+    fn parametrized(role: DataflowNodeRole) -> DataflowNode {
         DataflowNode::new("id", "label", role).with_branch(Some(DataflowBranch {
             name: "by_tenant".to_string(),
             key_schema: "tenant_key".to_string(),
@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn branch_members_exclude_the_nodes_that_bound_the_branch() {
-        let junction = branched(DataflowNodeRole::Processor {
+        let junction = parametrized(DataflowNodeRole::Processor {
             processor: DataflowProcessorKind::Junction,
         });
         assert_eq!(
@@ -187,12 +187,12 @@ mod tests {
             Some("by_tenant")
         );
 
-        let reingestor = branched(DataflowNodeRole::Processor {
+        let reingestor = parametrized(DataflowNodeRole::Processor {
             processor: DataflowProcessorKind::Reingestor,
         });
         assert_eq!(graph_layout_item(&reingestor).branch, None);
 
-        let ingestor = branched(DataflowNodeRole::Ingestor {
+        let ingestor = parametrized(DataflowNodeRole::Ingestor {
             transport: "KAFKA".to_string(),
         });
         assert_eq!(graph_layout_item(&ingestor).branch, None);

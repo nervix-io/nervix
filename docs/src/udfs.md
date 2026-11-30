@@ -98,7 +98,7 @@ builtins, and other call sites:
 
 ```plexus
 CREATE JUNCTION scoring FROM raw_events
-  UNBRANCHED
+  UNPARAMETRIZED
   TO scored_events
     SET band = udf::risk_band(message.score)
     WHERE udf::risk_band(message.score) != 'normal'
@@ -173,7 +173,7 @@ extension class runs one job per available CPU but one, shared with JAQ transfor
 inferencer model runs, and is not
 a Plexus setting. Limit concurrent UDF-bearing paths or isolate them onto separate Nervix processes
 when one workload could hold every extension worker. See
-[Capacity Planning For Branched Graphs](capacity-planning.md).
+[Capacity Planning For Parametrized Graphs](capacity-planning.md).
 
 Non-terminating or third-party code must stay on the isolated WASM processor path.
 

@@ -438,8 +438,8 @@ impl RuntimeStateStore {
     /// checkpoints. A segmented value contributes its declared body length.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(reason = "the backup owner supplies at most two unbranched metadata \
-                                   placements per scheduled primary unit")
+        nervix::dispatch(reason = "the backup owner supplies at most two unparametrized \
+                                   metadata placements per scheduled primary unit")
     )]
     pub(in crate::runtime) fn largest_backup_checkpoint_bytes(
         &self,

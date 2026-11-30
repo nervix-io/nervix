@@ -29,7 +29,7 @@ pub struct ResetWasmState {
 impl ResolvedStateBranchSelection {
     pub fn reset_scope(&self) -> WasmStateResetScope {
         match self {
-            Self::Unbranched => WasmStateResetScope::Unbranched,
+            Self::Unparametrized => WasmStateResetScope::Unparametrized,
             Self::AllBranches => WasmStateResetScope::AllBranches,
             Self::Branch { fingerprint, .. } => WasmStateResetScope::Branch(*fingerprint),
         }

@@ -15,7 +15,8 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
     CodecName, DomainName, FlushPolicy, IngestorInput, MessageErrorPolicy, Model, NodeRef,
-    ProcessorOutputs, RelayName, ResolvedBranching, RouteConstruction, ScheduledNodes, SchemaName,
+    ProcessorOutputs, RelayName, ResolvedParametrization, RouteConstruction, ScheduledNodes,
+    SchemaName,
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
@@ -41,7 +42,7 @@ pub(crate) struct MessageErrorCompileSchemas {
     pub(crate) left: Option<Arc<CompiledSchema>>,
     pub(crate) right: Option<Arc<CompiledSchema>>,
     pub(crate) partial_output: Option<Arc<CompiledSchema>>,
-    pub(crate) current_branching: ResolvedBranching,
+    pub(crate) current_parametrization: ResolvedParametrization,
     pub(crate) allow_header_reads: bool,
 }
 
@@ -52,7 +53,7 @@ impl Default for MessageErrorCompileSchemas {
             left: None,
             right: None,
             partial_output: None,
-            current_branching: ResolvedBranching::unbranched(),
+            current_parametrization: ResolvedParametrization::unparametrized(),
             allow_header_reads: false,
         }
     }
@@ -63,7 +64,7 @@ pub(crate) struct MessageErrorRouteSpec {
     pub(crate) key: MessageErrorRouteKey,
     pub(crate) program: SpannedNode<Program>,
     pub(crate) output_schema: Arc<CompiledSchema>,
-    pub(crate) target_branching: ResolvedBranching,
+    pub(crate) target_parametrization: ResolvedParametrization,
     pub(crate) compile_schemas: MessageErrorCompileSchemas,
     pub(crate) flush_policy: Option<FlushPolicy>,
 }
@@ -184,10 +185,10 @@ impl MessageErrorPlanContext<'_> {
         &self,
         node: &NodeRef,
         relay: Option<&RelayName>,
-    ) -> Result<ResolvedBranching, Report<MessageErrorPlanError>> {
+    ) -> Result<ResolvedParametrization, Report<MessageErrorPlanError>> {
         match relay {
-            Some(relay) => Ok(self.relay(node, relay)?.branching.clone()),
-            None => Ok(ResolvedBranching::unbranched()),
+            Some(relay) => Ok(self.relay(node, relay)?.parametrization.clone()),
+            None => Ok(ResolvedParametrization::unparametrized()),
         }
     }
 
@@ -223,7 +224,7 @@ impl MessageErrorPlanContext<'_> {
             },
             program,
             output_schema: target.schema.clone(),
-            target_branching: target.branching.clone(),
+            target_parametrization: target.parametrization.clone(),
             compile_schemas: schemas,
             flush_policy: flush_policy.cloned(),
         });
@@ -272,52 +273,61 @@ impl MessageErrorRouteSpecs {
                 }
                 Model::Reingestor(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Junction(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Deduplicator(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Reorderer(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::WindowProcessor(model) => {
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Generator(model) => {
-                    schemas.current_branching =
+                    schemas.current_parametrization =
                         context.branch_from(node, Some(&model.materialized_relay))?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Inferencer(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::WasmProcessor(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Correlator(model) => {
                     schemas.left = Some(context.input(node, model.left.first(), "left")?);
                     schemas.right = Some(context.input(node, model.right.first(), "right")?);
-                    schemas.current_branching = context.branch_from(node, model.left.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.left.first())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Emitter(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
-                    schemas.current_branching = context.branch_from(node, model.from.first())?;
+                    schemas.current_parametrization =
+                        context.branch_from(node, model.from.first())?;
                     schemas.partial_output = context.emitter_partial_output_schema(node, model)?;
                     context.add_route(
                         node,
@@ -347,7 +357,8 @@ mod tests {
     use super::*;
     use crate::registry::test_fixtures::{
         codec, deduplicator, emitter, ingestor, junction, reingestor, relay, schema,
-        unbranched_correlator, unplaced_schedule, wasm_processor, window_processor, wire_schema,
+        unparametrized_correlator, unplaced_schedule, wasm_processor, window_processor,
+        wire_schema,
     };
 
     fn named<N>(raw: &str) -> N
@@ -434,7 +445,7 @@ mod tests {
                 "SET value = FIRST(input.value)",
             )),
             with_dlq(wasm_processor("wasm", "events", "out")),
-            with_dlq(unbranched_correlator(
+            with_dlq(unparametrized_correlator(
                 "correlate",
                 "events",
                 "events",
@@ -448,18 +459,19 @@ mod tests {
                  ERROR LOG;",
             )),
             with_dlq(parsed_model(
-                "CREATE REORDERER order_events FROM events BY input.value MAX TIME 10s UNBRANCHED \
-                 TO out INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+                "CREATE REORDERER order_events FROM events BY input.value MAX TIME 10s \
+                 UNPARAMETRIZED TO out INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
             )),
             with_dlq(parsed_model(
-                "CREATE GENERATOR generate USING MATERIALIZED STATE events EACH 100ms UNBRANCHED \
-                 TO out SET value = relay_state.events.value FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+                "CREATE GENERATOR generate USING MATERIALIZED STATE events EACH 100ms \
+                 UNPARAMETRIZED TO out SET value = relay_state.events.value FLUSH IMMEDIATE ON \
+                 MESSAGE ERROR LOG;",
             )),
             with_dlq(parsed_model(
                 "CREATE INFERENCER infer FROM events USING RESOURCE model VERSION 1 FILE \
                  'model.onnx' WORKING MEMORY RELEASED INPUTS { \"features\" DENSE TENSOR<F32>[1] \
-                 = input.value } OUTPUT SCHEMA { \"score\" DENSE TENSOR<F32>[1] } UNBRANCHED TO \
-                 out SET value = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+                 = input.value } OUTPUT SCHEMA { \"score\" DENSE TENSOR<F32>[1] } UNPARAMETRIZED \
+                 TO out SET value = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
             )),
         ];
         // The planner only needs the route declarations and activation surfaces of these current

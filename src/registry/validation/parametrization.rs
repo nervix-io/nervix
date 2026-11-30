@@ -1,10 +1,10 @@
-//! Which branch each relay carries, and which branch each node may read and write.
+//! Which parametrization each relay carries and each node may read and write.
 //!
 //! Layer: decisions.
 //!
-//! - **Owns.** Inferring a relay's branching from what writes to it, the branch a processor or
-//!   generator is declared in, and the rule that every ordinary input shares one exact branch.
-//! - **Depends on.** The branch and schema Models and the graph's edges.
+//! - **Owns.** Inferring a relay's parametrization from its producers and checking that ordinary
+//!   processor inputs share the processor's declared parametrization.
+//! - **Depends on.** The parametrizer and schema Models and the graph's edges.
 //! - **Must not know.** How a branch is materialized at runtime.
 
 #![cfg_attr(
@@ -18,10 +18,10 @@ use ahash::{HashMap, HashSet};
 use error_stack::Report;
 use meticulous::OptionExt;
 use nervix_models::{
-    BranchSelection, CorrelationTimeoutAction, CreateParametrizer, CreateSchema, DomainName,
-    FieldName, Model, ModelIndex, ModelKind, ModelName, NodeRef, OutputBranch, ParametrizerName,
-    ProcessorOutput, ProcessorOutputs, ReingestorName, RelayBranching, RelayName,
-    ResolvedBranching, SchemaName, parse_duration_text,
+    CorrelationTimeoutAction, CreateParametrizer, CreateSchema, DomainName, FieldName, Model,
+    ModelIndex, ModelKind, ModelName, NodeParametrization, NodeRef, ParametrizerName,
+    ProcessorOutput, ProcessorOutputs, ReingestorName, RelayName, RelayParametrization,
+    ResolvedParametrization, RouteParametrization, SchemaName, parse_duration_text,
 };
 use nervix_vm::{
     CompileOptions, OutputMode, compile_program_with_options_for_bindings_with_sensitivity,
@@ -46,7 +46,7 @@ use crate::registry::{
     },
 };
 
-pub(in crate::registry) fn validate_branch_model(
+pub(in crate::registry) fn validate_parametrizer_model(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
@@ -101,7 +101,7 @@ fn ensure_branch_schema_exists(
     Ok(())
 }
 
-pub(in crate::registry) fn relay_declared_branch<'a>(
+pub(in crate::registry) fn relay_parametrizer<'a>(
     domain: &DomainName,
     identifier: &ModelName,
     models: &'a ModelIndex,
@@ -117,10 +117,10 @@ pub(in crate::registry) fn relay_declared_branch<'a>(
             reference: relay.as_str().to_string(),
         }));
     };
-    Ok(relay_model.branching.parametrizer())
+    Ok(relay_model.parametrization.parametrizer())
 }
 
-pub(in crate::registry) fn relay_declared_branch_schema<'a>(
+pub(in crate::registry) fn relay_branch_schema<'a>(
     domain: &DomainName,
     identifier: &ModelName,
     models: &'a ModelIndex,
@@ -136,10 +136,10 @@ pub(in crate::registry) fn relay_declared_branch_schema<'a>(
             reference: relay.as_str().to_string(),
         }));
     };
-    let Some(branch_ref) = relay_model.branching.parametrizer() else {
+    let Some(branch_ref) = relay_model.parametrization.parametrizer() else {
         return Ok(None);
     };
-    let branch = branch_model(domain, identifier, models, branch_ref)?;
+    let branch = parametrizer_model(domain, identifier, models, branch_ref)?;
     let Some(Model::Schema(schema)) =
         models.get(&NodeRef::new(ModelKind::Schema, branch.schema.clone()))
     else {
@@ -153,7 +153,7 @@ pub(in crate::registry) fn relay_declared_branch_schema<'a>(
     Ok(Some(schema))
 }
 
-pub(in crate::registry) fn ensure_output_branch(
+pub(in crate::registry) fn ensure_route_parametrization(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
@@ -162,26 +162,27 @@ pub(in crate::registry) fn ensure_output_branch(
     output_schema: &CreateSchema,
     input_parametrizations: Option<&HashMap<&ParametrizerName, &RelayName>>,
 ) -> Result<(), Report<RegistryError>> {
-    let target_branch = relay_declared_branch(domain, identifier, models, &output.relay)?;
-    let Some(branch_action) = output.branch.as_ref() else {
+    let target_branch = relay_parametrizer(domain, identifier, models, &output.relay)?;
+    let Some(branch_action) = output.parametrization.as_ref() else {
         return Err(Report::new(RegistryError::InvalidModel {
             domain: domain.as_str().to_string(),
             identifier: identifier.as_str().to_string(),
             reason: format!(
-                "TO output '{}' must declare BRANCHED BY or UNBRANCHED",
+                "TO output '{}' must declare PARAMETRIZED BY or UNPARAMETRIZED",
                 output.relay.as_str()
             ),
         }));
     };
 
     let (branch_ref, assignments) = match branch_action {
-        OutputBranch::Unbranched => {
+        RouteParametrization::Unparametrized => {
             if let Some(target_branch) = target_branch {
                 return Err(Report::new(RegistryError::IncompatibleSchema {
                     domain: domain.as_str().to_string(),
                     identifier: identifier.as_str().to_string(),
                     reason: format!(
-                        "TO output '{}' is BRANCHED BY '{}', but the route declares UNBRANCHED",
+                        "TO output '{}' is PARAMETRIZED BY '{}', but the route declares \
+                         UNPARAMETRIZED",
                         output.relay.as_str(),
                         target_branch.as_str()
                     ),
@@ -189,7 +190,7 @@ pub(in crate::registry) fn ensure_output_branch(
             }
             return Ok(());
         }
-        OutputBranch::BranchedBy {
+        RouteParametrization::ParametrizedBy {
             parametrizer,
             assignments,
         } => (parametrizer, assignments),
@@ -202,7 +203,7 @@ pub(in crate::registry) fn ensure_output_branch(
             reason: format!(
                 "TO output '{}' must use its exact parametrizer '{}'",
                 output.relay.as_str(),
-                format_branch_name(target_branch)
+                format_parametrization(target_branch)
             ),
         }));
     }
@@ -229,7 +230,7 @@ pub(in crate::registry) fn ensure_output_branch(
         }));
     }
 
-    let branch = branch_model(domain, identifier, models, branch_ref)?;
+    let branch = parametrizer_model(domain, identifier, models, branch_ref)?;
     let branch_schema = schema_model(domain, identifier, models, &branch.schema)?;
     let parsed = lower_branch_construction(
         assignments,
@@ -299,7 +300,7 @@ pub(in crate::registry) fn ensure_output_branch(
     Ok(())
 }
 
-pub(in crate::registry) fn infer_stream_branchings(
+pub(in crate::registry) fn infer_stream_parametrizations(
     domain: &DomainName,
     models: &ModelIndex,
     indices: &HashMap<NodeRef, NodeIndex>,
@@ -353,126 +354,126 @@ pub(in crate::registry) fn infer_stream_branchings(
 
             let proposed = match model {
                 Model::Generator(generator) => {
-                    let branching = resolved_branch_selection(
+                    let parametrization = resolve_parametrization(
                         domain,
                         producer_id,
                         models,
-                        &generator.branched_by,
+                        &generator.parametrized_by,
                     )?;
                     Some(
                         generator
                             .output_routes
                             .relays()
                             .cloned()
-                            .map(|target| (target, branching.clone()))
+                            .map(|target| (target, parametrization.clone()))
                             .collect::<Vec<_>>(),
                     )
                 }
                 Model::Inferencer(processor) => {
-                    let branching = resolved_branch_selection(
+                    let parametrization = resolve_parametrization(
                         domain,
                         producer_id,
                         models,
-                        &processor.branched_by,
+                        &processor.parametrized_by,
                     )?;
                     Some(
                         processor
                             .output_routes
                             .relays()
                             .cloned()
-                            .map(|target| (target, branching.clone()))
+                            .map(|target| (target, parametrization.clone()))
                             .collect(),
                     )
                 }
                 Model::WasmProcessor(processor) => {
-                    let branching = resolved_branch_selection(
+                    let parametrization = resolve_parametrization(
                         domain,
                         producer_id,
                         models,
-                        &processor.branched_by,
+                        &processor.parametrized_by,
                     )?;
                     Some(
                         processor
                             .output_routes
                             .relays()
                             .cloned()
-                            .map(|target| (target, branching.clone()))
+                            .map(|target| (target, parametrization.clone()))
                             .collect(),
                     )
                 }
-                Model::Ingestor(ingestor) => Some(resolved_output_branches(
+                Model::Ingestor(ingestor) => Some(resolved_route_parametrizations(
                     domain,
                     producer_id,
                     models,
                     &ingestor.output_routes,
                 )?),
-                Model::Reingestor(reingestor) => Some(resolved_output_branches(
+                Model::Reingestor(reingestor) => Some(resolved_route_parametrizations(
                     domain,
                     producer_id,
                     models,
                     &reingestor.output_routes,
                 )?),
                 Model::Deduplicator(deduplicator) => {
-                    let branching = resolved_branch_selection(
+                    let parametrization = resolve_parametrization(
                         domain,
                         producer_id,
                         models,
-                        &deduplicator.branched_by,
+                        &deduplicator.parametrized_by,
                     )?;
                     Some(
                         deduplicator
                             .output_routes
                             .relays()
                             .cloned()
-                            .map(|target| (target, branching.clone()))
+                            .map(|target| (target, parametrization.clone()))
                             .collect(),
                     )
                 }
                 Model::Correlator(correlator) => {
-                    let branching = resolved_branch_selection(
+                    let parametrization = resolve_parametrization(
                         domain,
                         producer_id,
                         models,
-                        &correlator.branched_by,
+                        &correlator.parametrized_by,
                     )?;
                     Some(
                         correlator
                             .output_routes
                             .relays()
                             .cloned()
-                            .map(|target| (target, branching.clone()))
+                            .map(|target| (target, parametrization.clone()))
                             .collect(),
                     )
                 }
                 Model::Junction(junction) => {
-                    let branching = resolved_branch_selection(
+                    let parametrization = resolve_parametrization(
                         domain,
                         producer_id,
                         models,
-                        &junction.branched_by,
+                        &junction.parametrized_by,
                     )?;
                     Some(
                         junction
                             .output_routes
                             .relays()
                             .cloned()
-                            .map(|target| (target, branching.clone()))
+                            .map(|target| (target, parametrization.clone()))
                             .collect(),
                     )
                 }
                 Model::WindowProcessor(window_processor) => {
-                    let branching = resolved_branch_selection(
+                    let parametrization = resolve_parametrization(
                         domain,
                         producer_id,
                         models,
-                        &window_processor.branched_by,
+                        &window_processor.parametrized_by,
                     )?;
                     Some(
                         window_processor
                             .output_routes
                             .relays()
                             .cloned()
-                            .map(|target| (target, branching.clone()))
+                            .map(|target| (target, parametrization.clone()))
                             .collect(),
                     )
                 }
@@ -483,12 +484,12 @@ pub(in crate::registry) fn infer_stream_branchings(
                 continue;
             };
 
-            for (target_relay, branching) in proposed_targets {
-                changed |= assign_stream_branching(
+            for (target_relay, parametrization) in proposed_targets {
+                changed |= assign_stream_parametrization(
                     domain,
                     producer_id,
                     &target_relay,
-                    branching,
+                    parametrization,
                     indices,
                     graph,
                 )?;
@@ -499,20 +500,20 @@ pub(in crate::registry) fn infer_stream_branchings(
     Ok(())
 }
 
-pub(in crate::registry) fn validate_processing_branch_selections(
+pub(in crate::registry) fn validate_processing_parametrizations(
     domain: &DomainName,
     models: &ModelIndex,
     indices: &HashMap<NodeRef, NodeIndex>,
     graph: &DiGraph<ActiveNode, EdgeKind>,
 ) -> Result<(), Report<RegistryError>> {
     // Normal processors are branch-preserving: they must run under an explicit
-    // concrete relay branch. Only REINGESTOR may change branching and
+    // concrete relay branch. Only REINGESTOR may change parametrization and
     // only EMITTER may fan in across branches, so every processor source checked
     // here must already have an inferred branch shape.
     for (key, model) in models {
         match model {
             Model::Generator(generator) => {
-                let check = ProcessorBranchingCheck {
+                let check = ProcessorParametrizationCheck {
                     domain,
                     identifier: &key.identifier,
                     model_kind: "generator",
@@ -520,11 +521,11 @@ pub(in crate::registry) fn validate_processing_branch_selections(
                     indices,
                     graph,
                 };
-                check.matches_relay(&generator.branched_by, &generator.materialized_relay)?;
-                check.matches_outputs(&generator.branched_by, &generator.output_routes)?;
+                check.matches_relay(&generator.parametrized_by, &generator.materialized_relay)?;
+                check.matches_outputs(&generator.parametrized_by, &generator.output_routes)?;
             }
             Model::Inferencer(processor) => {
-                let check = ProcessorBranchingCheck {
+                let check = ProcessorParametrizationCheck {
                     domain,
                     identifier: &key.identifier,
                     model_kind: "inferencer",
@@ -533,15 +534,15 @@ pub(in crate::registry) fn validate_processing_branch_selections(
                     graph,
                 };
                 for from_relay in processor.from.relays() {
-                    check.matches_relay(&processor.branched_by, from_relay)?;
+                    check.matches_relay(&processor.parametrized_by, from_relay)?;
                 }
                 for dependency in &processor.materialized_state {
-                    check.matches_relay(&processor.branched_by, &dependency.relay)?;
+                    check.matches_relay(&processor.parametrized_by, &dependency.relay)?;
                 }
-                check.matches_outputs(&processor.branched_by, &processor.output_routes)?;
+                check.matches_outputs(&processor.parametrized_by, &processor.output_routes)?;
             }
             Model::WasmProcessor(processor) => {
-                let check = ProcessorBranchingCheck {
+                let check = ProcessorParametrizationCheck {
                     domain,
                     identifier: &key.identifier,
                     model_kind: "wasm processor",
@@ -550,15 +551,15 @@ pub(in crate::registry) fn validate_processing_branch_selections(
                     graph,
                 };
                 for from_relay in processor.from.relays() {
-                    check.matches_relay(&processor.branched_by, from_relay)?;
+                    check.matches_relay(&processor.parametrized_by, from_relay)?;
                 }
                 for dependency in &processor.materialized_state {
-                    check.matches_relay(&processor.branched_by, &dependency.relay)?;
+                    check.matches_relay(&processor.parametrized_by, &dependency.relay)?;
                 }
-                check.matches_outputs(&processor.branched_by, &processor.output_routes)?;
+                check.matches_outputs(&processor.parametrized_by, &processor.output_routes)?;
             }
             Model::Deduplicator(deduplicator) => {
-                let check = ProcessorBranchingCheck {
+                let check = ProcessorParametrizationCheck {
                     domain,
                     identifier: &key.identifier,
                     model_kind: "deduplicator",
@@ -567,15 +568,16 @@ pub(in crate::registry) fn validate_processing_branch_selections(
                     graph,
                 };
                 for from_relay in deduplicator.from.relays() {
-                    check.matches_relay(&deduplicator.branched_by, from_relay)?;
+                    check.matches_relay(&deduplicator.parametrized_by, from_relay)?;
                 }
                 for dependency in &deduplicator.materialized_state {
-                    check.matches_relay(&deduplicator.branched_by, &dependency.relay)?;
+                    check.matches_relay(&deduplicator.parametrized_by, &dependency.relay)?;
                 }
-                check.matches_outputs(&deduplicator.branched_by, &deduplicator.output_routes)?;
+                check
+                    .matches_outputs(&deduplicator.parametrized_by, &deduplicator.output_routes)?;
             }
             Model::Correlator(correlator) => {
-                let check = ProcessorBranchingCheck {
+                let check = ProcessorParametrizationCheck {
                     domain,
                     identifier: &key.identifier,
                     model_kind: "correlator",
@@ -584,26 +586,26 @@ pub(in crate::registry) fn validate_processing_branch_selections(
                     graph,
                 };
                 for relay in correlator.left.relays() {
-                    check.matches_relay(&correlator.branched_by, relay)?;
+                    check.matches_relay(&correlator.parametrized_by, relay)?;
                 }
                 for relay in correlator.right.relays() {
-                    check.matches_relay(&correlator.branched_by, relay)?;
+                    check.matches_relay(&correlator.parametrized_by, relay)?;
                 }
                 if let CorrelationTimeoutAction::SendTo { relay } = &correlator.timeout_policy.left
                 {
-                    check.matches_relay(&correlator.branched_by, relay)?;
+                    check.matches_relay(&correlator.parametrized_by, relay)?;
                 }
                 if let CorrelationTimeoutAction::SendTo { relay } = &correlator.timeout_policy.right
                 {
-                    check.matches_relay(&correlator.branched_by, relay)?;
+                    check.matches_relay(&correlator.parametrized_by, relay)?;
                 }
                 for dependency in &correlator.materialized_state {
-                    check.matches_relay(&correlator.branched_by, &dependency.relay)?;
+                    check.matches_relay(&correlator.parametrized_by, &dependency.relay)?;
                 }
-                check.matches_outputs(&correlator.branched_by, &correlator.output_routes)?;
+                check.matches_outputs(&correlator.parametrized_by, &correlator.output_routes)?;
             }
             Model::Reorderer(reorderer) => {
-                let check = ProcessorBranchingCheck {
+                let check = ProcessorParametrizationCheck {
                     domain,
                     identifier: &key.identifier,
                     model_kind: "reorderer",
@@ -612,16 +614,16 @@ pub(in crate::registry) fn validate_processing_branch_selections(
                     graph,
                 };
                 for from_relay in reorderer.from.relays() {
-                    check.matches_relay(&reorderer.branched_by, from_relay)?;
+                    check.matches_relay(&reorderer.parametrized_by, from_relay)?;
                 }
                 for dependency in &reorderer.materialized_state {
-                    check.matches_relay(&reorderer.branched_by, &dependency.relay)?;
+                    check.matches_relay(&reorderer.parametrized_by, &dependency.relay)?;
                 }
-                check.matches_outputs(&reorderer.branched_by, &reorderer.output_routes)?;
+                check.matches_outputs(&reorderer.parametrized_by, &reorderer.output_routes)?;
             }
             Model::Reingestor(reingestor) => {
                 for from_relay in reingestor.from.relays() {
-                    ensure_processing_source_branching(
+                    ensure_processing_source_parametrization(
                         domain,
                         &key.identifier,
                         "reingestor",
@@ -632,7 +634,7 @@ pub(in crate::registry) fn validate_processing_branch_selections(
                 }
                 if let Some(from_relay) = reingestor.from.first() {
                     for dependency in &reingestor.materialized_state {
-                        ensure_relays_have_same_branch(
+                        ensure_relays_have_same_parametrization(
                             domain,
                             &key.identifier,
                             "reingestor materialized state",
@@ -645,7 +647,7 @@ pub(in crate::registry) fn validate_processing_branch_selections(
                 }
             }
             Model::WindowProcessor(window_processor) => {
-                let check = ProcessorBranchingCheck {
+                let check = ProcessorParametrizationCheck {
                     domain,
                     identifier: &key.identifier,
                     model_kind: "window processor",
@@ -654,18 +656,18 @@ pub(in crate::registry) fn validate_processing_branch_selections(
                     graph,
                 };
                 for from_relay in window_processor.from.relays() {
-                    check.matches_relay(&window_processor.branched_by, from_relay)?;
+                    check.matches_relay(&window_processor.parametrized_by, from_relay)?;
                 }
                 for dependency in &window_processor.materialized_state {
-                    check.matches_relay(&window_processor.branched_by, &dependency.relay)?;
+                    check.matches_relay(&window_processor.parametrized_by, &dependency.relay)?;
                 }
                 check.matches_outputs(
-                    &window_processor.branched_by,
+                    &window_processor.parametrized_by,
                     &window_processor.output_routes,
                 )?;
             }
             Model::Junction(junction) => {
-                let check = ProcessorBranchingCheck {
+                let check = ProcessorParametrizationCheck {
                     domain,
                     identifier: &key.identifier,
                     model_kind: "junction",
@@ -674,17 +676,17 @@ pub(in crate::registry) fn validate_processing_branch_selections(
                     graph,
                 };
                 for from_relay in junction.from.relays() {
-                    check.matches_relay(&junction.branched_by, from_relay)?;
+                    check.matches_relay(&junction.parametrized_by, from_relay)?;
                 }
                 for dependency in &junction.materialized_state {
-                    check.matches_relay(&junction.branched_by, &dependency.relay)?;
+                    check.matches_relay(&junction.parametrized_by, &dependency.relay)?;
                 }
-                check.matches_outputs(&junction.branched_by, &junction.output_routes)?;
+                check.matches_outputs(&junction.parametrized_by, &junction.output_routes)?;
             }
             Model::Emitter(emitter) => {
                 for input_relay in emitter.from.relays() {
                     for dependency in &emitter.materialized_state {
-                        ensure_relays_have_same_branch(
+                        ensure_relays_have_same_parametrization(
                             domain,
                             &key.identifier,
                             "emitter materialized state",
@@ -703,7 +705,7 @@ pub(in crate::registry) fn validate_processing_branch_selections(
     Ok(())
 }
 
-struct ProcessorBranchingCheck<'a> {
+struct ProcessorParametrizationCheck<'a> {
     domain: &'a DomainName,
     identifier: &'a ModelName,
     model_kind: &'a str,
@@ -712,47 +714,33 @@ struct ProcessorBranchingCheck<'a> {
     graph: &'a DiGraph<ActiveNode, EdgeKind>,
 }
 
-impl ProcessorBranchingCheck<'_> {
+impl ProcessorParametrizationCheck<'_> {
     fn matches_outputs(
         &self,
-        branched_by: &BranchSelection,
+        parametrized_by: &NodeParametrization,
         outputs: &ProcessorOutputs,
     ) -> Result<(), Report<RegistryError>> {
         for output in outputs.outputs() {
-            self.matches_relay(branched_by, &output.relay)?;
+            self.matches_relay(parametrized_by, &output.relay)?;
         }
         Ok(())
     }
 
     fn matches_relay(
         &self,
-        branched_by: &BranchSelection,
+        parametrized_by: &NodeParametrization,
         relay: &RelayName,
     ) -> Result<(), Report<RegistryError>> {
         let declared =
-            resolved_branch_selection(self.domain, self.identifier, self.models, branched_by)?;
+            resolve_parametrization(self.domain, self.identifier, self.models, parametrized_by)?;
         let declared_fields = declared.field_names().cloned().collect::<Vec<_>>();
-        let relay_branching =
-            if let Some(relay_branching) = relay_branching(self.indices, self.graph, relay) {
-                relay_branching
-            } else if declared.is_unbranched() {
-                return Ok(());
-            } else {
-                return Err(Report::new(RegistryError::IncompatibleSchema {
-                    domain: self.domain.as_str().to_string(),
-                    identifier: self.identifier.as_str().to_string(),
-                    reason: format!(
-                        "{} '{}' requires relay '{}' to have branch fields ({})",
-                        self.model_kind,
-                        self.identifier.as_str(),
-                        relay.as_str(),
-                        format_branched_by(&declared_fields),
-                    ),
-                }));
-            };
-        let relay_fields = relay_branching.field_names().cloned().collect::<Vec<_>>();
-
-        if relay_branching.is_unbranched() && !declared.is_unbranched() {
+        let relay_parametrization = if let Some(relay_parametrization) =
+            relay_parametrization(self.indices, self.graph, relay)
+        {
+            relay_parametrization
+        } else if declared.is_unparametrized() {
+            return Ok(());
+        } else {
             return Err(Report::new(RegistryError::IncompatibleSchema {
                 domain: self.domain.as_str().to_string(),
                 identifier: self.identifier.as_str().to_string(),
@@ -761,7 +749,25 @@ impl ProcessorBranchingCheck<'_> {
                     self.model_kind,
                     self.identifier.as_str(),
                     relay.as_str(),
-                    format_branched_by(&declared_fields),
+                    format_branch_fields(&declared_fields),
+                ),
+            }));
+        };
+        let relay_fields = relay_parametrization
+            .field_names()
+            .cloned()
+            .collect::<Vec<_>>();
+
+        if relay_parametrization.is_unparametrized() && !declared.is_unparametrized() {
+            return Err(Report::new(RegistryError::IncompatibleSchema {
+                domain: self.domain.as_str().to_string(),
+                identifier: self.identifier.as_str().to_string(),
+                reason: format!(
+                    "{} '{}' requires relay '{}' to have branch fields ({})",
+                    self.model_kind,
+                    self.identifier.as_str(),
+                    relay.as_str(),
+                    format_branch_fields(&declared_fields),
                 ),
             }));
         }
@@ -774,14 +780,14 @@ impl ProcessorBranchingCheck<'_> {
                     "{} '{}' branch fields ({}) do not match relay '{}' branch fields ({})",
                     self.model_kind,
                     self.identifier.as_str(),
-                    format_branched_by(&declared_fields),
+                    format_branch_fields(&declared_fields),
                     relay.as_str(),
-                    format_branched_by(&relay_fields),
+                    format_branch_fields(&relay_fields),
                 ),
             }));
         }
 
-        if relay_branching.parametrizer() != declared.parametrizer() {
+        if relay_parametrization.parametrizer() != declared.parametrizer() {
             return Err(Report::new(RegistryError::IncompatibleSchema {
                 domain: self.domain.as_str().to_string(),
                 identifier: self.identifier.as_str().to_string(),
@@ -789,14 +795,14 @@ impl ProcessorBranchingCheck<'_> {
                     "{} '{}' parametrizer '{}' does not match relay '{}' parametrizer '{}'",
                     self.model_kind,
                     self.identifier.as_str(),
-                    format_branch_name(declared.parametrizer()),
+                    format_parametrization(declared.parametrizer()),
                     relay.as_str(),
-                    format_branch_name(relay_branching.parametrizer()),
+                    format_parametrization(relay_parametrization.parametrizer()),
                 ),
             }));
         }
 
-        if relay_branching == declared {
+        if relay_parametrization == declared {
             return Ok(());
         }
 
@@ -813,7 +819,7 @@ impl ProcessorBranchingCheck<'_> {
     }
 }
 
-fn ensure_processing_source_branching(
+fn ensure_processing_source_parametrization(
     domain: &DomainName,
     identifier: &ModelName,
     model_kind: &str,
@@ -837,7 +843,7 @@ fn ensure_processing_source_branching(
             reference: relay.as_str().to_string(),
         }));
     };
-    if node.resolved_branching.is_some() {
+    if node.resolved_parametrization.is_some() {
         return Ok(());
     }
 
@@ -845,7 +851,7 @@ fn ensure_processing_source_branching(
         domain: domain.as_str().to_string(),
         identifier: identifier.as_str().to_string(),
         reason: format!(
-            "{} '{}' requires relay '{}' to declare BRANCHED BY or UNBRANCHED",
+            "{} '{}' requires relay '{}' to declare PARAMETRIZED BY or UNPARAMETRIZED",
             model_kind,
             identifier.as_str(),
             relay.as_str(),
@@ -853,7 +859,7 @@ fn ensure_processing_source_branching(
     }))
 }
 
-fn ensure_relays_have_same_branch(
+fn ensure_relays_have_same_parametrization(
     domain: &DomainName,
     identifier: &ModelName,
     context: &str,
@@ -862,9 +868,9 @@ fn ensure_relays_have_same_branch(
     indices: &HashMap<NodeRef, NodeIndex>,
     graph: &DiGraph<ActiveNode, EdgeKind>,
 ) -> Result<(), Report<RegistryError>> {
-    let left_branching = relay_branching(indices, graph, left);
-    let right_branching = relay_branching(indices, graph, right);
-    let compatible = left_branching == right_branching;
+    let left_parametrization = relay_parametrization(indices, graph, left);
+    let right_parametrization = relay_parametrization(indices, graph, right);
+    let compatible = left_parametrization == right_parametrization;
     if compatible {
         return Ok(());
     }
@@ -879,88 +885,90 @@ fn ensure_relays_have_same_branch(
     }))
 }
 
-fn relay_branching(
+fn relay_parametrization(
     indices: &HashMap<NodeRef, NodeIndex>,
     graph: &DiGraph<ActiveNode, EdgeKind>,
     relay: &RelayName,
-) -> Option<ResolvedBranching> {
+) -> Option<ResolvedParametrization> {
     let index = indices.get(&NodeRef::new(ModelKind::Relay, relay.clone()))?;
     let node = graph.node_weight(*index)?;
     let Model::Relay(_) = node.config.as_ref() else {
         return None;
     };
-    node.resolved_branching.clone()
+    node.resolved_parametrization.clone()
 }
 
-pub(in crate::registry) trait BranchReference {
+pub(in crate::registry) trait ParametrizerReference {
     fn parametrizer_ref(&self) -> Option<&ParametrizerName>;
 }
 
-impl BranchReference for BranchSelection {
+impl ParametrizerReference for NodeParametrization {
     fn parametrizer_ref(&self) -> Option<&ParametrizerName> {
         self.parametrizer()
     }
 }
 
-impl BranchReference for RelayBranching {
+impl ParametrizerReference for RelayParametrization {
     fn parametrizer_ref(&self) -> Option<&ParametrizerName> {
         self.parametrizer()
     }
 }
 
-impl BranchReference for OutputBranch {
+impl ParametrizerReference for RouteParametrization {
     fn parametrizer_ref(&self) -> Option<&ParametrizerName> {
         self.parametrizer()
     }
 }
 
-fn resolved_output_branches(
+fn resolved_route_parametrizations(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
     outputs: &ProcessorOutputs,
-) -> Result<Vec<(RelayName, ResolvedBranching)>, Report<RegistryError>> {
+) -> Result<Vec<(RelayName, ResolvedParametrization)>, Report<RegistryError>> {
     outputs
         .outputs()
         .map(|output| {
-            let Some(branch) = output.branch.as_ref() else {
+            let Some(branch) = output.parametrization.as_ref() else {
                 return Err(Report::new(RegistryError::InvalidModel {
                     domain: domain.as_str().to_string(),
                     identifier: identifier.as_str().to_string(),
                     reason: format!(
-                        "TO output '{}' must declare BRANCHED BY or UNBRANCHED",
+                        "TO output '{}' must declare PARAMETRIZED BY or UNPARAMETRIZED",
                         output.relay.as_str()
                     ),
                 }));
             };
             Ok((
                 output.relay.clone(),
-                resolved_branch_selection(domain, identifier, models, branch)?,
+                resolve_parametrization(domain, identifier, models, branch)?,
             ))
         })
         .collect()
 }
 
-pub(in crate::registry) fn resolved_branch_selection(
+pub(in crate::registry) fn resolve_parametrization(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
-    branched_by: &dyn BranchReference,
-) -> Result<ResolvedBranching, Report<RegistryError>> {
-    let Some(branch_ref) = branched_by.parametrizer_ref() else {
-        return Ok(ResolvedBranching::unbranched());
+    parametrized_by: &dyn ParametrizerReference,
+) -> Result<ResolvedParametrization, Report<RegistryError>> {
+    let Some(branch_ref) = parametrized_by.parametrizer_ref() else {
+        return Ok(ResolvedParametrization::unparametrized());
     };
-    let branch = branch_model(domain, identifier, models, branch_ref)?;
+    let branch = parametrizer_model(domain, identifier, models, branch_ref)?;
     let schema = schema_model(domain, identifier, models, &branch.schema)?
         .definition()
         .to_owned();
     Ok(match branch.partitions.direct_layout() {
-        Some(partitions) => ResolvedBranching::branched(branch_ref.clone(), schema, partitions),
-        None => ResolvedBranching::awaiting_topology(branch_ref.clone(), schema),
+        Some(partitions) => {
+            ResolvedParametrization::parametrized(branch_ref.clone(), schema, partitions)
+        }
+        None => ResolvedParametrization::awaiting_topology(branch_ref.clone(), schema),
     })
 }
 
-pub(in crate::registry) fn branch_model<'a>(
+pub(in crate::registry) fn parametrizer_model<'a>(
     domain: &DomainName,
     identifier: &ModelName,
     models: &'a ModelIndex,
@@ -999,25 +1007,27 @@ fn schema_model<'a>(
     Ok(schema)
 }
 
-pub(in crate::registry) fn model_branch_selection(model: &Model) -> Option<&dyn BranchReference> {
+pub(in crate::registry) fn model_parametrization(
+    model: &Model,
+) -> Option<&dyn ParametrizerReference> {
     match model {
-        Model::Generator(generator) => Some(&generator.branched_by),
-        Model::Inferencer(processor) => Some(&processor.branched_by),
-        Model::WasmProcessor(processor) => Some(&processor.branched_by),
-        Model::Deduplicator(deduplicator) => Some(&deduplicator.branched_by),
-        Model::Correlator(correlator) => Some(&correlator.branched_by),
-        Model::Junction(junction) => Some(&junction.branched_by),
-        Model::Reorderer(reorderer) => Some(&reorderer.branched_by),
-        Model::WindowProcessor(window_processor) => Some(&window_processor.branched_by),
+        Model::Generator(generator) => Some(&generator.parametrized_by),
+        Model::Inferencer(processor) => Some(&processor.parametrized_by),
+        Model::WasmProcessor(processor) => Some(&processor.parametrized_by),
+        Model::Deduplicator(deduplicator) => Some(&deduplicator.parametrized_by),
+        Model::Correlator(correlator) => Some(&correlator.parametrized_by),
+        Model::Junction(junction) => Some(&junction.parametrized_by),
+        Model::Reorderer(reorderer) => Some(&reorderer.parametrized_by),
+        Model::WindowProcessor(window_processor) => Some(&window_processor.parametrized_by),
         _ => None,
     }
 }
 
-fn assign_stream_branching(
+fn assign_stream_parametrization(
     domain: &DomainName,
     producer: &ModelName,
     relay: &RelayName,
-    branching: ResolvedBranching,
+    parametrization: ResolvedParametrization,
     indices: &HashMap<NodeRef, NodeIndex>,
     graph: &mut DiGraph<ActiveNode, EdgeKind>,
 ) -> Result<bool, Report<RegistryError>> {
@@ -1030,14 +1040,14 @@ fn assign_stream_branching(
         "the relay reference was validated above, and every validated relay has a graph node",
     );
 
-    match &node.resolved_branching {
+    match &node.resolved_parametrization {
         None => {
-            node.resolved_branching = Some(branching);
+            node.resolved_parametrization = Some(parametrization);
             Ok(true)
         }
-        Some(existing) if existing == &branching => Ok(false),
-        Some(existing) if existing.field_names().eq(branching.field_names()) => {
-            if existing.parametrizer() != branching.parametrizer() {
+        Some(existing) if existing == &parametrization => Ok(false),
+        Some(existing) if existing.field_names().eq(parametrization.field_names()) => {
+            if existing.parametrizer() != parametrization.parametrizer() {
                 return Err(Report::new(RegistryError::IncompatibleSchema {
                     domain: domain.as_str().to_string(),
                     identifier: producer.as_str().to_string(),
@@ -1045,9 +1055,9 @@ fn assign_stream_branching(
                         "stream '{}' receives conflicting branch names: existing '{}' vs producer \
                          '{}' with '{}'",
                         relay.as_str(),
-                        format_branch_name(existing.parametrizer()),
+                        format_parametrization(existing.parametrizer()),
                         producer.as_str(),
-                        format_branch_name(branching.parametrizer()),
+                        format_parametrization(parametrization.parametrizer()),
                     ),
                 }));
             }
@@ -1068,26 +1078,26 @@ fn assign_stream_branching(
                 "stream '{}' receives conflicting branch fields: existing ({}) vs producer '{}' \
                  with ({})",
                 relay.as_str(),
-                format_branched_by(&existing.field_names().cloned().collect::<Vec<_>>()),
+                format_branch_fields(&existing.field_names().cloned().collect::<Vec<_>>()),
                 producer.as_str(),
-                format_branched_by(&branching.field_names().cloned().collect::<Vec<_>>()),
+                format_branch_fields(&parametrization.field_names().cloned().collect::<Vec<_>>()),
             ),
         })),
     }
 }
 
-pub(in crate::registry) fn format_branch_name(parametrizer: Option<&ParametrizerName>) -> &str {
+pub(in crate::registry) fn format_parametrization(parametrizer: Option<&ParametrizerName>) -> &str {
     match parametrizer {
         Some(name) => name.as_str(),
-        None => "UNBRANCHED",
+        None => "UNPARAMETRIZED",
     }
 }
 
-fn format_branched_by(branched_by: &[FieldName]) -> String {
-    if branched_by.is_empty() {
+fn format_branch_fields(parametrized_by: &[FieldName]) -> String {
+    if parametrized_by.is_empty() {
         "(none)".to_string()
     } else {
-        branched_by
+        parametrized_by
             .iter()
             .map(|name| name.as_str())
             .collect::<Vec<_>>()
@@ -1095,7 +1105,7 @@ fn format_branched_by(branched_by: &[FieldName]) -> String {
     }
 }
 
-pub(in crate::registry) fn add_output_branch_dependency_edges(
+pub(in crate::registry) fn add_route_parametrizer_edges(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
@@ -1105,7 +1115,11 @@ pub(in crate::registry) fn add_output_branch_dependency_edges(
     outputs: &ProcessorOutputs,
 ) -> Result<(), Report<RegistryError>> {
     for output in outputs.outputs() {
-        let Some(branch_ref) = output.branch.as_ref().and_then(OutputBranch::parametrizer) else {
+        let Some(branch_ref) = output
+            .parametrization
+            .as_ref()
+            .and_then(RouteParametrization::parametrizer)
+        else {
             continue;
         };
         let branch = expect_kind(
@@ -1146,11 +1160,11 @@ mod tests {
         storage::Registry,
         test_fixtures::{
             TOO_LONG_DURATION_TEXT, branch, branch_for_relay, branch_schema,
-            branch_schema_with_types, branched_by, client_model, codec, deduplicator,
-            ingestor_with_params, junction, named, parametrizer_name_for_relay, processor,
-            reingestor, relay, relay_branched_by, relay_branched_by_relay_branch,
-            relay_branched_like, scheduled_node, schema, temp_db_path, unbranched_ingestor,
-            wire_schema, with_inherit_all, with_output_branch, with_processor_branching,
+            branch_schema_with_types, client_model, codec, deduplicator, ingestor_with_params,
+            junction, named, parametrized_by, parametrizer_name_for_relay, processor, reingestor,
+            relay, relay_parametrized_by, relay_parametrized_by_relay_branch,
+            relay_parametrized_like, scheduled_node, schema, temp_db_path, unparametrized_ingestor,
+            wire_schema, with_inherit_all, with_output_branch, with_processor_parametrization,
         },
     };
 
@@ -1198,7 +1212,7 @@ mod tests {
                 },
             )],
         )]);
-        let result = validate_branch_model(
+        let result = validate_parametrizer_model(
             &domain,
             &ModelName::from(&parametrizer.name),
             &models,
@@ -1214,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn assign_stream_branching_preserves_exact_identity_and_schema() {
+    fn assign_stream_parametrization_preserves_exact_identity_and_schema() {
         let domain: DomainName = named("default");
         let producer: ModelName = named("producer");
         let relay_name: RelayName = named("events");
@@ -1229,7 +1243,7 @@ mod tests {
                 sensitive: false,
             }],
         };
-        let branching = ResolvedBranching::branched(
+        let parametrization = ResolvedParametrization::parametrized(
             parametrizer_name.clone(),
             branch_schema.clone(),
             nervix_models::ResolvedParametrizerPartitions::ONE,
@@ -1241,7 +1255,7 @@ mod tests {
             identifier: named("events"),
             kind: ModelKind::Relay,
             config: Arc::new(relay("events", "event_schema")),
-            resolved_branching: None,
+            resolved_parametrization: None,
         });
         let mut indices = HashMap::default();
         indices.insert(
@@ -1249,11 +1263,11 @@ mod tests {
             relay_index,
         );
 
-        let changed = assign_stream_branching(
+        let changed = assign_stream_parametrization(
             &domain,
             &producer,
             &relay_name,
-            branching.clone(),
+            parametrization.clone(),
             &indices,
             &mut graph,
         )
@@ -1263,15 +1277,15 @@ mod tests {
             graph
                 .node_weight(relay_index)
                 .expect("the relay node should remain present")
-                .resolved_branching,
-            Some(branching.clone())
+                .resolved_parametrization,
+            Some(parametrization.clone())
         );
 
-        let changed = assign_stream_branching(
+        let changed = assign_stream_parametrization(
             &domain,
             &producer,
             &relay_name,
-            branching,
+            parametrization,
             &indices,
             &mut graph,
         )
@@ -1288,11 +1302,11 @@ mod tests {
                 sensitive: true,
             }],
         };
-        let schema_error = assign_stream_branching(
+        let schema_error = assign_stream_parametrization(
             &domain,
             &producer,
             &relay_name,
-            ResolvedBranching::branched(
+            ResolvedParametrization::parametrized(
                 parametrizer_name,
                 sensitive_schema,
                 nervix_models::ResolvedParametrizerPartitions::ONE,
@@ -1303,11 +1317,11 @@ mod tests {
         .expect_err("a conflicting branch schema should be rejected");
         assert!(format!("{schema_error}").contains("conflicting branch schemas"));
 
-        let identity_error = assign_stream_branching(
+        let identity_error = assign_stream_parametrization(
             &domain,
             &producer,
             &relay_name,
-            ResolvedBranching::branched(
+            ResolvedParametrization::parametrized(
                 named("by_account"),
                 branch_schema,
                 nervix_models::ResolvedParametrizerPartitions::ONE,
@@ -1320,7 +1334,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_batch_accepts_unbranched_ingestor_without_branch_schema() {
+    fn apply_batch_accepts_unparametrized_ingestor_without_branch_schema() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -1334,10 +1348,10 @@ mod tests {
                     codec("event_codec", "event_schema"),
                     client_model("kafka_main"),
                     relay("notifications", "event_schema"),
-                    unbranched_ingestor("ing", "notifications", "event_codec", "kafka_main"),
+                    unparametrized_ingestor("ing", "notifications", "event_codec", "kafka_main"),
                 ],
             )
-            .expect("unbranched ingestor should not require a branch schema");
+            .expect("unparametrized ingestor should not require a branch schema");
 
         let graph = registry
             .active_graph(&domain)
@@ -1346,15 +1360,15 @@ mod tests {
             .node(ModelKind::Relay, &named("notifications"))
             .expect("relay should exist");
         assert_eq!(
-            relay.resolved_branching,
-            Some(ResolvedBranching::unbranched())
+            relay.resolved_parametrization,
+            Some(ResolvedParametrization::unparametrized())
         );
 
         let _ = fs::remove_dir_all(path);
     }
 
     #[test]
-    fn apply_batch_rejects_branching_value_type_mismatch() {
+    fn apply_batch_rejects_parametrization_value_type_mismatch() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -1375,7 +1389,7 @@ mod tests {
                     }),
                     wire_schema("event_wire"),
                     codec("event_codec", "event_schema"),
-                    relay_branched_by_relay_branch("events", "event_schema"),
+                    relay_parametrized_by_relay_branch("events", "event_schema"),
                     Model::Schema(CreateSchema {
                         labels: Default::default(),
                         name: named("value_branch"),
@@ -1416,7 +1430,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_batch_rejects_branched_by_fields_missing_from_schema() {
+    fn apply_batch_rejects_parametrized_by_fields_missing_from_schema() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -1429,7 +1443,7 @@ mod tests {
                     wire_schema("event_wire"),
                     codec("event_codec", "event_schema"),
                     client_model("broker_in"),
-                    relay_branched_by_relay_branch("notifications", "event_schema"),
+                    relay_parametrized_by_relay_branch("notifications", "event_schema"),
                     branch_schema("missing_key_branch", &["missing_key"]),
                     branch_for_relay("notifications", "missing_key_branch"),
                     ingestor_with_params(
@@ -1514,7 +1528,7 @@ mod tests {
                     codec("event_codec", "event_schema"),
                     client_model("broker_in"),
                     client_model("broker_in_2"),
-                    relay_branched_by_relay_branch("notifications", "event_schema"),
+                    relay_parametrized_by_relay_branch("notifications", "event_schema"),
                     branch_schema_with_types(
                         "tenant_user_id_branch",
                         &[
@@ -1539,7 +1553,7 @@ mod tests {
                                     interval: "100ms".to_string(),
                                     max_batch_size: "1MiB".to_string(),
                                 }),
-                            OutputBranch::BranchedBy {
+                            RouteParametrization::ParametrizedBy {
                                 parametrizer: parametrizer_name_for_relay("notifications"),
                                 assignments: vec![Assignment {
                                     target: AssignmentTarget {
@@ -1614,12 +1628,12 @@ mod tests {
         ) else {
             unreachable!("ingestor helper must build an ingestor model")
         };
-        let Some(OutputBranch::BranchedBy {
+        let Some(RouteParametrization::ParametrizedBy {
             parametrizer: ingestor_branch,
             ..
-        }) = &mut ingestor.output_routes.routes[0].branch
+        }) = &mut ingestor.output_routes.routes[0].parametrization
         else {
-            unreachable!("ingestor helper must build a branched ingestor")
+            unreachable!("ingestor helper must build a parametrized ingestor")
         };
         *ingestor_branch = named("branch_b");
 
@@ -1631,7 +1645,7 @@ mod tests {
                     wire_schema("event_wire"),
                     codec("event_codec", "event_schema"),
                     client_model("broker_in"),
-                    relay_branched_by("notifications", "event_schema", "branch_a"),
+                    relay_parametrized_by("notifications", "event_schema", "branch_a"),
                     branch_schema("value_branch", &["value"]),
                     branch("branch_a", "value_branch"),
                     branch("branch_b", "value_branch"),
@@ -1660,15 +1674,15 @@ mod tests {
         let Model::Deduplicator(mut processor) = processor("project", "input", "output") else {
             unreachable!("processor helper must build a deduplicator model")
         };
-        processor.branched_by = BranchSelection::branched_by(named("branch_b"));
+        processor.parametrized_by = NodeParametrization::parametrized_by(named("branch_b"));
 
         let err = registry
             .apply_batch(
                 &domain,
                 vec![
                     schema("event_schema"),
-                    relay_branched_by("input", "event_schema", "branch_a"),
-                    relay_branched_by("output", "event_schema", "branch_b"),
+                    relay_parametrized_by("input", "event_schema", "branch_a"),
+                    relay_parametrized_by("output", "event_schema", "branch_b"),
                     branch_schema("value_branch", &["value"]),
                     branch("branch_a", "value_branch"),
                     branch("branch_b", "value_branch"),
@@ -1696,7 +1710,8 @@ mod tests {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
-        let Model::Relay(mut input) = relay_branched_by("input", "event_schema", "branch_a") else {
+        let Model::Relay(mut input) = relay_parametrized_by("input", "event_schema", "branch_a")
+        else {
             unreachable!("relay helper must build a relay model")
         };
         input.materialized_state = Some(MaterializedRelayState::LastByTimestamp);
@@ -1707,7 +1722,7 @@ mod tests {
                 vec![
                     schema("event_schema"),
                     Model::Relay(input),
-                    relay_branched_by("output", "event_schema", "branch_b"),
+                    relay_parametrized_by("output", "event_schema", "branch_b"),
                     branch_schema("value_branch", &["value"]),
                     branch("branch_a", "value_branch"),
                     branch("branch_b", "value_branch"),
@@ -1715,7 +1730,7 @@ mod tests {
                         labels: Default::default(),
                         name: named("generate"),
                         materialized_relay: named("input"),
-                        branched_by: BranchSelection::branched_by(named("branch_b")),
+                        parametrized_by: NodeParametrization::parametrized_by(named("branch_b")),
                         each: "100ms"
                             .parse()
                             .assured("the fixture cadence is a positive duration"),
@@ -1727,7 +1742,7 @@ mod tests {
                             .expect("generator route must parse"),
                             flush_policy: Some(FlushPolicy::Immediate),
                             message_error_policy: MessageErrorPolicy::Log,
-                            branch: None,
+                            parametrization: None,
                         }]),
                     }),
                 ],
@@ -1750,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_batch_infers_stream_branching_through_deduplicator_chain() {
+    fn apply_batch_infers_stream_parametrization_through_deduplicator_chain() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -1807,8 +1822,8 @@ mod tests {
                     }),
                     codec("event_codec", "event_schema"),
                     client_model("broker_in"),
-                    relay_branched_by_relay_branch("notifications", "event_schema"),
-                    relay_branched_like("projected", "event_schema", "notifications"),
+                    relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                    relay_parametrized_like("projected", "event_schema", "notifications"),
                     branch_schema_with_types(
                         "tenant_user_id_branch",
                         &[
@@ -1824,7 +1839,11 @@ mod tests {
                         "broker_in",
                         &["tenant", "user_id"],
                     ),
-                    with_processor_branching(processor("project", "notifications", "projected")),
+                    with_processor_parametrization(processor(
+                        "project",
+                        "notifications",
+                        "projected",
+                    )),
                 ],
             )
             .expect("graph with inherited branch fields should succeed");
@@ -1841,9 +1860,9 @@ mod tests {
 
         assert_eq!(
             projected
-                .resolved_branching
+                .resolved_parametrization
                 .as_ref()
-                .expect("projected relay should be branched")
+                .expect("projected relay should be parametrized")
                 .field_names()
                 .map(|name| name.as_str())
                 .collect::<Vec<_>>(),
@@ -1854,7 +1873,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_batch_infers_stream_branching_through_reingestor_outputs() {
+    fn apply_batch_infers_stream_parametrization_through_reingestor_outputs() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -1911,14 +1930,14 @@ mod tests {
                     }),
                     codec("event_codec", "event_schema"),
                     client_model("broker_in"),
-                    relay_branched_by(
+                    relay_parametrized_by(
                         "notifications",
                         "event_schema",
                         parametrizer_name_for_relay("notifications").as_str(),
                     ),
-                    relay_branched_by("errors", "event_schema", "by_route_logs"),
-                    relay_branched_by("warnings", "event_schema", "by_route_logs"),
-                    relay_branched_by("info", "event_schema", "by_route_logs"),
+                    relay_parametrized_by("errors", "event_schema", "by_route_logs"),
+                    relay_parametrized_by("warnings", "event_schema", "by_route_logs"),
+                    relay_parametrized_by("info", "event_schema", "by_route_logs"),
                     branch_schema_with_types(
                         "tenant_user_id_branch",
                         &[
@@ -1949,7 +1968,7 @@ mod tests {
                                     .expect("route construction must parse"),
                                     flush_policy: None,
                                     message_error_policy: MessageErrorPolicy::Log,
-                                    branch: None,
+                                    parametrization: None,
                                 },
                                 ProcessorOutput {
                                     relay: named("warnings"),
@@ -1959,7 +1978,7 @@ mod tests {
                                     .expect("route construction must parse"),
                                     flush_policy: None,
                                     message_error_policy: MessageErrorPolicy::Log,
-                                    branch: None,
+                                    parametrization: None,
                                 },
                                 ProcessorOutput::new(named("info")),
                             ]))
@@ -1967,7 +1986,7 @@ mod tests {
                                 interval: "100ms".to_string(),
                                 max_batch_size: "1MiB".to_string(),
                             }),
-                            branched_by("route_logs", &["tenant", "user_id"]),
+                            parametrized_by("route_logs", &["tenant", "user_id"]),
                         ),
                         mode: AckMode::Attached,
                         filter_where: None,
@@ -1991,9 +2010,9 @@ mod tests {
 
             assert_eq!(
                 relay
-                    .resolved_branching
+                    .resolved_parametrization
                     .as_ref()
-                    .expect("routed relay should be branched")
+                    .expect("routed relay should be parametrized")
                     .field_names()
                     .map(|name| name.as_str())
                     .collect::<Vec<_>>(),
@@ -2005,7 +2024,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_batch_rejects_deduplicator_without_explicit_upstream_branching_alias() {
+    fn apply_batch_rejects_deduplicator_without_explicit_upstream_parametrization_alias() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -2018,7 +2037,7 @@ mod tests {
                     branch_schema("value_branch", &["value"]),
                     branch_for_relay("notifications", "value_branch"),
                     relay("notifications", "event_schema"),
-                    relay_branched_like("projected", "event_schema", "notifications"),
+                    relay_parametrized_like("projected", "event_schema", "notifications"),
                     processor("project", "notifications", "projected"),
                 ],
             )
@@ -2039,7 +2058,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_batch_infers_stream_branching_through_deduplicators() {
+    fn apply_batch_infers_stream_parametrization_through_deduplicators() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -2085,8 +2104,8 @@ mod tests {
                     }),
                     codec("event_codec", "notification"),
                     client_model("broker_in"),
-                    relay_branched_by_relay_branch("notifications", "notification"),
-                    relay_branched_like("deduped", "notification", "notifications"),
+                    relay_parametrized_by_relay_branch("notifications", "notification"),
+                    relay_parametrized_like("deduped", "notification", "notifications"),
                     branch_schema("tenant_branch", &["tenant"]),
                     branch_for_relay("notifications", "tenant_branch"),
                     ingestor_with_params(
@@ -2096,7 +2115,7 @@ mod tests {
                         "broker_in",
                         &["tenant"],
                     ),
-                    with_processor_branching(deduplicator(
+                    with_processor_parametrization(deduplicator(
                         "dedup",
                         "notifications",
                         "deduped",
@@ -2123,9 +2142,9 @@ mod tests {
         let deduped = scheduled_node(&schedule, ModelKind::Relay, "deduped");
         assert_eq!(
             deduped
-                .resolved_branching
+                .resolved_parametrization
                 .as_ref()
-                .expect("scheduled relay should have resolved branching")
+                .expect("scheduled relay should have resolved parametrization")
                 .field_names()
                 .map(FieldName::as_str)
                 .collect::<Vec<_>>(),
@@ -2136,7 +2155,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_batch_rejects_deduplicator_without_explicit_upstream_branching() {
+    fn apply_batch_rejects_deduplicator_without_explicit_upstream_parametrization() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -2149,7 +2168,7 @@ mod tests {
                     branch_schema("value_branch", &["value"]),
                     branch_for_relay("notifications", "value_branch"),
                     relay("notifications", "event_schema"),
-                    relay_branched_like("deduped", "event_schema", "notifications"),
+                    relay_parametrized_like("deduped", "event_schema", "notifications"),
                     deduplicator(
                         "dedup",
                         "notifications",
@@ -2176,7 +2195,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_batch_constructs_reingestor_target_branching() {
+    fn apply_batch_constructs_reingestor_target_parametrization() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -2233,8 +2252,8 @@ mod tests {
                     }),
                     codec("event_codec", "event_schema"),
                     client_model("broker_in"),
-                    relay_branched_by_relay_branch("notifications", "event_schema"),
-                    relay_branched_by_relay_branch("tenant_notifications", "event_schema"),
+                    relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                    relay_parametrized_by_relay_branch("tenant_notifications", "event_schema"),
                     branch_schema_with_types(
                         "tenant_user_id_branch",
                         &[
@@ -2276,9 +2295,9 @@ mod tests {
 
         assert_eq!(
             target
-                .resolved_branching
+                .resolved_parametrization
                 .as_ref()
-                .expect("target relay should be branched")
+                .expect("target relay should be parametrized")
                 .field_names()
                 .map(|name| name.as_str())
                 .collect::<Vec<_>>(),
@@ -2286,9 +2305,9 @@ mod tests {
         );
         assert_eq!(
             target
-                .resolved_branching
+                .resolved_parametrization
                 .as_ref()
-                .and_then(ResolvedBranching::schema)
+                .and_then(ResolvedParametrization::schema)
                 .map(|schema| schema.name.as_str()),
             Some("tenant_branch")
         );
@@ -2317,7 +2336,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_batch_accepts_reingestor_from_unbranched_source_to_branched_target() {
+    fn apply_batch_accepts_reingestor_from_unparametrized_source_to_parametrized_target() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -2347,7 +2366,7 @@ mod tests {
                     branch_schema("tenant_branch", &["tenant"]),
                     branch_for_relay("tenant_notifications", "tenant_branch"),
                     relay("notifications", "event_schema"),
-                    relay_branched_by_relay_branch("tenant_notifications", "event_schema"),
+                    relay_parametrized_by_relay_branch("tenant_notifications", "event_schema"),
                     reingestor(
                         "tenant_partition",
                         "notifications",
@@ -2356,7 +2375,7 @@ mod tests {
                     ),
                 ],
             )
-            .expect("reingestor may repartition an explicitly unbranched source");
+            .expect("reingestor may repartition an explicitly unparametrized source");
 
         let graph = registry
             .active_graph(&domain)
@@ -2365,8 +2384,8 @@ mod tests {
             .node(ModelKind::Relay, &named("notifications"))
             .expect("source relay should exist");
         assert_eq!(
-            source.resolved_branching,
-            Some(ResolvedBranching::unbranched())
+            source.resolved_parametrization,
+            Some(ResolvedParametrization::unparametrized())
         );
 
         let target = graph
@@ -2374,9 +2393,9 @@ mod tests {
             .expect("target relay should exist");
         assert_eq!(
             target
-                .resolved_branching
+                .resolved_parametrization
                 .as_ref()
-                .expect("target relay should be branched")
+                .expect("target relay should be parametrized")
                 .field_names()
                 .map(|name| name.as_str())
                 .collect::<Vec<_>>(),
@@ -2384,9 +2403,9 @@ mod tests {
         );
         assert_eq!(
             target
-                .resolved_branching
+                .resolved_parametrization
                 .as_ref()
-                .and_then(ResolvedBranching::schema)
+                .and_then(ResolvedParametrization::schema)
                 .map(|schema| schema.name.as_str()),
             Some("tenant_branch")
         );
@@ -2395,7 +2414,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_batch_rejects_junction_without_explicit_upstream_branching() {
+    fn apply_batch_rejects_junction_without_explicit_upstream_parametrization() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -2409,7 +2428,7 @@ mod tests {
                     branch_for_relay("left", "value_branch"),
                     relay("left", "event_schema"),
                     relay("right", "event_schema"),
-                    relay_branched_like("merged", "event_schema", "left"),
+                    relay_parametrized_like("merged", "event_schema", "left"),
                     junction("join_streams", &["left", "right"], "merged"),
                 ],
             )
@@ -2487,9 +2506,9 @@ mod tests {
                     codec("event_codec", "event_schema"),
                     client_model("broker_in"),
                     client_model("broker_in_2"),
-                    relay_branched_by_relay_branch("left", "event_schema"),
-                    relay_branched_by_relay_branch("right", "event_schema"),
-                    relay_branched_like("merged", "event_schema", "left"),
+                    relay_parametrized_by_relay_branch("left", "event_schema"),
+                    relay_parametrized_by_relay_branch("right", "event_schema"),
+                    relay_parametrized_like("merged", "event_schema", "left"),
                     branch_schema("tenant_branch", &["tenant"]),
                     branch_for_relay("left", "tenant_branch"),
                     ingestor_with_params(
@@ -2508,8 +2527,8 @@ mod tests {
                         "broker_in_2",
                         &["user_id"],
                     ),
-                    with_processor_branching(processor("left_proc", "left", "merged")),
-                    with_processor_branching(processor("right_proc", "right", "merged")),
+                    with_processor_parametrization(processor("left_proc", "left", "merged")),
+                    with_processor_parametrization(processor("right_proc", "right", "merged")),
                 ],
             )
             .expect_err("one relay cannot receive incompatible branches");

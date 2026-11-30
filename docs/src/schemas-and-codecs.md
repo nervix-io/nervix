@@ -779,7 +779,7 @@ instead.
 
 The messages of one payload join one [ingest group](ingestors.md) together, so they share its
 domain execution snapshot, and every one of them sees the payload's ingestor metadata and headers.
-Each message is filtered, constructed, branched, routed, and error-handled on its own, and ingestor
+Each message is filtered, constructed, parametrized, routed, and error-handled on its own, and ingestor
 metrics count messages. Ingestor acknowledgement stays per payload: a payload is acknowledged once
 every message it unfolded into has been acknowledged, a negative acknowledgement of any of them
 negatively acknowledges the whole payload so that its already acknowledged messages are delivered

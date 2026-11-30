@@ -24,8 +24,8 @@ Feature: Endpoint request metadata
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY tenant_requests SCHEMA request_event UNBRANCHED;
-      CREATE RELAY other_requests SCHEMA request_event UNBRANCHED;
+      CREATE RELAY tenant_requests SCHEMA request_event UNPARAMETRIZED;
+      CREATE RELAY other_requests SCHEMA request_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-metadata.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       """
@@ -39,14 +39,14 @@ Feature: Endpoint request metadata
               query = metadata.query, host = metadata.host, remote_addr = metadata.remote_addr
           WHERE metadata.method = 'POST' AND metadata.path = '/events'
             AND metadata.query = 'tenant=acme&region=eu'
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         TO other_requests
           INHERIT ALL
           SET route = 'other', method = metadata.method, path = metadata.path,
               query = coalesce(metadata.query, 'absent'), host = metadata.host,
               remote_addr = metadata.remote_addr
           WHERE is_null(metadata.query)
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION tenant_subscription TO tenant_requests;
       CREATE SUBSCRIPTION other_subscription TO other_requests;
@@ -82,7 +82,7 @@ Feature: Endpoint request metadata
       CREATE SCHEMA tenant_event ( seq I64, tenant STRING OPTIONAL );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY tenant_events SCHEMA tenant_event UNBRANCHED;
+      CREATE RELAY tenant_events SCHEMA tenant_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-header.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       """
@@ -91,7 +91,7 @@ Feature: Endpoint request metadata
       CREATE HTTP ENDPOINT INGESTOR tenants_in
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO tenant_events INHERIT ALL SET tenant = read_header('x-tenant')
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION tenant_subscription TO tenant_events;
       START;
@@ -120,7 +120,7 @@ Feature: Endpoint request metadata
       CREATE SCHEMA tenant_event ( seq I64, tenant STRING OPTIONAL );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY tenant_events SCHEMA tenant_event UNBRANCHED;
+      CREATE RELAY tenant_events SCHEMA tenant_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-invalid-header.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       """
@@ -129,7 +129,7 @@ Feature: Endpoint request metadata
       CREATE HTTP ENDPOINT INGESTOR tenants_in
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO tenant_events INHERIT ALL SET tenant = coalesce(read_header('x-tenant'), 'dropped')
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION tenant_subscription TO tenant_events;
       START;
@@ -172,7 +172,7 @@ Feature: Endpoint request metadata
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY requests SCHEMA request_event UNBRANCHED;
+      CREATE RELAY requests SCHEMA request_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-acknowledged.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       """
@@ -185,7 +185,7 @@ Feature: Endpoint request metadata
           INHERIT ALL
           SET method = metadata.method, path = metadata.path, query = metadata.query,
               host = metadata.host, remote_addr = metadata.remote_addr
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION request_subscription TO requests;
       START;
@@ -221,8 +221,8 @@ Feature: Endpoint request metadata
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY text_frames SCHEMA frame_event UNBRANCHED;
-      CREATE RELAY binary_frames SCHEMA frame_event UNBRANCHED;
+      CREATE RELAY text_frames SCHEMA frame_event UNPARAMETRIZED;
+      CREATE RELAY binary_frames SCHEMA frame_event UNPARAMETRIZED;
       CREATE VHOST edge ws-{{test_id}}-metadata.example.com;
       CREATE SIGNALING PROTOCOL greeting FORMAT JSON
         ON CONNECT ACCEPT DATA SEND JAQ '{"ready":true}' WAIT JAQ '.ready == true' TIMEOUT 30s;
@@ -237,13 +237,13 @@ Feature: Endpoint request metadata
           SET route = 'text', frame_type = metadata.frame_type, path = metadata.path,
               remote_addr = metadata.remote_addr
           WHERE metadata.frame_type = 'text'
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         TO binary_frames
           INHERIT ALL
           SET route = 'binary', frame_type = metadata.frame_type, path = metadata.path,
               remote_addr = metadata.remote_addr
           WHERE metadata.frame_type = 'binary'
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION text_subscription TO text_frames;
       CREATE SUBSCRIPTION binary_subscription TO binary_frames;
@@ -295,7 +295,7 @@ Feature: Endpoint request metadata
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE WIRE JSON CODEC event_codec_v2 FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY requests SCHEMA request_event UNBRANCHED;
+      CREATE RELAY requests SCHEMA request_event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-buffered.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR buffered_in
@@ -304,7 +304,7 @@ Feature: Endpoint request metadata
           INHERIT ALL
           SET method = metadata.method, path = metadata.path, query = metadata.query,
               host = metadata.host, remote_addr = metadata.remote_addr
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION request_subscription TO requests;
       START;

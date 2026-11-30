@@ -15,8 +15,8 @@
 use ahash::{HashMap, HashSet};
 use error_stack::Report;
 use nervix_models::{
-    BranchSelection, CreateSchema, DomainName, MessageErrorPolicy, Model, ModelIndex, ModelKind,
-    ModelName, NodeRef, ParametrizerName, ProcessorOutputs, RelayName, RouteConstruction,
+    CreateSchema, DomainName, MessageErrorPolicy, Model, ModelIndex, ModelKind, ModelName,
+    NodeParametrization, NodeRef, ParametrizerName, ProcessorOutputs, RelayName, RouteConstruction,
     StructuredMessageError,
 };
 use nervix_vm::{
@@ -29,8 +29,8 @@ use crate::registry::{
     error::RegistryError,
     graph::{ActiveNode, EdgeKind, expect_kind},
     validation::{
-        branching::relay_declared_branch,
         materialized_state::referenced_materialized_stream_bindings,
+        parametrization::relay_parametrizer,
         processor::processor_first_input_relay,
         schema::{
             all_optional_binding_for_internal_schema, arrow_schema_for_internal_schema,
@@ -130,7 +130,7 @@ pub(in crate::registry) fn validate_model_message_error_policies(
                 "reingestor error input",
             )?;
             let input = schema_for_ack_model(domain, identifier, models, relay)?;
-            let branch = relay_declared_branch(domain, identifier, models, relay)?;
+            let branch = relay_parametrizer(domain, identifier, models, relay)?;
             validate_outputs(
                 &node.output_routes,
                 MessageErrorSchemas {
@@ -143,7 +143,7 @@ pub(in crate::registry) fn validate_model_message_error_policies(
         Model::Generator(node) => validate_outputs(
             &node.output_routes,
             MessageErrorSchemas::default(),
-            node.branched_by.parametrizer(),
+            node.parametrized_by.parametrizer(),
         ),
         Model::Inferencer(node) => {
             let relay = processor_first_input_relay(
@@ -159,7 +159,7 @@ pub(in crate::registry) fn validate_model_message_error_policies(
                     input: Some(input),
                     ..MessageErrorSchemas::default()
                 },
-                node.branched_by.parametrizer(),
+                node.parametrized_by.parametrizer(),
             )
         }
         Model::WasmProcessor(node) => {
@@ -176,7 +176,7 @@ pub(in crate::registry) fn validate_model_message_error_policies(
                     input: Some(input),
                     ..MessageErrorSchemas::default()
                 },
-                node.branched_by.parametrizer(),
+                node.parametrized_by.parametrizer(),
             )
         }
         Model::Junction(node) => validate_transforming_processor_message_errors(
@@ -184,7 +184,7 @@ pub(in crate::registry) fn validate_model_message_error_policies(
             models,
             &node.from,
             &node.output_routes,
-            &node.branched_by,
+            &node.parametrized_by,
             "junction error input",
         ),
         Model::Deduplicator(node) => validate_transforming_processor_message_errors(
@@ -192,7 +192,7 @@ pub(in crate::registry) fn validate_model_message_error_policies(
             models,
             &node.from,
             &node.output_routes,
-            &node.branched_by,
+            &node.parametrized_by,
             "deduplicator error input",
         ),
         Model::Reorderer(node) => validate_transforming_processor_message_errors(
@@ -200,13 +200,13 @@ pub(in crate::registry) fn validate_model_message_error_policies(
             models,
             &node.from,
             &node.output_routes,
-            &node.branched_by,
+            &node.parametrized_by,
             "reorderer error input",
         ),
         Model::WindowProcessor(node) => validate_outputs(
             &node.output_routes,
             MessageErrorSchemas::default(),
-            node.branched_by.parametrizer(),
+            node.parametrized_by.parametrizer(),
         ),
         Model::Correlator(node) => {
             let left_relay = processor_first_input_relay(
@@ -235,14 +235,14 @@ pub(in crate::registry) fn validate_model_message_error_policies(
                     )?),
                     ..MessageErrorSchemas::default()
                 },
-                node.branched_by.parametrizer(),
+                node.parametrized_by.parametrizer(),
             )
         }
         Model::Emitter(node) => {
             let partial_output = emitter_partial_output_schema(domain, identifier, models, node)?;
             for input_relay in node.from.relays() {
                 let input = schema_for_ack_model(domain, identifier, models, input_relay)?;
-                let branch = relay_declared_branch(domain, identifier, models, input_relay)?;
+                let branch = relay_parametrizer(domain, identifier, models, input_relay)?;
                 validate_message_error_policy(
                     site,
                     input_relay,
@@ -287,7 +287,7 @@ fn validate_transforming_processor_message_errors(
     models: &ModelIndex,
     inputs: &nervix_models::ProcessorInputs,
     outputs: &ProcessorOutputs,
-    branch: &BranchSelection,
+    branch: &NodeParametrization,
     input_label: &str,
 ) -> Result<(), Report<RegistryError>> {
     let MessageErrorValidationSite {
@@ -333,15 +333,15 @@ fn validate_message_error_policy(
     let MessageErrorPolicy::Dlq { relay, assignments } = policy else {
         return Ok(());
     };
-    let actual_branch = relay_declared_branch(domain, identifier, models, relay)?;
+    let actual_branch = relay_parametrizer(domain, identifier, models, relay)?;
     if actual_branch != expected_parametrizer {
         let actual_branch = match actual_branch {
-            Some(branch) => BranchSelection::branched_by(branch.clone()),
-            None => BranchSelection::unbranched(),
+            Some(branch) => NodeParametrization::parametrized_by(branch.clone()),
+            None => NodeParametrization::unparametrized(),
         };
         let expected_branch = match expected_parametrizer {
-            Some(branch) => BranchSelection::branched_by(branch.clone()),
-            None => BranchSelection::unbranched(),
+            Some(branch) => NodeParametrization::parametrized_by(branch.clone()),
+            None => NodeParametrization::unparametrized(),
         };
         return Err(Report::new(RegistryError::MessageErrorBranchMismatch {
             domain: domain.clone(),
@@ -478,8 +478,8 @@ mod tests {
     use crate::registry::{
         storage::Registry,
         test_fixtures::{
-            branch, branch_schema, explicitly_unbranched_relay, named, relay_branched_by, schema,
-            temp_db_path, unbranched_correlator,
+            branch, branch_schema, explicitly_unparametrized_relay, named, relay_parametrized_by,
+            schema, temp_db_path, unparametrized_correlator,
         },
     };
 
@@ -515,7 +515,7 @@ mod tests {
         }
 
         let models_with_policy = |assignment_source: &str| {
-            let Model::Correlator(mut correlator) = unbranched_correlator(
+            let Model::Correlator(mut correlator) = unparametrized_correlator(
                 "match_events",
                 "left_events",
                 "right_events",
@@ -546,10 +546,10 @@ mod tests {
             vec![
                 schema("event_schema"),
                 error_schema(),
-                explicitly_unbranched_relay("left_events", "event_schema"),
-                explicitly_unbranched_relay("right_events", "event_schema"),
-                explicitly_unbranched_relay("matched_events", "event_schema"),
-                explicitly_unbranched_relay("correlator_errors", "error_schema"),
+                explicitly_unparametrized_relay("left_events", "event_schema"),
+                explicitly_unparametrized_relay("right_events", "event_schema"),
+                explicitly_unparametrized_relay("matched_events", "event_schema"),
+                explicitly_unparametrized_relay("correlator_errors", "error_schema"),
                 Model::Correlator(correlator),
             ]
         };
@@ -598,8 +598,8 @@ mod tests {
                 parsed("CREATE SCHEMA incoming (id STRING, amount I64);"),
                 parsed("CREATE SCHEMA outgoing (id STRING, cents I64);"),
                 parsed("CREATE SCHEMA failed_order (id STRING, amount I64, cents I64 OPTIONAL);"),
-                parsed("CREATE RELAY orders SCHEMA incoming UNBRANCHED;"),
-                parsed("CREATE RELAY failed_orders SCHEMA failed_order UNBRANCHED;"),
+                parsed("CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;"),
+                parsed("CREATE RELAY failed_orders SCHEMA failed_order UNPARAMETRIZED;"),
                 parsed(&format!(
                     "CREATE CLIENT CONSUMER EMITTER app_output FROM orders TO SCHEMA outgoing \
                      MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s \
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn message_error_relay_requires_the_exact_named_branch() {
-        let Model::Correlator(mut correlator) = unbranched_correlator(
+        let Model::Correlator(mut correlator) = unparametrized_correlator(
             "match_events",
             "left_events",
             "right_events",
@@ -637,7 +637,7 @@ mod tests {
         ) else {
             unreachable!("helper must return correlator")
         };
-        correlator.branched_by = BranchSelection::branched_by(named("event_branch"));
+        correlator.parametrized_by = NodeParametrization::parametrized_by(named("event_branch"));
         correlator.output_routes.routes[0].message_error_policy = MessageErrorPolicy::Dlq {
             relay: named("correlator_errors"),
             assignments: vec![Assignment {
@@ -657,10 +657,10 @@ mod tests {
                     branch_schema("branch_key", &["tenant"]),
                     branch("event_branch", "branch_key"),
                     branch("error_branch", "branch_key"),
-                    relay_branched_by("left_events", "event_schema", "event_branch"),
-                    relay_branched_by("right_events", "event_schema", "event_branch"),
-                    relay_branched_by("matched_events", "event_schema", "event_branch"),
-                    relay_branched_by("correlator_errors", "error_schema", "error_branch"),
+                    relay_parametrized_by("left_events", "event_schema", "event_branch"),
+                    relay_parametrized_by("right_events", "event_schema", "event_branch"),
+                    relay_parametrized_by("matched_events", "event_schema", "event_branch"),
+                    relay_parametrized_by("correlator_errors", "error_schema", "error_branch"),
                     Model::Correlator(correlator),
                 ],
             )
@@ -685,11 +685,11 @@ mod tests {
         assert_eq!(error_relay.as_str(), "correlator_errors");
         assert_eq!(
             actual_branch,
-            &BranchSelection::branched_by(named("error_branch"))
+            &NodeParametrization::parametrized_by(named("error_branch"))
         );
         assert_eq!(
             expected_branch,
-            &BranchSelection::branched_by(named("event_branch"))
+            &NodeParametrization::parametrized_by(named("event_branch"))
         );
         let _ = fs::remove_dir_all(path);
     }

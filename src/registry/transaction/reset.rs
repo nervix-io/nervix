@@ -15,8 +15,9 @@ use nervix_models::{
     AttributedGateBoundary, AttributedImpactNode, CanonicalImpactSet, CommandExecutionReference,
     ConcreteBranchCoverage, DomainName, DomainSchedule, DomainStatus, ImpactAttribution,
     ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage, ModelIndex, ModelKind, NodeRef,
-    OperationImpactReason, PauseRequirement, QuiesceSubgraph, ResetWasmState, ResolvedBranching,
-    StatePurge, StateResetImpact, TransactionOperation, WasmStateResetPhase, WasmStateResetScope,
+    OperationImpactReason, PauseRequirement, QuiesceSubgraph, ResetWasmState,
+    ResolvedParametrization, StatePurge, StateResetImpact, TransactionOperation,
+    WasmStateResetPhase, WasmStateResetScope,
 };
 
 use super::TransactionPlanningError;
@@ -94,13 +95,13 @@ impl Registry {
             ));
         }
         let relays = wasm.from.relays().to_vec();
-        let branching = node.resolved_branching.as_ref().ok_or_else(|| {
+        let parametrization = node.resolved_parametrization.as_ref().ok_or_else(|| {
             Report::new(TransactionPlanningError::ResetProcessorNotRunning {
                 domain: domain.clone(),
                 processor: reset.processor.clone(),
             })
         })?;
-        let selection = reset.scope.resolve(branching).map_err(|error| {
+        let selection = reset.scope.resolve(parametrization).map_err(|error| {
             Report::new(TransactionPlanningError::ResetInvalidScope {
                 processor: reset.processor.clone(),
                 error,
@@ -118,18 +119,18 @@ impl Registry {
                 processor: reset.processor.clone(),
             }));
         }
-        let coverage = match (branching, scope) {
-            (ResolvedBranching::Unbranched, WasmStateResetScope::Unbranched) => {
-                ConcreteBranchCoverage::Unbranched
+        let coverage = match (parametrization, scope) {
+            (ResolvedParametrization::Unparametrized, WasmStateResetScope::Unparametrized) => {
+                ConcreteBranchCoverage::Unparametrized
             }
             (
-                ResolvedBranching::Branched { parametrizer, .. },
+                ResolvedParametrization::Parametrized { parametrizer, .. },
                 WasmStateResetScope::AllBranches,
             ) => ConcreteBranchCoverage::AllOfParametrizer {
                 parametrizer: parametrizer.clone(),
             },
             (
-                ResolvedBranching::Branched { parametrizer, .. },
+                ResolvedParametrization::Parametrized { parametrizer, .. },
                 WasmStateResetScope::Branch(fingerprint),
             ) => ConcreteBranchCoverage::selected(parametrizer.clone(), [fingerprint]).map_err(
                 |error| Report::new(TransactionPlanningError::InvalidImpactReport { error }),

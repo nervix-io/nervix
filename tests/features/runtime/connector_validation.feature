@@ -6,7 +6,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( event_ts DATETIME, body STRING );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG { 'endpoint' = 'http://127.0.0.1:4317', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
       """
     When these Plexus statements fail with "RESOURCE"
@@ -29,7 +29,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( event_ts DATETIME, body STRING, severity I32 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG { 'endpoint' = 'http://127.0.0.1:4317', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
       """
     When these Plexus statements are executed on the leader node
@@ -74,7 +74,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       """
     When these Plexus statements fail with "<clause>"
@@ -84,7 +84,7 @@ Feature: Nervix refuses connector declarations that cannot execute
         MODE ACK PARALLEL MAX 2 BATCH TIMEOUT <batch_timeout> ACK TIMEOUT <ack_timeout>
         RETRY POLICY BACKOFF <backoff> MAX <ceiling>
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
 
@@ -103,7 +103,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE <connector> CLIENT destination <pool> CONFIG { 'addr' = '<address>' <config> };
       """
     When these Plexus statements fail with "duplicate VALUES key 'seq'"
@@ -133,7 +133,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( event_ts DATETIME, body STRING );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE OTEL CLIENT destination CONFIG { 'endpoint' = 'http://127.0.0.1:4317', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
       """
     When these Plexus statements fail with "VALUES key 'severity_number' requires I32, found Int64"
@@ -157,13 +157,13 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC INGESTOR incoming
         FROM broker TOPIC 'Orders' OFFSET BY CONSUMER GROUP 'Readers' START AT LATEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 10ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "BATCH TIMEOUT"
@@ -196,14 +196,14 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA CLIENT replacement CONFIG { 'bootstrap.servers' = '127.0.0.1:9093' };
       CREATE KAFKA TOPIC INGESTOR incoming
         FROM broker TOPIC 'Orders' OFFSET BY CONSUMER GROUP 'Readers' START AT LATEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 10ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "ACK TIMEOUT must be greater than zero"
@@ -241,7 +241,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE SCHEMA published ( seq I64 );
       CREATE WIRE JSON SCHEMA published_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC published_codec FROM WIRE SCHEMA published_wire TO SCHEMA published;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA CLIENT replacement CONFIG { 'bootstrap.servers' = '127.0.0.1:9093' };
       CREATE KAFKA TOPIC EMITTER outgoing FROM events TO broker TOPIC 'Orders'
@@ -282,7 +282,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG { 'endpoint' = 'http://127.0.0.1:8080', 'timeout_ms' = 5000 };
       CREATE HTTP REQUEST EMITTER accepted_request FROM events TO api
         METHOD 'GET' PATH '/' MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s WITHOUT BODY

@@ -43,7 +43,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix' };
       """
@@ -72,7 +72,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix' };
       """
@@ -155,7 +155,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix' };
       """
@@ -182,7 +182,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64, data BYTES );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix?require_ssl=true' };
       """

@@ -22,8 +22,8 @@ use nervix_models::{
 
 use super::fixtures::reference;
 use crate::{
-    Diagnostic, LeaderRedirect, NodeEndpoints, RequestId, RowBranch, RowSchema, SessionPacing,
-    SourceSpan, SubscriptionHandle,
+    Diagnostic, LeaderRedirect, NodeEndpoints, RequestId, RowParametrization, RowSchema,
+    SessionPacing, SourceSpan, SubscriptionHandle,
 };
 
 mod events;
@@ -118,12 +118,12 @@ impl<'a> WireValues<'a> {
         }
     }
 
-    /// A row schema of generated fields, branched by a generated key when `branched`.
-    pub(super) fn row_schema(&mut self, branched: bool) -> RowSchema {
+    /// A row schema of generated fields, parametrized by a generated key when `parametrized`.
+    pub(super) fn row_schema(&mut self, parametrized: bool) -> RowSchema {
         let fields = self.arbitrary.schema_fields(0);
-        let branch = if branched {
+        let branch = if parametrized {
             Some(
-                RowBranch::new(self.arbitrary.name(), self.arbitrary.schema_fields(1))
+                RowParametrization::new(self.arbitrary.name(), self.arbitrary.schema_fields(1))
                     .assured("a generated branch key has at least one field"),
             )
         } else {

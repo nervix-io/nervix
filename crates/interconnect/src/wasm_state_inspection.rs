@@ -352,7 +352,7 @@ mod tests {
     fn reset(arbitrary: &mut Arbitrary<'_>) -> WasmStateResetInspection {
         let branch = arbitrary.branch_fingerprint();
         let scope = arbitrary.entropy().pick([
-            WasmStateResetScope::Unbranched,
+            WasmStateResetScope::Unparametrized,
             WasmStateResetScope::Branch(branch),
             WasmStateResetScope::AllBranches,
         ]);
@@ -414,7 +414,7 @@ mod tests {
     }
 
     /// Whatever the property's seeds draw, one page with every kind of fact crosses the owner's
-    /// codec intact: a ready branch-scoped reset, an unbranched checkpoint entry and a branch's
+    /// codec intact: a ready branch-scoped reset, an unparametrized checkpoint entry and a branch's
     /// recovery entry, with entries beyond the page.
     #[test]
     fn a_page_with_its_reset_and_both_entry_kinds_round_trips() {
@@ -565,7 +565,7 @@ mod tests {
                     control_revision: arbitrary.positive_u64().get(),
                     selection: match arbitrary.entropy().byte() % 3 {
                         0 => StateInspectionBranchSelection::All,
-                        1 => StateInspectionBranchSelection::Unbranched,
+                        1 => StateInspectionBranchSelection::Unparametrized,
                         _ => StateInspectionBranchSelection::Branch(arbitrary.branch_fingerprint()),
                     },
                     after: match arbitrary.entropy().byte() % 3 {

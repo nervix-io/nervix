@@ -80,7 +80,7 @@ fn a_new_branch_publishes_once_and_an_established_branch_publishes_nothing() {
 }
 
 #[test]
-fn unbranched_work_is_published_once_and_has_no_branch_state() {
+fn unparametrized_work_is_published_once_and_has_no_branch_state() {
     let presence = Arc::new(BranchPresence::<u8>::new());
     let mut owner = OwnedBranches::<u8, u64>::claim(presence.clone());
 
@@ -370,7 +370,7 @@ impl Operation {
     }
 }
 
-/// The specified contract of one owner lifetime: its unbranched flag and its branches in activity
+/// The specified contract of one owner lifetime: its unparametrized flag and its branches in activity
 /// order, least recently used first, each with its last admission time and state.
 ///
 /// The model is a sequence because activity order is what it specifies. It holds at most
@@ -378,7 +378,7 @@ impl Operation {
 #[derive(Debug, Default)]
 struct ModelOwner {
     lifetime: u64,
-    unbranched: bool,
+    unparametrized: bool,
     branches: Vec<ModelBranch>,
 }
 
@@ -392,14 +392,14 @@ struct ModelBranch {
 /// The visible set the presence must publish: the current owner lifetime and its membership.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ModelMembership {
-    unbranched: bool,
+    unparametrized: bool,
     branches: BTreeSet<u8>,
 }
 
 impl ModelOwner {
     fn membership(&self) -> ModelMembership {
         ModelMembership {
-            unbranched: self.unbranched,
+            unparametrized: self.unparametrized,
             branches: self.branches.iter().map(|branch| branch.key).collect(),
         }
     }
@@ -464,7 +464,7 @@ impl MembershipProperty {
         }
         assert_eq!(membership.branch_count(), membership.branches().count());
         ModelMembership {
-            unbranched: membership.contains(None),
+            unparametrized: membership.contains(None),
             branches: membership.branches().copied().collect(),
         }
     }
@@ -541,8 +541,8 @@ impl MembershipProperty {
         let mut membership_changed = false;
         match key {
             None => {
-                membership_changed |= !live.model.unbranched;
-                live.model.unbranched = true;
+                membership_changed |= !live.model.unparametrized;
+                live.model.unparametrized = true;
             }
             Some(key) => {
                 let position = live

@@ -138,13 +138,13 @@ Feature: Client wire failure regressions
       CREATE SCHEMA held_record (value I64);
       CREATE WIRE JSON SCHEMA held_wire MODE STRICT (value integer);
       CREATE WIRE JSON CODEC held_codec FROM WIRE SCHEMA held_wire TO SCHEMA held_record;
-      CREATE RELAY held_records SCHEMA held_record UNBRANCHED;
+      CREATE RELAY held_records SCHEMA held_record UNPARAMETRIZED;
       CREATE VHOST held_edge held-binding-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT held_ingress ON held_edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR held_ingestor
         FROM held_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING held_codec
-        TO held_records INHERIT ALL UNBRANCHED
+        TO held_records INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -553,7 +553,7 @@ Feature: Client wire failure regressions
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA applying_event (key I64);
-      CREATE RELAY applying_input SCHEMA applying_event UNBRANCHED;
+      CREATE RELAY applying_input SCHEMA applying_event UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "applying_leader"
@@ -1004,9 +1004,9 @@ Feature: Client wire failure regressions
         TO SCHEMA relocation_record;
       CREATE SCHEMA relocation_tenant ( tenant STRING );
       CREATE PARAMETRIZER relocation_by_tenant SCHEMA relocation_tenant TTL 5m;
-      CREATE RELAY relocation_input SCHEMA relocation_record UNBRANCHED;
-      CREATE RELAY relocation_output SCHEMA relocation_record UNBRANCHED;
-      CREATE RELAY relocation_offsets SCHEMA relocation_record BRANCHED BY relocation_by_tenant;
+      CREATE RELAY relocation_input SCHEMA relocation_record UNPARAMETRIZED;
+      CREATE RELAY relocation_output SCHEMA relocation_record UNPARAMETRIZED;
+      CREATE RELAY relocation_offsets SCHEMA relocation_record PARAMETRIZED BY relocation_by_tenant;
       CREATE KAFKA CLIENT relocation_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -1017,7 +1017,7 @@ Feature: Client wire failure regressions
         ON QUIESCE SUSPEND DECODE USING relocation_codec
         TIMESTAMP NOW
         TO relocation_offsets INHERIT ALL
-        BRANCHED BY relocation_by_tenant
+        PARAMETRIZED BY relocation_by_tenant
         SET tenant = 'tenant'
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
       ON MESSAGE ERROR LOG
@@ -1030,7 +1030,7 @@ Feature: Client wire failure regressions
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE JUNCTION relocation_route FROM relocation_input UNBRANCHED
+      CREATE JUNCTION relocation_route FROM relocation_input UNPARAMETRIZED
         TO relocation_output INHERIT ALL
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       SHOW CLUSTER STATUS;
@@ -1080,14 +1080,14 @@ Feature: Client wire failure regressions
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY wire_records SCHEMA wire_record BRANCHED BY by_tenant;
+      CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge client-wire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR wire_ingestor
         FROM wire_ingress MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
-        BRANCHED BY by_tenant SET tenant = message.tenant
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -1150,14 +1150,14 @@ Feature: Client wire failure regressions
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY wire_records SCHEMA wire_record BRANCHED BY by_tenant;
+      CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge client-wire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR wire_ingestor
         FROM wire_ingress MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
-        BRANCHED BY by_tenant SET tenant = message.tenant
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -1221,14 +1221,14 @@ Feature: Client wire failure regressions
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY wire_records SCHEMA wire_record BRANCHED BY by_tenant;
+      CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge client-wire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR wire_ingestor
         FROM wire_ingress MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
-        BRANCHED BY by_tenant SET tenant = message.tenant
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -1283,13 +1283,13 @@ Feature: Client wire failure regressions
       CREATE WIRE JSON CODEC wire_record_codec
         FROM WIRE SCHEMA wire_record_json
         TO SCHEMA wire_record;
-      CREATE RELAY wire_records SCHEMA wire_record UNBRANCHED;
+      CREATE RELAY wire_records SCHEMA wire_record UNPARAMETRIZED;
       CREATE VHOST edge client-wire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR wire_ingestor
         FROM wire_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wire_record_codec
-        TO wire_records INHERIT ALL UNBRANCHED
+        TO wire_records INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -1339,7 +1339,7 @@ Feature: Client wire failure regressions
       CREATE SCHEMA masked_watched_record (
         value STRING SENSITIVE
       );
-      CREATE RELAY watched SCHEMA watched_record UNBRANCHED;
+      CREATE RELAY watched SCHEMA watched_record UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1401,13 +1401,13 @@ Feature: Client wire failure regressions
       CREATE WIRE JSON CODEC wire_record_codec
         FROM WIRE SCHEMA wire_record_json
         TO SCHEMA wire_record;
-      CREATE RELAY wire_records SCHEMA wire_record UNBRANCHED;
+      CREATE RELAY wire_records SCHEMA wire_record UNPARAMETRIZED;
       CREATE VHOST edge client-wire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR wire_source
         FROM wire_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wire_record_codec
-        TO wire_records INHERIT ALL UNBRANCHED
+        TO wire_records INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -1463,7 +1463,7 @@ Feature: Client wire failure regressions
       CREATE WIRE JSON CODEC wire_record_codec
         FROM WIRE SCHEMA wire_record_json
         TO SCHEMA wire_record;
-      CREATE RELAY wire_records SCHEMA wire_record UNBRANCHED;
+      CREATE RELAY wire_records SCHEMA wire_record UNPARAMETRIZED;
       CREATE VHOST edge client-wire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR wire_ingestor
@@ -1471,7 +1471,7 @@ Feature: Client wire failure regressions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wire_record_codec
         TO wire_records
         SET tenant = message.tenant, sequence = message.sequence
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """
@@ -1549,7 +1549,7 @@ Feature: Client wire failure regressions
       CREATE WIRE JSON CODEC wide_record_codec
         FROM WIRE SCHEMA wide_record_json
         TO SCHEMA wide_record;
-      CREATE RELAY wide_records SCHEMA wide_record UNBRANCHED;
+      CREATE RELAY wide_records SCHEMA wide_record UNPARAMETRIZED;
       CREATE VHOST edge wide-rows-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wide_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR wide_ingestor
@@ -1557,7 +1557,7 @@ Feature: Client wire failure regressions
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wide_record_codec
         TO wide_records
         SET sequence = message.sequence, note = message.note
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       START;
       """

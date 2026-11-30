@@ -18,17 +18,17 @@ Feature: Practical string search and normalization
       CREATE SCHEMA search_error (source_id STRING, error_code STRING, error_message STRING);
       CREATE WIRE JSON SCHEMA source_wire MODE STRICT (id string, raw string, pattern string);
       CREATE WIRE JSON CODEC source_codec FROM WIRE SCHEMA source_wire TO SCHEMA source_text;
-      CREATE RELAY source_texts SCHEMA source_text UNBRANCHED;
-      CREATE RELAY searched_texts SCHEMA searched_text UNBRANCHED;
-      CREATE RELAY search_errors SCHEMA search_error UNBRANCHED;
+      CREATE RELAY source_texts SCHEMA source_text UNPARAMETRIZED;
+      CREATE RELAY searched_texts SCHEMA searched_text UNPARAMETRIZED;
+      CREATE RELAY search_errors SCHEMA search_error UNPARAMETRIZED;
       CREATE VHOST edge text-search-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/text';
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
-        TO source_texts INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO source_texts INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION search FROM source_texts UNBRANCHED
+      CREATE JUNCTION search FROM source_texts UNPARAMETRIZED
         TO searched_texts INHERIT ALL
           SET bytes = octet_length(input.raw),
               parts = join(split(input.raw, ' '), '|'),

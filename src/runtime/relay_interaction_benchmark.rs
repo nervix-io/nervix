@@ -78,7 +78,7 @@ impl RelayInteractionBenchmark {
     /// Creates collecting sources with a deliberately distant deadline.
     ///
     /// Calling [`Self::force_flush`] drains a snapshot of all ready input, concatenates each
-    /// source's unbranched batches, then yields the force-flush event.
+    /// source's unparametrized batches, then yields the force-flush event.
     pub fn collecting(source_count: usize, capacity_per_source: usize) -> Self {
         Self::new(
             source_count,
@@ -372,5 +372,5 @@ fn delivery_batch(rows: usize, spacing: Duration, delivered_at: Timestamp) -> Re
         });
     }
     RelayRecordBatch::from_messages(schema, messages)
-        .assured("every message shares the unbranched key and the schema declared above")
+        .assured("every message shares the unparametrized key and the schema declared above")
 }

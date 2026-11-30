@@ -229,7 +229,7 @@ window processors, correlators, inferencers or WASM processors.
 A supported kinded `ALTER` repeats the stored kind. For example, an ingestor or emitter alteration
 retains its connector and entity, and a wire-schema alteration retains its format. Changing a
 kind requires dropping and creating the entity. Endpoints and codecs currently have no `ALTER`.
-Other body properties, such as collection, filtering, branch selection and batching, keep their
+Other body properties, such as collection, filtering, parametrization and batching, keep their
 own supported alteration operations and execution semantics.
 
 Addressing statements use the named Model's identity: `DROP ENDPOINT`, `DESCRIBE ENDPOINT`,

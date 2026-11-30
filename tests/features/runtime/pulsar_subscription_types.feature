@@ -16,7 +16,7 @@ Feature: Pulsar subscription types
         SUBSCRIPTION 'typed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE <type>
         MODE <delivery>
         ON QUIESCE SUSPEND DECODE USING item_codec
-        TO output INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     Then within "60s" Pulsar subscription "typed_{{test_id}}" of topic "typed_{{test_id}}" has type "<reported>"
@@ -78,7 +78,7 @@ Feature: Pulsar subscription types
         SUBSCRIPTION 'rejected_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE <type>
         MODE ACK SEQUENTIAL ACK TIMEOUT 120s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING item_codec
-        TO output INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       CREATE PULSAR TOPIC EMITTER forwarded FROM output
         TO broker TOPIC 'rejected_out_{{test_id}}'
@@ -244,14 +244,14 @@ Feature: Pulsar subscription types
       CREATE SCHEMA keyed_item (key_id I64, sequence I64);
       CREATE WIRE JSON SCHEMA keyed_item_wire MODE STRICT (key_id integer, sequence integer);
       CREATE WIRE JSON CODEC keyed_item_codec FROM WIRE SCHEMA keyed_item_wire TO SCHEMA keyed_item;
-      CREATE RELAY keyed_output SCHEMA keyed_item UNBRANCHED;
+      CREATE RELAY keyed_output SCHEMA keyed_item UNPARAMETRIZED;
       CREATE SUBSCRIPTION observed TO keyed_output;
       CREATE PULSAR TOPIC INGESTOR events
         FROM broker TOPIC 'keyed_{{test_id}}'
         SUBSCRIPTION 'keyed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE KEY_SHARED INSTANCES 2
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s
         ON QUIESCE SUSPEND DECODE USING keyed_item_codec
-        TO keyed_output INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
+        TO keyed_output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     Then within "60s" Pulsar subscription "keyed_{{test_id}}" of topic "keyed_{{test_id}}" has 2 consumers
@@ -347,18 +347,18 @@ Feature: Pulsar subscription types
       CREATE SCHEMA item (user_id I64);
       CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
-      CREATE RELAY output SCHEMA item UNBRANCHED;
+      CREATE RELAY output SCHEMA item UNPARAMETRIZED;
       CREATE PULSAR CLIENT broker CONFIG {'addr' = 'pulsar://127.0.0.1:1'};
       CREATE PULSAR TOPIC INGESTOR events FROM broker TOPIC 'events'
         SUBSCRIPTION 'readers' PROVISIONED TYPE SHARED INSTANCES 2 MODE NO ACK ON QUIESCE SUSPEND
-        DECODE USING item_codec TO output INHERIT ALL UNBRANCHED
+        DECODE USING item_codec TO output INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail
       """
       CREATE PULSAR TOPIC INGESTOR refused FROM broker TOPIC 'events'
         SUBSCRIPTION 'others' PROVISIONED TYPE <type> INSTANCES 2 MODE NO ACK ON QUIESCE SUSPEND
-        DECODE USING item_codec TO output INHERIT ALL UNBRANCHED
+        DECODE USING item_codec TO output INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     Then the last command error contains

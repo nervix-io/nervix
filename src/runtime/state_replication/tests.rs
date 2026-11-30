@@ -19,8 +19,8 @@ use nervix_models::{
     ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CoordinationIdentity, CreateRelay,
     CreateSchema, DomainNodeRef, DomainSchedule, DomainStatus, MaterializedRelayState, ModelKind,
     ModelName, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, ParseAsType, RelayBranching, RelayName,
-    ResolvedBranching, ScheduledNode, SchemaField, SchemaFingerprint, SchemaName,
+    OwnershipStateResetCause, OwnershipTransition, ParseAsType, RelayName, RelayParametrization,
+    ResolvedParametrization, ScheduledNode, SchemaField, SchemaFingerprint, SchemaName,
     SettingDefinition as _, Timestamp,
 };
 use nervix_primitives::{
@@ -83,12 +83,12 @@ impl EmptyRelayHandoffFixture {
                 name: RelayName::from(&identifier),
                 schema,
                 buffer: nonzero!(4usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             }),
             SchemaFingerprint::from_digest([1; 32]),
         )
-        .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+        .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
         .placed_on(Some(source.clone()), vec![source.clone()]);
         let base_schedule = DomainSchedule::new(
             domain.clone(),
@@ -495,16 +495,16 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
                     name: named(name),
                     schema: named("counted_event"),
                     buffer: nonzero!(4usize),
-                    branching: RelayBranching::unbranched(),
+                    parametrization: RelayParametrization::unparametrized(),
                     materialized_state: None,
                 }),
                 unchanged_schema_fingerprint(),
             )
-            .with_resolved_branching(Some(ResolvedBranching::unbranched())),
+            .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized())),
         );
     }
     let processor = wasm_processor_node()
-        .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+        .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
         .placed_on(
             Some(source.clone()),
             vec![source.clone(), destination.clone()],
@@ -666,12 +666,12 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
             name: RelayName::from(&identifier),
             schema,
             buffer: nonzero!(4usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: Some(MaterializedRelayState::LastByTimestamp),
         }),
         SchemaFingerprint::from_digest([7; 32]),
     )
-    .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+    .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
     .placed_on(Some(destination.clone()), vec![destination.clone()]);
     scheduled.single_unit_mut().ownership_transition = Some(OwnershipTransition {
         id: operation_id.to_string(),
@@ -875,12 +875,12 @@ async fn forced_recovery_recreates_state_only_for_a_complete_reset_decision() {
             name: RelayName::from(&identifier),
             schema: SchemaName::from(&identifier),
             buffer: nonzero!(4usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: Some(MaterializedRelayState::LastByTimestamp),
         }),
         SchemaFingerprint::from_digest([7; 32]),
     )
-    .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+    .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
     .placed_on(Some(destination.clone()), vec![destination.clone()]);
     scheduled.single_unit_mut().ownership_transition = Some(OwnershipTransition {
         id: "forced-reset".to_string(),
@@ -2362,14 +2362,14 @@ fn reinstalling_schema_fingerprints_never_exposes_a_node_without_one() {
                     name: nervix_models::RelayName::from(&identifier.clone()),
                     schema: nervix_models::SchemaName::from(&identifier.clone()),
                     buffer: nonzero!(4usize),
-                    branching: nervix_models::RelayBranching::unbranched(),
+                    parametrization: nervix_models::RelayParametrization::unparametrized(),
                     materialized_state: Some(
                         nervix_models::MaterializedRelayState::LastByTimestamp,
                     ),
                 }),
                 SchemaFingerprint::from_digest([1; 32]),
             )
-            .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+            .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
             .placed_on(
                 Some(ClusterNodeName::parse("node-1").expect("valid name")),
                 vec![ClusterNodeName::parse("node-1").expect("valid name")],
@@ -2510,7 +2510,7 @@ fn graph_and_schedule_key_materialized_relay_state_alike() {
             name: relay.clone(),
             schema,
             buffer: nonzero!(4usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: Some(MaterializedRelayState::LastByTimestamp),
         }),
     ];
@@ -2574,12 +2574,12 @@ fn installing_one_nodes_identities_leaves_every_other_node_as_installed() {
                     name: named(relay),
                     schema: schema.clone(),
                     buffer: nonzero!(4usize),
-                    branching: RelayBranching::unbranched(),
+                    parametrization: RelayParametrization::unparametrized(),
                     materialized_state: None,
                 }),
                 SchemaFingerprint::from_digest([fingerprint; 32]),
             );
-            node.resolved_branching = Some(ResolvedBranching::unbranched());
+            node.resolved_parametrization = Some(ResolvedParametrization::unparametrized());
             nodes.push(node);
         }
         nodes
@@ -2742,7 +2742,7 @@ fn deduplicator_node(identifier: &ModelName, fingerprint: SchemaFingerprint) -> 
             name: nervix_models::DeduplicatorName::from(identifier),
             from: nervix_models::ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: nervix_models::ProcessorOutputs::new(Vec::new()),
-            branched_by: nervix_models::BranchSelection::unbranched(),
+            parametrized_by: nervix_models::NodeParametrization::unparametrized(),
             deduplicate_on: Vec::new(),
             max_time: "1m".to_string(),
             mode: nervix_models::AckMode::Attached,
@@ -2769,7 +2769,7 @@ fn wasm_processor_node() -> ScheduledNode {
             name: named("counting_guest"),
             from: nervix_models::ProcessorInputs::single(named("counted_input")),
             output_routes: nervix_models::ProcessorOutputs::single(named("counted_output")),
-            branched_by: nervix_models::BranchSelection::unbranched(),
+            parametrized_by: nervix_models::NodeParametrization::unparametrized(),
             resource: named("counting_bundle"),
             resource_version: 1,
             file: "processors/counting.wasm".to_string(),

@@ -111,10 +111,10 @@ store, linear memory, guest state, and timeout handles; a node shares only the c
 between them. See [Module Sharing And Branch
 Memory](./wasm-processor-guests.md#module-sharing-and-branch-memory).
 
-An unbranched processor has exactly one execution, the explicit unbranched instance. It is never a
+An unparametrized processor has exactly one execution, the explicit unparametrized instance. It is never a
 branch with an empty key: its `BranchInit` payload carries no `branch_key`, its state placement
-names no branch, and a reset selects it with the explicit `UNBRANCHED` scope. A branched processor
-never has an unbranched instance.
+names no branch, and a reset selects it with the explicit `UNPARAMETRIZED` scope. A parametrized processor
+never has an unparametrized instance.
 
 The committed schedule gives each processor one owner and zero or more replicas. The owner runs
 every branch's instance and is the only node that checkpoints guest state. A replica holds durable
@@ -220,7 +220,7 @@ can discard state after a failed restore.
 ### Placements
 
 Every checkpoint is stored, served, replicated, transferred, and restored under a placement: the
-domain, the processor, its scheduled execution unit, the branch or the unbranched
+domain, the processor, its scheduled execution unit, the branch or the unparametrized
 instance, the fingerprint of the schemas the processor's records are laid out by, and the branch's
 guest-state generation. A node
 places guest state only under the identity derived from the committed schedule in its applied typed
@@ -251,7 +251,7 @@ generations; it never borrows another partition's state.
 | --- | --- |
 | The processor is created | Every branch starts in generation 1 |
 | A reset of one branch | That branch moves to the next generation; every other branch keeps its own |
-| A reset of every branch, or of the unbranched instance | The default moves to the next generation and every per-branch generation is cleared, which also covers branches that exist only as stored checkpoints |
+| A reset of every branch, or of the unparametrized instance | The default moves to the next generation and every per-branch generation is cleared, which also covers branches that exist only as stored checkpoints |
 | A forced recovery after owner loss | Every branch moves to the next generation, in the publication that names the new owner |
 | A binding change: another resource, version, or module file | Every branch moves to the next generation, in the publication that commits the change |
 | A change of the schemas the processor's records are laid out by | No change; the state moves to a placement under the new fingerprint, which starts without a checkpoint |
@@ -565,14 +565,14 @@ engagement](./data-plane-concurrency.md#dispatch-gate-engagement).
 ## Coordinated Reset
 
 A coordinated reset replaces the lifetime of one scope of one WASM processor: the explicit
-unbranched instance, one branch, or every branch. One operation on the leader
+unparametrized instance, one branch, or every branch. One operation on the leader
 serves every trigger.
 
 | Trigger | Reason reported | Request reference | Entry |
 | --- | --- | --- | --- |
 | `RESET WASM PROCESSOR ... STATE` | `TRANSACTION` | The statement's command execution reference | An ordered transaction step |
 | A guest request | `GUEST` | `wasm-guest-reset.` followed by a digest of the domain, processor, branch, and generation | The owner hands the request to the leader |
-| Rejected-state recovery | `REJECTED_SNAPSHOT` | `wasm-recovery.<generation>.` followed by the branch fingerprint or `unbranched` | The owner raises the refusal to the leader |
+| Rejected-state recovery | `REJECTED_SNAPSHOT` | `wasm-recovery.<generation>.` followed by the branch fingerprint or `unparametrized` | The owner raises the refusal to the leader |
 
 `OPERATOR` names a reset requested of the coordinator directly rather than through a transaction; no
 public interface issues one.
@@ -584,8 +584,8 @@ the session's active domain, or the domain `BEGIN` bound. A guest request and a 
 recovery start on the owner, where there is no session, and carry their domain with them.
 
 The leader admits a reset only when the domain exists and is running, the processor is scheduled
-with an owner, and the scope matches the processor's declaration: `UNBRANCHED` only for an
-unbranched processor, and a branch or every branch only for a branched one. A branch is named with
+with an owner, and the scope matches the processor's declaration: `UNPARAMETRIZED` only for an
+unparametrized processor, and a branch or every branch only for a parametrized one. A branch is named with
 `FOR BRANCH KEY { field = literal, ... }`, using exactly the declared branch-key
 fields with exact typed values, and it must be a branch the owner is running. The reset takes the
 domain's exclusive alteration lock, so a concurrent
@@ -777,7 +777,7 @@ Effective Delivery](./emitters.md#ack-semantics-and-effective-delivery).
 `SHOW WASM PROCESSOR <name> STATE` reads a processor's guest-state facts through the typed [state
 inspection envelope](./state-inspection.md) every `SHOW ... STATE` statement shares, with the same
 optional clauses:
-`FOR ALL BRANCHES`, `FOR UNBRANCHED` or `FOR BRANCH KEY { ... }` selects branches, `LIMIT n`
+`FOR ALL BRANCHES`, `FOR UNPARAMETRIZED` or `FOR BRANCH KEY { ... }` selects branches, `LIMIT n`
 bounds the branch entries of one reply and `AFTER '<continuation>'` resumes after the last entry of
 an earlier reply, and `FORMAT TEXT` (the default) or `FORMAT JSONL` picks the rendering. An omitted
 selection reads every branch. The page names the pinned module (`wasm_binding`: resource, version
@@ -789,7 +789,7 @@ and these typed facts:
 | Default generation | The lifetime of every branch that has not started one of its own |
 | Latest reset | Its request reference, scope, phase, reason, the generation it published for its scope, and its readiness |
 | Counts | Every selected branch entry, the selected checkpoints of the current lifetimes by stage, and the selected recorded recoveries by outcome, including entries beyond the page |
-| Branch entries | One per selected branch with a checkpoint in its current lifetime or a recorded rejected-state recovery, in branch order: the branch fingerprint (absent for the unbranched execution), the checkpoint's generation, committed and latest revision, stage and required and confirmed replica counts, the recovery's refused generation, rejection, request reference and outcome, and the guest-state description of a branch with a checkpoint |
+| Branch entries | One per selected branch with a checkpoint in its current lifetime or a recorded rejected-state recovery, in branch order: the branch fingerprint (absent for the unparametrized execution), the checkpoint's generation, committed and latest revision, stage and required and confirmed replica counts, the recovery's refused generation, rejection, request reference and outcome, and the guest-state description of a branch with a checkpoint |
 | Guest-state description | What the guest's [`nervix_describe_state`](./wasm-processor-guests.md#state-description) rendered of the branch's committed checkpoint on a scratch instance: the generation and committed revision it restored (no revision when the lifetime has committed nothing yet), and either each section's name, its fields with their types and optionality, and its row count, or the failure of the render with its stage and [diagnostic](./wasm-processor-guests.md#failure-diagnostics). Every field is reported sensitive and no value is carried, because guest state is always sensitive |
 
 The envelope's counts report a WASM unit's selected branches under `branches`; a WASM processor has

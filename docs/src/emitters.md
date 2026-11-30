@@ -122,7 +122,7 @@ CREATE KAFKA TOPIC EMITTER combined_notifications
 ```
 
 Every listed relay must declare the exact same schema name. Unlike ordinary multi-input
-processors, emitter inputs may be unbranched or use different parametrizers. Each source keeps
+processors, emitter inputs may be unparametrized or use different parametrizers. Each source keeps
 its own branch identity until its records cross the successful external boundary.
 
 That means:
@@ -139,7 +139,7 @@ parametrizers cannot configure one branch-bound dependency or error relay across
 
 Nervix applies each source's declared branch TTL and `MAX BRANCHES ... EVICT LRU` to the work
 this emitter still holds for that source, with the branch limit applied per source partition.
-Equal keys from different source relays remain separate. An unbranched source has no branches
+Equal keys from different source relays remain separate. An unparametrized source has no branches
 to expire. An upstream relay and another emitter keep their own branch lifetimes. See
 [TTL](relay.md#ttl).
 
@@ -268,7 +268,7 @@ source relay and branch on its own. A pooled destination leases from the pool of
 its instance runs on.
 
 The input relays of an emitter with more than one instance share one branch, as the inputs of a
-multi-input processor do, or are all unbranched; `INSTANCES PER PARTITION` requires a branch. An
+multi-input processor do, or are all unparametrized; `INSTANCES PER PARTITION` requires a branch. An
 input that does not share the branch is refused when the emitter is created or altered. A
 `PER PARTITION` emitter whose branch has one partition runs one instance.
 

@@ -1876,12 +1876,12 @@ static int run_endpoints(nx_session *session, const char *domain) {
     const uint8_t *fingerprint = NULL;
     size_t fingerprint_len = 0;
     nx_delivery_source_relay(delivery, &relay, &relay_len);
-    bool branched = nx_delivery_branch_fingerprint(delivery, &fingerprint, &fingerprint_len);
+    bool parametrized = nx_delivery_branch_fingerprint(delivery, &fingerprint, &fingerprint_len);
     copy identity = delivery_identity(delivery);
     copy reference = delivery_reference(delivery);
     printf("DELIVERY relay=%.*s members=%" PRIu32 " branch=", (int)relay_len, (const char *)relay,
            nx_delivery_members(delivery));
-    if (branched) {
+    if (parametrized) {
         printf("%zu", fingerprint_len);
     } else {
         printf("none");

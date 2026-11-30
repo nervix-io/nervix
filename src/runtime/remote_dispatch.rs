@@ -1651,7 +1651,7 @@ impl Runtime {
         }
         let key = BranchKey::from_remote_key(std::mem::replace(
             &mut remote.key,
-            nervix_models::RemoteBranchKey::Unbranched,
+            nervix_models::RemoteBranchKey::Unparametrized,
         ))
         .change_context(RemoteRelayDecodeError::BranchKey)?;
         Ok(DecodedRemoteRows { batch, key })

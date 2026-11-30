@@ -338,7 +338,7 @@ pub(super) struct IngestorDependencies {
     /// Its `RATE LIMIT` clauses compiled for this node, which each execution unit's allowance
     /// charges. Absent for an ingestor that writes none.
     pub(super) rate_limit: Option<Arc<BoundRateLimit>>,
-    pub(super) branched_templates: HashMap<RelayName, IngestorRouteTemplate>,
+    pub(super) parametrized_templates: HashMap<RelayName, IngestorRouteTemplate>,
     pub(super) metrics: MessageMetricsHandle,
 }
 
@@ -401,7 +401,7 @@ pub(super) struct ClientBatchDispatch<'a> {
     pub(super) timestamp_source: Option<&'a IngestTimestampSource>,
     pub(super) output_routes: &'a Arc<BoundIngestorRoutes>,
     pub(super) filter_where: Option<&'a CompiledProgramWithMaterializedInterest>,
-    pub(super) branched_senders: &'a HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+    pub(super) parametrized_senders: &'a HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     pub(super) metrics: &'a MessageMetricsHandle,
     pub(super) batch: RuntimeRecordBatch,
     pub(super) payload_bytes: usize,
@@ -1070,12 +1070,12 @@ pub(super) struct RoutedGroup {
 #[derive(Clone, Default)]
 pub(super) struct IngestorRouteRuntimes {
     pub(super) runtimes: Vec<Arc<IngestorRouteRuntime>>,
-    pub(super) senders: HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+    pub(super) senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
 }
 
-pub(super) type BranchedEntrypointInput = RelayRecordBatch;
+pub(super) type EntrypointInput = RelayRecordBatch;
 
-pub(super) struct BranchedEntrypointBatch {
+pub(super) struct EntrypointDispatchBatch {
     pub(super) batch: RuntimeRecordBatch,
     pub(super) metadata: RecordMetadataColumns,
     pub(super) keys: Vec<Option<BranchKey>>,
@@ -1083,14 +1083,14 @@ pub(super) struct BranchedEntrypointBatch {
 }
 
 #[derive(Clone)]
-pub(super) struct BranchedBranchSelection {
+pub(super) struct RoutedBranchSelection {
     pub(super) key: Option<BranchKey>,
     pub(super) rows: Vec<usize>,
 }
 
-impl BranchedEntrypointBatch {
+impl EntrypointDispatchBatch {
     pub(super) fn from_inputs(
-        inputs: Vec<BranchedEntrypointInput>,
+        inputs: Vec<EntrypointInput>,
     ) -> Result<Self, IngestGroupFailure<Vec<AckSet>>> {
         if inputs.is_empty() {
             return Err(IngestGroupFailure::new(
@@ -1146,7 +1146,7 @@ impl BranchedEntrypointBatch {
 
     pub(super) fn branch_selections(
         &self,
-    ) -> error_stack::Result<Vec<BranchedBranchSelection>, IngestGroupError> {
+    ) -> error_stack::Result<Vec<RoutedBranchSelection>, IngestGroupError> {
         let row_count = self.batch.batch().num_rows();
         if self.metadata.len() != row_count
             || self.keys.len() != row_count
@@ -1159,7 +1159,7 @@ impl BranchedEntrypointBatch {
                 ack_sets: self.acks.len(),
             }));
         }
-        let mut selections = Vec::<BranchedBranchSelection>::new();
+        let mut selections = Vec::<RoutedBranchSelection>::new();
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -1175,7 +1175,7 @@ impl BranchedEntrypointBatch {
                 continue;
             }
             positions.insert(key.clone(), selections.len());
-            selections.push(BranchedBranchSelection {
+            selections.push(RoutedBranchSelection {
                 key,
                 rows: vec![index],
             });
@@ -1186,7 +1186,7 @@ impl BranchedEntrypointBatch {
 
     pub(super) fn filter_branch(
         &self,
-        selection: BranchedBranchSelection,
+        selection: RoutedBranchSelection,
         ack_boundary: BranchAckBoundary,
     ) -> Result<RelayRecordBatch, IngestGroupFailure<Vec<AckSet>>> {
         let predicate = match self.branch_predicate(&selection) {
@@ -1241,7 +1241,7 @@ impl BranchedEntrypointBatch {
     /// selection rather than from a mask of the batch's length.
     pub(super) fn branch_predicate(
         &self,
-        selection: &BranchedBranchSelection,
+        selection: &RoutedBranchSelection,
     ) -> error_stack::Result<BooleanArray, IngestGroupError> {
         let row_count = self.batch.batch().num_rows();
         let mut selected = BooleanBufferBuilder::new(row_count);
@@ -1311,10 +1311,10 @@ impl AcknowledgementKeepalive for BranchInputAcknowledgements {
 /// rows together are the input's rows, and never more than one relay batch may decode into. It
 /// checks for cancellation before each branch it filters. A failure that stops the whole input
 /// preserves every acknowledgement it carried; a branch that fails preserves the input's.
-pub(super) async fn prepare_branched_entrypoint_input(
+pub(super) async fn prepare_parametrized_entrypoint_input(
     executor: &Executor,
     ack_timing: &SharedRemoteAckTiming,
-    input: BranchedEntrypointInput,
+    input: EntrypointInput,
     ack_boundary: BranchAckBoundary,
 ) -> Result<Vec<PreparedBranch>, IngestGroupFailure<Vec<AckSet>>> {
     let acks = BranchInputAcknowledgements::cloned(&input.acks);
@@ -1341,7 +1341,7 @@ pub(super) async fn prepare_branched_entrypoint_input(
         .keep_alive_while_pending(
             &acks,
             executor.run_cpu(CpuClass::Data, reservation, move |_charge, cancellation| {
-                let batch = BranchedEntrypointBatch::from_inputs(vec![input])?;
+                let batch = EntrypointDispatchBatch::from_inputs(vec![input])?;
                 let selections = match batch.branch_selections() {
                     Ok(selections) => selections,
                     Err(error) => {
@@ -1520,7 +1520,7 @@ impl Runtime {
         &self,
         domain: &DomainName,
         ingestor: &IngestorName,
-        branched_senders: &HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+        parametrized_senders: &HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
         collector: &mut IngestRouteCollector,
     ) -> error_stack::Result<(), IngestGroupError> {
         if collector.is_empty() {
@@ -1609,7 +1609,7 @@ impl Runtime {
                     continue;
                 }
             };
-            let Some(sender) = branched_senders.get(&relay) else {
+            let Some(sender) = parametrized_senders.get(&relay) else {
                 let error = Report::new(IngestGroupError::BranchEntrypointMissing {
                     ingestor: ingestor.clone(),
                     relay: relay.clone(),
@@ -1972,7 +1972,7 @@ impl Runtime {
                 })?;
             let mut route_keys = (0..rows.len()).map(|_| None).collect::<Vec<_>>();
             let mut branch_state_snapshot = HashMap::default();
-            if let Some((branch_program, partition_field)) = output.branch.construction() {
+            if let Some((branch_program, partition_field)) = output.parametrization.construction() {
                 let successful = outcomes
                     .iter()
                     .enumerate()
@@ -2076,8 +2076,8 @@ impl Runtime {
                     }
                 }
             } else {
-                // An ingestor's input is unbranched, so a route that preserves the incoming
-                // branch leaves its records unbranched as well.
+                // An ingestor's input is unparametrized, so a route that preserves the incoming
+                // branch leaves its records unparametrized as well.
                 for (row, outcome) in outcomes.iter().enumerate() {
                     if let SingleRecordFilterMapOutcome::Output(_) = outcome {
                         route_keys[row] = Some(Ok(None));
@@ -2335,7 +2335,7 @@ impl Runtime {
             timestamp_source,
             output_routes,
             filter_where,
-            branched_senders,
+            parametrized_senders,
             metrics,
             batch,
             payload_bytes,
@@ -2393,7 +2393,7 @@ impl Runtime {
                 })?;
         self.execute_ingest_group(&routing, &context, rows, &mut collector)
             .await?;
-        self.flush_ingest_collector(domain, ingestor, branched_senders, &mut collector)
+        self.flush_ingest_collector(domain, ingestor, parametrized_senders, &mut collector)
             .await
     }
 

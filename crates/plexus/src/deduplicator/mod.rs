@@ -20,10 +20,10 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, ack_mode, alter_expression_list,
-        alter_op_separator, alter_processor_operation, branch_selection, completion_context,
-        completion_tokens, deduplicator_name, deduplicator_ref, duration_lit, expression_list,
-        filter_where_clause, flushed_processor_outputs, from_relay_clauses, if_not_exists_clause,
-        into_parse_error, kw, kw_phrase2, lex_input, materialized_state_dependencies, suggest_from,
+        alter_op_separator, alter_processor_operation, completion_context, completion_tokens,
+        deduplicator_name, deduplicator_ref, duration_lit, expression_list, filter_where_clause,
+        flushed_processor_outputs, from_relay_clauses, if_not_exists_clause, into_parse_error, kw,
+        kw_phrase2, lex_input, materialized_state_dependencies, node_parametrization, suggest_from,
         suggestions_from_errors, tok,
     },
 };
@@ -53,7 +53,7 @@ pub fn create_deduplicator_parser<'src>()
             .then_ignore(kw(Identifier::Time))
             .then(duration_lit())
             .boxed()
-            .then(branch_selection())
+            .then(node_parametrization())
             .then(materialized_state_dependencies())
             .then(flushed_processor_outputs())
             .map(
@@ -67,7 +67,7 @@ pub fn create_deduplicator_parser<'src>()
                                 ),
                                 max_time,
                             ),
-                            branched_by,
+                            parametrized_by,
                         ),
                         materialized_state,
                     ),
@@ -79,7 +79,7 @@ pub fn create_deduplicator_parser<'src>()
                             name,
                             from: from_input,
                             output_routes: outputs,
-                            branched_by,
+                            parametrized_by,
                             deduplicate_on,
                             max_time,
                             mode: mode.unwrap_or_default(),
@@ -210,7 +210,7 @@ mod tests {
     fn input_acknowledgement_clause() {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE DEDUPLICATOR tested FROM incoming",
-            "DEDUPLICATE ON input.value MAX TIME 1m UNBRANCHED TO outgoing INHERIT ALL FLUSH \
+            "DEDUPLICATE ON input.value MAX TIME 1m UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH \
              IMMEDIATE ON MESSAGE ERROR LOG",
         );
         crate::conformance_support::assert_offers_exactly(
@@ -234,7 +234,7 @@ mod tests {
                 FROM ss1
                 DEDUPLICATE ON input.transaction_id
                 MAX TIME 10m
-                BRANCHED BY tenant
+                PARAMETRIZED BY tenant
                 TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB
                 ON MESSAGE ERROR LOG;
         "#;
@@ -283,8 +283,8 @@ mod tests {
     fn a_max_call_stays_in_the_key_before_max_time() {
         let parsed = parse_create_deduplicator(
             "CREATE DEDUPLICATOR distinct_peaks FROM readings FILTER WHERE max(input.readings) > \
-             output.total DEDUPLICATE ON max(input.readings), input.id MAX TIME 10m UNBRANCHED TO \
-             distinct_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             output.total DEDUPLICATE ON max(input.readings), input.id MAX TIME 10m \
+             UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
         )
         .expect("a call to max must stay in the filter and the key");
 
@@ -309,7 +309,7 @@ mod tests {
     fn a_bare_max_after_a_comma_is_a_key_and_the_next_max_begins_max_time() {
         let parsed = parse_create_deduplicator(
             "CREATE DEDUPLICATOR distinct_peaks FROM readings DEDUPLICATE ON input.id, max MAX \
-             TIME 10m UNBRANCHED TO distinct_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE \
+             TIME 10m UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE \
              ERROR LOG;",
         )
         .expect("a key is due after the comma, so the bare max is a field");
@@ -358,8 +358,8 @@ mod tests {
     fn parses_source_where_after_from_relay() {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 WHERE input.value = 1 DEDUPLICATE ON \
-             input.transaction_id MAX TIME 10m BRANCHED BY tenant TO ss2 INHERIT ALL FLUSH EACH \
-             100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+             input.transaction_id MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH \
+             EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.from.from[0].as_str(), "ss1");
@@ -375,7 +375,7 @@ mod tests {
     fn parses_multiple_from_relays_with_source_where() {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 WHERE input.value = 1, ss2 WHERE input.value \
-             != 2 DEDUPLICATE ON input.transaction_id MAX TIME 10m BRANCHED BY tenant TO ss3 \
+             != 2 DEDUPLICATE ON input.transaction_id MAX TIME 10m PARAMETRIZED BY tenant TO ss3 \
              INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
@@ -406,8 +406,8 @@ mod tests {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON \
              concat(lower(input.transaction_id), '-', trim(input.source)), abs(input.amount) MAX \
-             TIME 10m BRANCHED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB \
-             ON MESSAGE ERROR LOG;",
+             TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE \
+             1MiB ON MESSAGE ERROR LOG;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.deduplicate_on.len(), 2);
@@ -417,8 +417,8 @@ mod tests {
     fn parses_create_detached_deduplicator() {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 DETACHED DEDUPLICATE ON input.transaction_id \
-             MAX TIME 10m BRANCHED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE \
-             1MiB ON MESSAGE ERROR LOG;",
+             MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH \
+             SIZE 1MiB ON MESSAGE ERROR LOG;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.mode, AckMode::Detached);
@@ -428,8 +428,8 @@ mod tests {
     fn parses_deduplicator_flush_each() {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX TIME \
-             10m BRANCHED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON \
-             MESSAGE ERROR LOG;",
+             10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB \
+             ON MESSAGE ERROR LOG;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
@@ -448,7 +448,7 @@ mod tests {
     fn rejects_missing_time_keyword() {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX 100 \
-             BRANCHED BY tenant TO ss2 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
         );
         let errors = parse_create_deduplicator_tokens(&tokens).expect_err("parse must fail");
         let debug = format!("{errors:?}");
@@ -459,8 +459,8 @@ mod tests {
     fn rejects_empty_source_where() {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 WHERE DEDUPLICATE ON input.transaction_id \
-             MAX TIME 10m BRANCHED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE \
-             1MiB ON MESSAGE ERROR LOG;",
+             MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH \
+             SIZE 1MiB ON MESSAGE ERROR LOG;",
         );
         let errors = parse_create_deduplicator_tokens(&tokens).expect_err("parse must fail");
         assert!(!errors.is_empty());
@@ -520,7 +520,7 @@ mod tests {
     #[test]
     fn suggests_flush_on_output_without_cross_branch_leakage() {
         let input = "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.id MAX TIME 10m \
-                     UNBRANCHED TO ss2 FL";
+                     UNPARAMETRIZED TO ss2 FL";
         let suggestions = suggest_create_deduplicator(input, input.len());
         assert!(suggestions.contains(&"FLUSH EACH".to_string()));
         assert!(!suggestions.contains(&"JSON".to_string()));

@@ -372,7 +372,7 @@ impl Runtime {
         owners: Option<&RelayOwnerRoutes>,
     ) -> MaterializedRelayReads {
         let entity = DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay);
-        let partitioning = RelayPartitioning::of(Some(&spec.branching));
+        let partitioning = RelayPartitioning::of(Some(&spec.parametrization));
         let mut by_unit = BTreeMap::new();
         let units = match owners {
             Some(owners) if owners.is_placed() => owners.units().collect(),
@@ -1140,7 +1140,7 @@ impl Runtime {
             }));
         };
 
-        let key_mode = if spec.branching.is_unbranched() {
+        let key_mode = if spec.parametrization.is_unparametrized() {
             MaterializedLookupKeyMode::Root
         } else {
             MaterializedLookupKeyMode::CurrentBranch
@@ -1580,7 +1580,7 @@ mod tests {
                 RuntimeMaterializedRelaySpec::new(
                     schema,
                     VmSchemaSensitivity::default(),
-                    test_branching(&[("tenant", ParseAsType::String)]),
+                    test_parametrization(&[("tenant", ParseAsType::String)]),
                 ),
             )]),
             ..DomainRoutingSnapshot::default()
@@ -1719,7 +1719,7 @@ mod tests {
                         RuntimeMaterializedRelaySpec::new(
                             state_schema.arrow_schema(),
                             VmSchemaSensitivity::default(),
-                            ResolvedBranching::unbranched(),
+                            ResolvedParametrization::unparametrized(),
                         ),
                     )
                 })
@@ -1744,7 +1744,7 @@ mod tests {
                         },
                     ),
 
-                    branched_entrypoints: HashMap::default(),
+                    parametrized_entrypoints: HashMap::default(),
                     endpoint_routes: HashMap::default(),
                     node_tasks: HashMap::default(),
                     emitter_tasks: HashMap::default(),
@@ -1769,7 +1769,7 @@ mod tests {
             }
         }
 
-        /// One unbranched batch of the relay `input`, with its acknowledgement's completion.
+        /// One unparametrized batch of the relay `input`, with its acknowledgement's completion.
         fn input_batch(&self) -> (RelayRecordBatch, AckCompletion) {
             let (acks, completion) = AckSet::root();
             let row = self

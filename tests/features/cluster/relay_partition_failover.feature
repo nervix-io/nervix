@@ -35,7 +35,7 @@ Feature: Relay partition failover
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant;
+        PARAMETRIZED BY by_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/ingest';
@@ -45,7 +45,7 @@ Feature: Relay partition failover
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG
@@ -150,7 +150,7 @@ Feature: Relay partition failover
 
       CREATE RELAY notifications
         SCHEMA notification
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -162,7 +162,7 @@ Feature: Relay partition failover
         TIMESTAMP NOW
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON MESSAGE ERROR LOG

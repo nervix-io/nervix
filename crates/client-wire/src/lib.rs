@@ -134,8 +134,8 @@ pub use restore::{
     RestoreUploadFailure,
 };
 pub use row::{
-    CellView, CellWriter, CellsView, EmptyBranchKey, RowBatchView, RowBranch, RowConformanceError,
-    RowLocation, RowSchema,
+    CellView, CellWriter, CellsView, EmptyBranchKey, RowBatchView, RowConformanceError,
+    RowLocation, RowParametrization, RowSchema,
 };
 pub use server::{Reply, ReplyBody, ReplyBodyKind, ReplyDelivery, ServerEvent, ServerMessage};
 pub use session_opened::{SessionOpened, SessionOpeningError, SessionPacing};

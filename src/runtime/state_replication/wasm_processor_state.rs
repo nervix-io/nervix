@@ -152,7 +152,7 @@ impl Runtime {
                         input_relay.as_str()
                     ))
                 })?;
-            let BranchedProcessorOperationSpec::WasmProcessor { output_routes, .. } =
+            let ParametrizedProcessorOperationSpec::WasmProcessor { output_routes, .. } =
                 &processor.spec.operation
             else {
                 return Err(OwnershipHandoffError::state(format!(
@@ -176,7 +176,7 @@ impl Runtime {
                 .collect::<OwnershipHandoffResult<Vec<_>>>()?;
             (processor, input_relay, input_schema, output_schemas)
         };
-        let BranchedProcessorOperationSpec::WasmProcessor {
+        let ParametrizedProcessorOperationSpec::WasmProcessor {
             resource,
             resource_version,
             file,

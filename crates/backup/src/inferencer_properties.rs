@@ -13,8 +13,8 @@ use meticulous::ResultExt as _;
 use crate::{ArchiveRecord, InferencerStateDescriptor, SectionDigester, archive_values::Values};
 
 pub(super) fn generated(values: &mut Values<'_>) -> (InferencerStateDescriptor, Vec<u8>) {
-    let branched = values.0.entropy().flag();
-    let wasm = crate::wasm_properties::Descriptors(values.0.clone()).descriptor(branched);
+    let parametrized = values.0.entropy().flag();
+    let wasm = crate::wasm_properties::Descriptors(values.0.clone()).descriptor(parametrized);
     let shapes = vec![
         vec![2, 3],
         vec![],
@@ -140,7 +140,7 @@ fn bolero_inferencer_descriptors_and_raw_tensors_refuse_malformed_inputs() {
                     2 => changed.shapes[0][0] = 0,
                     3 => changed.shapes[0] = vec![u64::MAX, 2],
                     4 => {
-                        if changed.branch.is_branched() {
+                        if changed.branch.is_parametrized() {
                             changed.branch_fingerprint = None;
                         } else {
                             changed.branch_fingerprint =

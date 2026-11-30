@@ -13827,7 +13827,7 @@ mod tests {
                 nervix_client_wire::ChoiceTarget::Parametrizer
             }
             ChoiceControl::IngestRouteRelay | ChoiceControl::IngestErrorRelay => {
-                nervix_client_wire::ChoiceTarget::IngestUnbranchedRelay
+                nervix_client_wire::ChoiceTarget::IngestUnparametrizedRelay
             }
             ChoiceControl::IngestOutputField | ChoiceControl::IngestErrorField => {
                 nervix_client_wire::ChoiceTarget::RelayField

@@ -115,11 +115,11 @@ Feature: Web console visual hash map and Roto UDF creation
       CREATE SCHEMA visual_udf_output (result I64);
       CREATE WIRE JSON SCHEMA visual_udf_wire MODE STRICT (value integer);
       CREATE WIRE JSON CODEC visual_udf_codec FROM WIRE SCHEMA visual_udf_wire TO SCHEMA visual_udf_input;
-      CREATE RELAY visual_udf_inputs SCHEMA visual_udf_input UNBRANCHED;
-      CREATE RELAY visual_udf_outputs SCHEMA visual_udf_output UNBRANCHED;
+      CREATE RELAY visual_udf_inputs SCHEMA visual_udf_input UNPARAMETRIZED;
+      CREATE RELAY visual_udf_outputs SCHEMA visual_udf_output UNPARAMETRIZED;
       CREATE VHOST visual_udf_edge udf-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_udf_ingress ON visual_udf_edge PATH '/udf';
-      CREATE HTTP ENDPOINT INGESTOR visual_udf_ingestor FROM visual_udf_ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_udf_codec TO visual_udf_inputs INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR visual_udf_ingestor FROM visual_udf_ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_udf_codec TO visual_udf_inputs INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -154,13 +154,13 @@ Feature: Web console visual hash map and Roto UDF creation
     Then selector ".terminal" contains "test source_is_valid"
     And selector ".terminal" contains "quoted"
     And selector ".terminal" contains "VOLATILE"
-    When selector ".prompt-row input" is filled with "CREATE JUNCTION visual_udf_apply FROM visual_udf_inputs UNBRANCHED TO visual_udf_outputs SET result = udf::visual_"
+    When selector ".prompt-row input" is filled with "CREATE JUNCTION visual_udf_apply FROM visual_udf_inputs UNPARAMETRIZED TO visual_udf_outputs SET result = udf::visual_"
     Then selector ".suggestions" contains "visual_add_one"
-    When selector ".prompt-row input" is filled with "CREATE JUNCTION visual_udf_apply FROM visual_udf_inputs UNBRANCHED TO visual_udf_outputs SET result = co"
+    When selector ".prompt-row input" is filled with "CREATE JUNCTION visual_udf_apply FROM visual_udf_inputs UNPARAMETRIZED TO visual_udf_outputs SET result = co"
     Then selector ".suggestions" contains "coalesce"
     When these Plexus commands are executed on the leader node
       """
-      CREATE JUNCTION visual_udf_apply FROM visual_udf_inputs UNBRANCHED TO visual_udf_outputs SET result = udf::visual_add_one(input.value) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE JUNCTION visual_udf_apply FROM visual_udf_inputs UNPARAMETRIZED TO visual_udf_outputs SET result = udf::visual_add_one(input.value) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
       CREATE SUBSCRIPTION visual_udf_sub TO visual_udf_outputs;
       START;
       """
