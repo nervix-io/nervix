@@ -4239,16 +4239,22 @@ These conflicts change no identity, decision or grant. Service refusals retain t
 problem kind; signature, trust and binding refusals retain the shared verifier's typed cause.
 
 `LicensingOperationError::LeadershipLost` is the one class of an operation that ended because its
-node could not act as the leader: a proposal refused with `ConsensusError::LeadershipLost`, or a
-request to the licensing service whose leadership tenure ended before its answer arrived. It carries
-what the node observed about leadership and decides nothing about the operation. The session answers
-`REFRESH LICENSE`, and an `ACTIVATE LICENSE` not yet admitted, with a redirect; an admitted
-`ACTIVATE LICENSE`, `RELEASE LICENSE` or `ROTATE LICENSE CLUSTER KEY` stays pending and is recovered
-under its original reference. A leadership loss is never reported or counted as the cluster
-rejecting the service's answer, in an operator's command or in the leader's automatic refresh,
-release confirmation and resumed rotation, which log it at debug and are attempted again. Every
-other proposal failure is definitive, retains the licensing operation context and, for an answer the
-cluster refused, records a cluster rejection.
+node could not act as the leader: a proposal refused with `ConsensusError::LeadershipLost`, a wait
+to [catch up](consensus-storage-and-replication.md#a-leaders-catch-up) that ended with the
+leadership tenure or with the node's stop, a request to the licensing service whose tenure ended
+before its answer arrived, or a proposal that failed after the tenure the operation read its state
+in had ended. It carries what the node observed about leadership and decides nothing about the
+operation. The session answers `REFRESH LICENSE`, and an `ACTIVATE LICENSE`, `RELEASE LICENSE` or
+`ROTATE LICENSE CLUSTER KEY` that is still prepared, with a redirect; an admitted one stays pending
+and is recovered under its original reference. A leadership loss is never reported or counted as the
+cluster rejecting the service's answer, in an operator's command or in the leader's automatic
+refresh, release confirmation and resumed rotation, which log it at debug and are attempted again.
+
+Every operation reads the state it decides from after its leader caught up, so within that tenure no
+other leader's change can precede its proposal. A proposal that fails in the tenure is therefore
+definitive, retains the licensing operation context and, for an answer the cluster refused, records
+a cluster rejection. Once the tenure ended, the refusal may only mean that another leader changed
+what the operation had read.
 
 Licensing limits no base feature: it refuses no domain creation, restore or node join, so no
 membership verdict, domain record or Raft response carries a licensing quota refusal.
