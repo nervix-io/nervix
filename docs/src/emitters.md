@@ -127,7 +127,7 @@ its own branch identity until its records cross the successful external boundary
 
 That means:
 
-- the emitter consumes from all concrete branches of every source relay
+- the emitter consumes from all branches of every source relay
 - each optional source `WHERE` is evaluated only for that relay
 - the current branch remains available internally for compatible materialized-state lookup
 - `branch.field` is unavailable to successful emitter expressions
@@ -137,10 +137,10 @@ A node-wide materialized-state dependency and an `ON MESSAGE ERROR SEND TO` rout
 exact-branch compatible with every source. Consequently, an emitter whose inputs use different
 parametrizers cannot configure one branch-bound dependency or error relay across those inputs.
 
-Nervix applies each source's declared branch TTL and `MAX INSTANCES ... EVICT LRU` to the work
-this emitter still holds for that source, with the instance limit applied per source partition.
-Equal keys from different source relays remain separate, and an unbranched source has no branch
-instances to expire. An upstream relay and another emitter keep their own branch lifetimes; see
+Nervix applies each source's declared branch TTL and `MAX BRANCHES ... EVICT LRU` to the work
+this emitter still holds for that source, with the branch limit applied per source partition.
+Equal keys from different source relays remain separate. An unbranched source has no branches
+to expire. An upstream relay and another emitter keep their own branch lifetimes. See
 [TTL](relay.md#ttl).
 
 A branch's TTL never retires work this emitter still holds. When the TTL of a source branch
@@ -183,7 +183,7 @@ An emitter may place `COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]` immediate
 complete `FROM <relay> [WHERE ...] [, ...]` list. This input policy runs before emitter filtering,
 construction, encoding, and the required output `FLUSH` policy. Omission means no additional input
 collection: each incoming relay batch enters emitter execution directly. When configured,
-collection is independent for each source relay and concrete branch and releases on the timer or
+collection is independent for each source relay and branch and releases on the timer or
 optional size boundary. Equal keys from branches of different parametrizers are never collected together.
 Branch identity still collapses only after successful publication.
 
@@ -264,7 +264,7 @@ Every instance is its own placement unit and task, with its own buffer, `FLUSH` 
 schedule and backoff, open destination, confirmation window and acknowledgement keepalive. A relay
 partition delivers its records only to the instance that serves it, on that instance's node,
 whether the partition's owner is the same node or another one. `COLLECT FOR` still collects each
-source relay and concrete branch on its own. A pooled destination leases from the pool of the node
+source relay and branch on its own. A pooled destination leases from the pool of the node
 its instance runs on.
 
 The input relays of an emitter with more than one instance share one branch, as the inputs of a
@@ -520,12 +520,12 @@ ordinary required `FLUSH` policy. `SHOW CREATE EMITTER` preserves this full cont
 The declared output schema is exact. Construction starts empty; only explicitly inherited or set
 fields are exported. A sensitive input cannot be copied into output without explicit
 `leak_sensitive(...)`. Branch fields do not become expression values. Every prepared Arrow IPC
-stream contains rows from one source relay and one concrete branch, within both declared row and
+stream contains rows from one source relay and one branch, within both declared row and
 encoded byte limits. One row larger than the limit follows `ON MESSAGE ERROR`; it does not weaken
 the batch bound. A delivery carries an opaque branch fingerprint, not the branch key's values.
 
 Consumers of one emitter compete for its output. `ACK SEQUENTIAL` permits one outstanding batch
-per source relay and concrete branch; `ACK PARALLEL MAX <n>` permits at most `n` across all
+per source relay and branch; `ACK PARALLEL MAX <n>` permits at most `n` across all
 workers of that source and branch. The application may `ack`, `retry`, or `reject` a live attempt.
 Only `ack` confirms the batch. A retry keeps the original IPC bytes, member positions, identity,
 and execution snapshot and waits on physical backoff before a fresh attempt. A timeout or lost
@@ -1035,7 +1035,7 @@ transformation built instead.
 
 The emitter walks the Arrow carriers released by one flush in arrival order, and each carrier's
 eligible rows in source order. A payload can span carriers only while their source relay, exact
-named and concrete branch, key, ordered written headers, ordering group, envelope and, with a
+named and branch, key, ordered written headers, ordering group, envelope and, with a
 `SYSLOG` codec,
 syslog header other than the timestamp agree. A different value seals the open payload before the
 next row is considered; no row is skipped over or reordered. A carrier retains its own execution
@@ -1189,7 +1189,7 @@ maximum message size drops a larger message after the sending socket has accepte
 
 ClickHouse, Postgres, MySQL and MongoDB write native rows rather than codec containers, so their
 emitters require the clause, including for a singleton write. A flush hands the emitter every run
-of rows from successive Arrow carriers of one source relay and concrete branch, in the order the
+of rows from successive Arrow carriers of one source relay and branch, in the order the
 emitter would have published them, and the emitter
 writes the run as inserts or bulk writes of at most `MAX MESSAGES` rows. Every source record stays
 one row or one document: an array or `VEC` value is one column value, never a set of rows, and no

@@ -23,9 +23,9 @@ use nervix_wasm::WasmGuestReportExt as _;
 
 use super::{state_replication::StateReplicationError, *};
 
-/// Every way a WASM processor's module, or one of its branch instances, fails.
+/// Every way a WASM processor's module, or one of its branches, fails.
 ///
-/// A module failure belongs to the processor. Every later failure belongs to one branch instance
+/// A module failure belongs to the processor. Every later failure belongs to one branch
 /// and names the lifecycle stage it happened at, because the stage decides what the failure says
 /// about the saved state: only a guest's rejection of the state it was asked to restore classifies
 /// those bytes, and every other failure leaves them as usable as they were.
@@ -96,11 +96,11 @@ pub(crate) enum WasmInstanceError {
     NoOutputs,
     #[error("the processor has no input relays")]
     NoInputs,
-    #[error("the branch instance is unavailable")]
+    #[error("the branch is unavailable")]
     InstanceUnavailable,
 }
 
-/// The stage of a WASM processor branch instance's lifecycle at which a failure happened.
+/// The stage of a WASM processor branch's lifecycle at which a failure happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
 pub(crate) enum WasmLifecycleStage {
     /// Resolving, reading, or compiling the pinned module file.
@@ -198,7 +198,7 @@ impl WasmInstanceError {
     }
 }
 
-/// One WASM processor branch instance and the pinned module file it runs, as a diagnostic names
+/// One WASM processor branch and the pinned module file it runs, as a diagnostic names
 /// them. The pinned resource version carries the owning domain, which the node reporting the
 /// failure already renders beside it.
 #[derive(Debug, Clone)]
@@ -327,7 +327,7 @@ impl std::fmt::Display for WasmBranchModule {
 #[derive(Debug)]
 pub(super) struct WasmLiveInstance {
     pub(super) module: WasmBranchModule,
-    pub(super) guest: nervix_wasm::WasmBranchInstance,
+    pub(super) guest: nervix_wasm::BranchWasmGuest,
 }
 
 impl WasmCompiledBranchProcessor {
@@ -923,7 +923,7 @@ pub(super) async fn wasm_envelope_from_relay_batch(
         let token = *next_ack_token;
         *next_ack_token = next_ack_token
             .checked_add(1)
-            .assured("a branch instance cannot issue 2^64 ACK tokens");
+            .assured("a branch cannot issue 2^64 ACK tokens");
         rows.push(WasmOutputRow {
             tokens: vec![WasmAckToken(token)],
             source_token: Some(WasmAckToken(token)),

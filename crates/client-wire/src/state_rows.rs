@@ -20,7 +20,7 @@ use crate::{
     row_batch::RowBatchBuilder,
 };
 
-/// Writes one bounded batch of a single concrete branch without a subscription identity.
+/// Writes one bounded batch of a single branch without a subscription identity.
 pub struct StateRowsEncoder {
     batch: RowBatchBuilder,
 }

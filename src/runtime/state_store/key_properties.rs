@@ -50,7 +50,7 @@ fn runtime_state(arbitrary: &mut Arbitrary<'_>) -> RuntimeState {
 }
 
 /// Where one entity's runtime state of any kind lives: any domain, Model kind and name, and an
-/// absent or concrete branch.
+/// absent or branch.
 pub(super) fn generated_placement(arbitrary: &mut Arbitrary<'_>) -> RuntimeStatePlacement {
     RuntimeStatePlacement {
         domain: arbitrary.rule_name(),

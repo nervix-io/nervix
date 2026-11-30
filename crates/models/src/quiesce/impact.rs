@@ -621,7 +621,7 @@ impl ImpactAttribution {
     }
 }
 
-/// An opaque, non-payload identity for one concrete branch key.
+/// An opaque, non-payload identity for one branch key.
 ///
 /// Report producers fingerprint the canonical typed key. Raw branch fields are deliberately not
 /// report content because they may contain sensitive values.
@@ -674,7 +674,7 @@ impl BranchKeyFingerprint {
 }
 
 /// A branch key's fingerprint reads as its lowercase hexadecimal digest, the text every report,
-/// inspection, runtime event and log names a concrete branch by in place of its key's field values.
+/// inspection, runtime event and log names a branch by in place of its key's field values.
 impl std::fmt::Display for BranchKeyFingerprint {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fingerprint_hex::write(&self.0, formatter)
@@ -728,13 +728,13 @@ impl ConcreteBranchCoverage {
     ) -> Result<Self, Report<ImpactReportError>> {
         let keys = CanonicalImpactSet::new(keys);
         if keys.is_empty() {
-            return Err(Report::new(ImpactReportError::EmptyConcreteBranchCoverage));
+            return Err(Report::new(ImpactReportError::EmptyBranchCoverage));
         }
         Ok(Self::Selected { parametrizer, keys })
     }
 }
 
-/// One logical node and the concrete branch executions covered by an impact.
+/// One logical node and the branch executions covered by an impact.
 ///
 /// Configuration-only nodes carry `None`; an execution node always carries an explicit coverage
 /// value, including [`ConcreteBranchCoverage::Unbranched`].
@@ -1860,8 +1860,8 @@ pub enum ImpactReportError {
     IncompleteWithoutDiagnostic,
     #[error("an impact item must be attributed to at least one operation")]
     EmptyAttribution,
-    #[error("selected concrete branch coverage requires at least one branch key")]
-    EmptyConcreteBranchCoverage,
+    #[error("selected branch coverage requires at least one branch key")]
+    EmptyBranchCoverage,
     #[error("impact report domain '{actual}' does not match owning domain '{expected}'")]
     DomainMismatch {
         expected: DomainName,

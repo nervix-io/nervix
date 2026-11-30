@@ -17,7 +17,7 @@ use strum::IntoStaticStr;
 
 use crate::{
     ClusterNodeName, CommandExecutionReference, DomainName, DomainStatus, LicensingStopReason,
-    ModelKind, ModelName, Timestamp, WaitLimit,
+    NodeRef, Timestamp, WaitLimit, entity_drop::add_items,
 };
 
 /// How long the licensing stop waits for the work in motion before it ends the domain's tasks by
@@ -254,8 +254,14 @@ impl StopEnding {
     }
 }
 
-/// What a stop's teardown cut, by kind. Every kind but [`StopCutKind::Enforced`] is held work
-/// whose kind has no saved form yet, cut as a stop has always cut it and answered "not processed".
+/// What a stop's teardown cut, by kind: first the states of motion an enforcement ends, each under
+/// its own name, then the held work whose kind has no saved form yet, cut as a stop has always cut
+/// it and answered "not processed", and the payloads a paused ingestor's session held.
+///
+/// The states of motion are the ones a stopping domain waits for. The counts of them are made for
+/// drains, which must miss no work, so they overlap: a record whose publish is on the wire is also
+/// one of the records its emitter holds to publish and part of the step in hand that publishes it.
+/// A count says what its own state held, and counts of different states never add up.
 #[derive(
     Debug,
     Clone,
@@ -271,10 +277,21 @@ impl StopEnding {
     RkyvDeserialize,
     IntoStaticStr,
 )]
+#[rkyv(derive(PartialEq, Eq, PartialOrd, Ord))]
 #[strum(serialize_all = "snake_case")]
 pub enum StopCutKind {
-    /// Work still in motion that an enforcement cut.
-    Enforced,
+    /// Steps a node had in hand, and batches it had queued, collected or buffered for a route.
+    NodeWorkInMotion,
+    /// Batches a relay was still delivering to consumers that take them.
+    RelayBatchesInMotion,
+    /// A relay that took a batch while the node looked at what the domain held. The batch can also
+    /// be counted among the relay's batches or in its consumer's work.
+    RelayAdmitting,
+    /// Records an emitter held to publish, the records of a publish on the wire included. A batch
+    /// published in part counts whole until the rest of it is published.
+    EmitterRecordsInMotion,
+    /// Publish attempts of an emitter that were on the wire.
+    PublishOnTheWire,
     /// The acknowledgements still pending for rows resting in a window.
     WindowAcknowledgements,
     /// Rows a reorderer holds until their release time.
@@ -304,7 +321,11 @@ impl StopCutKind {
     /// Why a stop's teardown cuts what an entity holds of this kind.
     pub fn reason(self) -> StopCutReason {
         match self {
-            Self::Enforced => StopCutReason::Enforcement,
+            Self::NodeWorkInMotion
+            | Self::RelayBatchesInMotion
+            | Self::RelayAdmitting
+            | Self::EmitterRecordsInMotion
+            | Self::PublishOnTheWire => StopCutReason::Enforcement,
             Self::IngestorPauseBuffer => StopCutReason::SessionEnded,
             Self::WindowAcknowledgements
             | Self::ReordererRows
@@ -320,7 +341,11 @@ impl StopCutKind {
     /// The kind as an answer and the domain's description name it.
     pub fn describe(self) -> &'static str {
         match self {
-            Self::Enforced => "work in motion cut by enforcement",
+            Self::NodeWorkInMotion => "steps and batches in hand",
+            Self::RelayBatchesInMotion => "batches being delivered",
+            Self::RelayAdmitting => "a relay admitting a batch",
+            Self::EmitterRecordsInMotion => "records still to publish",
+            Self::PublishOnTheWire => "publishes on the wire",
             Self::WindowAcknowledgements => "acknowledgements pending for rows resting in a window",
             Self::ReordererRows => "rows a reorderer holds",
             Self::CorrelatorRecords => "records a correlator holds",
@@ -338,7 +363,8 @@ impl StopCutKind {
 /// own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopCutReason {
-    /// An enforcement ended work that was still in motion.
+    /// The stop ended work that was still in motion: an enforcement's, or a completed stop's,
+    /// when work moved again after its drain had rested.
     Enforcement,
     /// The kind has no saved form yet, so a stop cuts what it holds rather than wait for it.
     NotSavedYet,
@@ -347,18 +373,94 @@ pub enum StopCutReason {
     SessionEnded,
 }
 
-/// One cut of one entity's work on one node. An entity that held work in several states of motion,
-/// such as a publish on the wire beside records waiting for the next flush, has a cut of the same
-/// kind for each of them, and one record can be part of more than one.
+/// One cut of one entity's work on one node.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct StopCut {
-    pub entity_kind: ModelKind,
-    pub entity: ModelName,
+    pub entity: NodeRef,
     pub kind: StopCutKind,
-    /// Rows, records, messages, batches or payloads, as the kind counts them.
+    /// Rows, records, messages, batches, steps, publishes or payloads, as the kind counts them.
+    /// Never zero: a kind nothing was cut of is absent.
     pub items: u64,
+}
+
+/// Everything one node's teardown cut, by entity and then by kind, in that order. An entity and a
+/// kind have one count, so a reader finds a count by them and reads each once, and a kind nothing
+/// was cut of has none.
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(from = "Vec<StopCut>", into = "Vec<StopCut>")]
+pub struct StopCuts {
+    #[rkyv(with = rkyv::with::AsVec)]
+    entities: BTreeMap<NodeRef, BTreeMap<StopCutKind, u64>>,
+}
+
+impl StopCuts {
+    /// Counts `items` more of `kind` cut of `entity`. Nothing is recorded for none.
+    pub fn add(&mut self, entity: NodeRef, kind: StopCutKind, items: u64) {
+        if items == 0 {
+            return;
+        }
+        let kinds = self.entities.entry(entity).or_default();
+        add_items(kinds, kind, items);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entities.is_empty()
+    }
+
+    /// Every entity that was cut, with what was cut of it by kind.
+    pub fn entities(&self) -> impl Iterator<Item = (&NodeRef, &BTreeMap<StopCutKind, u64>)> {
+        self.entities.iter()
+    }
+
+    /// Every cut, in entity order and then kind order.
+    pub fn list(&self) -> Vec<StopCut> {
+        let mut cuts = Vec::new();
+        for (entity, kinds) in &self.entities {
+            for (kind, items) in kinds {
+                cuts.push(StopCut {
+                    entity: entity.clone(),
+                    kind: *kind,
+                    items: *items,
+                });
+            }
+        }
+        cuts
+    }
+}
+
+impl FromIterator<StopCut> for StopCuts {
+    fn from_iter<I: IntoIterator<Item = StopCut>>(cuts: I) -> Self {
+        let mut collected = Self::default();
+        for cut in cuts {
+            collected.add(cut.entity, cut.kind, cut.items);
+        }
+        collected
+    }
+}
+
+impl From<Vec<StopCut>> for StopCuts {
+    fn from(cuts: Vec<StopCut>) -> Self {
+        cuts.into_iter().collect()
+    }
+}
+
+impl From<StopCuts> for Vec<StopCut> {
+    fn from(cuts: StopCuts) -> Self {
+        cuts.list()
+    }
 }
 
 /// What one node's teardown cut.
@@ -367,7 +469,7 @@ pub struct StopCut {
 )]
 pub enum NodeStopReport {
     /// Every cut of the node's teardown, by entity; empty when it cut nothing.
-    Reported { cuts: Vec<StopCut> },
+    Reported { cuts: StopCuts },
     /// The node left, or restarted, before its report was collected, so what it cut is unknown.
     Unreported,
 }
@@ -589,7 +691,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState};
+    use crate::{
+        DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState, ModelKind, ModelName,
+    };
 
     fn reference(value: &str) -> CommandExecutionReference {
         CommandExecutionReference::parse(value).expect("the test reference is a valid literal")
@@ -790,5 +894,112 @@ mod tests {
         assert_eq!(stopping.next_operator_limit(), Some(at(13)));
         assert!(stopping.cancelled_by(at(12)).is_empty());
         assert_eq!(stopping.cancelled_by(at(13)), vec![reference("giving_up")]);
+    }
+
+    fn entity(kind: ModelKind, name: &str) -> NodeRef {
+        NodeRef::new(
+            kind,
+            ModelName::parse(name).expect("the test entity name is valid"),
+        )
+    }
+
+    #[test]
+    fn an_entity_and_a_kind_have_one_count() {
+        let emitter = entity(ModelKind::Emitter, "published");
+        let mut cuts = StopCuts::default();
+        cuts.add(emitter.clone(), StopCutKind::EmitterUndelivered, 3);
+        cuts.add(emitter.clone(), StopCutKind::EmitterUndelivered, 4);
+        cuts.add(emitter.clone(), StopCutKind::PublishOnTheWire, 0);
+        assert_eq!(
+            cuts.list(),
+            [StopCut {
+                entity: emitter.clone(),
+                kind: StopCutKind::EmitterUndelivered,
+                items: 7,
+            }],
+            "a kind nothing was cut of has no entry"
+        );
+
+        let mut nothing = StopCuts::default();
+        nothing.add(emitter, StopCutKind::PublishOnTheWire, 0);
+        assert!(nothing.is_empty(), "an entity nothing was cut of is absent");
+    }
+
+    #[test]
+    fn cuts_are_listed_by_entity_and_then_by_kind() {
+        let relay = entity(ModelKind::Relay, "outgoing");
+        let emitter = entity(ModelKind::Emitter, "published");
+        let cuts = StopCuts::from_iter([
+            StopCut {
+                entity: relay.clone(),
+                kind: StopCutKind::RelayBatchesInMotion,
+                items: 2,
+            },
+            StopCut {
+                entity: emitter.clone(),
+                kind: StopCutKind::PublishOnTheWire,
+                items: 1,
+            },
+            StopCut {
+                entity: emitter.clone(),
+                kind: StopCutKind::NodeWorkInMotion,
+                items: 1,
+            },
+        ]);
+        let listed = cuts
+            .list()
+            .into_iter()
+            .map(|cut| (cut.entity, cut.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            [
+                (emitter.clone(), StopCutKind::NodeWorkInMotion),
+                (emitter, StopCutKind::PublishOnTheWire),
+                (relay, StopCutKind::RelayBatchesInMotion),
+            ],
+            "an emitter sorts before a relay by its kind's text, whatever the order it was added \
+             in"
+        );
+    }
+
+    #[test]
+    fn every_state_of_motion_is_cut_by_enforcement_and_no_held_kind_is() {
+        let motion = [
+            StopCutKind::NodeWorkInMotion,
+            StopCutKind::RelayBatchesInMotion,
+            StopCutKind::RelayAdmitting,
+            StopCutKind::EmitterRecordsInMotion,
+            StopCutKind::PublishOnTheWire,
+        ];
+        for kind in motion {
+            assert_eq!(
+                kind.reason(),
+                StopCutReason::Enforcement,
+                "{}",
+                kind.as_str()
+            );
+        }
+        for kind in [
+            StopCutKind::WindowAcknowledgements,
+            StopCutKind::ReordererRows,
+            StopCutKind::CorrelatorRecords,
+            StopCutKind::RequiredWaitMessages,
+            StopCutKind::EmitterUndelivered,
+            StopCutKind::BranchLimitEntry,
+            StopCutKind::RelayBatches,
+            StopCutKind::NodeBatches,
+        ] {
+            assert_eq!(
+                kind.reason(),
+                StopCutReason::NotSavedYet,
+                "{}",
+                kind.as_str()
+            );
+        }
+        assert_eq!(
+            StopCutKind::IngestorPauseBuffer.reason(),
+            StopCutReason::SessionEnded
+        );
     }
 }

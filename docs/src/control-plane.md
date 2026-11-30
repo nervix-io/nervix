@@ -215,7 +215,7 @@ relations that can carry records or state effects, while the reported topology a
 configuration dependencies needed to explain those nodes. Parallel relations between the same two
 nodes remain separate, and every node and edge retains all operations that contributed to it.
 
-An entity pause names its concrete branch coverage and the admission relays from the current
+An entity pause names its branch coverage and the admission relays from the current
 schedule. Shared relay gates and every member of an affected hard placement group are included in
 that scope. Schedule entity swaps raise the effective scope to an entity pause, while a schedule
 rebuild raises it to a domain pause before activation begins. A domain pause covers every execution
@@ -555,7 +555,7 @@ operator `PAUSE` or `RESUME` statement.
   moves nothing or the domain is stopped. Both reach every live node as narrow activations:
   a runtime node whose primary owner and replica set stay fixed does not stop, restart, restore a
   snapshot, or reopen an external session. Its in-flight batches, retained `REQUIRED WAIT` work,
-  branch instances, branch-local state, and ingestor session continue. Producers and materialized
+  branches, branch-local state, and ingestor session continue. Producers and materialized
   state readers rebind to a moved node at the published revision. A cluster node that gains or
   loses only a replica role starts or stops replication without restarting the primary. A hard
   colocation group moves in one narrow activation, and a model batch applies its model and schedule
@@ -583,7 +583,7 @@ dependent node cannot observe a half-applied change through its input relay.
 ## Coordinated WASM Guest-State Reset
 
 The control plane owns one reset operation for a WASM processor. Its target is always one of three
-typed scopes: the explicit unbranched instance, one concrete branch, or every concrete branch. A
+typed scopes: the explicit unbranched instance, one branch, or every branch. A
 request for an unbranched instance is rejected for a branched processor, and a concrete or
 all-branches request is rejected for an unbranched processor. The operation takes the domain's
 exclusive alteration lock, so reset, lifecycle, model, placement, ownership-handoff, and resource
@@ -1147,13 +1147,24 @@ while it holds it, so its backoff still spaces every later retry. An operator's 
 hurries the attempt it makes. A notification hurries a refresh retry the same way but never makes
 a release give its turn away, and a queued attempt consumes the notification that preceded its
 turn. Failed refreshes retain their pending work and respect retry timing.
+Every operation decides from a basis: the tenure its node leads, and the committed licensing state
+read after that node [caught up](consensus-storage-and-replication.md#a-leaders-catch-up) with
+everything its predecessors committed. The operation asks the service under that tenure and ends
+with it, and the cluster's refusal of one of its writes decides it only while the node still leads
+that tenure. An operator's statement, its preparation before admission, a resumed command, the
+coordinator's own attempts and the stream's connections take their basis the same way, so none
+repeats or contradicts what a predecessor already stored. A durable command's record is read after
+the wait too, when the command is admitted, resumed and decided, so one a predecessor already
+admitted is completed from its record, and one it ended is answered from the record and changes
+nothing. The wait for a basis also ends with the node's stop.
+
 An operator's release commits without the turn, so it never waits behind a request in flight. The
 commits that end or depend on the activation (the release, the start of a key rotation and a
-refreshed decision) take one commit order instead, held only around their consensus writes and
-never while a request waits for the service. A release that finds a key rotation pending takes the
-turn and finishes the rotation first. A refresh ends once the cluster no longer holds the
-activation it was for, and its decision applies only while the cluster still holds that
-activation, so a release that committed first is never reported as a refused decision.
+refreshed decision) take one commit order instead, held only around their consensus writes and the
+reads that decide them, and never while a request waits for the service. A release that finds a key
+rotation pending takes the turn and finishes the rotation first. A refresh ends once the cluster no
+longer holds the activation it was for, and its decision applies only while the cluster still holds
+that activation, so a release that committed first is never reported as a refused decision.
 The coalesced hint retains its activation and the revisions reported by a sync. After acquiring
 the request turn, an automatic refresh compares that requirement with the fresh committed
 observation. A foreground response that already covers those decision, conditions and trust

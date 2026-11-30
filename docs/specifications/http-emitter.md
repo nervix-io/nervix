@@ -274,7 +274,7 @@ This limit covers all source relays and branches served by that execution. It pr
 records released for publication in their existing order. `FLUSH` and `COLLECT FOR` retain their
 ordinary batching and branch isolation semantics; they do not combine several records into one
 HTTP body.
-There is no total ordering guarantee across independent source relays, concrete branches, or
+There is no total ordering guarantee across independent source relays, branches, or
 different emitters. A request can continue executing at the destination after Nervix loses its
 connection or changes owners, so sequential sending cannot order those ambiguous remote effects.
 

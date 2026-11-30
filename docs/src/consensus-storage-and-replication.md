@@ -102,6 +102,27 @@ and topology records. An applied command therefore reserves 16 MiB from the Comm
 and moving batch descriptors. The reservation is released after synchronization. This keeps a
 multi-mebibyte report atomic without making storage memory proportional to retained history.
 
+### A Leader's Catch-Up
+
+A node leads from the moment it is elected, and it may not have applied yet what its predecessors
+wrote. It commits their last entries together with the first entry of its own tenure and applies
+them after that. A leader that decides a proposal from its applied state in that moment may
+contradict a change its log already holds, and the state machine refuses the proposal. Such a leader
+first waits for its caught-up tenure, the `Proposer` operation the licensing operations use.
+
+A leader has caught up once the newest entry it applied is one its own tenure wrote. A new leader's
+first entry follows everything its predecessors left in its log, and entries apply in log order. The
+leader's node is part of an entry's leader identity, so two leaders of one term are told apart. A
+process that restarts before anyone replaced it resumes the tenure it led and writes no first entry
+again; it has caught up once it also applied the end of the log it found when it opened its store.
+
+A leader that caught up is answered at once, from what its node knows about itself: it asks no other
+node, and a cluster that cannot reach a quorum changes nothing for it. The wait has no limit of its
+own. It ends once the node caught up, when its caller gives up, and, as a loss of leadership, with
+the tenure and with the node's consensus. A leader cut off before its first entry commits therefore
+waits until it reaches a quorum or its tenure ends. Reads through an `Observer` keep their contract:
+they return what their node applied, and wait for nothing.
+
 ### Storage Working Sets
 
 Every storage operation charged to the Commands class reserves the same 16 MiB working set: an
@@ -569,8 +590,8 @@ Transaction commit plans and step effects hold no lifecycle step.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_efcdbe8044305698_logs`, `raft_efcdbe8044305698_meta`, `raft_efcdbe8044305698_state` and
-`raft_efcdbe8044305698_snapshots`, named by the stored-shape marker `efcdbe8044305698` ([Keyspace
+`raft_cf379c64b869c232_logs`, `raft_cf379c64b869c232_meta`, `raft_cf379c64b869c232_state` and
+`raft_cf379c64b869c232_snapshots`, named by the stored-shape marker `cf379c64b869c232` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -609,7 +630,7 @@ committed node records under record-family tag `C`, each with the revision that 
 incarnation-bound capacity claim, including transport, DNS, database (each database's open-file limit included), consensus, engine, connector
 host, membership, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities, its detected properties and its tags. The boxed node record
 announcement keeps unrelated command variants within the inline payload-size bound. Its state metadata
-requires the current `ClusterState` encoding, 64. The state carries the runtime publication
+requires the current `ClusterState` encoding, 65. The state carries the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster

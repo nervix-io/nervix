@@ -518,7 +518,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
         .rebuild_domain_from_schedule(&destination, &domain, Some(schedule), false)
         .await
         .expect("a stopped WASM domain should install its passive revision");
-    let entries = [BranchInstanceSnapshotEntry {
+    let entries = [BranchSnapshotEntry {
         key: None,
         last_ingestion: Timestamp::from_unix_nanos(42),
         incarnation: 7,
@@ -2804,7 +2804,7 @@ fn guest_state_placement(
         .expect("the installed schedule publishes the processor's generations")
 }
 
-/// Only the generation the committed schedule names for a branch is current. A concrete-branch
+/// Only the generation the committed schedule names for a branch is current. A branch
 /// transition leaves every other branch in its lifetime, a transition of every branch replaces all
 /// of them at once, and installing the same committed schedule again changes nothing.
 #[test]

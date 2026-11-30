@@ -102,7 +102,7 @@ public final class Nervix {
     }
     /** What a stop's teardown cut, by kind. */
     public enum StopCutKind implements Coded {
-        ENFORCED(1), WINDOW_ACKNOWLEDGEMENTS(2), REORDERER_ROWS(3), CORRELATOR_RECORDS(4), REQUIRED_WAIT_MESSAGES(5), EMITTER_UNDELIVERED(6), BRANCH_LIMIT_ENTRY(7), RELAY_BATCHES(8), NODE_BATCHES(9), INGESTOR_PAUSE_BUFFER(10);
+        NODE_WORK_IN_MOTION(1), RELAY_BATCHES_IN_MOTION(2), RELAY_ADMITTING(3), EMITTER_RECORDS_IN_MOTION(4), PUBLISH_ON_THE_WIRE(5), WINDOW_ACKNOWLEDGEMENTS(6), REORDERER_ROWS(7), CORRELATOR_RECORDS(8), REQUIRED_WAIT_MESSAGES(9), EMITTER_UNDELIVERED(10), BRANCH_LIMIT_ENTRY(11), RELAY_BATCHES(12), NODE_BATCHES(13), INGESTOR_PAUSE_BUFFER(14);
         private final int code;
         StopCutKind(int code) { this.code = code; }
         public int code() { return code; }
@@ -563,14 +563,15 @@ public final class Nervix {
         }
     }
     /**
-     * One cut of one entity's work on one node. An entity can have several cuts of one kind, one for
-     * each state of motion its work was in. The count retains unsigned bits.
+     * One cut of one entity's work on one node. A node has at most one cut of an entity for each kind,
+     * and the counts of the states of motion overlap, so counts of different kinds do not add up. The
+     * count retains unsigned bits.
      *
      * @param entityKind the entity's kind as Plexus names it, such as WINDOW PROCESSOR
      * @param entity the entity's name
      * @param kind what was cut
      * @param reason why it was cut
-     * @param items how many rows, records, messages, batches or payloads were cut
+     * @param items how many rows, records, messages, batches, steps, publishes or payloads were cut
      */
     public record StopCut(String entityKind, String entity, StopCutKind kind, StopCutReason reason, long items) {
         StopCut(Object[] fields) {

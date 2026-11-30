@@ -1,13 +1,13 @@
-//! Concrete branch instance lifetimes for the tasks that own them, and the branch membership an
+//! Branch lifetimes for the tasks that own them, and the branch membership an
 //! owner publishes for its observers.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Branch instance identity, incarnation assignment, activity order, TTL expiry and
+//! - **Owns.** Branch identity, incarnation assignment, activity order, TTL expiry and
 //!   LRU eviction, and the immutable branch membership one owner publishes whenever it changes.
 //! - **Depends on.** Vocabulary timestamps, the primitive publication boundary, and indexed and
 //!   persistent collections.
-//! - **Must not know.** What a branch instance holds, relays, processors, payloads, metrics,
+//! - **Must not know.** What a branch holds, relays, processors, payloads, metrics,
 //!   persistence, Plexus, or control-plane transactions.
 
 #![cfg_attr(
@@ -19,9 +19,7 @@ mod membership;
 mod registry;
 
 pub use membership::{BranchAdmission, BranchMembership, BranchPresence, OwnedBranches};
-pub use registry::{
-    BranchInstanceRegistry, BranchInstanceSnapshotEntry, GetOrCreateBranchInstance,
-};
+pub use registry::{BranchRegistry, BranchSnapshotEntry, GetOrCreateBranch};
 
 // Counts allocations per thread, so the tests can hold admission to the allocations a membership
 // change actually needs.

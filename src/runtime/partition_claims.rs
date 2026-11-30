@@ -902,7 +902,7 @@ mod tests {
             FieldName::parse("tenant").assured("the test uses a valid field name"),
             RuntimeValue::String(name.to_string()),
         )])
-        .assured("one field forms a concrete branch key")
+        .assured("one field forms a branch key")
     }
 
     #[test]

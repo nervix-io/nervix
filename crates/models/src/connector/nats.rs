@@ -38,9 +38,10 @@ use crate::{
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
     EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, OptionDeclaration, OptionForm,
+    IngestorDeclaration, IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities,
+    IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField,
+    IngestorMetadataType, IngestorReference, IngestorReferenceKind, IntakeFlush,
+    LocatorDeclaration, LocatorName, NodeResolverUse, OptionDeclaration, OptionForm,
     OptionPresence, OptionValue, PositionClass, RetryPolicy,
 };
 
@@ -276,7 +277,14 @@ impl IngestorDeclaration for NatsSubjectIngestor {
             IngestorMetadataField::new("subject", IngestorMetadataType::String),
             IngestorMetadataField::new("reply", IngestorMetadataType::String),
         ]),
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            // The driver resolves the servers it connects to.
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Nats),
         // Core NATS hands each message to one member of the queue group and retains nothing for it,
         // so a subscriber has no position to resume from and nothing to acknowledge.
@@ -462,7 +470,14 @@ impl IngestorDeclaration for NatsStreamIngestor {
             IngestorMetadataField::new("timestamp", IngestorMetadataType::Datetime),
             IngestorMetadataField::new("delivered", IngestorMetadataType::U64),
         ]),
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            // The driver resolves the servers it connects to.
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Nats),
         // A delivery is acknowledged on a subject of its own, and the consumer delivers again what a
         // lost connection held unacknowledged once the consumer's AckWait passes.

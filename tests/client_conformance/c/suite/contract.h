@@ -806,7 +806,9 @@ static void test_boundary_public_enumeration_domains(void) {
         NX_DISCARDED_UNPROCESSED_MESSAGES);
     DOMAIN(nx_stop_ending, NX_STOP_COMPLETED, NX_STOP_ENFORCED_BY_OPERATOR,
         NX_STOP_ENFORCED_BY_LICENSING);
-    DOMAIN(nx_stop_cut_kind, NX_STOP_CUT_ENFORCED, NX_STOP_CUT_WINDOW_ACKNOWLEDGEMENTS,
+    DOMAIN(nx_stop_cut_kind, NX_STOP_CUT_NODE_WORK_IN_MOTION, NX_STOP_CUT_RELAY_BATCHES_IN_MOTION,
+        NX_STOP_CUT_RELAY_ADMITTING, NX_STOP_CUT_EMITTER_RECORDS_IN_MOTION,
+        NX_STOP_CUT_PUBLISH_ON_THE_WIRE, NX_STOP_CUT_WINDOW_ACKNOWLEDGEMENTS,
         NX_STOP_CUT_REORDERER_ROWS, NX_STOP_CUT_CORRELATOR_RECORDS,
         NX_STOP_CUT_REQUIRED_WAIT_MESSAGES, NX_STOP_CUT_EMITTER_UNDELIVERED,
         NX_STOP_CUT_BRANCH_LIMIT_ENTRY, NX_STOP_CUT_RELAY_BATCHES, NX_STOP_CUT_NODE_BATCHES,
@@ -1459,7 +1461,7 @@ static void test_stop_report_says_how_the_stop_ended_and_what_it_cut(void) {
         REQUIRE(nx_stop_report_node(report, node, &text, &text_len, &reported, &cuts));
         REQUIRE(reported); /* A node that left or restarted before it reported has no cuts. */
         for (size_t index = 0; index < cuts; ++index) {
-            nx_stop_cut_kind cut = NX_STOP_CUT_ENFORCED;
+            nx_stop_cut_kind cut = NX_STOP_CUT_PUBLISH_ON_THE_WIRE;
             nx_stop_cut_reason reason = NX_STOP_CUT_REASON_ENFORCEMENT;
             uint64_t items = 0;
             REQUIRE(nx_stop_report_cut(report, node, index, &kind, &kind_len, &text, &text_len,

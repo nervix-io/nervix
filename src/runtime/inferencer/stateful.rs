@@ -1,4 +1,4 @@
-//! The native tensors an inferencer that declares `STATE` carries for one concrete branch.
+//! The native tensors an inferencer that declares `STATE` carries for one branch.
 //!
 //! Layer: data plane.
 //! Owns: prepared INITIAL generations, the branch's carried generation and its publication,
@@ -225,7 +225,7 @@ impl NativeGeneration {
     }
 }
 
-/// The tensors one concrete branch carries from message to message, and the publication the
+/// The tensors one branch carries from message to message, and the publication the
 /// branch's snapshots, replicas, handoffs and inspection read them from.
 pub(in crate::runtime) struct CarriedState {
     generation: Arc<NativeGeneration>,

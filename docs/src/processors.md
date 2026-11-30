@@ -56,7 +56,7 @@ still select the node kind, and acknowledgement remains a body property; see the
 Without `COLLECT FOR`, each relay batch is executed immediately and Nervix creates no additional
 input buffer. With it, the duration starts when data enters an empty input collector. The node
 executes the accumulated batch when that timer expires or the optional maximum size is reached.
-Collection is independent for each source relay and concrete branch, and occurs before
+Collection is independent for each source relay and branch, and occurs before
 source-specific `WHERE`, node-wide `FILTER WHERE`, and node-specific execution. The duration is a
 domain-logical wait that begins only when an empty collector receives data.
 
@@ -69,7 +69,7 @@ Each accepted input batch receives one domain execution snapshot. Source predica
 filter, construction, keys, aggregate expressions, route predicates, message-error construction,
 and any Roto or WASM call made for that execution all see that same instant. A batch released from
 `COLLECT FOR` starts a new execution with a fresh snapshot; the collection deadline itself remains
-bound to the source relay, concrete branch, domain, and `START` generation.
+bound to the source relay, branch, domain, and `START` generation.
 
 Branch-preserving processors declare one node-wide contract:
 
@@ -84,7 +84,7 @@ UNBRANCHED
 ```
 
 Every input and output relay must match it exactly. State, scheduling, buffers, and materialized
-views are instantiated independently for every concrete branch. Only ingestors and reingestors
+views are instantiated independently for every branch. Only ingestors and reingestors
 construct branch keys.
 
 `DROP <kind> <processor>` removes a processor at once and waits for nothing it holds. Every node
@@ -100,17 +100,17 @@ is removed on every node, so a processor created later under the same name start
 A processor or generator whose parametrizer declares `PARTITIONS n` runs as one independently
 owned unit per partition. A concrete key selects the same partition index throughout the branch.
 Each unit has its own supervisor, branch registry, collection and output buffers, retained state,
-and state replicas. Branch TTL and `MAX INSTANCES` apply inside each unit's registry; account for
+and state replicas. Branch TTL and `MAX BRANCHES` apply inside each unit's registry; account for
 all partitions when sizing a branched graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
-reads the concrete branch from that relay partition's owner, locally when colocated and remotely
+reads the branch from that relay partition's owner, locally when colocated and remotely
 otherwise. Each generator enumerates only its own partition's materialized rows.
 
 `SHOW CLUSTER STATUS` and `DESCRIBE` report each partition's owner and replicas. Processor metrics
 include `partition`. Failover and drain transfer unit-qualified state; a sibling unit keeps its
 supervisor and checkpoint tasks. `RELOCATE` without a selector moves every unit of the selected
-node together; it does not select an individual concrete branch.
+node together; it does not select an individual branch.
 
 ## Filters and construction
 
@@ -153,7 +153,7 @@ Every flush-based processor route declares `FLUSH EACH <duration> MAX BATCH SIZE
 `FLUSH IMMEDIATE`. The [Plexus Overview](plexus-overview.md) defines the system-owned 100 µs minimum
 batching window and its forced-flush exceptions. `FLUSH EACH` is domain-logical, while the Immediate
 minimum is physical; both start on the empty-to-buffered transition and remain independent for
-each concrete branch. A route using `ON MESSAGE ERROR SEND TO` buffers its error records
+each branch. A route using `ON MESSAGE ERROR SEND TO` buffers its error records
 independently and emits them on that route's same interval or maximum batch-size boundary.
 
 ## Materialized relay state
@@ -301,7 +301,7 @@ The ordered `FOR`, `LIMIT ... AFTER` and `FORMAT` clauses, owner routing and typ
 shared with materialized-state inspection. A page also ends before a key whose columns the owner's
 bulk memory cannot hold, as a [window page](#inspect-retained-window-state) does. A continuation is
 refused as `stale_continuation` when its publication or visible expiry prefix changes. Reading state does not refresh a key's expiry.
-During a [partition transition](relay.md#changing-the-partition-count), each concrete branch is read from its holder
+During a [partition transition](relay.md#changing-the-partition-count), each branch is read from its holder
 until installation and from its claimant afterwards. Retained transfer copies add no duplicate
 rows or counts; a branch-catalog change racing the read produces `not_ready`.
 `DESCRIBE DEDUPLICATOR` reports `branches:`, `keys:` and `state bytes:` for each execution unit;
@@ -354,7 +354,7 @@ CREATE REORDERER ordered_notifications
     ON MESSAGE ERROR LOG;
 ```
 
-Ordering buffers and maximum-time release are independent per concrete branch.
+Ordering buffers and maximum-time release are independent per branch.
 
 ### Altering Reorderers
 
@@ -417,7 +417,7 @@ page](#inspect-retained-window-state) does. A page always returns its first row:
 the owner's bulk memory cannot hold even that row now, the read waits for room for it rather than
 being refused.
 
-`DESCRIBE REORDERER` reports, for each execution unit, the concrete branches the reorderer runs and
+`DESCRIBE REORDERER` reports, for each execution unit, the branches the reorderer runs and
 the rows and bytes they hold, after its placement lines:
 
 ```text
@@ -483,13 +483,14 @@ changes. Those values and the shared `sequence` structure are visible through
 The [sampled-sequence walkthrough](quickstart-generators.md#collect-samples-for-a-fixed-tensor)
 shows how a generator, window and inferencer use these fields.
 
-`MAX STATE SIZE <bytes>` caps the live state of each concrete branch. It charges retained Arrow
+`MAX STATE SIZE <bytes>` caps the live state of each branch. It charges retained Arrow
 input and argument allocations, row handles, branch keys, and the reserved capacity of every
 sketch in every active pane. A row that would exceed the cap, or a row whose aggregate arguments
 fail, is refused before it changes the window: the refusal is logged and the row is not
-acknowledged. Sketches require this clause, duration `WIDTH` and `STEP`, and a bounded
-`MAX INSTANCES ... EVICT LRU` branch when branched. Thus the configured worst-case live sketch state
-across branches is bounded by `MAX STATE SIZE * MAX INSTANCES`; unbranched windows have one state.
+acknowledged. Sketches require this clause and duration `WIDTH` and `STEP`. A branched sketch
+also requires its parametrizer to declare `MAX BRANCHES ... EVICT LRU`. That bounds live
+sketch state in each partition to `MAX STATE SIZE * MAX BRANCHES`. An unbranched window has one
+state.
 A sketch's pane size is the greatest common divisor of its width and step, aligned to the Unix
 epoch. Each pane includes its starting timestamp and excludes the next pane's starting timestamp.
 Stepping removes records strictly before the step cutoff; records exactly at that cutoff remain.
@@ -568,7 +569,7 @@ behavior. `DESCRIBE WINDOW PROCESSOR` lists the shared structures that answer th
 A duration width begins at the first retained record's low watermark and becomes due when an input
 watermark or the bound domain clock reaches that logical target. A paced `TIME RATE` therefore
 changes how soon a partially filled window becomes due in real time without changing its source
-event timestamps. Each concrete branch owns independent entries, aggregate state, and deadlines.
+event timestamps. Each branch owns independent entries, aggregate state, and deadlines.
 The emitted record keeps the minimum input low watermark and uses the emission execution snapshot
 as its high watermark.
 
@@ -626,9 +627,9 @@ model; see [Versioning](resources.md#versioning).
 ### Working memory
 
 Every `CREATE INFERENCER` states its working memory right after `FILE`: `WORKING MEMORY RELEASED` or
-`WORKING MEMORY RETAINED`. The clause has no default. It decides what a concrete branch's model
+`WORKING MEMORY RETAINED`. The clause has no default. It decides what a branch's model
 keeps, from one run to the next, of the memory a run computes in: the intermediate tensors between
-the model's operators and the tensors it answers with. Every concrete branch runs its own copy of
+the model's operators and the tensors it answers with. Every branch runs its own copy of
 the model, so the choice applies once per branch.
 
 - `RELEASED` keeps nothing between runs. A run allocates each intermediate tensor when it needs it
@@ -637,7 +638,7 @@ the model, so the choice applies once per branch.
   another branch's run can use it.
 - `RETAINED` keeps a run's working memory for the branch's next run, in a memory pool of the
   branch's own and a memory plan for each set of input shapes it has run. A later run then
-  allocates almost nothing. The pool never shrinks: each concrete branch keeps up to the largest
+  allocates almost nothing. The pool never shrinks: each branch keeps up to the largest
   working memory any of its runs needed until the branch ends, and a batched model keeps a plan
   for every batch size it runs.
 
@@ -646,7 +647,7 @@ noticeable only for a model made of many small operations, run on small batches:
 small operations, run one message at a time, measured about 9% slower per run released than
 retained. A model whose operators do substantial work, or whose batch sizes vary, gains nothing
 measurable from `RETAINED` and keeps the most memory with it. No executor budget counts the memory
-`RETAINED` keeps, and it is kept once per concrete branch, so choose `RETAINED` only for a model
+`RETAINED` keeps, and it is kept once per branch, so choose `RETAINED` only for a model
 you have measured; see [Capacity Planning](capacity-planning.md#per-branch-cost-structure).
 
 `SHOW CREATE INFERENCER` renders the clause after `FILE`, and `DESCRIBE INFERENCER` reports it as
@@ -698,7 +699,7 @@ has taken or buffered its own. A route failure's error record carries the admitt
 
 ### State tensors
 
-A model can carry state between rows of one concrete branch. Declare each state input and its
+A model can carry state between rows of one branch. Declare each state input and its
 successor output between `INPUTS` and `OUTPUT SCHEMA`:
 
 ```plexus
@@ -756,7 +757,7 @@ Restore validates that identity and installs exact tensor bits on the scheduled 
 Both `RESUME` and a later normal `START` preserve the tensors; `WITHOUT STATE` on backup or restore
 starts branches from `INITIAL`.
 
-Branch eviction by `TTL` or `MAX INSTANCES` discards the tensors and publishes an empty final
+Branch eviction by `TTL` or `MAX BRANCHES` discards the tensors and publishes an empty final
 generation, so a returning key starts from `INITIAL`. Dropping the inferencer removes its stored
 state. The state identity includes the resource, pinned version, file and complete `STATE`
 declarations; changing that identity starts fresh state. `UNBRANCHED` owns one state sequence;
@@ -778,7 +779,7 @@ framing metadata. Nervix checks the derived bound at `CREATE` before storing the
 again while preparing INITIAL before publishing the processor plan. A message's working set
 includes the carried state, so the state counts against the relay operation limit
 [Execution](#execution) applies to every message. The state is retained once per active branch;
-use the branch's `MAX INSTANCES` to bound the number of live copies.
+use the parametrizer's `MAX BRANCHES` to bound the number of live branches.
 
 [Inferencer State And Recovery](inferencer-state.md) describes how the carried state is owned,
 published, persisted, replicated, moved, archived and recovered.
@@ -887,8 +888,8 @@ from the one version it stores. `SHOW CREATE WASM PROCESSOR` renders that versio
 Generated guest state is immutable across routes. WASM processors do not declare `FLUSH`; guest
 output and guest-requested timeouts own emission cadence. `MAX FUEL`, `MAX MEMORY` and
 `MAX TABLE ELEMENTS` are all required, in that order immediately after `FILE`. Fuel bounds one
-logical guest operation, memory bounds the branch instance's Wasmtime linear memory, and table
-elements bound the slots of the branch instance's table. See
+logical guest operation, memory bounds the branch's Wasmtime linear memory, and table
+elements bound the slots of the branch's table. See
 [WASM Processor Guests](wasm-processor-guests.md#execution-limits) for exact accounting and
 failure behavior.
 
@@ -1006,7 +1007,7 @@ CREATE CORRELATOR correlate_orders
 
 Relays on each side share one declared schema; left and right schemas may differ. Correlators reject
 `FILTER WHERE`, `INHERIT`, bare RHS field reads, `input`, and a separate `OUTPUT` block.
-Correlations occur only within one concrete branch.
+Correlations occur only within one branch.
 
 A record that finds no partner within `MAX TIME` of its arrival leaves the correlation through its
 side's `ON CORRELATION TIMEOUT` action, written left side first: `DROP` discards it, and

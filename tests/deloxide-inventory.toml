@@ -2344,13 +2344,13 @@ scenario = "Rebinding a VHOST to another version of its TLS bundle refreshes eve
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Relay delivery and branch tasks of a batched inferencer whose model runs once for each collected batch of two interleaved concrete branches. Each branch task owns its ONNX session without a lock, so the model run itself holds no tracked lock."
+coverage = "Relay delivery and branch tasks of a batched inferencer whose model runs once for each collected batch of two interleaved branches. Each branch task owns its ONNX session without a lock, so the model run itself holds no tracked lock."
 examples = 2
 feature = "tests/features/runtime/inferencer.feature"
 id = "scenario.inferencer-branch-batches"
 invariant = "A batched inferencer scores interleaved records of two branches in one batch for each branch and keeps each branch's rows apart, on one and three nodes."
 invocation = "scenarios"
-scenario = "Batched inferencer isolates interleaved concrete branches"
+scenario = "Batched inferencer isolates interleaved branches"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2884,13 +2884,13 @@ scenario = "Rebinding a VHOST to another version of its TLS bundle refreshes eve
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: relay delivery and branch tasks of a batched inferencer whose model runs once for each collected batch of two interleaved concrete branches. Each branch task owns its ONNX session without a lock, so the model run itself holds no tracked lock."
+coverage = "Under scheduling stress: relay delivery and branch tasks of a batched inferencer whose model runs once for each collected batch of two interleaved branches. Each branch task owns its ONNX session without a lock, so the model run itself holds no tracked lock."
 examples = 2
 feature = "tests/features/runtime/inferencer.feature"
 id = "stress.inferencer-branch-batches"
 invariant = "A batched inferencer scores interleaved records of two branches in one batch for each branch and keeps each branch's rows apart, on one and three nodes."
 invocation = "stress-scenarios"
-scenario = "Batched inferencer isolates interleaved concrete branches"
+scenario = "Batched inferencer isolates interleaved branches"
 selections = ["deloxide-stress"]
 
 [[workload]]

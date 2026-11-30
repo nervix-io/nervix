@@ -105,7 +105,7 @@ Feature: Interconnect relay admission
       );
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m MAX INSTANCES 8 EVICT LRU;
+        SCHEMA tenant_branch TTL 5m MAX BRANCHES 8 EVICT LRU;
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
         tenant string,
         seq integer
@@ -183,7 +183,7 @@ Feature: Interconnect relay admission
       );
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m MAX INSTANCES 1 EVICT LRU;
+        SCHEMA tenant_branch TTL 5m MAX BRANCHES 1 EVICT LRU;
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
         tenant string,
         seq integer
@@ -413,7 +413,7 @@ Feature: Interconnect relay admission
       physical_node_id="node-3"
       reason="ttl"
       """
-    And node "node-3" observability metric "nervix_branch_instances" with labels eventually equals 1
+    And node "node-3" observability metric "nervix_branches" with labels eventually equals 1
       """
       domain="shared_expiry_{{test_id}}"
       parametrizer="by_tenant"

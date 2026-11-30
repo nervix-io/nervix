@@ -95,18 +95,22 @@ fn stopped_text(report: &StopReport) -> String {
             }
         };
         writeln!(text, "node {node}").assured("writing to a String cannot fail");
-        for cut in cuts {
+        for cut in cuts.list() {
             let kind = match cut.kind {
-                nervix_models::StopCutKind::Enforced => 1,
-                nervix_models::StopCutKind::WindowAcknowledgements => 2,
-                nervix_models::StopCutKind::ReordererRows => 3,
-                nervix_models::StopCutKind::CorrelatorRecords => 4,
-                nervix_models::StopCutKind::RequiredWaitMessages => 5,
-                nervix_models::StopCutKind::EmitterUndelivered => 6,
-                nervix_models::StopCutKind::BranchLimitEntry => 7,
-                nervix_models::StopCutKind::RelayBatches => 8,
-                nervix_models::StopCutKind::NodeBatches => 9,
-                nervix_models::StopCutKind::IngestorPauseBuffer => 10,
+                nervix_models::StopCutKind::NodeWorkInMotion => 1,
+                nervix_models::StopCutKind::RelayBatchesInMotion => 2,
+                nervix_models::StopCutKind::RelayAdmitting => 3,
+                nervix_models::StopCutKind::EmitterRecordsInMotion => 4,
+                nervix_models::StopCutKind::PublishOnTheWire => 5,
+                nervix_models::StopCutKind::WindowAcknowledgements => 6,
+                nervix_models::StopCutKind::ReordererRows => 7,
+                nervix_models::StopCutKind::CorrelatorRecords => 8,
+                nervix_models::StopCutKind::RequiredWaitMessages => 9,
+                nervix_models::StopCutKind::EmitterUndelivered => 10,
+                nervix_models::StopCutKind::BranchLimitEntry => 11,
+                nervix_models::StopCutKind::RelayBatches => 12,
+                nervix_models::StopCutKind::NodeBatches => 13,
+                nervix_models::StopCutKind::IngestorPauseBuffer => 14,
             };
             let reason = match cut.kind.reason() {
                 nervix_models::StopCutReason::Enforcement => 1,
@@ -116,8 +120,8 @@ fn stopped_text(report: &StopReport) -> String {
             writeln!(
                 text,
                 "cut {} {} {kind} {reason} {}",
-                cut.entity_kind.keyword_phrase(),
-                cut.entity,
+                cut.entity.kind.keyword_phrase(),
+                cut.entity.identifier,
                 cut.items
             )
             .assured("writing to a String cannot fail");

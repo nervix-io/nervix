@@ -161,6 +161,10 @@ pub(super) enum EmitterStartPlanError {
 /// A row emitter's ordered external columns and its already lowered expression program.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct MappedValuesPlan {
+    /// How the emitter names itself in the mapping's diagnostics, such as `ClickHouse`.
+    pub(super) label: &'static str,
+    /// The expression scope the mapped columns are written through, such as `clickhouse`.
+    pub(super) namespace: &'static str,
     pub(super) columns: Vec<String>,
     pub(super) program: SpannedNode<Program>,
 }
@@ -202,6 +206,8 @@ impl MappedValuesPlan {
             emitter: emitter.clone(),
         })?;
         Ok(Self {
+            label: connector,
+            namespace,
             columns: mappings
                 .iter()
                 .map(|mapping| mapping.column.clone())

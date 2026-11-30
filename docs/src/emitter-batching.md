@@ -18,7 +18,7 @@ An Arrow batch, an external payload, a driver request and a commit are different
 
 | Boundary | What it controls | What it measures |
 | --- | --- | --- |
-| `COLLECT FOR` | Optional input gathering before expression execution | A separate source relay and concrete branch's incoming Arrow work |
+| `COLLECT FOR` | Optional input gathering before expression execution | A separate source relay and branch's incoming Arrow work |
 | `FLUSH EACH ... MAX BATCH SIZE ...` or `FLUSH IMMEDIATE` | Release of constructed output to publication | Logical cadence and Arrow memory; immediate flush has its documented physical 100 µs minimum window |
 | `BATCH MAX MESSAGES ... MAX SIZE ...` | One external container or the entity's declared native write/file | Eligible source records and exact encoded bytes at that entity's boundary |
 | Publishing `MODE` | The external completion point, confirmation window and retry policy | Payload confirmations or the entity's native per-record answers |
@@ -101,7 +101,7 @@ releases every carrier as before.
 
 For codec-backed batching, the packer walks released carriers in arrival order and selected rows
 in source order. A candidate can span successive carriers only while the source relay, exact
-named and concrete branch, destination/key, ordered headers, ordering group and envelope agree.
+named and branch, destination/key, ordered headers, ordering group and envelope agree.
 A SYSLOG member must also share its header apart from timestamp. A rejection or incompatible
 member seals the current run. The packer never skips a boundary to combine later compatible rows.
 Input queues each retain their order, but different ready inputs can interleave at the emitter;

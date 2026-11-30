@@ -548,25 +548,17 @@ impl Runtime {
         // A client whose templates name the instance that connects renders this unit's index:
         // the instance index of an emitter with instances, and 0 for one that runs a single unit,
         // as CREATE CLIENT validated it.
-        let renders_instance = emitter
-            .connector
-            .connector
-            .kind()
-            .connector()
-            .renders_client_instance();
+        let connector = emitter.connector.connector.kind().connector();
         let resolved = emitter.connector.clone().resolve_clients(|client| {
             let config = &client.config;
-            let rendered = if renders_instance {
-                self.resolve_client_config_with_instance(
-                    domain,
-                    config.mount.as_ref(),
-                    &config.entries,
-                    instance_index(unit),
-                )
-            } else {
-                self.resolve_client_config(domain, config.mount.as_ref(), &config.entries)
-            };
-            rendered.change_context_lazy(|| EmitterStartError::ResolveClient {
+            self.resolve_connector_client_config(
+                domain,
+                connector,
+                config.mount.as_ref(),
+                &config.entries,
+                instance_index(unit),
+            )
+            .change_context_lazy(|| EmitterStartError::ResolveClient {
                 client: client.name.clone(),
             })
         });

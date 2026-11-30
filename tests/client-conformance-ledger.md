@@ -85,7 +85,7 @@ one-node example is a direct-connection control. Every runtime repeats the typed
 an unpartitioned branch and with four partitions: the existing `acme` and `beta` keys select
 partitions three and one. Both declarations use the same complete report
 oracle, so partition ownership changes neither the public branch identity nor any typed value.
-The report compares row lines independently of their order across concrete branches while keeping
+The report compares row lines independently of their order across branches while keeping
 the operation, schema and closure lines ordered.
 
 The independent Go, Node.js and Bun probes first create an otherwise unused schema, a leader-only
@@ -101,7 +101,7 @@ runtime and held to one expected report:
 - An error: a malformed statement fails with one diagnostic at the exact source span.
 - The schema a subscription announces: every field's name, type, nullability and sensitivity, the
   declared branch and its key fields.
-- Typed rows from two interleaved concrete branches: every integer width at both extremes, 64-bit
+- Typed rows from two interleaved branches: every integer width at both extremes, 64-bit
   values on both sides of the JavaScript safe-integer boundary, an absent and a present-zero optional
   value, multi-byte text with an embedded NUL, bytes that are not UTF-8, empty text and bytes,
   `-0.0`, the smallest subnormal and the largest finite floats by their bits, the extreme DATETIME

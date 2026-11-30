@@ -30,7 +30,7 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::clock;
+use super::{basis::OperationBasis, clock};
 use crate::application::session_service::SessionServiceImpl;
 
 #[derive(Debug, Error)]
@@ -226,19 +226,19 @@ impl<'a> LicensingClient<'a> {
         .change_context(LicensingRequestError::Timeout)?
     }
 
+    /// Asks the licensing service for `operation`, which was decided from `basis`, and ends with the
+    /// tenure the basis was read in.
     pub(super) async fn perform(
         &self,
-        cluster: &ClusterLicensingState,
+        basis: &OperationBasis,
         operation: Operation,
         request_id: Uuid,
     ) -> Result<DecisionResponse, Report<LicensingRequestError>> {
-        let Some(tenure) = self.service.inner.consensus.current_leader_tenure() else {
-            return Err(self.ended_tenure());
-        };
-        if tenure.leader_id() != self.service.inner.consensus.local_node_id() {
-            return Err(self.ended_tenure());
+        let consensus = &self.service.inner.consensus;
+        let mut topology = consensus.observer().subscribe_topology();
+        if let Some(observed) = consensus.observed_end_of(&basis.tenure) {
+            return Err(Report::new(LicensingRequestError::Leadership { observed }));
         }
-        let mut topology = self.service.inner.consensus.observer().subscribe_topology();
         let yields_to_foreground = matches!(operation, Operation::Release { .. });
         // An adoption refresh asks about an activation the cluster does not hold yet.
         let refreshed = match &operation {
@@ -263,7 +263,7 @@ impl<'a> LicensingClient<'a> {
                 None => std::future::pending::<()>().await,
             }
         });
-        let mut work = std::pin::pin!(self.perform_request(cluster, operation, request_id));
+        let mut work = std::pin::pin!(self.perform_request(&basis.state, operation, request_id));
         loop {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::select! {
@@ -272,22 +272,16 @@ impl<'a> LicensingClient<'a> {
                 _ = self.service.inner.licensing_requests.foreground_requested(), if yields_to_foreground => return Err(Report::new(LicensingRequestError::Foreground)),
                 () = &mut superseded => return Err(Report::new(LicensingRequestError::Superseded)),
                 changed = topology.changed() => {
-                    if !changed || self.service.inner.consensus.current_leader_tenure().as_ref() != Some(&tenure) {
-                        return Err(self.ended_tenure());
+                    if let Some(observed) = consensus.observed_end_of(&basis.tenure) {
+                        return Err(Report::new(LicensingRequestError::Leadership { observed }));
+                    }
+                    if !changed {
+                        let observed = LeadershipObservation::NoLeader;
+                        return Err(Report::new(LicensingRequestError::Leadership { observed }));
                     }
                 },
             }
         }
-    }
-
-    /// The end of a request this node's leadership does not cover, with what the node observes
-    /// about leadership now.
-    fn ended_tenure(&self) -> Report<LicensingRequestError> {
-        let consensus = &self.service.inner.consensus;
-        let current = consensus.current_leader_tenure();
-        let observed =
-            LeadershipObservation::of_ended_tenure(consensus.local_node_id(), current.as_ref());
-        Report::new(LicensingRequestError::Leadership { observed })
     }
 
     /// Completes once the committed licensing state no longer holds `activation_id` as the

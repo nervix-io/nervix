@@ -52,20 +52,21 @@ pub(crate) fn drop_example() -> DropReport {
 /// A stop that ended as `ending`, whose teardown cut work of every kind on one node, cut nothing on
 /// another, and was not reported by a third.
 pub(crate) fn stop_example(ending: StopEnding) -> StopReport {
-    let cuts = ALL_STOP_CUT_KINDS
-        .iter()
-        .map(|&kind| StopCut {
-            entity_kind: ModelKind::WindowProcessor,
-            entity: name("collection_window"),
-            kind,
-            items: u64::MAX,
-        })
-        .collect();
+    let entity = NodeRef::new(
+        ModelKind::WindowProcessor,
+        name::<ModelName>("collection_window"),
+    );
+    let mut cuts = StopCuts::default();
+    for &kind in ALL_STOP_CUT_KINDS {
+        cuts.add(entity.clone(), kind, u64::MAX);
+    }
     let mut nodes = BTreeMap::new();
     nodes.insert(name("node-1"), NodeStopReport::Reported { cuts });
     nodes.insert(
         name("node-2"),
-        NodeStopReport::Reported { cuts: Vec::new() },
+        NodeStopReport::Reported {
+            cuts: StopCuts::default(),
+        },
     );
     nodes.insert(name("node-3"), NodeStopReport::Unreported);
     StopReport {
@@ -249,12 +250,20 @@ fn a_drop_report_with_an_invalid_entry_is_refused() {
     }
 }
 
+/// One cut of one entity's work, exactly as its table carries it.
+#[derive(Debug, Clone, Copy)]
+struct RawCut<'a> {
+    entity: &'a str,
+    kind: wire::StopCutKind,
+    items: u64,
+}
+
 /// One node's teardown, exactly as its table carries it.
 #[derive(Debug, Clone, Copy)]
 struct RawNode<'a> {
     node: &'a str,
-    /// The kind of each of its cuts of one item, or `None` for a node that did not report.
-    cuts: Option<&'a [wire::StopCutKind]>,
+    /// Each of its cuts, of the emitter it names, or `None` for a node that did not report.
+    cuts: Option<&'a [RawCut<'a>]>,
 }
 
 /// A stop report of `domain` that ended as `ending` with `nodes`, exactly as given. The request
@@ -288,10 +297,10 @@ fn raw_stop(domain: &str, ending: wire::StopEnding, nodes: &[RawNode<'_>]) -> Ve
     for teardown in nodes {
         let name = builder.create_string(teardown.node);
         let (cuts_type, cuts) = match teardown.cuts {
-            Some(kinds) => {
+            Some(cuts) => {
                 let mut entries = Vec::new();
-                for kind in kinds {
-                    let entity_name = builder.create_string("published");
+                for cut in cuts {
+                    let entity_name = builder.create_string(cut.entity);
                     let entity = wire::NodeRef::create(
                         &mut builder,
                         &wire::NodeRefArgs {
@@ -303,8 +312,8 @@ fn raw_stop(domain: &str, ending: wire::StopEnding, nodes: &[RawNode<'_>]) -> Ve
                         &mut builder,
                         &wire::StopCutArgs {
                             entity: Some(entity),
-                            kind: Some(*kind),
-                            items: 1,
+                            kind: Some(cut.kind),
+                            items: cut.items,
                         },
                     ));
                 }
@@ -361,8 +370,17 @@ fn decode_raw_stop(bytes: &[u8]) -> Result<StopReport, Report<WireDecodeError>> 
 #[test]
 fn a_stop_report_with_an_invalid_entry_is_refused() {
     let completed = wire::StopEnding::StopCompleted;
-    let cuts = [wire::StopCutKind::Enforced];
-    let undeclared_cuts = [wire::StopCutKind(255)];
+    let cut = |entity, kind, items| RawCut {
+        entity,
+        kind,
+        items,
+    };
+    let published = |kind, items| cut("published", kind, items);
+    let cuts = [
+        published(wire::StopCutKind::PublishOnTheWire, 1),
+        published(wire::StopCutKind::RelayBatches, 2),
+    ];
+    let undeclared_cuts = [published(wire::StopCutKind(255), 1)];
     let reported = |node| RawNode {
         node,
         cuts: Some(&cuts),
@@ -397,6 +415,48 @@ fn a_stop_report_with_an_invalid_entry_is_refused() {
             vec![RawNode {
                 node: "node-1",
                 cuts: Some(&undeclared_cuts),
+            }],
+        ),
+        // Cuts out of order, a repeated entity and kind, and a cut of nothing.
+        (
+            "tenant",
+            completed,
+            vec![RawNode {
+                node: "node-1",
+                cuts: Some(&[
+                    published(wire::StopCutKind::RelayBatches, 1),
+                    published(wire::StopCutKind::PublishOnTheWire, 1),
+                ]),
+            }],
+        ),
+        (
+            "tenant",
+            completed,
+            vec![RawNode {
+                node: "node-1",
+                cuts: Some(&[
+                    cut("published_b", wire::StopCutKind::PublishOnTheWire, 1),
+                    published(wire::StopCutKind::PublishOnTheWire, 1),
+                ]),
+            }],
+        ),
+        (
+            "tenant",
+            completed,
+            vec![RawNode {
+                node: "node-1",
+                cuts: Some(&[
+                    published(wire::StopCutKind::PublishOnTheWire, 1),
+                    published(wire::StopCutKind::PublishOnTheWire, 2),
+                ]),
+            }],
+        ),
+        (
+            "tenant",
+            completed,
+            vec![RawNode {
+                node: "node-1",
+                cuts: Some(&[published(wire::StopCutKind::PublishOnTheWire, 0)]),
             }],
         ),
     ] {

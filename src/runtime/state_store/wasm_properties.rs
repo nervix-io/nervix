@@ -60,7 +60,7 @@ fn bolero_stored_wasm_checkpoints_preserve_bytes_and_typed_placement() {
                                 .assured("the field name is valid"),
                             crate::runtime::RuntimeValue::String(arbitrary.string()),
                         )])
-                        .assured("a concrete branch has one typed field"),
+                        .assured("a branch has one typed field"),
                     )
                 } else {
                     None

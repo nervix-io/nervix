@@ -494,7 +494,7 @@ redelivers those rows after the restart, and the restored window admits them bes
 restored.
 
 An ownership handoff publishes the remaining window for the destination to restore. Evicting a
-concrete branch has a different endpoint: it drops the branch's retained rows and aggregate state
+branch has a different endpoint: it drops the branch's retained rows and aggregate state
 before the final checkpoint, so a later branch with the same key begins with an empty window.
 The lifecycle checkpoint carries each branch incarnation; window restore accepts retained state
 only from that same incarnation. A restarted owner resumes those incarnations before it accepts any
@@ -570,7 +570,7 @@ the execution is about to cut, and reports each cut at `warn` with its `domain`,
 | --- | --- | --- |
 | `graceful shutdown cut held work that has no saved form yet` | `required_wait_messages`, `emitter_undelivered`, `reorderer_rows`, `correlator_records`, `window_acknowledgements`, `relay_batches`, `node_batches` | Held work whose kind has no saved form yet |
 | `graceful shutdown ended an ingestor's session and cut the payloads its pause retained` | `ingestor_pause_buffer` | Payloads an ingestor's quiesce buffer retained for a hold still open at the stop |
-| `graceful shutdown cut work that was still in motion as it saved` | `enforced` | A publish a retry put on the wire after the publishes on the wire had ended |
+| `graceful shutdown cut work that was still in motion as it saved` | `publish_on_the_wire`, `relay_admitting` | A publish a retry put on the wire after the publishes on the wire had ended, or a relay that took a batch while the node looked at what it would cut |
 
 What is cut is negatively acknowledged when the domain's execution stops: an ingestor with external
 acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. A
@@ -656,10 +656,10 @@ command after its effect is recorded, recovery resumes it with the original exec
 it does not admit the text as a fresh reset. The client receives success only after the replacement
 is usable, or a retained failure when that cannot be established.
 
-Resetting one concrete branch does not turn a sibling branch into shutdown work. Its scoped relay
+Resetting one branch does not turn a sibling branch into shutdown work. Its scoped relay
 gate and processor command lane select only that branch; sibling callbacks, checkpoints, outputs,
 ACKs, and timers continue until shutdown itself reaches them. Old timeout handles belong to the
-discarded branch instance and are never transferred to the fresh instance.
+discarded branch and are never transferred to the fresh instance.
 
 Payloads that other live nodes send into this node's relays while it saves are work in motion like any
 other. When every node terminates at once, each finds no other node to take its units, so each saves
@@ -1142,7 +1142,7 @@ per-emitter duplicate and loss conditions and the idempotency options each emitt
 
 ### Branch Isolation
 
-Branch isolation is preserved throughout. The save walks concrete branches one at a time,
+Branch isolation is preserved throughout. The save walks branches one at a time,
 branch-local state stays branch-local, and interleaved branches complete independently. Branch
 expiry is suspended while an entity is frozen for an ownership handoff, so a move cannot silently
 expire branch state mid-handoff. Nothing about shutdown merges branches or moves work between them.
@@ -1778,7 +1778,7 @@ their shared grace are recorded at the same moment, one record for each.
 
 Existing metric families move during shutdown without naming it. Interconnect stream resets count
 `reason="shutdown"`. The ingestor quiesce families change as intake stops, but they carry no cause
-label, so a shutdown hold is not distinguishable there from another hold. Live branch instances fall
+label, so a shutdown hold is not distinguishable there from another hold. Live branches fall
 without incrementing the eviction counter, because a stopping node is not evicting branches. A
 client ingestor's endpoint logs `ended the producers of a client ingestor` at `info` with the count
 and reason `shutting down`, its gauges fall to zero, and the batches it answered while draining are

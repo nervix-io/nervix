@@ -2146,8 +2146,8 @@ impl CreateParametrizer {
         }
         if let Some(eviction) = &self.eviction {
             match eviction {
-                ParametrizerEviction::Lru { max_instances } => {
-                    rendered.push_str(&format!(" MAX INSTANCES {max_instances} EVICT LRU"));
+                ParametrizerEviction::Lru { max_branches } => {
+                    rendered.push_str(&format!(" MAX BRANCHES {max_branches} EVICT LRU"));
                 }
             }
         }

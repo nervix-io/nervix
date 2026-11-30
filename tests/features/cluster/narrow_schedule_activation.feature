@@ -292,7 +292,7 @@ Feature: Narrow schedule activation on ownership change
       """
       "transaction_id":"txn-1"
       """
-    And node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 1
+    And node "node-1" observability metric "nervix_branches" with labels eventually equals 1
       """
       domain="{{domain}}"
       parametrizer="by_gauge_tenant"
@@ -307,7 +307,7 @@ Feature: Narrow schedule activation on ownership change
       """
       - domain={{domain}} kind=junction name=spare_route owner=node-2
       """
-    And node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 1
+    And node "node-1" observability metric "nervix_branches" with labels eventually equals 1
       """
       domain="{{domain}}"
       parametrizer="by_gauge_tenant"

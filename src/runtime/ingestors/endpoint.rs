@@ -18,15 +18,14 @@
 use async_trait::async_trait;
 use error_stack::ResultExt as _;
 use nervix_connector::{
-    IngestorAckPolicy, IngestorConnector, IngestorLoopHost, IngestorLoopServices as _,
-    IngestorPlan, IngestorResult,
+    IngestorConnector, IngestorHost, IngestorLoopHost, IngestorLoopServices as _, IngestorResult,
 };
 
 use super::{
     super::*,
     IngestorConnectorStartError, IngestorStartError,
-    connector::{IngestorInstance, IngestorStart, RuntimeIngestorHost, run_request_ingestor},
-    connector_host::IngestorEntityServices,
+    composition::{ComposedUnit, IngestorComposition, NoClient, RequestLoop},
+    connector::{IngestorInstance, RuntimeIngestorHost, run_request_ingestor},
 };
 
 /// The routes one endpoint ingestor receives requests on.
@@ -143,14 +142,13 @@ impl Drop for EndpointIntake {
 
 impl EndpointIntakeStartPlan {
     /// Resolves the routes the endpoint publishes, which its ingestor binds when the host starts it.
-    async fn compose<C>(
+    fn intake_plan(
         self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError>
-    where
-        C: IngestorConnector<Plan = EndpointIntakePlan> + IngestorInstance,
-    {
+        unit: &ComposedUnit<'_>,
+    ) -> error_stack::Result<EndpointIntakePlan, IngestorStartError> {
+        let ComposedUnit {
+            runtime, ingestor, ..
+        } = *unit;
         let EndpointIntakeStartPlan { endpoint, mode } = self;
         let route = {
             let Some(execution) = runtime.inner.executions.get(&ingestor.domain) else {
@@ -201,59 +199,37 @@ impl EndpointIntakeStartPlan {
                 path: route.path.clone(),
             })
             .collect();
-
-        let acknowledgement = IngestorAckPolicy::None;
-        let plan = IngestorPlan {
-            connector: EndpointIntakePlan {
-                runtime: runtime.clone(),
-                routes,
-                mode,
-            },
-            capabilities: ingestor
-                .ingestor_capabilities(NonZeroU64::MIN, acknowledgement.support()),
-            acknowledgement,
-        };
-        let host = runtime.ingestor_connector_host(ingestor, IngestorEntityServices::default());
-        let connector = C::open(&plan.connector, host.handle(), 0)
-            .await
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        let instance: Box<dyn IngestorInstance> = Box::new(connector);
-        Ok(IngestorStart {
-            instance,
-            // Requests never pass through the ingestor loop's intake: the request path admits
-            // them. What the endpoint buffer retained replays one request per ingest group.
-            buffered_intake: false,
-            flush_each_intake: true,
-            client_mounts: Vec::new(),
-            connector_label: C::KIND.connector().keyword().to_ascii_lowercase(),
-            domain_offsets: None,
-            connector_host: host,
+        Ok(EndpointIntakePlan {
+            runtime: runtime.clone(),
+            routes,
+            mode,
         })
     }
 }
 
-impl HttpEndpointIngestorStartPlan {
-    pub(super) async fn compose(
-        self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError> {
-        self.0
-            .compose::<HttpEndpointIngestor>(runtime, ingestor)
-            .await
-    }
+macro_rules! endpoint_composition {
+    ($plan:ident, $connector:ident) => {
+        impl IngestorComposition for $plan {
+            type Connector = $connector;
+            type Loop = RequestLoop;
+            type Client = NoClient;
+
+            async fn connector_plan(
+                self,
+                unit: &ComposedUnit<'_>,
+                _client: NoClient,
+                _host: &IngestorHost,
+            ) -> error_stack::Result<EndpointIntakePlan, IngestorStartError> {
+                self.0.intake_plan(unit)
+            }
+        }
+    };
 }
-impl WebsocketsEndpointIngestorStartPlan {
-    pub(super) async fn compose(
-        self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError> {
-        self.0
-            .compose::<WebsocketsEndpointIngestor>(runtime, ingestor)
-            .await
-    }
-}
+endpoint_composition!(HttpEndpointIngestorStartPlan, HttpEndpointIngestor);
+endpoint_composition!(
+    WebsocketsEndpointIngestorStartPlan,
+    WebsocketsEndpointIngestor
+);
 
 #[cfg(test)]
 #[cfg_attr(

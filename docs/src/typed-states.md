@@ -386,8 +386,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_efcdbe8044305698_` keyspaces and `ClusterState`
-metadata encoding 64 identify its stored shapes, including the publication revision and targets
+Consensus's `raft_cf379c64b869c232_` keyspaces and `ClusterState`
+metadata encoding 65 identify its stored shapes, including the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
@@ -555,11 +555,11 @@ type; a missing or undeclared field and a value of another type are distinct
 Row encoder holds each key to its relay's branch with that one check, and a restore holds every
 archived key it installs to the branching its restored entity declares before staging it; see
 [Backup And Restore](./backup-and-restore.md#archived-branch-keys). Materialized-state reads use the
-incoming concrete branch, or the actual unbranched state, and reporting keeps the optional branch
+incoming branch, or the actual unbranched state, and reporting keeps the optional branch
 identity until the display boundary. The structural ASCII graph projection is domain-free; a
 serialized graph retains its real typed domain.
 
-An emitter's buffered Arrow carrier keeps its typed source relay and optional concrete branch key.
+An emitter's buffered Arrow carrier keeps its typed source relay and optional branch key.
 The relay's declared branch name is fixed, so the pair identifies the exact source branch even if
 another relay uses the same key fields and values. Payload assembly compares the pair before
 combining carriers, and unbranched absence remains `None` throughout buffering and packing. Each
@@ -568,7 +568,7 @@ emitter retains, or resolved. A retained payload's members are therefore neither
 again nor mistaken for resolved rows, which a delivered flag could not express.
 
 A client emitter's consumer, delivery identity and ACK attempt are separate typed identities.
-The optional concrete branch remains an internal `BranchKey`; the client sees only its opaque
+The optional branch remains an internal `BranchKey`; the client sees only its opaque
 fingerprint, never its key values. An attempt is pending or assigned to one consumer with one
 reference and deadline. Retry, timeout or detach makes that reference stale before another
 attempt becomes live. Confirmed ACK, retry and rejection results have bounded retention for
@@ -808,7 +808,7 @@ lost progress reports recover without another transfer; a promoted or replaced a
 reports through a retained token.
 
 The runtime checks a stored state's schema identity against the current scheduled identity before
-accepting it. WASM guest state additionally uses its generation for the concrete branch. A state
+accepting it. WASM guest state additionally uses its generation for the branch. A state
 from another schema or generation cannot become current merely because it has a later revision.
 Its required unit is a typed `Single`, `Partition(p)` or `Instance(i)` identity in the schedule,
 state placement, storage key, remote envelope and archive section. A checkpoint for one unit cannot

@@ -75,7 +75,7 @@ pub(in crate::application) enum ArchivedBranchKeyError {
     NotABranchKey,
     #[error("it is unbranched, where the entity runs under {parametrizers}")]
     Unbranched { parametrizers: ParametrizerNames },
-    #[error("it names a concrete branch, where the entity runs unbranched")]
+    #[error("it names a branch, where the entity runs unbranched")]
     Concrete,
     #[error("it is not a key of parametrizer '{}'", .parametrizer.as_str())]
     NotOfParametrizer { parametrizer: ParametrizerName },

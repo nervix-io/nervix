@@ -444,8 +444,8 @@ impl MessageErrorRouteTask {
     ) {
         let domain_clock = match nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "this task or concrete branch transition attaches its retained domain clock before \
-             executing in the selected lifetime",
+            "this task or branch transition attaches its retained domain clock before executing \
+             in the selected lifetime",
             self.runtime.bind_domain_clock(&self.route.domain)
         ) {
             Ok(clock) => clock,

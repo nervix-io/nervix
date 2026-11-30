@@ -46,7 +46,7 @@ Feature: Explicit branches
       | 1            |
       | 3            |
 
-  Scenario Outline: Explicit branch LRU eviction removes the least recently used concrete branch
+  Scenario Outline: Explicit branch LRU eviction removes the least recently used branch
     Given branched relay expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -74,7 +74,7 @@ Feature: Explicit branches
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m MAX INSTANCES 1 EVICT LRU;
+        SCHEMA tenant_branch TTL 5m MAX BRANCHES 1 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification

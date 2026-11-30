@@ -1,17 +1,15 @@
-//! MQTT ingestor runtime composition.
+//! MQTT topic ingestor composition from its typed start plan, and the retirement of its input.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Composing the MQTT connector plan, with one rendered client configuration per
-//!   instance, the node resolver its connections resolve the broker through, the declared
-//!   acknowledgement policy, and host-owned intake whose quiesce either disconnects the session or
-//!   buffers and drops what stays subscribed, retiring inputs through their connector plans, in a
-//!   swap only once it can no longer be undone and in a rebuild best-effort, and the retirement each
-//!   instance of a replacement owes a broker session its preceding input left with another
-//!   subscription: kept on the node beyond any one domain execution, and settled there before the
-//!   instance runs elsewhere.
-//! - **Depends on.** The connector ingestor contract, the MQTT connector, and pre-resolved runtime
-//!   execution handles.
+//! - **Owns.** Converting the decided MQTT topic plan to its connector's plan, with one rendered
+//!   client configuration per instance that this node's units of the ingestor share, retiring
+//!   inputs through their connector plans, in a swap only once it can no longer be undone and in a
+//!   rebuild best-effort, and the retirement each instance of a replacement owes a broker session
+//!   its preceding input left with another subscription: kept on the node beyond any one domain
+//!   execution, and settled there before the instance runs elsewhere.
+//! - **Depends on.** The composition path, the MQTT connector, the decided start plan, and
+//!   pre-resolved runtime execution handles.
 //! - **Must not know.** The MQTT driver, session protocol, Plexus parsing, registry validation, or
 //!   placement computation.
 
@@ -21,31 +19,32 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::{ClientResourceMounts, IngestorConnector as _};
+use nervix_connector::{ClientResourceMounts, IngestorConnector as _, IngestorHost};
 use nervix_connector_mqtt::{
     MqttSessionRetirement, MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorPlan,
     MqttTopicIngestorSessions, MqttTopicIngestorSettings,
 };
+use nervix_models::IngestAcknowledgement;
 
 use super::{
     super::*,
     IngestorConnectorStartError, IngestorStartError, RetiringIngestorInput,
-    connector::{BrokerIngestorStart, IngestorStart},
+    composition::{BrokerLoop, ComposedUnit, IngestorClient, IngestorComposition},
     connector_host::{IngestorConnectorHost, IngestorEntityServices},
 };
 
-/// The resolved connector plan, the resource mounts kept alive while it is used, and the handle
-/// through which the connector reaches this node, for the unit the plan was resolved for.
+/// The resolved connector plan of an input this node retires, the resource mounts kept alive while
+/// it is used, and the handle through which its connector reaches this node.
 struct ResolvedMqttIngestor {
     connector: MqttTopicIngestorPlan,
-    client_mounts: Arc<[Option<Arc<ClientResourceMounts>>]>,
-    /// The handle of the unit this node resolved the input through: the unit a start opens, or
-    /// the one a retirement dials its cleanup connections for.
+    /// Keeps the files the connector's configuration names readable.
+    _client_mounts: Arc<[Option<Arc<ClientResourceMounts>>]>,
+    /// The handle a retirement dials its cleanup connections through.
     host: IngestorConnectorHost,
 }
 
 /// Immutable per-instance client material rendered once for a logical ingestor on this node.
-struct RenderedMqttClient {
+pub(super) struct RenderedMqttClient {
     connector: MqttTopicIngestorPlan,
     mounts: Arc<[Option<Arc<ClientResourceMounts>>]>,
 }
@@ -157,55 +156,71 @@ impl ResolvedMqttIngestor {
     }
 }
 
-impl MqttTopicIngestorStartPlan {
-    pub(super) async fn compose(
-        self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError> {
-        let ResolvedMqttIngestor {
-            connector,
-            client_mounts,
-            host,
-        } = self
-            .resolve(runtime, ingestor)
-            .await
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        let retirement = runtime.outstanding_mqtt_session_retirement(
-            &ingestor.domain,
-            &ingestor.name,
-            ingestor.instance_index(),
-        );
-        let connector = match retirement {
-            Some(retirement) => connector.with_first_connection_retirement(retirement),
-            None => connector,
-        };
-        BrokerIngestorStart {
-            connector,
-            host,
-            instances: self.instances,
-            acknowledgement: self.mode.acknowledgement(),
-            buffered_intake: true,
-            flush_each_intake: self.mode.is_ack(),
-            client_mounts: client_mounts
-                .get(
-                    usize::try_from(ingestor.instance_index())
-                        .assured("an ingestor unit index fits usize"),
-                )
-                .assured("rendering retains one mount slot per global instance")
-                .clone()
-                .into_iter()
-                .collect(),
-        }
-        .open::<MqttTopicIngestor>(runtime, ingestor)
-        .await
+impl IngestorComposition for MqttTopicIngestorStartPlan {
+    type Connector = MqttTopicIngestor;
+    type Loop = BrokerLoop;
+    type Client = Arc<RenderedMqttClient>;
+
+    fn instances(&self) -> NonZeroU64 {
+        self.instances
     }
 
-    async fn resolve(
+    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
+        self.mode.acknowledgement()
+    }
+
+    async fn connector_plan(
+        self,
+        unit: &ComposedUnit<'_>,
+        client: Arc<RenderedMqttClient>,
+        _host: &IngestorHost,
+    ) -> error_stack::Result<MqttTopicIngestorPlan, IngestorStartError> {
+        // The unit's connector takes its read-ahead overflow record and the node's resolver from
+        // its handle, so the rendered plan the units share carries neither.
+        let connector = client.connector.clone();
+        let retirement = unit.runtime.outstanding_mqtt_session_retirement(
+            &unit.ingestor.domain,
+            &unit.ingestor.name,
+            unit.ingestor.instance_index(),
+        );
+        match retirement {
+            Some(retirement) => Ok(connector.with_first_connection_retirement(retirement)),
+            None => Ok(connector),
+        }
+    }
+}
+
+/// An MQTT client's configuration names the instance that connects, and its connector compares the
+/// sessions of every instance, so each unit takes the one rendering of them all its node keeps.
+impl IngestorClient<MqttTopicIngestorStartPlan> for Arc<RenderedMqttClient> {
+    async fn render(
+        plan: &MqttTopicIngestorStartPlan,
+        runtime: &Runtime,
+        ingestor: &IngestorSpec,
+    ) -> error_stack::Result<Self, IngestorStartError> {
+        plan.rendered(runtime, ingestor)
+            .await
+            .change_context_lazy(|| ingestor.initialize_failure())
+    }
+
+    fn mounts(&self, ingestor: &IngestorSpec) -> Option<Arc<ClientResourceMounts>> {
+        let instance =
+            usize::try_from(ingestor.instance_index()).assured("an ingestor unit index fits usize");
+        self.mounts
+            .get(instance)
+            .assured("rendering retains one mount slot per global instance")
+            .clone()
+    }
+}
+
+impl MqttTopicIngestorStartPlan {
+    /// This input's client, rendered once for every instance and kept with the domain's execution
+    /// for as long as the execution declares this input.
+    async fn rendered(
         &self,
         runtime: &Runtime,
         ingestor: &IngestorSpec,
-    ) -> error_stack::Result<ResolvedMqttIngestor, IngestorConnectorStartError> {
+    ) -> error_stack::Result<Arc<RenderedMqttClient>, IngestorConnectorStartError> {
         let cached = match runtime.inner.executions.get(&ingestor.domain) {
             Some(execution) => match execution.mqtt_ingestor_clients.get(&ingestor.name) {
                 Some(prepared) if prepared.declaration == *self => Some(prepared.rendered.clone()),
@@ -213,63 +228,67 @@ impl MqttTopicIngestorStartPlan {
             },
             None => None,
         };
-        let rendered = match cached {
-            Some(rendered) => rendered,
-            None => {
-                let mut entries = Vec::with_capacity(self.instances.get().arch_into());
-                let mut mounts = Vec::with_capacity(self.instances.get().arch_into());
-                for index in 0..self.instances.get() {
-                    nervix_primitives::task::consume_budget().await;
-                    let resolved = runtime
-                        .resolve_client_config_with_instance(
-                            &ingestor.domain,
-                            self.client.mount.as_ref(),
-                            &self.client.config,
-                            index,
-                        )
-                        .change_context(IngestorConnectorStartError::ClientConfiguration)?;
-                    entries.push(resolved.entries);
-                    mounts.push(resolved.mounts);
-                }
-                // Each instance takes the resolver from its handle when it opens or retires a
-                // session; a node without one refuses the input here, before anything of the
-                // connector runs.
-                if runtime.dns().is_none() {
-                    return Err(Report::new(IngestorConnectorStartError::NodeDnsUnavailable));
-                }
-                let default_client_id =
-                    format!("{}~{}", ingestor.domain.as_str(), ingestor.name.as_str());
-                let connector = MqttTopicIngestorPlan::new(MqttTopicIngestorSettings {
-                    instances: entries.into(),
-                    share_group: default_client_id.clone(),
-                    default_client_id,
-                    topic: self.topic.as_str().to_string(),
-                    session: self.session,
-                    qos: self.qos,
-                    acknowledgement_window: self.mode.acknowledgement_window(),
-                    read_ahead: runtime.inner.connector_host.mqtt,
-                });
-                let rendered = Arc::new(RenderedMqttClient {
-                    connector,
-                    mounts: mounts.into(),
-                });
-                if let Some(mut execution) = runtime.inner.executions.get_mut(&ingestor.domain) {
-                    execution.mqtt_ingestor_clients.insert(
-                        ingestor.name.clone(),
-                        PreparedMqttIngestorClient {
-                            declaration: self.clone(),
-                            rendered: rendered.clone(),
-                        },
-                    );
-                }
-                rendered
-            }
-        };
-        // The unit's connector takes its read-ahead overflow record and the node's resolver from
-        // this handle, so the prepared plan the units share carries neither.
+        if let Some(rendered) = cached {
+            return Ok(rendered);
+        }
+        let mut entries = Vec::with_capacity(self.instances.get().arch_into());
+        let mut mounts = Vec::with_capacity(self.instances.get().arch_into());
+        for index in 0..self.instances.get() {
+            nervix_primitives::task::consume_budget().await;
+            let resolved = runtime
+                .resolve_connector_client_config(
+                    &ingestor.domain,
+                    MqttTopicIngestor::KIND.connector(),
+                    self.client.mount.as_ref(),
+                    &self.client.config,
+                    index,
+                )
+                .change_context(IngestorConnectorStartError::ClientConfiguration)?;
+            entries.push(resolved.entries);
+            mounts.push(resolved.mounts);
+        }
+        let default_client_id = format!("{}~{}", ingestor.domain.as_str(), ingestor.name.as_str());
+        let connector = MqttTopicIngestorPlan::new(MqttTopicIngestorSettings {
+            instances: entries.into(),
+            share_group: default_client_id.clone(),
+            default_client_id,
+            topic: self.topic.as_str().to_string(),
+            session: self.session,
+            qos: self.qos,
+            acknowledgement_window: self.mode.acknowledgement_window(),
+            read_ahead: runtime.inner.connector_host.mqtt,
+        });
+        let rendered = Arc::new(RenderedMqttClient {
+            connector,
+            mounts: mounts.into(),
+        });
+        if let Some(mut execution) = runtime.inner.executions.get_mut(&ingestor.domain) {
+            execution.mqtt_ingestor_clients.insert(
+                ingestor.name.clone(),
+                PreparedMqttIngestorClient {
+                    declaration: self.clone(),
+                    rendered: rendered.clone(),
+                },
+            );
+        }
+        Ok(rendered)
+    }
+
+    /// Resolves this input for a retirement, which connects to its broker sessions itself.
+    async fn resolve(
+        &self,
+        runtime: &Runtime,
+        ingestor: &IngestorSpec,
+    ) -> error_stack::Result<ResolvedMqttIngestor, IngestorConnectorStartError> {
+        // A cleanup connection takes the resolver from its handle; a node without one refuses the
+        // input here, before anything of the connector runs.
+        if runtime.dns().is_none() {
+            return Err(Report::new(IngestorConnectorStartError::NodeDnsUnavailable));
+        }
+        let rendered = self.rendered(runtime, ingestor).await?;
         Ok(ResolvedMqttIngestor {
             connector: rendered.connector.clone(),
-            client_mounts: rendered.mounts.clone(),
+            _client_mounts: rendered.mounts.clone(),
             host: runtime.ingestor_connector_host(ingestor, IngestorEntityServices::default()),
         })
     }

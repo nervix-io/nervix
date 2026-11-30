@@ -269,12 +269,6 @@ pub(super) fn branch_key(
         .into()
 }
 
-pub(super) fn concrete_branch_key(
-    fields: impl IntoIterator<Item = (FieldName, RuntimeValue)>,
-) -> BranchKey {
-    branch_key(fields).expect("test branch key must be concrete")
-}
-
 pub(super) fn string_branch_key(field: &str, value: &str) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::String(value.to_string()))])
 }
@@ -290,7 +284,7 @@ pub(super) fn branch_lifecycle_snapshot(
 ) -> PersistedRuntimeStateEntry {
     let mut entries = Vec::new();
     for key in branches {
-        entries.push(BranchInstanceSnapshotEntry {
+        entries.push(BranchSnapshotEntry {
             key: key.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1),
             incarnation: 1,
@@ -1343,10 +1337,10 @@ pub(super) fn test_execution_revision(
 pub(super) fn junction_branch_template(
     processor: &str,
     input_relay: &str,
-) -> super::BranchInstanceTemplate {
+) -> super::BranchTemplate {
     let processor = named::<ModelName>(processor);
     let input_relay = named::<RelayName>(input_relay);
-    super::BranchInstanceTemplate {
+    super::BranchTemplate {
         revision: super::ProcessorPlanRevision::new(),
         owner: NodeUnitRef::new(
             NodeRef::new(ModelKind::Junction, RelayName::from(&processor.clone())),
@@ -1355,7 +1349,7 @@ pub(super) fn junction_branch_template(
         root_relay: input_relay.clone(),
         parametrizer: None,
         branch_ttl: None,
-        branch_max_instances: None,
+        branch_max_branches: None,
         error_policies: ErrorPolicies::handled_by_log(),
         relays: HashMap::default(),
         processors: [(

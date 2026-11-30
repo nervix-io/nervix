@@ -70,7 +70,7 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`.
-The `NERVIX DUR CODEC` registry signature and `raft_efcdbe8044305698_`
+The `NERVIX DUR CODEC` registry signature and `raft_cf379c64b869c232_`
 consensus namespace identify the current Model layout before decoding, including the `parametrizer` kind text of the
 declared entity that defines a parametrization, the ordered `RATE LIMIT` clauses an
 ingestor body writes, the `SET RATE LIMIT` and `DROP RATE LIMIT` alterations, the required
@@ -91,7 +91,7 @@ Kafka's and Pulsar's `SET START AT`, a declared quiesce mode and `SET CLIENT` wh
 or writes through a client. They mix them with the shared operations, the in-place construction
 changes of a route or an emitter, and an emitter's envelope clauses and properties. The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_efcdbe8044305698_` consensus namespace identifies the
+and the `raft_cf379c64b869c232_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -99,7 +99,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_efcdbe8044305698_` namespace and `ClusterState` encoding 64
+`raft_cf379c64b869c232_` namespace and `ClusterState` encoding 65
 identify the current layout, which includes the publication revision and effective targets of
 each completed drop step, the drop report and the stop report a command's stored result keeps,
 labels on domains, logical resources and users and
@@ -113,7 +113,7 @@ buffer and reset limits, the HTTP/1 header count and the WebSocket write buffer,
 acknowledgement timing of the alive interval, sweep interval and total relay timeout alone.
 
 `RESET WASM PROCESSOR ... STATE` statement generators draw a processor and an unbranched,
-all-branches or concrete-branch scope; the statement takes its domain from the transaction that
+all-branches or branch scope; the statement takes its domain from the transaction that
 keeps it. Consensus generators keep the same reset in a transaction's step effect and commit plan
 step, beside the planning inputs that name the domain.
 
@@ -221,7 +221,7 @@ allocation checks.
 - A runtime-state key holds its branch's exact text, and its decoder exposes the fingerprint of that
   text. The properties compare both the complete encoded key and this projection; a fingerprint does
   not reconstruct branch fields.
-- A concrete branch key holds only finite floats. A stored or remote key holding a non-finite float
+- A branch key holds only finite floats. A stored or remote key holding a non-finite float
   fails with `BranchKeyError::NonFiniteFloat`, and one holding a datetime that is not RFC 3339 text
   with `BranchKeyError::RemoteFieldValue`. Generated keys hold finite floats of every bit pattern,
   signed zeros and subnormals included, and datetimes with whole-minute offsets.

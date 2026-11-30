@@ -61,7 +61,7 @@ impl SubscriptionHandle {
 
 /// Writes one batch of a subscription's rows straight into a server frame.
 ///
-/// Every row of a batch belongs to one concrete branch, chosen when the encoder is created. Rows
+/// Every row of a batch belongs to one branch, chosen when the encoder is created. Rows
 /// are checked against the frame limit as they are written, with room kept for the rest of the
 /// frame, so a batch whose rows were accepted always finishes. A refused row leaves unreferenced
 /// bytes behind that still fit the frame: finish the rows accepted before it, or discard the
@@ -87,7 +87,7 @@ impl SubscriptionRowsEncoder {
         })
     }
 
-    /// A batch of one concrete branch, whose key cells `write_key` writes in key order.
+    /// A batch of one branch, whose key cells `write_key` writes in key order.
     pub fn branched(
         subscription: SubscriptionHandle,
         limits: &SessionLimits,

@@ -811,12 +811,26 @@ release and a rotation ask the service under the one request identity their exec
 gives them, however often they resume, and record one outcome. A refusal by the service or by the
 cluster remains a `RequestFailed`.
 
+A node that has just become the leader applies everything its predecessors committed before a
+licensing command decides anything there. A command its client repeats, or the leader resumes, so
+finds its own earlier effects: a refresh asks from the decision the cluster holds, a release and a
+rotation find a rotation that already completed, and an activation finds that it is installed, also
+when a refresh replaced its decision since. A command whose admission is part of what the leader had
+not applied yet is completed from its record, and one whose outcome is part of it is answered from
+the record and changes nothing. A refusal by the cluster is the command's outcome only while the
+node leads the tenure it read its state in. After that, another leader's change may be all it
+reports, and the command is recovered or repeated as after any other loss of leadership.
+
 `REFRESH LICENSE` is not recorded under its reference. A node that cannot write as the leader, or
-whose leadership ends while it waits for the licensing service, answers it with `LeaderRedirect`,
-and the client repeats it. The repeat is a new refresh: it asks the licensing service again, from
-the decision the cluster holds by then, and the decision it commits supersedes any the service
-issued to the interrupted refresh. `ACTIVATE LICENSE` is answered with `LeaderRedirect` the same way
-until it is admitted, and its repeat under the same reference keeps its creation request identity.
+whose leadership ends while it catches up or waits for the licensing service, answers it with
+`LeaderRedirect`, and the client repeats it. The repeat is a new refresh: it asks the licensing
+service again, from the decision the cluster holds by then, and the decision it commits supersedes
+any the service issued to the interrupted refresh. `ACTIVATE LICENSE`, `RELEASE LICENSE` and
+`ROTATE LICENSE CLUSTER KEY` are answered with `LeaderRedirect` the same way when the leadership
+ends while they are prepared: while the node catches up or, for an activation, waits for the
+licensing service. That answer says nothing about an earlier attempt under the same reference. Once
+their admission is proposed, their outcome is unknown until it is learned under the reference. A
+repeated `ACTIVATE LICENSE` under the same reference keeps its creation request identity.
 
 For a WASM state reset, loss of Raft leadership during generation publication leaves the durable
 step applying under its original reference. The request can wait for recovery or answer
@@ -1531,7 +1545,7 @@ the value nor its nullness. A null in a nullable field is `NullCell`; a list ele
 or redacted. A null fixed array has no visible elements: physical child nulls masked by its Arrow
 validity are not encoded.
 
-A frame holds rows of one concrete branch. Its branch key is written once per frame, with sensitive
+A frame holds rows of one branch. Its branch key is written once per frame, with sensitive
 key fields redacted, and is absent exactly when the relay is unbranched. The encoder groups the
 selected rows of a relay batch into runs of adjacent rows with the same branch key, so interleaved
 branches produce one frame per run.
@@ -2606,7 +2620,7 @@ The protocol guarantees:
 - **Responsive control.** Replies and session events are never queued behind subscription rows, and
   a command waiting for its completion boundary delays no concurrent request.
 - **Typed rows.** A Row frame carries every value with its declared type and nullability, withholds
-  every sensitive value, and names its concrete branch. Its schema precedes it, and no row of a
+  every sensitive value, and names its branch. Its schema precedes it, and no row of a
   redefined relay reaches a subscription announced under the earlier definition.
 - **Named losses.** A subscription reports the rows the server skipped, the rows a `DROPPING`
   subscription discarded before its next rows, and its end. The Rust client and its bindings also
@@ -2815,19 +2829,33 @@ It names the domain, and its `ending` is `StopCompleted`, or `StopEnforced` with
 enforced the stop: an operator's, by its execution reference, or the licensing stop's. `nodes` lists
 every node that ran the domain, in ascending name order. Each is either `ReportedStopCuts`, with every
 `StopCut` its teardown made, empty when it cut nothing, or `UnreportedStopCuts`
-when the node left or restarted before its report was collected. An entity that held work in several
-states of motion, such as a publish on the wire beside records waiting for the next flush, has a cut
-of the same kind for each, so cuts of one kind do not add up to a number of records. Every request
-that joined one stop receives the same report. A `STOP` that was refused, cancelled or withdrawn
-carries none.
+when the node left or restarted before its report was collected. The cuts of a node are listed in
+ascending order of their entity's kind's text and name and then of their `StopCutKind`, an entity
+and a kind at most once and never with a count of zero. Every request that joined one stop receives
+the same report. A `STOP` that was refused, cancelled or withdrawn carries none.
+
+`StopCutKind` first names the states of motion work was cut in: `NodeWorkInMotion` counts the
+steps a node had in hand and the batches it had queued, collected or buffered for a route,
+`RelayBatchesInMotion` the batches a relay was still delivering, `RelayAdmitting` a relay that took a
+batch as its node looked at what the domain held, `EmitterRecordsInMotion` the records an emitter
+held to publish, the records of a publish on the wire included, and `PublishOnTheWire` the publish
+attempts on the wire. An enforced stop can carry each of them, and a completed one
+`RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its drain had rested. The
+other kinds are held work that has no saved form yet and an ingestor's discarded pause buffer. Each
+kind names what its count is, and the counts of the states of motion overlap: one record whose
+publish is on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one
+`PublishOnTheWire`. A reader reports each count under its own kind and never adds the counts of
+different kinds together. [Stopping A Domain](domains-and-time.md#stopping-a-domain) owns what each
+state counts.
 
 The message of either answer is rendered from the same value, so a client reads the tables and shows
 the message. Every entity and node name, domain and execution reference is validated as the
 vocabulary spells it, and the receiver refuses an undeclared kind, an ending or a node without its
-union value, and a list that repeats an entry or leaves its declared order. The `DROP` entry of the
-[statement catalog](plexus-overview.md#statement-catalog) owns what a drop discards, and [Stopping A
-Domain](domains-and-time.md#stopping-a-domain) what a stop cuts. Counts use unsigned 64-bit integers,
-and large reports use the ordinary reply-transfer and `ReplyTooLarge` contracts.
+union value, a cut of nothing, and a list that repeats an entry or leaves its declared order. The
+`DROP` entry of the [statement catalog](plexus-overview.md#statement-catalog) owns what a drop
+discards, and [Stopping A Domain](domains-and-time.md#stopping-a-domain) what a stop cuts. Counts use
+unsigned 64-bit integers, and large reports use the ordinary reply-transfer and `ReplyTooLarge`
+contracts.
 
 ## State Inspection Envelope
 

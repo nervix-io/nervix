@@ -1801,7 +1801,7 @@ mod tests {
         };
         let fingerprint = |tenant: &str| {
             string_branch_key("tenant", tenant)
-                .assured("a tenant names a concrete branch")
+                .assured("a tenant names a branch")
                 .fingerprint()
         };
         assert_eq!(

@@ -2,7 +2,7 @@
 //!
 //! A row renders as one compact JSON object holding its present fields in field-name order. A null
 //! field is left out, and a sensitive field renders as the string `"<masked>"`, because its value
-//! never leaves the server. The row of a branched relay is prefixed with the concrete branch key,
+//! never leaves the server. The row of a branched relay is prefixed with the branch key,
 //! as `key=<object> payload=<object>`, the key object holding its fields in key order. Datetimes
 //! render in RFC 3339, durations as a string in their Plexus literal form such as `"1h 30m"`, bytes
 //! as padded standard base64, and floats as the shortest JSON number that reads back as the same

@@ -441,7 +441,7 @@ mod tests {
         let alpha = request(tenant("alpha"), WasmStateGeneration::FIRST);
 
         let WasmStateResetTarget::Branch(fields) = alpha.target() else {
-            panic!("a branched request must select its own concrete branch");
+            panic!("a branched request must select its own branch");
         };
         assert_eq!(
             BranchKey::from_remote_key(fields).expect("the selected key must decode"),

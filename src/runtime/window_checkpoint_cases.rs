@@ -1,7 +1,7 @@
 //! Bounded choices shared by the window checkpoint representation properties.
 //!
 //! Layer: harness.
-//! - **Owns.** Valid checkpoint limits, row and removal counts, and typed concrete branch keys.
+//! - **Owns.** Valid checkpoint limits, row and removal counts, and typed branch keys.
 //! - **Depends on.** Runtime branch values, vocabulary timestamps and the execution configuration.
 //! - **Must not know.** Graph placement, checkpoint publication or node lifecycle policy.
 

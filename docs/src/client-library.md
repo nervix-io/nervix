@@ -262,9 +262,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 A subscription delivers typed rows against the schema its subscribe reply announced. A cell is a
 `wire::CellView` of its field's exact type: a `DATETIME` is a `Timestamp`, and a `DURATION` a
 `DurationValue`, whose `nanoseconds()` is its signed 64-bit count.
-`SubscriptionRowsEvent::display_lines()` renders each row as one JSON object, prefixed with its
-concrete branch key as `key=<object> payload=<object>` on a branched relay; a sensitive field reads
-`"<masked>"`, and a duration its literal, such as `"1h 30m"`. The other subscription events report
+`SubscriptionRowsEvent::display_lines()` renders each row as one JSON object. On a branched relay,
+it prefixes the row with its branch key as `key=<object> payload=<object>`. A sensitive field reads
+`"<masked>"`, and a duration reads as its literal, such as `"1h 30m"`. The other subscription events report
 rows a dropping subscription could not deliver, rows it skipped, and the end of the subscription
 with its reason: `RelayChanged` when the relay was redefined, so the announced schema no longer
 describes its rows, or `RelayRemoved` when the relay or its domain no longer exists. The end is the
@@ -701,8 +701,11 @@ that runs on nodes.
 
 `CommandOutcome::stop_report` says how the stop a `STOP` requested ended. Its `StopEnding` is
 `Completed`, or `Enforced` by a `StopRequestId`: an operator's execution reference or the licensing
-stop. Its `teardown` maps every node that ran the domain to the `StopCut`s its teardown made, or to
-`NodeStopReport::Unreported`. `StopCutKind::reason` says why a kind is cut. The field is `None` for
+stop. Its `teardown` maps every node that ran the domain to the `StopCuts` its teardown made, or to
+`NodeStopReport::Unreported`. `StopCuts` holds one count for each entity and `StopCutKind`, in their
+order, and `StopCuts::list` gives each as a `StopCut`. `StopCutKind::reason` says why a kind is cut.
+The kinds that name a state of motion, such as a publish on the wire, count their own state and
+overlap, so counts of different kinds do not add up to a number of records. The field is `None` for
 every other command, and for a `STOP` that was refused or cancelled.
 
 The outcome's message renders the same values, so a program reads the fields and shows the message.

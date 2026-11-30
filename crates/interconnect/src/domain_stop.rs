@@ -16,7 +16,7 @@
     )
 )]
 
-use nervix_models::{CoordinationIdentity, DomainName, NodeRef, StopCut};
+use nervix_models::{CoordinationIdentity, DomainName, NodeRef, StopCuts};
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{InterconnectRequest, PoolClass, RemoteOperationFailure, RequestSubquota};
@@ -163,7 +163,7 @@ pub enum StopReportAnswer {
     /// The node holds no report for that stop: it restarted, or never ran the domain.
     Unknown,
     /// Every cut of the node's teardown; empty when it cut nothing.
-    Reported(Vec<StopCut>),
+    Reported(StopCuts),
 }
 
 /// The report the leader's stop owner collects from a node once the stop ended.
