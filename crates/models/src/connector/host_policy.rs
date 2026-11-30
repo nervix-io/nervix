@@ -13,7 +13,8 @@
 //! An entity declares one policy for all of its ingestors. The host's one composition path reads it
 //! through the kind its connector declares, so no composer decides any of it a second time, and the
 //! capability matrix renders the same declaration. What a statement chooses, such as its delivery
-//! mode, its quiesce mode or its `EVERY`, stays with the statement.
+//! mode, its quiesce mode or its `EVERY`, stays with the statement. A policy says nothing about an
+//! intake the node has no place for, because every entity's intake waits for one.
 
 #![cfg_attr(
     nervix_lint,
@@ -281,8 +282,8 @@ impl QuiescedIntake {
     ///
     /// A poll's messages, a request and a session's batch always pass through the control. The
     /// broker loop's input does only where the entity declares a mode in which the loop keeps
-    /// reading, `BUFFER` or `DROP`: an entity that only suspends reads nothing more, and its
-    /// transport alone can present again what it had read.
+    /// reading, `BUFFER` or `DROP`: an entity that only suspends reads nothing more, and what it
+    /// had already read is dispatched, never dropped.
     pub const fn of(drive: IngestorDrive, quiesce: &[DeclaredQuiesce]) -> Self {
         match drive {
             IngestorDrive::Reads { .. } => {}

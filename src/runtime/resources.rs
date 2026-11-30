@@ -399,7 +399,7 @@ impl Runtime {
         self.resolve_client_config_with_template_vars(domain, mount, config, BTreeMap::default())
     }
 
-    pub(crate) fn resolve_client_config_with_instance(
+    fn resolve_client_config_with_instance(
         &self,
         domain: &DomainName,
         mount: Option<&ClientResourceMount>,

@@ -7,6 +7,10 @@
 //! - **Depends on.** The production composition path, broker loop, ingestor host and quiesce
 //!   control, the composing-node fixture, the scripted connectors and Shuttle.
 //! - **Must not know.** Broker drivers, relays or a cluster.
+//!
+//! Shuttle's sleeps take no time, so an ingest group's idle flush follows its intake at once in
+//! every execution. When an intake leaves its group is therefore not among what these checks hold;
+//! the unit tests of the same path hold it on a paused clock.
 
 #![cfg_attr(
     nervix_lint,
@@ -15,11 +19,11 @@
 
 use nervix_connector_fake::{
     FakeIngestor, FakeIngestorEntity, FakeKafkaTopic, FakeMqttTopic, FakeNatsSubject,
-    FakeWebsocketsConnection,
+    FakeWebsocketsConnection, IngestorObservations,
 };
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{IngestQuiesceMode, IngestQuiesceOverflow};
-use nervix_primitives::time::{clear_triggers, trigger_timeouts};
+use nervix_primitives::sync::blocking::Mutex;
 
 use super::{
     super::*,
@@ -29,12 +33,8 @@ use super::{
 
 const JOIN: &str = "the unit runs until the check stops it";
 
-/// How many turns the check gives the unit to account for what its connector read.
+/// How many turns the check gives the unit to reach what the check waits for.
 const ACCOUNTING_TURNS: usize = 1024;
-
-/// The label of the task whose open ingest group the check's clock flushes once it is idle.
-#[derive(Clone, Debug)]
-struct ComposedUnit;
 
 /// What a pause does with a payload the unit reads while the pause is in force.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,15 +47,22 @@ enum Takes {
     Dispatches,
 }
 
-/// One declared policy and the pause that meets it.
+/// When a pause engages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Engages {
+    /// As the unit starts.
+    AtStart,
+    /// Once the unit reads its transport, so it meets what the unit has read and not taken in.
+    OnceReading,
+}
+
+/// The delivery mode of one unit and the pause that meets it.
 #[derive(Clone, Copy, Debug)]
 struct Pause {
     mode: FakeMode,
     takes: Takes,
+    engages: Engages,
     cause: IngestorQuiesceCause,
-    /// Whether an intake nothing is acknowledged for leaves its ingest group at once, so nothing the
-    /// unit took in waits for the group's idle flush.
-    flushes_each: bool,
 }
 
 impl Pause {
@@ -76,6 +83,7 @@ impl Pause {
 struct Accounting {
     node: ComposingNode,
     quiesce: Arc<IngestorQuiesceControl>,
+    observations: Arc<Mutex<IngestorObservations>>,
     pause: Pause,
     delivered: Vec<i64>,
 }
@@ -86,64 +94,72 @@ impl Accounting {
         self.quiesce.counters().dropped_total.arch_into()
     }
 
-    /// Gives the unit turns, acknowledging what it delivers, until `accounted` holds.
-    async fn until(&mut self, accounted: impl Fn(&Self) -> bool) {
+    /// Whether the unit has asked its transport for input.
+    fn has_read(&self) -> bool {
+        !self.observations.lock().requests.is_empty()
+    }
+
+    /// Whether the unit has suspended its transport.
+    fn has_suspended(&self) -> bool {
+        self.observations.lock().suspends > 0
+    }
+
+    /// Gives the unit turns, acknowledging what it delivers, until `reached` holds.
+    async fn until(&mut self, reached: impl Fn(&Self) -> bool) {
         let mut turns = 0;
         loop {
             nervix_primitives::task::consume_budget().await;
             self.delivered.extend(self.node.delivered_now());
-            if accounted(self) {
+            if reached(self) {
                 return;
             }
             turns += 1;
             assert!(
                 turns < ACCOUNTING_TURNS,
-                "the unit did not account for what its connector read: {:?}, {:?}, {:?}",
+                "the unit did not reach what the check waits for: {:?}, {:?}, {:?}",
                 self.pause,
                 self.delivered,
                 self.quiesce.counters()
             );
-            if self.pause.mode == FakeMode::NoAck && !self.pause.flushes_each {
-                // The group's idle flush is the only timer a unit that acknowledges nothing runs.
-                trigger_timeouts(|labels| labels.get::<ComposedUnit>().is_some());
-            }
             nervix_primitives::task::yield_now().await;
         }
     }
 }
 
 /// A unit of `E`, composed through the production path. Its transport delivers one payload while a
-/// pause engages at any point, and a second one once the pause is in force.
+/// pause engages, and a second one once the pause is in force. The pause lasts until the unit has
+/// met it: until it has accounted for both payloads or, where the entity only suspends, until it
+/// has suspended its transport.
 ///
 /// The pause meets the second payload as the entity declares: nothing of it reaches the graph until
 /// the pause is released, if it ever does, unless the entity only suspends. Every payload is
 /// delivered exactly once and in order or, under a pause that drops, counted as dropped, and nothing
 /// stays retained.
 fn a_pause_meets_a_composed_unit<E: FakeIngestorEntity>(pause: Pause) {
-    // Timeout triggers are thread-local rather than per execution, so every execution starts
-    // without the trigger an earlier one registered.
-    clear_triggers();
     shuttle::future::block_on(async move {
         let node = ComposingNode::resolving().await;
         let quiesce = node.quiesce(pause.quiesce_mode());
         let (messages, receiver) = mpsc::channel(2);
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let plan = FakeStartPlan::<E, BrokerLoop>::opening(FakeIngestor::new(receiver))
-            .in_mode(pause.mode);
+        let connector = FakeIngestor::new(receiver);
+        let observations = connector.observations.clone();
+        let plan = FakeStartPlan::<E, BrokerLoop>::opening(connector).in_mode(pause.mode);
         let start = node.compose(plan).await;
         let HostedUnit { instance, host } =
             node.host::<FakeStartPlan<E, BrokerLoop>>(start, quiesce.clone(), shutdown_rx.clone());
-        let unit = nervix_primitives::task::spawn(async move {
-            shuttle::current::set_label_for_task(shuttle::current::me(), ComposedUnit);
-            instance.start(host, shutdown_rx).await;
-        });
+        let unit = nervix_primitives::task::spawn(instance.start(host, shutdown_rx));
         let mut accounting = Accounting {
             node,
             quiesce: quiesce.clone(),
+            observations,
             pause,
             delivered: Vec::new(),
         };
 
+        match pause.engages {
+            Engages::AtStart => {}
+            Engages::OnceReading => accounting.until(Accounting::has_read).await,
+        }
         let delivering = nervix_primitives::task::spawn(async move {
             messages
                 .send(message(1))
@@ -177,7 +193,7 @@ fn a_pause_meets_a_composed_unit<E: FakeIngestorEntity>(pause: Pause) {
                     .await;
                 assert!(!accounting.delivered.contains(&2), "{pause:?}");
             }
-            Takes::Dispatches => {}
+            Takes::Dispatches => accounting.until(Accounting::has_suspended).await,
         }
         quiesce.release(pause.cause);
         accounting
@@ -211,15 +227,17 @@ fn explore<E: FakeIngestorEntity>(pauses: &[Pause]) {
 }
 
 /// The pauses of an entity whose quiesce buffers or drops what keeps arriving, in `mode`.
-fn deciding_pauses(mode: FakeMode, flushes_each: bool) -> Vec<Pause> {
+fn deciding_pauses(mode: FakeMode) -> Vec<Pause> {
     let mut pauses = Vec::new();
     for takes in [Takes::Retains, Takes::Drops] {
-        pauses.push(Pause {
-            mode,
-            takes,
-            cause: IngestorQuiesceCause::EntityHold,
-            flushes_each,
-        });
+        for engages in [Engages::AtStart, Engages::OnceReading] {
+            pauses.push(Pause {
+                mode,
+                takes,
+                engages,
+                cause: IngestorQuiesceCause::EntityHold,
+            });
+        }
     }
     pauses
 }
@@ -228,20 +246,21 @@ fn deciding_pauses(mode: FakeMode, flushes_each: bool) -> Vec<Pause> {
 /// ingest group.
 #[test]
 fn shuttle_a_pause_decides_on_what_a_composed_unit_of_a_buffering_entity_read() {
-    explore::<FakeNatsSubject>(&deciding_pauses(FakeMode::NoAck, false));
+    explore::<FakeNatsSubject>(&deciding_pauses(FakeMode::NoAck));
 }
 
 /// An entity that also flushes after every intake.
 #[test]
 fn shuttle_a_pause_decides_on_what_a_composed_unit_that_flushes_each_intake_read() {
-    explore::<FakeWebsocketsConnection>(&deciding_pauses(FakeMode::NoAck, true));
+    explore::<FakeWebsocketsConnection>(&deciding_pauses(FakeMode::NoAck));
 }
 
 /// An entity that flushes after every intake of an acknowledging mode alone, in both its modes.
 #[test]
 fn shuttle_a_pause_decides_on_what_a_composed_unit_of_an_acknowledging_entity_read() {
-    explore::<FakeMqttTopic>(&deciding_pauses(FakeMode::NoAck, false));
-    explore::<FakeMqttTopic>(&deciding_pauses(FakeMode::AckSequential, true));
+    for mode in [FakeMode::NoAck, FakeMode::AckSequential] {
+        explore::<FakeMqttTopic>(&deciding_pauses(mode));
+    }
 }
 
 /// An entity that only suspends loses nothing it had read, not even to memory pressure, whose
@@ -257,8 +276,8 @@ fn shuttle_a_pause_dispatches_what_a_composed_unit_of_a_suspending_entity_read()
             pauses.push(Pause {
                 mode,
                 takes: Takes::Dispatches,
+                engages: Engages::OnceReading,
                 cause,
-                flushes_each: false,
             });
         }
     }

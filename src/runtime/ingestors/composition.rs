@@ -245,7 +245,13 @@ where
     fn of(plan: &P) -> Self {
         let declared = const {
             match P::Connector::KIND.capabilities().host.drive {
-                IngestorDrive::Polls(polls) => polls,
+                IngestorDrive::Polls(polls) => {
+                    assert!(
+                        polls.batch.most_messages(u64::MAX) > 0,
+                        "an intake batch of an entity the host polls holds a message"
+                    );
+                    polls
+                }
                 IngestorDrive::Reads { .. } | IngestorDrive::Requests | IngestorDrive::Sessions => {
                     panic!(
                         "the paced loop runs an entity whose declared policy has the host poll it"
