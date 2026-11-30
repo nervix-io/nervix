@@ -37,7 +37,6 @@ Feature: Conditional expressions
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION calculate
         FROM calculations
@@ -49,7 +48,7 @@ Feature: Conditional expressions
             ELSE 0
           END
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO calculation_errors
+          ON ANY ERROR SEND TO calculation_errors
             SET source_id = input.id,
                 error_code = error.class;
       CREATE SUBSCRIPTION calculated_subscription TO calculated;
@@ -108,7 +107,6 @@ Feature: Conditional expressions
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR conditional_window
         FROM conditional_samples
@@ -119,8 +117,7 @@ Feature: Conditional expressions
           SET result = CASE
             WHEN COUNT(input.value) > 1 THEN SUM(input.value)
             ELSE 0
-          END
-          ON MESSAGE ERROR LOG;
+          END;
       CREATE SUBSCRIPTION conditional_summaries_subscription TO conditional_summaries;
       START;
       """
@@ -187,7 +184,6 @@ Feature: Conditional expressions
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION project_conditionals
         FROM conditional_inputs
@@ -209,8 +205,7 @@ Feature: Conditional expressions
                 WHEN input.kind = "a" THEN 1
               END
           WHERE IF input.active THEN TRUE ELSE FALSE END
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION conditional_outputs_subscription TO conditional_outputs;
       START;
       """
@@ -281,7 +276,6 @@ Feature: Conditional expressions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_texts
         FROM routed_texts
@@ -294,7 +288,7 @@ Feature: Conditional expressions
             ELSE 0
           END
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO routed_text_errors
+          ON ANY ERROR SEND TO routed_text_errors
             SET source_id = input.id,
                 error_message = error.message;
       CREATE SUBSCRIPTION routed_results_subscription TO routed_results;
@@ -406,7 +400,6 @@ Feature: Conditional expressions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION decide_support
         FROM support_requests
@@ -417,8 +410,7 @@ Feature: Conditional expressions
             WHEN input.kind = 'check' THEN udf::supported(input.text)
             ELSE false
           END
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION support_decisions_subscription TO support_decisions;
       START;
       """
@@ -488,7 +480,6 @@ Feature: Conditional expressions
               )
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION routed_notes_subscription TO routed_notes;
       START;

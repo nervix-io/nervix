@@ -11,18 +11,18 @@ module RubySuite
       completed("CREATE CLIENT PRODUCER INGESTOR #{prefix}_in FROM SCHEMA suite_row " \
                 'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ' \
                 "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{prefix}_readings INHERIT ALL UNPARAMETRIZED " \
-                'FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;')
+                'FLUSH IMMEDIATE ON GENERAL ERROR LOG;')
       # The divisor is always zero, so the junction's route fails every row it receives.
       completed("CREATE JUNCTION #{scorer} FROM #{prefix}_readings UNPARAMETRIZED TO #{prefix}_ratios " \
                 'INHERIT ALL SET amount = input.amount / (input.amount - input.amount) ' \
-                'FLUSH IMMEDIATE ON MESSAGE ERROR LOG;')
+                'FLUSH IMMEDIATE;')
       # A notice reaches only the sessions open when it is published, so this session was opened
       # before the row is submitted.
       writing = producer(session, "#{prefix}_in")
       # ANCHOR: runtime_notice
       submission = writing.submit(build(writing.schema, 401), cancel: RubySuite.deadline)
       settled = writing.rejoin(submission, cancel: RubySuite.deadline)
-      # The route's ON MESSAGE ERROR LOG fails the row's submission and reports its error.
+      # The route's fails the row's submission and reports its error.
       assert_equal NX::SubmissionResult::PROCESSING_FAILED, settled.result
       assert_equal NX::ProcessingFailure::REJECTED, settled.failure
       token = RubySuite.deadline

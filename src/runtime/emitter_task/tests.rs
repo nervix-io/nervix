@@ -67,7 +67,8 @@ fn batch_context<'a>(
         node,
         output_metrics,
         interactions: &context.interactions,
-        error_policies: &context.error_policies,
+        error_arms_read_rows: false,
+        general_error_policy: &context.general_error_policy,
         source_filters,
         filter_map: None,
         ordering_group: None,
@@ -882,7 +883,7 @@ async fn emitter_host_delegates_runtime_services_and_general_error_policy() {
     );
 
     let mut ignored_context = emitter_context();
-    ignored_context.error_policies.general = GeneralErrorPolicy::Ignore;
+    ignored_context.general_error_policy = GeneralErrorPolicy::Ignore;
     let (ignored_acks, ignored_completion) = AckSet::root();
     ignored_context.emitter_host().handle_general_error(
         &EmitterRecordAcknowledgements::new(ignored_acks),
@@ -1277,19 +1278,8 @@ fn emitter_outcomes_follow_both_failure_owners_and_end_with_the_task_binding() {
     observed("value=0");
 }
 
-/// An error-route policy that sends every message error to the relay `failed_values`.
-fn sending_to_an_error_relay() -> ErrorPolicies {
-    ErrorPolicies {
-        message: MessageErrorPolicy::Dlq {
-            relay: RelayName::parse("failed_values").expect("a valid relay name"),
-            assignments: Vec::new(),
-        },
-        ..ErrorPolicies::handled_by_log()
-    }
-}
-
 #[test]
-fn an_emitter_keeps_what_its_error_route_reads_only_when_it_sends_to_an_error_relay() {
+fn an_emitter_keeps_what_its_error_arms_read_of_a_row_only_when_they_read_rows() {
     let context = emitter_context();
     let routing = DomainRouting::new(DomainRoutingSnapshot::default());
     let mut routing = DomainRoutingCache::new(routing.shared());
@@ -1312,10 +1302,10 @@ fn an_emitter_keeps_what_its_error_route_reads_only_when_it_sends_to_an_error_re
             )
             .expect("one source row for the one published row")
             .rejected_record_input(0)
-            .expect("the published row has what its error route reads")
+            .expect("the published row has what its error arms read")
     };
 
-    // LOG reads only the error, so the emitter keeps nothing more than the row it publishes.
+    // Arms that read only the error keep nothing more than the row the emitter publishes.
     {
         let logging = batch_context(
             &context,
@@ -1334,9 +1324,8 @@ fn an_emitter_keeps_what_its_error_route_reads_only_when_it_sends_to_an_error_re
         assert!(input.materialized_state.is_empty());
     }
 
-    let policies = sending_to_an_error_relay();
     let sending = EmitterBatchContext {
-        error_policies: &policies,
+        error_arms_read_rows: true,
         ..batch_context(
             &context,
             &mut routing,
@@ -1350,7 +1339,7 @@ fn an_emitter_keeps_what_its_error_route_reads_only_when_it_sends_to_an_error_re
     assert_eq!(
         input.record.value("value").expect("readable value"),
         Some(RuntimeValue::I64(7)),
-        "an error route that sends to a relay reads the source row"
+        "an error arm that sends to a relay reads the source row"
     );
     assert!(input.partial_output.is_some());
     assert_eq!(input.materialized_state, state);
@@ -1380,9 +1369,8 @@ async fn a_failed_batch_missing_its_kept_source_rows_follows_the_general_error_p
     let output_metrics = output_metrics(&context);
     let node = ModelName::from(&context.emitter);
     let source_filters = HashMap::default();
-    let policies = sending_to_an_error_relay();
     let batch_context = EmitterBatchContext {
-        error_policies: &policies,
+        error_arms_read_rows: true,
         ..batch_context(
             &context,
             &mut routing,

@@ -182,7 +182,6 @@ Feature: Cross-language client conformance
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -601,7 +600,6 @@ Feature: Cross-language client conformance
           INHERIT ALL
           PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER typed_out FROM typed_rows
         TO SCHEMA typed_out_row
@@ -609,8 +607,7 @@ Feature: Cross-language client conformance
         INHERIT ALL EXCEPT secret
         SET secret = leak_sensitive(input.secret), echo = input.id
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And the gRPC endpoint of node "node-1" is forwarded from fixture address "127.0.0.1"

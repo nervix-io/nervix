@@ -35,7 +35,6 @@ Feature: Domain metrics
         PARAMETRIZED BY by_domain_metrics_source
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR domain_metrics_dedup FROM domain_metrics_raw
         DEDUPLICATE ON input.transaction_id
@@ -43,8 +42,7 @@ Feature: Domain metrics
         PARAMETRIZED BY by_domain_metrics_source
         TO domain_metrics_deduped
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
@@ -53,7 +51,6 @@ Feature: Domain metrics
         CREATE ZEROMQ PUSH EMITTER domain_metrics_emitter FROM domain_metrics_deduped TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING transaction_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """

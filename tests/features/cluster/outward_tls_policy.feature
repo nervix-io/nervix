@@ -59,8 +59,7 @@ Feature: Committed outward TLS algorithm policy
       CREATE HTTP ENDPOINT INGESTOR policy_ingestor
         FROM policy_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING policy_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT policy_client MOUNT policy_tls VERSION 1 CONFIG {
         'endpoint' = '{{http_receiver.policy_peer}}', 'timeout_ms' = 5000,
         'tls_ca_file' = '{{policy_tls}}/ca.pem'
@@ -68,7 +67,7 @@ Feature: Committed outward TLS algorithm policy
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO policy_client METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Given constructions of emitter "published" are observed
     When these Plexus commands are executed

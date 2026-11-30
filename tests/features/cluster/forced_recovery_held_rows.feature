@@ -46,7 +46,6 @@ Feature: Rows a route holds on a live node survive a forced recovery elsewhere i
         INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR acknowledged_ingestor
         FROM acknowledged_ingress MODE ACK MAX 8 ACK TIMEOUT 5m
@@ -55,7 +54,6 @@ Feature: Rows a route holds on a live node survive a forced recovery elsewhere i
         INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events
         FROM incoming_events
@@ -64,12 +62,10 @@ Feature: Rows a route holds on a live node survive a forced recovery elsewhere i
           INHERIT ALL
           SET route = "immediate"
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO delayed_events
           INHERIT ALL
           SET route = "delayed"
-          FLUSH EACH 40s MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 40s MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION delayed_events_subscription TO delayed_events;
       START;
       RELOCATE RELAY incoming_events ONTO NODE node-1 IGNORE PREFERENCES;

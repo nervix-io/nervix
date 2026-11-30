@@ -475,7 +475,7 @@ A float field writes the float nearest to the value, and only when it reads back
 same nanoseconds: 100 milliseconds under `SECONDS` is `0.1`, while a `NANOS` float refuses a value
 past about 104 days, which no float holds to the nanosecond. `ISO8601` and `NANOS` carry every
 value, so they take no rounding word. A row the rule refuses is an encode failure of that row, which
-the emitter's `ON MESSAGE ERROR` policy handles like any row it cannot encode.
+the emitter's error arms handle like any row it cannot encode.
 
 Reading converts exactly or refuses the payload: an integer is that many units, and a float is the
 whole number of nanoseconds it names, so `0.1` under `SECONDS` is 100 milliseconds and

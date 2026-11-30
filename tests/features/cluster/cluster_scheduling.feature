@@ -68,19 +68,19 @@ Feature: Cluster scheduling
       CREATE RELAY stage_12 SCHEMA event PARAMETRIZED BY by_event;
       CREATE VHOST edge random-scheduler-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT event_endpoint ON edge PATH '/events';
-      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO stage_0 INHERIT ALL PARAMETRIZED BY by_event SET id = message.id FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE DEDUPLICATOR hop_1 FROM stage_0 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_1 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE DEDUPLICATOR hop_2 FROM stage_1 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_2 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE DEDUPLICATOR hop_3 FROM stage_2 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_3 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE DEDUPLICATOR hop_4 FROM stage_3 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_4 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE DEDUPLICATOR hop_5 FROM stage_4 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_5 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE DEDUPLICATOR hop_6 FROM stage_5 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_6 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE DEDUPLICATOR hop_7 FROM stage_6 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_7 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE DEDUPLICATOR hop_8 FROM stage_7 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_8 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE DEDUPLICATOR hop_9 FROM stage_8 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_9 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE DEDUPLICATOR hop_10 FROM stage_9 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_10 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE DEDUPLICATOR hop_11 FROM stage_10 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_11 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE DEDUPLICATOR hop_12 FROM stage_11 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_12 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO stage_0 INHERIT ALL PARAMETRIZED BY by_event SET id = message.id FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE DEDUPLICATOR hop_1 FROM stage_0 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_1 INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR hop_2 FROM stage_1 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_2 INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR hop_3 FROM stage_2 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_3 INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR hop_4 FROM stage_3 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_4 INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR hop_5 FROM stage_4 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_5 INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR hop_6 FROM stage_5 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_6 INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR hop_7 FROM stage_6 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_7 INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR hop_8 FROM stage_7 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_8 INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR hop_9 FROM stage_8 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_9 INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR hop_10 FROM stage_9 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_10 INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR hop_11 FROM stage_10 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_11 INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR hop_12 FROM stage_11 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_12 INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION final_stage TO stage_12;
       START;
       SHOW CLUSTER STATUS;
@@ -210,7 +210,6 @@ Feature: Cluster scheduling
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR passthrough FROM notifications
@@ -219,8 +218,7 @@ Feature: Cluster scheduling
         PARAMETRIZED BY by_kafka_notifications
         TO forwarded_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       START;
       """
@@ -272,7 +270,6 @@ Feature: Cluster scheduling
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then within "15s" node "node-2" eventually reports describe relay as "not exists"
@@ -344,7 +341,6 @@ Feature: Cluster scheduling
         PARAMETRIZED BY by_source_logs
         SET id = message.id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR remote_deduplicator FROM incoming_logs
@@ -355,11 +351,9 @@ Feature: Cluster scheduling
         INHERIT ALL
         WHERE level = "error"
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         TO routed_logs
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       START;
 
@@ -446,7 +440,6 @@ Feature: Cluster scheduling
         PARAMETRIZED BY by_source_logs
         SET id = message.id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -472,8 +465,7 @@ Feature: Cluster scheduling
         PARAMETRIZED BY by_source_logs
         TO routed_logs
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And these Plexus commands are executed through the client on node "node-1"
       """
@@ -567,7 +559,6 @@ Feature: Cluster scheduling
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     Then within "15s" node "node-1" eventually reports describe relay as "not exists"
@@ -640,12 +631,10 @@ Feature: Cluster scheduling
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -706,7 +695,6 @@ Feature: Cluster scheduling
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -737,7 +725,6 @@ Feature: Cluster scheduling
       CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -873,7 +860,6 @@ Feature: Cluster scheduling
         PARAMETRIZED BY by_source_logs
         SET id = message.id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -899,8 +885,7 @@ Feature: Cluster scheduling
         PARAMETRIZED BY by_source_logs
         TO routed_logs
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And these Plexus commands are executed through the client on node "node-1"
       """

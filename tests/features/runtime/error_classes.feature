@@ -52,7 +52,6 @@ Feature: Error classes, the producing node and the outside system's code
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION scorer
         FROM readings
@@ -61,7 +60,7 @@ Feature: Error classes, the producing node and the outside system's code
           INHERIT ALL
           SET ratio = 10 / input.divisor
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO scoring_errors
+          ON ANY ERROR SEND TO scoring_errors
             SET tenant = input.tenant,
                 divisor = input.divisor,
                 error_class = error.class,
@@ -145,7 +144,6 @@ Feature: Error classes, the producing node and the outside system's code
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION scorer
         FROM readings
@@ -153,8 +151,7 @@ Feature: Error classes, the producing node and the outside system's code
         TO ratios
           INHERIT ALL
           SET ratio = 10 / input.divisor
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION ratios_subscription TO ratios;
       START;
       """

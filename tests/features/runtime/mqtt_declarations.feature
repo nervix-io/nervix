@@ -20,7 +20,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC INGESTOR intake
         FROM mqtt_main TOPIC '<filter>' INSTANCES 2 <subscription>
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR intake;
       """
@@ -35,7 +35,7 @@ Feature: MQTT TOPIC declarations
         MODE <publishing>
         ENCODE USING event_codec INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -76,7 +76,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC INGESTOR refused
         FROM mqtt_main TOPIC 'devices/+' <subscription>
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -142,7 +142,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC INGESTOR refused
         FROM mqtt_main TOPIC 'devices/+' <subscription>
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -175,7 +175,7 @@ Feature: MQTT TOPIC declarations
         FROM mqtt_main TOPIC 'devices/+' SESSION PERSISTENT QOS 2
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail
@@ -222,7 +222,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC INGESTOR refused
         FROM mqtt_main TOPIC '<filter>' SESSION CLEAN QOS 0 MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -258,7 +258,7 @@ Feature: MQTT TOPIC declarations
         TO mqtt_main TOPIC '<topic>'
         QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """
@@ -287,7 +287,7 @@ Feature: MQTT TOPIC declarations
       """
       CREATE MQTT TOPIC EMITTER refused FROM events TO mqtt_main TOPIC 'devices/orders'
         <publishing> ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """
@@ -320,7 +320,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC EMITTER publishing FROM events TO mqtt_main TOPIC 'devices/orders'
         QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail
       """

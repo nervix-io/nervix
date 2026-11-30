@@ -37,7 +37,6 @@ Feature: Session subscription delivery options
         PARAMETRIZED BY by_telemetry_http
         SET device = message.device
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION telemetry_subscription TO telemetry DROPPING BATCH SAMPLE RATE 0.0 WHERE active;
         START;
@@ -83,7 +82,6 @@ Feature: Session subscription delivery options
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 1s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION first_sample TO metrics BLOCKING BATCH SAMPLE RATE 0.5 WHERE value > 0;
       CREATE SUBSCRIPTION second_sample TO metrics BLOCKING BATCH SAMPLE RATE 0.5 WHERE value > 0;
@@ -134,7 +132,6 @@ Feature: Session subscription delivery options
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION ratio_subscription TO ratios WHERE reading / divisor > 0;
       START;
@@ -203,7 +200,6 @@ Feature: Session subscription delivery options
         PARAMETRIZED BY by_telemetry_http
         SET device = message.device
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION telemetry_subscription TO telemetry BLOCKING BATCH SAMPLE RATE 1.0 WHERE active;
         START;

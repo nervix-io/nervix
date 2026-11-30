@@ -21,10 +21,10 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR remembered FROM incoming
         DEDUPLICATE ON input.event_id, input.secret MAX TIME 1h PARAMETRIZED BY by_tenant
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_evidence TO unique_events;
       START;
       """
@@ -117,10 +117,10 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR retained FROM incoming
         WIDTH 3 MESSAGES 1h DURATION STEP 3 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant
-        TO summaries SET samples = COUNT(input.value), total = SUM(input.value), tag = FIRST(input.secret) ON MESSAGE ERROR LOG;
+        TO summaries SET samples = COUNT(input.value), total = SUM(input.value), tag = FIRST(input.secret);
       START;
       """
     And http payload is posted to node "node-1" with host "published-window-{{test_id}}.example.com" path "/events"
@@ -222,10 +222,10 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR remembered FROM incoming
         DEDUPLICATE ON input.event_id, input.secret MAX TIME 5s PARAMETRIZED BY by_tenant
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_evidence TO unique_events;
       START;
       """
@@ -277,10 +277,10 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR retained FROM incoming
         WIDTH 100 MESSAGES 1h DURATION STEP 100 MESSAGES MAX STATE SIZE 64MiB PARAMETRIZED BY by_tenant
-        TO summaries SET samples = COUNT(input.message) ON MESSAGE ERROR LOG;
+        TO summaries SET samples = COUNT(input.message);
       START;
       """
     And http payload for tenant "east" with a 524288 byte message is posted to host "paged-window-{{test_id}}.example.com" path "/events"
@@ -330,10 +330,10 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR retained FROM incoming
         WIDTH 100 MESSAGES 1h DURATION STEP 100 MESSAGES MAX STATE SIZE 64MiB PARAMETRIZED BY by_tenant
-        TO summaries SET samples = COUNT(input.message) ON MESSAGE ERROR LOG;
+        TO summaries SET samples = COUNT(input.message);
       START;
       """
     And http payload for tenant "east" with a 1048576 byte message is posted to host "sectioned-window-{{test_id}}.example.com" path "/events"

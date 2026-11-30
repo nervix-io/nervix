@@ -15,7 +15,7 @@ Feature: Transaction actual quiescence
         DEDUPLICATE ON input.key
         MAX TIME 10m
         UNPARAMETRIZED
-        TO actual_gate_outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO actual_gate_outgoing INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given client "owner" is connected to the leader node
@@ -93,7 +93,7 @@ Feature: Transaction actual quiescence
         DEDUPLICATE ON input.key
         MAX TIME 10m
         UNPARAMETRIZED
-        TO actual_entity_outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO actual_entity_outgoing INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given client "owner" is connected to the leader node
@@ -139,7 +139,7 @@ Feature: Transaction actual quiescence
         DEDUPLICATE ON input.key
         MAX TIME 10m
         UNPARAMETRIZED
-        TO actual_remote_outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO actual_remote_outgoing INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given client "owner" is connected to the leader node
@@ -213,7 +213,7 @@ Feature: Transaction actual quiescence
         DEDUPLICATE ON input.key
         MAX TIME 10m
         UNPARAMETRIZED
-        TO actual_partial_outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO actual_partial_outgoing INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given client "owner" is connected to the leader node

@@ -39,7 +39,7 @@ Feature: CLI completion offers the collection aggregates a window route can call
     And the CLI suggestion "COLLECT_ARRAY" applied to "CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET device = LAST(input.device), cpu_values = COLLECT_A|" yields "CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET device = LAST(input.device), cpu_values = COLLECT_ARRAY"
     When these Plexus commands are executed on the leader node
       """
-      CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET device = LAST(input.device), cpu_values = COLLECT_ARRAY(input.cpu) ON MESSAGE ERROR LOG;
+      CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET device = LAST(input.device), cpu_values = COLLECT_ARRAY(input.cpu);
       """
     And the CLI executes "SHOW CREATE WINDOW PROCESSOR history;" on node "{{leader}}"
     Then the CLI output contains "collect_array(input.cpu)"

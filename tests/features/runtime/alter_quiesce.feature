@@ -31,14 +31,12 @@ Feature: Model alteration quiesce classification
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER alter_out
         FROM alter_events
         TO alter_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING alter_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

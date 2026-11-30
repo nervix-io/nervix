@@ -27,11 +27,10 @@ Feature: Kafka record keys, timestamps and tombstones
         ON QUIESCE SUSPEND DECODE USING event_codec TIMESTAMP AT metadata.timestamp
         TO events INHERIT ALL SET event_time = metadata.timestamp
           PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR historical FROM events
         WIDTH 24h DURATION STEP 24h DURATION PARAMETRIZED BY by_tenant
-        TO summaries SET tenant = FIRST(input.tenant), total = SUM(input.value), first_time = FIRST(input.event_time)
-        ON MESSAGE ERROR LOG;
+        TO summaries SET tenant = FIRST(input.tenant), total = SUM(input.value), first_time = FIRST(input.event_time);
       CREATE SUBSCRIPTION observations TO summaries;
       """
     And these Kafka records are published to topic "event_time_{{test_id}}"
@@ -90,7 +89,7 @@ Feature: Kafka record keys, timestamps and tombstones
           SET key_hex = coalesce(hex_encode(metadata.key), 'absent'),
               record_time = metadata.timestamp, time_type = metadata.timestamp_type,
               tombstone = metadata.tombstone
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       """
@@ -141,7 +140,7 @@ Feature: Kafka record keys, timestamps and tombstones
         OFFSET BY CONSUMER GROUP 'tombstones_{{test_id}}' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING empty_codec
         TO events INHERIT ALL SET record_offset = metadata.offset, tombstone = metadata.tombstone
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       """
     And these Kafka records are published to topic "tombstones_{{test_id}}"
@@ -191,7 +190,7 @@ Feature: Kafka record keys, timestamps and tombstones
         ON QUIESCE SUSPEND DECODE USING reading_codec
         TO readings INHERIT ALL SET source = 'stamped', record_time = metadata.timestamp UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO refusals
+          ON ANY ERROR SEND TO refusals
             SET value = input.value, source = 'stamped', code = error.class,
               operation = error.operation, message = error.message
         ON GENERAL ERROR LOG;
@@ -201,7 +200,7 @@ Feature: Kafka record keys, timestamps and tombstones
         ON QUIESCE SUSPEND DECODE USING reading_codec TIMESTAMP AT metadata.timestamp
         TO readings INHERIT ALL SET source = 'timed' UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO refusals
+          ON ANY ERROR SEND TO refusals
             SET value = input.value, source = 'timed', code = error.class,
               operation = error.operation, message = error.message
         ON GENERAL ERROR LOG;
@@ -210,14 +209,14 @@ Feature: Kafka record keys, timestamps and tombstones
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING reading_codec
         TO readings INHERIT ALL SET source = 'typed', time_type = metadata.timestamp_type UNPARAMETRIZED
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR plain FROM source TOPIC 'stamps_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'plain_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING reading_codec
         TO readings INHERIT ALL SET source = 'plain' UNPARAMETRIZED
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION reading_observations TO readings;
       CREATE SUBSCRIPTION refusal_observations TO refusals;

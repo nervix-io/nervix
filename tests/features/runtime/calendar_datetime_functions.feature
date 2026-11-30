@@ -53,7 +53,6 @@ Feature: Calendar, time zone and formatted datetime functions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION localize_events
         FROM events
@@ -73,8 +72,7 @@ Feature: Calendar, time zone and formatted datetime functions
               offset_text = format_datetime('%FT%T%:z', input.occurred_at, '+05:30'),
               execution_date = format_datetime('%F %Z', now(), 'Asia/Tokyo'),
               execution_month = date_trunc('month', now(), 'Pacific/Auckland')
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION local_events_subscription TO local_events;
       START AT '2000-02-29T12:00:00Z' TIME RATE <time_rate>;
       """
@@ -170,7 +168,6 @@ Feature: Calendar, time zone and formatted datetime functions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION parse_strict_local_times
         FROM readings
@@ -179,7 +176,7 @@ Feature: Calendar, time zone and formatted datetime functions
           SET id = input.id,
               local_time = parse_datetime('%Y-%m-%d %H:%M:%S', input.local_text, 'America/New_York')
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO parse_errors
+          ON ANY ERROR SEND TO parse_errors
           SET input_id = input.id,
               route = 'strict',
               error_message = error.message;
@@ -190,7 +187,7 @@ Feature: Calendar, time zone and formatted datetime functions
           SET id = input.id,
               later_time = parse_datetime('%Y-%m-%d %H:%M:%S', input.local_text, 'America/New_York', 'later')
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO parse_errors
+          ON ANY ERROR SEND TO parse_errors
           SET input_id = input.id,
               route = 'later',
               error_message = error.message;
@@ -201,7 +198,7 @@ Feature: Calendar, time zone and formatted datetime functions
           SET id = input.id,
               logged_at = parse_datetime('%d/%b/%Y:%H:%M:%S %z', input.log_text)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO parse_errors
+          ON ANY ERROR SEND TO parse_errors
           SET input_id = input.id,
               route = 'logged',
               error_message = error.message;
@@ -270,8 +267,7 @@ Feature: Calendar, time zone and formatted datetime functions
         TO summaries
           SET value = date_trunc('day', input.occurred_at, 'Mars/Olympus_Mons'),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'date_trunc' requires its time zone to be a STRING literal"
       """
@@ -281,8 +277,7 @@ Feature: Calendar, time zone and formatted datetime functions
         TO summaries
           SET value = date_trunc('day', input.occurred_at, input.zone),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'date_bin' does not accept time unit 'month'"
       """
@@ -292,8 +287,7 @@ Feature: Calendar, time zone and formatted datetime functions
         TO summaries
           SET value = date_bin('month', 1, input.occurred_at, input.occurred_at),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'format_datetime' does not accept format '%Y-%q': unknown directive '%q' at byte 3"
       """
@@ -303,8 +297,7 @@ Feature: Calendar, time zone and formatted datetime functions
         TO summaries
           SET value = input.occurred_at,
               label = format_datetime('%Y-%q', input.occurred_at)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "values can be up to 270 bytes long, longer than the 256-byte limit"
       """
@@ -314,8 +307,7 @@ Feature: Calendar, time zone and formatted datetime functions
         TO summaries
           SET value = input.occurred_at,
               label = format_datetime('%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B', input.occurred_at)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'parse_datetime' does not accept format '%H:%M': it does not read a complete date"
       """
@@ -325,8 +317,7 @@ Feature: Calendar, time zone and formatted datetime functions
         TO summaries
           SET value = parse_datetime('%H:%M', input.text, 'UTC'),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'parse_datetime' does not accept format '%d.%m.%y': unknown directive '%y' at byte 6"
       """
@@ -336,8 +327,7 @@ Feature: Calendar, time zone and formatted datetime functions
         TO summaries
           SET value = parse_datetime('%d.%m.%y', input.text, 'UTC'),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'parse_datetime' format '%FT%T%:z' reads its UTC offset from the input, so it takes no time zone"
       """
@@ -347,8 +337,7 @@ Feature: Calendar, time zone and formatted datetime functions
         TO summaries
           SET value = parse_datetime('%FT%T%:z', input.text, 'UTC'),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'parse_datetime' format '%F %T' reads no UTC offset or Unix time from the input, so it requires a time zone"
       """
@@ -358,8 +347,7 @@ Feature: Calendar, time zone and formatted datetime functions
         TO summaries
           SET value = parse_datetime('%F %T', input.text),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'parse_datetime' does not accept disambiguation 'first'; expected one of compatible, earlier, later, reject"
       """
@@ -369,8 +357,7 @@ Feature: Calendar, time zone and formatted datetime functions
         TO summaries
           SET value = parse_datetime('%F %T', input.text, 'America/New_York', 'first'),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

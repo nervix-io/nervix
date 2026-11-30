@@ -205,8 +205,7 @@ mod tests {
     fn input_acknowledgement_clause() {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE REORDERER tested FROM incoming",
-            "BY input.value MAX TIME 1m UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH IMMEDIATE ON \
-             MESSAGE ERROR LOG",
+            "BY input.value MAX TIME 1m UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH IMMEDIATE",
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE REORDERER tested FROM incoming DETACHED ",
@@ -228,7 +227,7 @@ mod tests {
             "CREATE REORDERER order_notifications FROM s1 BY input.tenant, \
              concat(lower(input.id), '-', trim(input.kind)) MAX TIME 10s PARAMETRIZED BY tenant \
              TO s2 SET id = trim(input.id) WHERE output.id != '' FLUSH EACH 100ms MAX BATCH SIZE \
-             1MiB ON MESSAGE ERROR LOG;",
+             1MiB;",
         );
         let parsed = parse_create_reorderer_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.name.as_str(), "order_notifications");
@@ -261,7 +260,7 @@ mod tests {
         let parsed = parse_alter_reorderer(
             "ALTER REORDERER order_notifications SET BY concat(input.source, ','), input.id, SET \
              MAX TIME 20s, SET FILTER WHERE concat(input.source, ',') != '', ADD FROM s2 WHERE \
-             input.active, ADD ROUTE TO s3 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             input.active, ADD ROUTE TO s3 INHERIT ALL FLUSH IMMEDIATE;",
         )
         .expect("ALTER REORDERER should parse");
 
@@ -276,8 +275,7 @@ mod tests {
     fn a_max_call_stays_in_the_ordering_before_max_time() {
         let parsed = parse_create_reorderer(
             "CREATE REORDERER peaks_in_order FROM readings BY max(input.readings), input.id MAX \
-             TIME 10s UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE \
-             ERROR LOG;",
+             TIME 10s UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH IMMEDIATE;",
         )
         .expect("a call to max must stay in the ordering");
 
@@ -296,7 +294,7 @@ mod tests {
         let parsed = parse_create_reorderer(
             "CREATE REORDERER peaks_in_order FROM readings WHERE input.id > 0 FILTER WHERE \
              input.active BY (input.first + input.second) * 2, input.id MAX TIME 10s \
-             UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH IMMEDIATE;",
         )
         .expect("BY takes an expression, so the parenthesis after it opens that expression");
 
@@ -318,7 +316,7 @@ mod tests {
     fn a_bare_max_after_a_comma_is_an_ordering_and_the_next_max_begins_max_time() {
         let parsed = parse_create_reorderer(
             "CREATE REORDERER peaks_in_order FROM readings BY input.id, max MAX TIME 10s \
-             UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH IMMEDIATE;",
         )
         .expect("an ordering is due after the comma, so the bare max is a field");
 
@@ -378,8 +376,8 @@ mod tests {
     fn rejects_reorderer_global_error_policy() {
         let tokens = to_tokens(
             "CREATE REORDERER order_notifications FROM s1 BY input.id MAX TIME 10s PARAMETRIZED \
-             BY tenant TO s2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR \
-             LOG ON GENERAL ERROR LOG;",
+             BY tenant TO s2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR \
+             LOG;",
         );
         assert!(parse_create_reorderer_tokens(&tokens).is_err());
     }

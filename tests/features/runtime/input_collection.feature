@@ -36,7 +36,6 @@ Feature: Runtime node input collection
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE JUNCTION input_collector
       FROM incoming
@@ -44,8 +43,7 @@ Feature: Runtime node input collection
       PARAMETRIZED BY by_tenant
       TO collected
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION collected_subscription TO collected;
       START;
       SHOW CLUSTER STATUS;
@@ -123,7 +121,6 @@ Feature: Runtime node input collection
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE JUNCTION input_collector
       FROM incoming
@@ -131,8 +128,7 @@ Feature: Runtime node input collection
       UNPARAMETRIZED
       TO collected
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION collected_subscription TO collected;
       START;
       """

@@ -21,11 +21,11 @@ Feature: Altering reingestors and generators
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REINGESTOR repartition
         FROM incoming
         TO outgoing INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """
@@ -45,7 +45,7 @@ Feature: Altering reingestors and generators
         SET FILTER WHERE input.key > 0,
         REPLACE ROUTE TO outgoing
           SET key = message.alternate, alternate = 99
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command output contains
       """
@@ -104,7 +104,7 @@ Feature: Altering reingestors and generators
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP NOW
         TO state_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE GENERATOR synth
         USING MATERIALIZED STATE state_events
         EACH 100ms
@@ -112,7 +112,7 @@ Feature: Altering reingestors and generators
         TO generated
           SET key = relay_state.state_events.key,
               alternate = relay_state.state_events.alternate
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION generated_subscription TO generated;
       START;
       """
@@ -139,7 +139,7 @@ Feature: Altering reingestors and generators
         REPLACE ROUTE TO generated
           SET key = relay_state.state_events.alternate,
               alternate = relay_state.state_events.key
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     Then the last command output contains
       """

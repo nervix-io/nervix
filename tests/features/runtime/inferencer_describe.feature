@@ -19,7 +19,7 @@ Feature: Inferencer configuration and state summaries
         INPUTS { 'features' <tensor_type>[<input_axes>] = input.vector <extra_input> }
         <state_clause>
         OUTPUT SCHEMA { '<output_tensor>' <tensor_type>[<output_axes>] }
-        UNPARAMETRIZED TO scored SET score = <output_tensor> FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = <output_tensor> FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -118,7 +118,6 @@ Feature: Inferencer configuration and state summaries
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER transform_matrix FROM matrices
         USING RESOURCE inference VERSION 1
@@ -129,8 +128,7 @@ Feature: Inferencer configuration and state summaries
         UNPARAMETRIZED
         TO transformed_matrices
         SET transformed = transformed
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -198,8 +196,7 @@ Feature: Inferencer configuration and state summaries
         UNPARAMETRIZED
         TO transformed_matrices
         SET transformed = transformed
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -232,13 +229,13 @@ Feature: Inferencer configuration and state summaries
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER scoring FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -371,13 +368,13 @@ Feature: Inferencer configuration and state summaries
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER scoring FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -465,13 +462,13 @@ Feature: Inferencer configuration and state summaries
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER scoring FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
-        PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -553,7 +550,7 @@ Feature: Inferencer configuration and state summaries
         USING RESOURCE inference VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
-        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
       RELOCATE INFERENCER scoring ONTO NODE {{owner}} IGNORE PREFERENCES;
       START;
       DESCRIBE INFERENCER scoring;

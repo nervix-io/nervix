@@ -45,17 +45,15 @@ Feature: NATS TLS resource mounts
         PARAMETRIZED BY by_nats_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE NATS SUBJECT EMITTER forwarded FROM notifications
         TO nats_tls SUBJECT 'tls_forwarded_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
         CREATE NATS SUBJECT INGESTOR returning
         FROM nats_tls SUBJECT 'tls_forwarded_{{test_id}}' QUEUE GROUP 'tls_return_{{test_id}}' INSTANCES 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
         TO delivered INHERIT ALL PARAMETRIZED BY by_nats_notifications SET user_id = message.user_id
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO delivered;
         START;
       """

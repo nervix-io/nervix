@@ -117,18 +117,18 @@ fn expression_references_fill_complete_syntactic_units() {
         Case {
             prefix: "CREATE JUNCTION j FROM incoming UNPARAMETRIZED TO outgoing SET ",
             label: "ref:expression_target",
-            suffix: " FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+            suffix: " FLUSH IMMEDIATE;",
         },
         Case {
             prefix: "CREATE JUNCTION j FROM incoming UNPARAMETRIZED TO outgoing SET x = udf::",
             label: "ref:expression_udf",
-            suffix: " FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+            suffix: " FLUSH IMMEDIATE;",
         },
         Case {
             prefix: "CREATE KAFKA TOPIC EMITTER e FROM incoming TO broker TOPIC 'events' MODE NO \
                      ACK RETRY POLICY BACKOFF 1s MAX 2s ENCODE USING codec INVOKE ",
             label: "ref:expression_invocation",
-            suffix: " FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
+            suffix: " FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
         },
     ] {
         let filler = materializer
@@ -153,7 +153,7 @@ fn websocket_upgrade_header_completion_builds_a_literal_header_declaration() {
         .expect("upgrade header names have a literal filler");
     let statement = format!(
         "{prefix} {} = 'fixture' }} MODE NO ACK ON QUIESCE DROP DECODE USING nx_codec TO nx_relay \
-         UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
+         UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
         header.text
     );
     assert_eq!(
@@ -178,8 +178,7 @@ fn endpoint_request_window_completion_builds_both_endpoint_declarations() {
             .expect("the endpoint request window has a bounded positive completion filler");
         let statement = format!(
             "{prefix} {} ACK TIMEOUT 100ms ON QUIESCE REJECT RETRY AFTER 100ms DECODE USING \
-             nx_codec TO nx_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG \
-             ON GENERAL ERROR LOG;",
+             nx_codec TO nx_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
             literal.text
         );
         assert_eq!(
@@ -388,7 +387,6 @@ fn synthetic_names_never_lex_as_keywords() {
 fn every_registered_filler_lexes() {
     let materializer = Materializer::new();
     for label in [
-        "alter_operation_separator",
         "batch_size",
         "byte_size_literal",
         "column_name",
@@ -396,6 +394,7 @@ fn every_registered_filler_lexes() {
         "config_value",
         "duration_literal",
         "duration_unit",
+        "error_arm_number",
         "hostname",
         "iceberg_location",
         "instance_index",

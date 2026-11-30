@@ -61,7 +61,6 @@ Feature: Relay branch presence
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR http_notifications
@@ -72,7 +71,6 @@ Feature: Relay branch presence
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR enrich_notifications
@@ -84,8 +82,7 @@ Feature: Relay branch presence
         TO enriched_notifications
           INHERIT ALL
           SET source = relay_state.tenant_state.source
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION enriched_notifications_subscription TO enriched_notifications;
 

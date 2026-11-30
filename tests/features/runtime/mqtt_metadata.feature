@@ -47,7 +47,6 @@ Feature: MQTT publish metadata
             AND is_null(metadata.correlation_data) AND is_null(metadata.message_expiry)
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       START;
@@ -109,7 +108,6 @@ Feature: MQTT publish metadata
         WHERE metadata.topic = 'routed_{{test_id}}/kitchen'
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION kitchen_subscription TO kitchen_readings;
       START;
@@ -169,7 +167,6 @@ Feature: MQTT publish metadata
           routes = count(read_headers('route'))
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       START;
@@ -232,17 +229,14 @@ Feature: MQTT publish metadata
         SET duplicate = metadata.duplicate
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         TO forwarded INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_forward FROM forwarded TO mqtt_out TOPIC 'redelivered_out_{{test_id}}'
         QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING reading_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       START;
@@ -302,7 +296,6 @@ Feature: MQTT publish metadata
           tenant = read_header('tenant')
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       START;

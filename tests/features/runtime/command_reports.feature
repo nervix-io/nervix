@@ -31,11 +31,10 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR counted FROM readings
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
-        TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value)
-        ON MESSAGE ERROR LOG;
+        TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value);
       START;
       """
     When http payload is posted to node "node-1" with host "drop-report-{{test_id}}.example.com" path "/readings"
@@ -123,7 +122,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE RELAY unique_events SCHEMA event UNPARAMETRIZED;
       CREATE DEDUPLICATOR dedup_events FROM incoming
         DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given client "operator" is connected to the leader node
@@ -160,7 +159,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
       CREATE RELAY copied SCHEMA event UNPARAMETRIZED;
       CREATE JUNCTION copy FROM incoming UNPARAMETRIZED
-        TO copied INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO copied INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given client "operator" is connected to the leader node
@@ -212,9 +211,9 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE RELAY copied SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY kept SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE JUNCTION copy FROM incoming PARAMETRIZED BY by_tenant
-        TO copied INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO copied INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION keep FROM incoming PARAMETRIZED BY by_tenant
-        TO kept INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO kept INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given client "operator" is connected to the leader node
@@ -289,11 +288,10 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR collection_window FROM readings
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
-        TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value)
-        ON MESSAGE ERROR LOG;
+        TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value);
       START;
       """
     When http payload is posted to node "node-1" with host "stop-report-{{test_id}}.example.com" path "/readings"
@@ -384,7 +382,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT stuck_api CONFIG {
         'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 600000
       };
@@ -392,7 +390,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
         ATTACHED
         TO stuck_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When http payload is posted to node "node-1" with host "enforced-report-{{test_id}}.example.com" path "/events"

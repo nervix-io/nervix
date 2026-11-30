@@ -35,7 +35,7 @@ Feature: An installation a node began finishes when the request that began it en
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO state INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT stopping_api CONFIG {
         'endpoint' = '{{http_receiver.stopping}}', 'timeout_ms' = 120000
@@ -44,7 +44,7 @@ Feature: An installation a node began finishes when the request that began it en
         ATTACHED
         TO stopping_api METHOD 'POST' PATH concat('/events/', input.tenant)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "abandoned-installation-{{test_id}}.example.com" path "/state"
@@ -74,7 +74,7 @@ Feature: An installation a node began finishes when the request that began it en
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT pausing_api CONFIG {
         'endpoint' = '{{http_receiver.pausing}}', 'timeout_ms' = 120000
@@ -83,7 +83,7 @@ Feature: An installation a node began finishes when the request that began it en
         ATTACHED
         TO pausing_api METHOD 'POST' PATH concat('/events/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "abandoned-installation-paused-{{test_id}}.example.com" path "/events"

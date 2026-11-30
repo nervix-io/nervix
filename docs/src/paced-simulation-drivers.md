@@ -50,7 +50,7 @@ CREATE CLIENT PRODUCER INGESTOR simulated_readings
         timestamp_source = 'at'
     PARAMETRIZED BY by_sensor SET sensor = message.sensor
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR SEND TO rejected_readings SET reading_id = input.reading_id, occurred_at = input.occurred_at, error_code = error.class, error_message = error.message
+    ON ANY ERROR SEND TO rejected_readings SET reading_id = input.reading_id, occurred_at = input.occurred_at, error_code = error.class, error_message = error.message
   ON GENERAL ERROR LOG;
 ```
 
@@ -67,7 +67,6 @@ CREATE CLIENT CONSUMER EMITTER observed_readings
   INHERIT ALL
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 

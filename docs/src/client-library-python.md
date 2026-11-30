@@ -402,10 +402,11 @@ classes](errors-and-diagnostics.md#the-message-error-record) such as `evaluation
 `refused`; `error_node_kind` is the snake_case kind of the node that produced it, such as
 `junction` or `emitter`; and `error_node` is that node's name. They are the values an error route
 reads as `error.class`, `error.node_kind` and `error.node`. The server publishes such a notice when
-a route's `ON MESSAGE ERROR LOG`, a node's `ON GENERAL ERROR LOG` or a WASM processor's
-`ON GLOBAL ERROR LOG` logs a failure, on whichever node it happened. The three fields are all set
-on such a notice and all `None` on every other notice, a runtime notice about a connector failure
-the node recovered from included. Select errors by these fields, never by parsing the text.
+a `LOG` of a route's error arms or a row none of them handled, a node's `ON GENERAL ERROR LOG` or a
+WASM processor's `ON GLOBAL ERROR LOG` logs a failure, on whichever node it happened. The three
+fields are all set on such a notice and all `None` on every other notice, a runtime notice about a
+connector failure the node recovered from included. Select errors by these fields, never by parsing
+the text.
 
 `Session.next_notice` blocks until the next notice arrives and takes a `cancel` token, so bound
 it with a deadline or trigger the token from another thread; see
@@ -529,7 +530,7 @@ A batch reads a column as Python values with `column`, or one level of its type 
 ```
 
 Settle every delivery: `ack` confirms it, `retry` asks for it again after the emitter's backoff, and
-`reject` hands it to the emitter's message error policy. Each returns the server's `Settlement`. A
+`reject` offers it to the emitter's error arms. Each returns the server's `Settlement`. A
 retried output comes back with its identity and a new reference, so make your effect idempotent by
 identity. A delivery you never settle is delivered again once the emitter's ACK timeout passes.
 

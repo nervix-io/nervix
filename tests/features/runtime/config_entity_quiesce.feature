@@ -34,7 +34,6 @@ Feature: Config entity quiesce classification
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ PUSH EMITTER config_out
@@ -42,7 +41,6 @@ Feature: Config entity quiesce classification
         TO config_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING config_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -110,7 +108,6 @@ Feature: Config entity quiesce classification
         TO config_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING config_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       COMMIT;
       """

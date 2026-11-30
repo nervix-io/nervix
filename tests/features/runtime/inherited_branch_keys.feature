@@ -37,7 +37,6 @@ Feature: Parametrized branch inheritance
         PARAMETRIZED BY by_mqtt_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR passthrough FROM notifications
         DEDUPLICATE ON input.user_id
@@ -45,8 +44,7 @@ Feature: Parametrized branch inheritance
         PARAMETRIZED BY by_mqtt_notifications
         TO projected_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION projected_notifications_subscription TO projected_notifications;
         START;
       """

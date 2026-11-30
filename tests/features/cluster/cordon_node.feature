@@ -43,7 +43,6 @@ Feature: Cordon node
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       DESCRIBE INGESTOR kafka_notifications;

@@ -40,7 +40,6 @@ Feature: Restore staging reclamation and storage accounting
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter VERSION 1
@@ -51,7 +50,6 @@ Feature: Restore staging reclamation and storage accounting
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET tenant = branch.tenant, note = coalesce(note, "even")
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node

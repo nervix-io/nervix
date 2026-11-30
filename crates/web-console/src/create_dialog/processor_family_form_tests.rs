@@ -19,9 +19,8 @@ use nervix_models::{CorrelatorMatchPolicy, DomainName, FieldName, ModelKind, Mod
 
 use super::{
     ChoiceControl, CreateDialog, CreateDialogProps, CreateDispatch, CreateKind, CreateSignals,
-    ingestor_route_draft::{FlushDraft, MessageErrorDraft},
-    processor_correlator_draft::CorrelationSide,
-    select_choice, selected_choice,
+    ingestor_route_draft::FlushDraft, processor_correlator_draft::CorrelationSide, select_choice,
+    selected_choice,
 };
 
 fn node(kind: ModelKind, name: &str) -> NodeRef {
@@ -106,7 +105,7 @@ fn window_and_correlator_forms_render_their_own_sections_and_omit_what_their_rou
             "create-processor-output-fields",
             "create-window-aggregate",
             "create-window-input-fields",
-            "create-processor-message-error",
+            "create-error-arm-add",
         ] {
             assert!(window.contains(control), "window: {control} must render");
         }
@@ -153,7 +152,7 @@ fn window_and_correlator_forms_render_their_own_sections_and_omit_what_their_rou
             "create-route-left-fields",
             "create-route-right-fields",
             "create-processor-flush",
-            "create-processor-message-error",
+            "create-error-arm-add",
         ] {
             assert!(
                 correlator.contains(control),
@@ -525,7 +524,6 @@ fn window_and_correlator_submissions_render_their_canonical_statements() {
             route.add_assignment(field("samples"));
             route.assignments[0].expression = "COUNT(input.latency) + 1".into();
             route.where_clause = "output.samples > 0".into();
-            route.message_error = MessageErrorDraft::Log;
         });
         let submission = signals.submission().assured("the window draft is complete");
         assert_eq!(
@@ -535,9 +533,9 @@ fn window_and_correlator_submissions_render_their_canonical_statements() {
         assert!(
             submission.presentation.contains(
                 "CREATE WINDOW PROCESSOR latency_windows\n  FROM latencies\n  ATTACHED\n  WIDTH \
-                 5m DURATION\n  STEP 1m DURATION\n  MAX STATE SIZE 1048576B\n  UNPARAMETRIZED\n  TO \
-                 latency_summary\n    SET samples = count(input.latency) + 1\n    WHERE \
-                 output.samples > 0\n    ON MESSAGE ERROR LOG;"
+                 5m DURATION\n  STEP 1m DURATION\n  MAX STATE SIZE 1048576B\n  UNPARAMETRIZED\n  \
+                 TO latency_summary\n    SET samples = count(input.latency) + 1\n    WHERE \
+                 output.samples > 0;"
             ),
             "{}",
             submission.presentation
@@ -572,7 +570,6 @@ fn window_and_correlator_submissions_render_their_canonical_statements() {
             route.add_assignment(field("amount"));
             route.assignments[0].expression = "right.amount".into();
             route.flush = FlushDraft::Immediate;
-            route.message_error = MessageErrorDraft::Log;
         });
         let submission = signals
             .submission()
@@ -583,8 +580,7 @@ fn window_and_correlator_submissions_render_their_canonical_statements() {
                 "CREATE CORRELATOR paid_orders\n  LEFT FROM orders\n  RIGHT FROM payments\n  \
                  ATTACHED\n  CORRELATE WHERE left.order_id = right.order_id\n  MATCH LATEST\n  \
                  MAX TIME 30s\n  ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP\n  \
-                 UNPARAMETRIZED\n  TO paid\n    SET amount = right.amount\n    FLUSH IMMEDIATE\n    \
-                 ON MESSAGE ERROR LOG;"
+                 UNPARAMETRIZED\n  TO paid\n    SET amount = right.amount\n    FLUSH IMMEDIATE;"
             ),
             "{}",
             submission.presentation

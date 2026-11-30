@@ -19,7 +19,7 @@ use arrow_buffer::BooleanBuffer;
 use nervix_connector::{IngestMetadataRow, NoIngestHeaders};
 use nervix_models::{
     AckMode, CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateCodec, CreateSchema,
-    CreateWireSchema, ErrorPolicies, IngestorDeclaration, JsonType, ModelKind, ParseAsType,
+    CreateWireSchema, GeneralErrorPolicy, IngestorDeclaration, JsonType, ModelKind, ParseAsType,
     ResolvedCodecWireFormat, SchemaField, Timestamp, WireSchemaField,
 };
 use nervix_primitives::{
@@ -1323,7 +1323,7 @@ async fn parametrized_root_without_children_acks_success() {
             Unit::SINGLE,
         ),
         root_relay: root_relay.clone(),
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         relays: [(
             root_relay.clone(),
             ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
@@ -1425,7 +1425,7 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
             parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
-            error_policies: ErrorPolicies::handled_by_log(),
+            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 root_relay,
                 RelayProcessorRelayTemplate {
@@ -1521,7 +1521,7 @@ impl UnreadRelay {
             parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
-            error_policies: ErrorPolicies::handled_by_log(),
+            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(root_relay, RelayProcessorRelayTemplate { services })]
                 .into_iter()
                 .collect(),
@@ -1845,7 +1845,7 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
                     parametrizer: None,
                     branch_ttl: None,
                     branch_max_branches: None,
-                    error_policies: ErrorPolicies::handled_by_log(),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     relays: [(
                         root_relay,
                         RelayProcessorRelayTemplate {
@@ -2105,7 +2105,7 @@ async fn a_node_without_room_to_unfold_a_payload_holds_it_until_a_place_frees() 
 }
 
 /// A message whose value for a read metadata field its declared type cannot hold is refused before
-/// routing: its ACK resolves through the routes' message-error policy, which ends it unacknowledged
+/// routing: its ACK resolves through the routes' error arms, which end it unacknowledged
 /// with the error's text where the ingestor has no route, and the other messages of its group stay,
 /// in order and with their own ACKs. A group none of whose messages was refused comes back whole.
 #[nervix_primitives::test]

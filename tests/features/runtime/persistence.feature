@@ -32,7 +32,6 @@ Feature: Runtime persistence
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -96,7 +95,6 @@ Feature: Runtime persistence
         PARAMETRIZED BY by_restart_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR sensor_partition
         FROM readings
@@ -105,8 +103,7 @@ Feature: Runtime persistence
         INHERIT ALL
         PARAMETRIZED BY by_restart_sensor
         SET sensor = message.sensor
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When the cluster is restarted
@@ -168,7 +165,6 @@ Feature: Runtime persistence
         PARAMETRIZED BY by_flushed_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR sensor_partition
         FROM readings
@@ -177,8 +173,7 @@ Feature: Runtime persistence
         INHERIT ALL
         PARAMETRIZED BY by_flushed_sensor
         SET sensor = message.sensor
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When the cluster is restarted from state its nodes moved into on-disk tables

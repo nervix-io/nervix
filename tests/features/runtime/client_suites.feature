@@ -65,7 +65,6 @@ Feature: Language-level client suites
           INHERIT ALL
           PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER typed_out FROM typed_rows
         TO SCHEMA suite_out_row
@@ -73,8 +72,7 @@ Feature: Language-level client suites
         INHERIT ALL EXCEPT secret
         SET secret = leak_sensitive(input.secret), echo = input.id
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE CLIENT PRODUCER INGESTOR watched_in
         FROM SCHEMA suite_row
           MODE ACK PARALLEL MAX 8 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -84,7 +82,6 @@ Feature: Language-level client suites
           INHERIT ALL
           PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

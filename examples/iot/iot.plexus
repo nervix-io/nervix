@@ -98,7 +98,6 @@ CREATE MQTT TOPIC INGESTOR mqtt_telemetry
         unit = lower(trim(message.unit))
     PARAMETRIZED BY by_site SET site = message.site
     FLUSH EACH 250ms MAX BATCH SIZE 10kb
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE DEDUPLICATOR quality_gate
@@ -111,16 +110,13 @@ CREATE DEDUPLICATOR quality_gate
     INHERIT ALL
     WHERE device_id = '' OR sensor = '' OR status = 'offline'
     FLUSH EACH 250ms MAX BATCH SIZE 10kb
-    ON MESSAGE ERROR LOG
   TO battery_alerts
     INHERIT ALL
     WHERE battery_pct < 15.0
     FLUSH EACH 250ms MAX BATCH SIZE 10kb
-    ON MESSAGE ERROR LOG
   TO telemetry_clean
     INHERIT ALL
-    FLUSH EACH 250ms MAX BATCH SIZE 10kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 10kb;
 
 CREATE REINGESTOR device_repartition
   FROM telemetry_clean
@@ -128,8 +124,7 @@ CREATE REINGESTOR device_repartition
   TO telemetry_by_device
     INHERIT ALL
     PARAMETRIZED BY by_device SET site = message.site, line = message.line, device_id = message.device_id
-    FLUSH EACH 250ms MAX BATCH SIZE 10kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 10kb;
 
 CREATE REORDERER device_event_reorderer
   FROM telemetry_by_device
@@ -139,8 +134,7 @@ CREATE REORDERER device_event_reorderer
   PARAMETRIZED BY by_device
   TO telemetry_ordered
     INHERIT ALL
-    FLUSH EACH 500ms MAX BATCH SIZE 10kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 500ms MAX BATCH SIZE 10kb;
 
 CREATE DEDUPLICATOR anomaly_splitter
   FROM telemetry_ordered
@@ -152,21 +146,17 @@ CREATE DEDUPLICATOR anomaly_splitter
     INHERIT ALL
     WHERE status = 'fault' OR value >= critical_high
     FLUSH EACH 250ms MAX BATCH SIZE 10kb
-    ON MESSAGE ERROR LOG
   TO thermal_alerts
     INHERIT ALL
     WHERE sensor = 'temperature' AND value >= 80.0
     FLUSH EACH 250ms MAX BATCH SIZE 10kb
-    ON MESSAGE ERROR LOG
   TO maintenance_alerts
     INHERIT ALL
     WHERE value >= warn_high
     FLUSH EACH 250ms MAX BATCH SIZE 10kb
-    ON MESSAGE ERROR LOG
   TO normal_telemetry
     INHERIT ALL
-    FLUSH EACH 250ms MAX BATCH SIZE 10kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 10kb;
 
 CREATE REINGESTOR site_alert_repartition
   FROM critical_alerts
@@ -174,8 +164,7 @@ CREATE REINGESTOR site_alert_repartition
   TO site_critical_alerts
     INHERIT ALL
     PARAMETRIZED BY by_site_critical SET site = message.site
-    FLUSH EACH 250ms MAX BATCH SIZE 10kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 10kb;
 
 CREATE REDIS PUBSUB EMITTER redis_site_critical_alerts
   FROM site_critical_alerts
@@ -185,7 +174,6 @@ CREATE REDIS PUBSUB EMITTER redis_site_critical_alerts
     ENCODE USING iot_telemetry_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE REDIS PUBSUB EMITTER redis_battery_alerts
@@ -196,7 +184,6 @@ CREATE REDIS PUBSUB EMITTER redis_battery_alerts
     ENCODE USING iot_telemetry_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE REDIS PUBSUB EMITTER redis_thermal_alerts
@@ -207,7 +194,6 @@ CREATE REDIS PUBSUB EMITTER redis_thermal_alerts
     ENCODE USING iot_telemetry_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE REDIS PUBSUB EMITTER redis_maintenance_alerts
@@ -218,7 +204,6 @@ CREATE REDIS PUBSUB EMITTER redis_maintenance_alerts
     ENCODE USING iot_telemetry_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

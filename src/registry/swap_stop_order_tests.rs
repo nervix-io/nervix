@@ -56,17 +56,16 @@ fn ingestor_into(name: &str, endpoint: &str, relay: &str) -> String {
     format!(
         "CREATE HTTP ENDPOINT INGESTOR {name} FROM {endpoint} MODE NO ACK ON QUIESCE BUFFER MAX \
          SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec TO {relay} INHERIT ALL UNPARAMETRIZED \
-         FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+         FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
     )
 }
 
 #[test]
 fn reingestors_stop_in_the_order_rows_flow_through_them_whatever_their_names() {
     let shape = format!(
-        "{} CREATE REINGESTOR z_upstream FROM a TO b INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE \
-         ON MESSAGE ERROR LOG; CREATE JUNCTION between FROM b UNPARAMETRIZED TO c INHERIT ALL \
-         FLUSH IMMEDIATE ON MESSAGE ERROR LOG; CREATE REINGESTOR a_downstream FROM c TO m INHERIT \
-         ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+        "{} CREATE REINGESTOR z_upstream FROM a TO b INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE; \
+         CREATE JUNCTION between FROM b UNPARAMETRIZED TO c INHERIT ALL FLUSH IMMEDIATE; CREATE \
+         REINGESTOR a_downstream FROM c TO m INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;",
         ingestor_into("intake", "ingress", "a"),
     );
     let existing = schedule("order", &shape);
@@ -89,9 +88,9 @@ fn reingestors_stop_in_the_order_rows_flow_through_them_whatever_their_names() {
 
 #[test]
 fn only_the_reingestors_the_swap_replaces_or_moves_are_ordered() {
-    let shape = "CREATE REINGESTOR kept FROM a TO b INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON \
-                 MESSAGE ERROR LOG; CREATE REINGESTOR replaced FROM b TO c INHERIT ALL \
-                 UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;";
+    let shape = "CREATE REINGESTOR kept FROM a TO b INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE; \
+                 CREATE REINGESTOR replaced FROM b TO c INHERIT ALL UNPARAMETRIZED FLUSH \
+                 IMMEDIATE;";
     let existing = schedule("selection", shape);
     let gated = [node(ModelKind::Reingestor, "replaced")];
 
@@ -106,9 +105,8 @@ fn only_the_reingestors_the_swap_replaces_or_moves_are_ordered() {
 #[test]
 fn an_ingestor_whose_rows_reach_a_held_relay_through_running_nodes_stops_before_the_holds() {
     let shape = format!(
-        "{} {} CREATE JUNCTION forward FROM a UNPARAMETRIZED TO b INHERIT ALL FLUSH IMMEDIATE ON \
-         MESSAGE ERROR LOG; CREATE JUNCTION replaced FROM b UNPARAMETRIZED TO c INHERIT ALL FLUSH \
-         IMMEDIATE ON MESSAGE ERROR LOG;",
+        "{} {} CREATE JUNCTION forward FROM a UNPARAMETRIZED TO b INHERIT ALL FLUSH IMMEDIATE; \
+         CREATE JUNCTION replaced FROM b UNPARAMETRIZED TO c INHERIT ALL FLUSH IMMEDIATE;",
         ingestor_into("upstream", "ingress", "a"),
         ingestor_into("elsewhere", "other_ingress", "m"),
     );
@@ -130,9 +128,9 @@ fn an_ingestor_whose_rows_reach_a_held_relay_through_running_nodes_stops_before_
 #[test]
 fn an_error_route_carries_rows_toward_a_held_relay() {
     let shape = format!(
-        "{} CREATE JUNCTION checked FROM a UNPARAMETRIZED TO b INHERIT ALL FLUSH IMMEDIATE ON \
-         MESSAGE ERROR SEND TO failed SET k = input.k, v = input.v; CREATE JUNCTION replaced FROM \
-         failed UNPARAMETRIZED TO c INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+        "{} CREATE JUNCTION checked FROM a UNPARAMETRIZED TO b INHERIT ALL FLUSH IMMEDIATE ON ANY \
+         ERROR SEND TO failed SET k = input.k, v = input.v; CREATE JUNCTION replaced FROM failed \
+         UNPARAMETRIZED TO c INHERIT ALL FLUSH IMMEDIATE;",
         ingestor_into("upstream", "ingress", "a"),
     );
     let existing = schedule("error_route", &shape);
@@ -148,9 +146,8 @@ fn a_correlation_timeout_carries_only_its_own_sides_rows_toward_a_held_relay() {
     let shape = format!(
         "{} {} CREATE CORRELATOR pairs LEFT FROM a RIGHT FROM b CORRELATE WHERE left.k = right.k \
          MATCH EARLIEST MAX TIME 30s ON CORRELATION TIMEOUT SEND TO failed, DROP UNPARAMETRIZED \
-         TO c SET k = left.k, v = right.v FLUSH IMMEDIATE ON MESSAGE ERROR LOG; CREATE JUNCTION \
-         replaced FROM failed UNPARAMETRIZED TO m INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR \
-         LOG;",
+         TO c SET k = left.k, v = right.v FLUSH IMMEDIATE; CREATE JUNCTION replaced FROM failed \
+         UNPARAMETRIZED TO m INHERIT ALL FLUSH IMMEDIATE;",
         ingestor_into("left_feed", "ingress", "a"),
         ingestor_into("right_feed", "other_ingress", "b"),
     );
@@ -179,9 +176,8 @@ fn a_correlation_timeout_carries_only_its_own_sides_rows_toward_a_held_relay() {
 fn a_read_of_materialized_state_carries_no_rows_toward_a_held_relay() {
     let shape = format!(
         "{} CREATE GENERATOR sampler USING MATERIALIZED STATE sa EACH 1h UNPARAMETRIZED TO c SET \
-         k = relay_state.sa.k, v = relay_state.sa.v FLUSH IMMEDIATE ON MESSAGE ERROR LOG; CREATE \
-         JUNCTION replaced FROM c UNPARAMETRIZED TO m INHERIT ALL FLUSH IMMEDIATE ON MESSAGE \
-         ERROR LOG;",
+         k = relay_state.sa.k, v = relay_state.sa.v FLUSH IMMEDIATE; CREATE JUNCTION replaced \
+         FROM c UNPARAMETRIZED TO m INHERIT ALL FLUSH IMMEDIATE;",
         ingestor_into("state_writer", "ingress", "sa"),
     );
     let existing = schedule("state_read", &shape);

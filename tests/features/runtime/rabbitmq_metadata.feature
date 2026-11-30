@@ -71,7 +71,6 @@ Feature: RabbitMQ delivery metadata
             AND is_null(metadata.expiration) AND is_null(metadata.timestamp)
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION orders_subscription TO orders;
       START;
@@ -140,14 +139,12 @@ Feature: RabbitMQ delivery metadata
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL SET redelivered = metadata.redelivered UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_forward FROM notifications TO mqtt_out
         TOPIC 'redelivered_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING notification_codec
         INHERIT ALL EXCEPT redelivered
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -198,13 +195,11 @@ Feature: RabbitMQ delivery metadata
         TIMESTAMP AT metadata.timestamp
         TO readings INHERIT ALL SET published_at = metadata.timestamp UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR totals FROM readings WIDTH 30ms DURATION STEP 30ms DURATION
         UNPARAMETRIZED
         TO summaries SET total = SUM(input.value), samples = COUNT(input.value),
-          first_published_at = FIRST(input.published_at)
-        ON MESSAGE ERROR LOG;
+          first_published_at = FIRST(input.published_at);
       CREATE SUBSCRIPTION observations TO summaries;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.01;
       """
@@ -254,7 +249,7 @@ Feature: RabbitMQ delivery metadata
         ON QUIESCE SUSPEND DECODE USING reading_codec
         TO readings INHERIT ALL SET source = 'stamped', published_at = metadata.timestamp UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO refusals
+        ON ANY ERROR SEND TO refusals
           SET value = input.value, code = error.class, operation = error.operation,
             message = error.message
         ON GENERAL ERROR LOG;
@@ -264,7 +259,6 @@ Feature: RabbitMQ delivery metadata
         ON QUIESCE SUSPEND DECODE USING reading_codec
         TO readings INHERIT ALL SET source = 'unstamped' UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION reading_observations TO readings;
       CREATE SUBSCRIPTION refusal_observations TO refusals;

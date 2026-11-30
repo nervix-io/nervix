@@ -23,12 +23,11 @@ Feature: Real process crash recovery
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
         TO window_inputs INHERIT ALL PARAMETRIZED BY by_window_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR crash_window FROM window_inputs
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_window_tenant
         TO window_outputs
-          SET tenant = FIRST(input.tenant), samples = COUNT(input.value)
-          ON MESSAGE ERROR LOG;
+          SET tenant = FIRST(input.tenant), samples = COUNT(input.value);
       CREATE POSTGRES CLIENT crash_postgres
         POOL SIZE MIN 1 MAX 4
         CONFIG {
@@ -41,7 +40,7 @@ Feature: Real process crash recovery
           "postgres_now" = NOW() AS STRING,
           "postgres_action" = input.tenant
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When http payload is posted to the server process with host "window-crash-{{test_id}}.example.com" path "/events"
@@ -108,19 +107,18 @@ Feature: Real process crash recovery
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_reading_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR aggregate_readings FROM readings
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_reading_tenant
         TO reading_windows
-          SET tenant = FIRST(input.tenant), samples = COUNT(input.value), total = SUM(input.value)
-          ON MESSAGE ERROR LOG;
+          SET tenant = FIRST(input.tenant), samples = COUNT(input.value), total = SUM(input.value);
       CREATE JUNCTION copy_reading FROM readings PARAMETRIZED BY by_reading_tenant
-        TO copied_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO copied_readings INHERIT ALL FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_reading FROM readings
         DEDUPLICATE ON input.value
         MAX TIME 10m
         PARAMETRIZED BY by_reading_tenant
-        TO unique_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO unique_readings INHERIT ALL FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT reading_postgres
         POOL SIZE MIN 1 MAX 4
         CONFIG {
@@ -133,7 +131,7 @@ Feature: Real process crash recovery
           "postgres_now" = NOW() AS STRING,
           "postgres_action" = concat('copied:', input.tenant)
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES TABLE EMITTER unique_output FROM unique_readings
         TO reading_postgres TABLE 'process_open_windows_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
@@ -141,7 +139,7 @@ Feature: Real process crash recovery
           "postgres_now" = NOW() AS STRING,
           "postgres_action" = concat('unique:', input.tenant)
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES TABLE EMITTER window_output FROM reading_windows
         TO reading_postgres TABLE 'process_open_windows_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
@@ -149,7 +147,7 @@ Feature: Real process crash recovery
           "postgres_now" = NOW() AS STRING,
           "postgres_action" = concat('window:', input.tenant)
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When http payload is posted to the server process with host "readings-{{test_id}}.example.com" path "/events"
@@ -233,7 +231,6 @@ Feature: Real process crash recovery
           PARAMETRIZED BY by_crash_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR crash_deduplicator FROM crash_input
         DEDUPLICATE ON input.user_id
@@ -241,8 +238,7 @@ Feature: Real process crash recovery
         PARAMETRIZED BY by_crash_tenant
         TO crash_unique
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT crash_postgres
         POOL SIZE MIN 1 MAX 4
         CONFIG {
@@ -256,7 +252,6 @@ Feature: Real process crash recovery
           "postgres_action" = input.tenant
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

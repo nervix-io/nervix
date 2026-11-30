@@ -875,7 +875,7 @@ module Probe
       retained_batch.release
       Probe.report("OUTCOME #{outcome(producer, first)}")
 
-      # An application rejection finishes the batch through the emitter's message error policy.
+      # An application rejection finishes the batch through the emitter's error arms.
       second = submit(producer, Batch.build(input_schema, [Probe.plain_row(10, 'beta')]))
       Probe.report('SUBMITTED second')
       rejected = next_delivery(consumer)

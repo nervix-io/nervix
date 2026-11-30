@@ -45,8 +45,7 @@ CREATE JUNCTION band_orders
     INHERIT ALL
     SET tier = udf::amount_band(input.amount)
     WHERE udf::amount_band(input.amount) != "routine"
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 COMMIT;
 ```
