@@ -694,7 +694,7 @@ class InventoryTests(unittest.TestCase):
     def test_state_inspection_representations_are_bounded_pairs(self) -> None:
         targets = {target.id: target for target in bolero.load_inventory().targets}
         for name, version in (
-            ("client-state-inspection", 23),
+            ("client-state-inspection", 24),
             ("state-inspection-cursor", 24),
             ("interconnect-wasm-state-inspection", 19),
             ("wasm-state-inspection-cursor", 15),

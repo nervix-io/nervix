@@ -867,7 +867,9 @@ continuation for the next read. `FORMAT JSONL` renders one complete JSON object 
 `DESCRIBE LICENSE;` returns the same typed envelope with `StateInspectionEntity::ClusterLicense`
 and its `summary`, `capabilities` and `transitions` sections, including when no domain is
 selected. Each fact is a typed column of its section, under the names
-[Cluster Licensing](node-settings.md#cluster-licensing) lists.
+[Cluster Licensing](node-settings.md#cluster-licensing) lists. `SHOW OPERATIONS;` returns it with
+`StateInspectionEntity::ClusterOperations` and the `operations` and `waits` sections
+[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
 Match `StateInspectionEntity::DomainNode` to access the domain and graph-node reference of a
 materialized-state observation.
 

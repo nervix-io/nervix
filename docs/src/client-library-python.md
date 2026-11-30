@@ -196,6 +196,10 @@ capability, and one row per condition under a committed licensing transition. Ea
 column of its section, under the names [Cluster Licensing](node-settings.md#cluster-licensing)
 lists. The command also works without selecting a domain.
 
+`SHOW OPERATIONS;` uses it too, with `entity_kind` `"OPERATIONS"`: its `operations` section has one row per request that
+still waits and its `waits` section one per entity an operation waits for, as
+[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
+
 `SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
 identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
 `tensor_2` and subsequent sections carry input/output ports, `VEC<U64>` shape and bit-exact
