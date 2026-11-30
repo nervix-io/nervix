@@ -133,7 +133,9 @@ pub use row_requests::{
     ExceededLimit, MeasuredRequest, RowOversize, RowRequest, RowRequestLimits, RowRequests,
 };
 pub use service_url::{ServiceUrl, ServiceUrlError};
-pub use tls::{RustlsClientConfigProvider, ServerCertificateTrust, TlsClientConfigError};
+pub use tls::{
+    ReplacementCaTls, RustlsClientConfigProvider, ServerCertificateTrust, TlsClientConfigError,
+};
 
 mod retry_settings;
 pub use retry_settings::{

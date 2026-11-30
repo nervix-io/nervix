@@ -187,9 +187,9 @@ provider for SDKs that construct their own configurations; its first-installatio
 unchanged.
 
 The governed shared-provider paths are HTTP requests, ClickHouse, Iceberg catalog/object storage,
-Pulsar, Redis Pub/Sub, WebSocket connections, Syslog, Prometheus, Sentry and OTEL HTTP. Driver-owned
-TLS configurations are known gaps: Kafka/librdkafka, MQTT, NATS, RabbitMQ, Postgres/MySQL pools,
-MongoDB, SQS/Smithy, Redis command pools and OTEL gRPC. Their existing AWS-LC/provider and driver
+Pulsar, Redis subscriptions and command pools, WebSocket connections, Syslog, Prometheus, Sentry and
+OTEL HTTP. Driver-owned TLS configurations are known gaps: Kafka/librdkafka, MQTT, NATS, RabbitMQ,
+Postgres/MySQL pools, MongoDB, SQS/Smithy and OTEL gRPC. Their existing AWS-LC/provider and driver
 filtering contracts remain in place; the cluster policy does not claim to govern them. A new outward
 TLS listener or client takes the committed policy through `nervix-tls`, or, when its driver owns
 the configuration, joins this list of gaps in the same change.

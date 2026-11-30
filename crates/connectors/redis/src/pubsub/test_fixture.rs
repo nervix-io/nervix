@@ -2,13 +2,18 @@
 //!
 //! Outside the layer order: a test harness.
 //!
-//! - **Owns.** Temporary resolver files and one loopback DNS authority.
-//! - **Depends on.** The DNS engine and test environment.
+//! - **Owns.** Temporary resolver files, one loopback DNS authority, and the host handles of a node
+//!   that resolves through it.
+//! - **Depends on.** The DNS engine, the connector contract's handles, the scripted ingestor host
+//!   and test environment.
 //! - **Must not know.** The server's graph, Redis broker, or runtime host.
 
 use std::{fmt::Display, net::IpAddr, time::Duration};
 
-use nervix_dns::{DnsConfiguration, DnsResolver, NameServers};
+use nervix_connector::{IngestorHost, OutwardTlsPolicy, PooledClientHost};
+use nervix_connector_fake::FakeIngestorHost;
+use nervix_dns::{DnsConfiguration, DnsResolver, DnsSettingValues, DnsSettings, NameServers};
+use nervix_execution::Executor;
 use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
 use tempfile::TempDir;
 
@@ -20,6 +25,15 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) async fn start() -> Self {
+        Self::start_with(DnsSettingValues::default()).await
+    }
+
+    /// A fixture whose resolver works under `settings`.
+    pub(crate) async fn start_with(settings: DnsSettingValues) -> Self {
+        let settings = match DnsSettings::resolve(settings) {
+            Ok(settings) => settings,
+            Err(error) => panic!("the fixture's resolver settings are valid: {error:?}"),
+        };
         let authority = required(
             DnsAuthority::start_on_loopback().await,
             "a loopback DNS port is available",
@@ -48,7 +62,7 @@ impl Fixture {
                     hosts_file,
                     name_servers: NameServers::Explicit(vec![authority.address()]),
                 },
-                nervix_dns::DnsSettings::default(),
+                settings,
             )
             .await,
             "the DNS fixture configuration loads",
@@ -58,6 +72,23 @@ impl Fixture {
             dns,
             _files: files,
         }
+    }
+
+    /// The handle a pool is opened with on a node that resolves through this fixture, under the
+    /// default outward TLS policy.
+    pub(crate) fn pooled_client_host(&self) -> PooledClientHost {
+        PooledClientHost::new(
+            Some(self.dns.clone()),
+            Executor::default(),
+            OutwardTlsPolicy::default(),
+        )
+    }
+
+    /// The handle an ingestor is opened and resumed with on such a node.
+    pub(crate) fn ingestor_host(&self) -> IngestorHost {
+        FakeIngestorHost::on(Executor::default())
+            .with_dns(self.dns.clone())
+            .host()
     }
 
     pub(crate) fn answer(&self, name: &str, addresses: Vec<IpAddr>) {

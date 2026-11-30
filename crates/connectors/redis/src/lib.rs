@@ -17,7 +17,9 @@
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
 
+mod connection;
 pub mod pubsub;
+pub use connection::{RedisAttemptError, RedisClientError};
 pub use pubsub::*;
 
 mod offline_config;

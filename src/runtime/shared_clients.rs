@@ -336,7 +336,11 @@ impl Runtime {
         reject_pool_sizing(K::CONNECTOR, config).change_context_lazy(unopened)?;
         // A pool opens before any emitter of its client exists, so it takes the node's services
         // here rather than from an emitter's handle.
-        let host = PooledClientHost::new(self.dns().cloned(), self.inner.executor.clone());
+        let host = PooledClientHost::new(
+            self.dns().cloned(),
+            self.inner.executor.clone(),
+            self.outward_tls().clone(),
+        );
         // A connector states its own open failure, and the client names which one could not open.
         let pooled = K::open(config, bounds, &host)
             .await

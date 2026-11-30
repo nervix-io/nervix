@@ -37,7 +37,8 @@ use nervix_recovery::{Discarded as _, NoReceiver as _};
 use redis::{Cmd, ProtocolVersion, PushKind, RedisConnectionInfo, Value};
 use tokio::io::{AsyncWriteExt as _, ReadHalf, WriteHalf};
 
-use super::{ConnectedStream, RedisPubSubIngestorError, RedisPubSubIngestorResult};
+use super::{RedisPubSubIngestorError, RedisPubSubIngestorResult};
+use crate::connection::RedisStream;
 
 type RedisDecoder = Decoder<AnySendSyncPartialState, PointerOffset<[u8]>>;
 
@@ -57,7 +58,7 @@ impl fmt::Debug for RedisSubscription {
 
 impl RedisSubscription {
     pub(super) async fn open(
-        stream: ConnectedStream,
+        stream: RedisStream,
         settings: &RedisConnectionInfo,
         subscription: &RedisSubscriptionTarget,
         capacity: NonZeroUsize,
@@ -111,8 +112,8 @@ impl RedisSubscription {
 /// Every decoded message has a queue permit before it is read. A full handoff stops this reader
 /// and TCP applies backpressure; no driver task can accumulate another queue behind it.
 struct SubscriptionReader {
-    input: ReadHalf<ConnectedStream>,
-    output: WriteHalf<ConnectedStream>,
+    input: ReadHalf<RedisStream>,
+    output: WriteHalf<RedisStream>,
     decoder: RedisDecoder,
     idle_timeout: ConfiguredDeadline,
 }
@@ -620,7 +621,7 @@ mod tests {
     #[nervix_primitives::test(start_paused = true)]
     async fn a_delayed_quiet_timer_cannot_restart_the_idle_budget() {
         let (client, _peer) = tokio::io::duplex(128);
-        let stream: ConnectedStream = Box::new(client);
+        let stream: RedisStream = Box::new(client);
         let (input, output) = tokio::io::split(stream);
         let mut reader = SubscriptionReader {
             input,

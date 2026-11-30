@@ -17,13 +17,18 @@
     )
 )]
 
+mod replacement_ca;
+
+use std::path::PathBuf;
+
 use error_stack::{Report, ResultExt as _};
 use nervix_primitives::sync::StdArc;
+pub use replacement_ca::ReplacementCaTls;
 use rustls::{
-    CertificateError, ClientConfig as RustlsClientConfig, DigitallySignedStruct,
+    CertificateError, ClientConfig as RustlsClientConfig, ConfigBuilder, DigitallySignedStruct,
     Error as RustlsError, RootCertStore, SignatureScheme,
     client::{
-        WebPkiServerVerifier,
+        WantsClientCert, WebPkiServerVerifier,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     },
 };
@@ -54,6 +59,10 @@ pub enum TlsClientConfigError {
     ConfigureClientCertificate,
     #[error("failed to build the verifier of TLS server certificates")]
     BuildServerVerifier,
+    /// The node's bounded executor did not run the work that reads the client's TLS files or the
+    /// host's trust store, as the cause beneath says.
+    #[error("failed to prepare TLS on the node executor")]
+    Prepare,
 }
 
 /// How much of a server's certificate a client confirms.
@@ -131,15 +140,46 @@ impl ServerCertVerifier for RelaxedServerVerifier {
     }
 }
 
+/// One reading of the host's own trust store.
+struct HostTrustStore {
+    anchors: RootCertStore,
+    /// The parts of the store that could not be read.
+    unread: Vec<rustls_native_certs::Error>,
+    /// Why each certificate that was read but is no trust anchor was rejected.
+    rejected: Vec<RustlsError>,
+}
+
+impl HostTrustStore {
+    fn read() -> Self {
+        let native = rustls_native_certs::load_native_certs();
+        let mut anchors = RootCertStore::empty();
+        let mut rejected = Vec::new();
+        for certificate in native.certs {
+            if let Err(error) = anchors.add(certificate) {
+                rejected.push(error);
+            }
+        }
+        Self {
+            anchors,
+            unread: native.errors,
+            rejected,
+        }
+    }
+
+    /// Reports every part of the store that is left out of what a client trusts.
+    fn report_unusable(&self) {
+        for error in &self.unread {
+            warn!(%error, "failed to read part of the host TLS trust store");
+        }
+        for error in &self.rejected {
+            warn!(%error, "rejected a certificate from the host TLS trust store");
+        }
+    }
+}
+
 pub struct RustlsClientConfigProvider<'a> {
     entries: &'a [nervix_models::ClientConfigEntry],
     policy: &'a nervix_tls::OutwardTlsPolicy,
-}
-
-#[derive(Clone, Copy)]
-enum CaPlacement {
-    AddToDefaults,
-    ReplaceDefaults,
 }
 
 impl<'a> RustlsClientConfigProvider<'a> {
@@ -158,12 +198,8 @@ impl<'a> RustlsClientConfigProvider<'a> {
             return Ok(None);
         }
 
-        self.build_config(
-            tls,
-            CaPlacement::AddToDefaults,
-            ServerCertificateTrust::NamedAndAnchored,
-        )
-        .map(Some)
+        self.build_config(&tls, ServerCertificateTrust::NamedAndAnchored)
+            .map(Some)
     }
 
     pub fn build_with_default_roots(
@@ -178,99 +214,103 @@ impl<'a> RustlsClientConfigProvider<'a> {
         &self,
         trust: ServerCertificateTrust,
     ) -> Result<StdArc<RustlsClientConfig>, Report<TlsClientConfigError>> {
-        self.build_config(
-            client_tls_paths(self.entries),
-            CaPlacement::AddToDefaults,
-            trust,
-        )
-    }
-
-    /// Build a TLS client from native roots, replacing them when a CA file is configured.
-    pub fn build_with_replacement_ca(
-        &self,
-    ) -> Result<StdArc<RustlsClientConfig>, Report<TlsClientConfigError>> {
-        self.build_config(
-            client_tls_paths(self.entries),
-            CaPlacement::ReplaceDefaults,
-            ServerCertificateTrust::NamedAndAnchored,
-        )
+        self.build_config(&client_tls_paths(self.entries), trust)
     }
 
     fn build_config(
         &self,
-        tls: ClientTlsPaths,
-        ca_placement: CaPlacement,
+        tls: &ClientTlsPaths,
         trust: ServerCertificateTrust,
     ) -> Result<StdArc<RustlsClientConfig>, Report<TlsClientConfigError>> {
         nervix_crypto::tls::install_default_provider();
 
-        let mut roots = match (ca_placement, tls.ca_file.as_ref()) {
-            (CaPlacement::ReplaceDefaults, Some(_)) => RootCertStore::empty(),
-            (CaPlacement::ReplaceDefaults, None) => Self::root_store_with_native_roots(),
-            (CaPlacement::AddToDefaults, _) => Self::root_store_with_default_roots(),
-        };
+        let mut anchors = Self::root_store_with_default_roots();
         if let Some(ca_file) = tls.ca_file.as_ref() {
-            let ca_pem = read_tls_file(ca_file, "TLS CA certificate").change_context(
-                TlsClientConfigError::ReadCaCertificate {
-                    path: ca_file.clone(),
-                },
-            )?;
-            for cert in CertificateDer::pem_slice_iter(&ca_pem) {
-                let cert = cert.map_err(|source| {
-                    Report::new(TlsClientConfigError::ParseCaCertificate {
-                        path: ca_file.clone(),
-                    })
-                    .attach_printable(source.to_string())
-                })?;
-                roots.add(cert).map_err(|source| {
-                    Report::new(TlsClientConfigError::AddCaCertificate {
-                        path: ca_file.clone(),
-                    })
-                    .attach_printable(source.to_string())
-                })?;
-            }
+            Self::add_ca_file(&mut anchors, ca_file)?;
         }
+        let client = Self::trusting(self.policy, StdArc::new(anchors), trust)?;
+        let client_config = Self::presenting(client, tls)?;
+        Ok(StdArc::new(self.policy.client_config(client_config)))
+    }
 
-        let builder = RustlsClientConfig::builder_with_provider(self.policy.provider())
+    /// Adds every certificate of the PEM file `ca_file` to `anchors`.
+    fn add_ca_file(
+        anchors: &mut RootCertStore,
+        ca_file: &PathBuf,
+    ) -> Result<(), Report<TlsClientConfigError>> {
+        let ca_pem = read_tls_file(ca_file, "TLS CA certificate").change_context(
+            TlsClientConfigError::ReadCaCertificate {
+                path: ca_file.clone(),
+            },
+        )?;
+        for cert in CertificateDer::pem_slice_iter(&ca_pem) {
+            let cert = cert.map_err(|source| {
+                Report::new(TlsClientConfigError::ParseCaCertificate {
+                    path: ca_file.clone(),
+                })
+                .attach_printable(source.to_string())
+            })?;
+            anchors.add(cert).map_err(|source| {
+                Report::new(TlsClientConfigError::AddCaCertificate {
+                    path: ca_file.clone(),
+                })
+                .attach_printable(source.to_string())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Starts a client under `policy` that confirms as much of a server's certificate against
+    /// `anchors` as `trust` says.
+    fn trusting(
+        policy: &nervix_tls::OutwardTlsPolicy,
+        anchors: StdArc<RootCertStore>,
+        trust: ServerCertificateTrust,
+    ) -> Result<ConfigBuilder<RustlsClientConfig, WantsClientCert>, Report<TlsClientConfigError>>
+    {
+        let builder = RustlsClientConfig::builder_with_provider(policy.provider())
             .with_safe_default_protocol_versions()
             .change_context(TlsClientConfigError::ConfigureAlgorithms)?;
-        let builder = match trust {
-            ServerCertificateTrust::NamedAndAnchored => builder.with_root_certificates(roots),
+        match trust {
+            ServerCertificateTrust::NamedAndAnchored => Ok(builder.with_root_certificates(anchors)),
             ServerCertificateTrust::Anchored | ServerCertificateTrust::Unconfirmed => {
-                let verifier = WebPkiServerVerifier::builder(StdArc::new(roots))
+                let verifier = WebPkiServerVerifier::builder(anchors)
                     .build()
                     .change_context(TlsClientConfigError::BuildServerVerifier)?;
-                builder
+                Ok(builder
                     .dangerous()
                     .with_custom_certificate_verifier(StdArc::new(RelaxedServerVerifier {
                         verifier,
                         trust,
-                    }))
+                    })))
             }
+        }
+    }
+
+    /// Completes `client` with the identity the files of `tls` hold, or with none when it names
+    /// none.
+    fn presenting(
+        client: ConfigBuilder<RustlsClientConfig, WantsClientCert>,
+        tls: &ClientTlsPaths,
+    ) -> Result<RustlsClientConfig, Report<TlsClientConfigError>> {
+        let identity_pem =
+            client_identity_pem(tls).change_context(TlsClientConfigError::ReadClientIdentity)?;
+        let Some(identity_pem) = identity_pem else {
+            return Ok(client.with_no_client_auth());
         };
-        let client_config = if let Some(identity_pem) =
-            client_identity_pem(&tls).change_context(TlsClientConfigError::ReadClientIdentity)?
-        {
-            let certs = CertificateDer::pem_slice_iter(&identity_pem)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|source| {
-                    Report::new(TlsClientConfigError::ParseClientCertificate)
-                        .attach_printable(source.to_string())
-                })?;
-            let key = PrivateKeyDer::from_pem_slice(&identity_pem).map_err(|source| {
-                Report::new(TlsClientConfigError::ParseClientKey)
+        let certs = CertificateDer::pem_slice_iter(&identity_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|source| {
+                Report::new(TlsClientConfigError::ParseClientCertificate)
                     .attach_printable(source.to_string())
             })?;
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|source| {
-                    Report::new(TlsClientConfigError::ConfigureClientCertificate)
-                        .attach_printable(source.to_string())
-                })?
-        } else {
-            builder.with_no_client_auth()
-        };
-        Ok(StdArc::new(self.policy.client_config(client_config)))
+        let key = PrivateKeyDer::from_pem_slice(&identity_pem).map_err(|source| {
+            Report::new(TlsClientConfigError::ParseClientKey).attach_printable(source.to_string())
+        })?;
+        client.with_client_auth_cert(certs, key).map_err(|source| {
+            Report::new(TlsClientConfigError::ConfigureClientCertificate)
+                .attach_printable(source.to_string())
+        })
     }
 
     /// The trust anchors a connector validates a server against: the bundled public roots, plus
@@ -282,30 +322,11 @@ impl<'a> RustlsClientConfigProvider<'a> {
     /// the same handshake failure later, with nothing to tell them apart. Both failures are
     /// therefore reported here rather than absorbed into the fallback.
     fn root_store_with_default_roots() -> RootCertStore {
-        let mut roots = RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        Self::add_native_roots(&mut roots);
-        roots
-    }
-
-    /// The native roots used when a caller requests CA replacement but supplies no CA file.
-    fn root_store_with_native_roots() -> RootCertStore {
-        let mut roots = RootCertStore::empty();
-        Self::add_native_roots(&mut roots);
-        roots
-    }
-
-    fn add_native_roots(roots: &mut RootCertStore) {
-        let native_roots = rustls_native_certs::load_native_certs();
-        for error in &native_roots.errors {
-            warn!(%error, "failed to read part of the host TLS trust store");
-        }
-        for cert in native_roots.certs {
-            if let Err(error) = roots.add(cert) {
-                warn!(%error, "rejected a certificate from the host TLS trust store");
-            }
-        }
+        let host = HostTrustStore::read();
+        host.report_unusable();
+        let mut roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
+        roots.extend(host.anchors.roots);
+        RootCertStore { roots }
     }
 }
 
@@ -315,26 +336,29 @@ impl<'a> RustlsClientConfigProvider<'a> {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
 
     use super::*;
 
-    fn entry(key: &str, value: &std::path::Path) -> nervix_models::ClientConfigEntry {
+    pub(super) fn entry(key: &str, value: &std::path::Path) -> nervix_models::ClientConfigEntry {
         nervix_models::ClientConfigEntry {
             key: key.to_string(),
             value: value.to_string_lossy().into_owned(),
         }
     }
 
-    /// A certificate authority and a server whose certificate it signed for `broker.example`.
-    struct TlsFixture {
+    /// A certificate authority and a server whose certificate it signed for [`Self::NAME`].
+    pub(super) struct TlsFixture {
         directory: tempfile::TempDir,
         server: StdArc<rustls::ServerConfig>,
     }
 
     impl TlsFixture {
-        fn generate() -> Self {
+        /// The host the server's certificate names.
+        pub(super) const NAME: &str = "broker.example";
+
+        pub(super) fn generate() -> Self {
             nervix_crypto::tls::install_default_provider();
             let authority_key = KeyPair::generate().assured("the key generator has entropy");
             let mut authority = CertificateParams::new(Vec::new())
@@ -344,13 +368,19 @@ mod tests {
                 .self_signed(&authority_key)
                 .assured("an authority signs its own certificate");
             let server_key = KeyPair::generate().assured("the key generator has entropy");
-            let server = CertificateParams::new(vec!["broker.example".to_string()])
+            let server = CertificateParams::new(vec![Self::NAME.to_string()])
                 .assured("the fixture name is a valid DNS name")
                 .signed_by(&server_key, &authority, &authority_key)
                 .assured("the authority signs the server's certificate");
             let directory = tempfile::tempdir().expect("temporary TLS directory should open");
-            std::fs::write(directory.path().join("ca.pem"), authority.pem())
-                .expect("the authority fixture should be writable");
+            for (file, pem) in [
+                ("ca.pem", authority.pem()),
+                ("server.pem", server.pem()),
+                ("server.key", server_key.serialize_pem()),
+            ] {
+                std::fs::write(directory.path().join(file), pem)
+                    .expect("the TLS fixture should be writable");
+            }
             let server = rustls::ServerConfig::builder()
                 .with_no_client_auth()
                 .with_single_cert(
@@ -366,6 +396,33 @@ mod tests {
             }
         }
 
+        /// The file that holds the authority's certificate.
+        pub(super) fn authority_file(&self) -> PathBuf {
+            self.directory.path().join("ca.pem")
+        }
+
+        /// The entry of a client that names the authority's file.
+        pub(super) fn authority(&self) -> nervix_models::ClientConfigEntry {
+            entry("tls_ca_file", &self.authority_file())
+        }
+
+        pub(super) fn authority_pem(&self) -> String {
+            self.pem("ca.pem")
+        }
+
+        pub(super) fn server_certificate_pem(&self) -> String {
+            self.pem("server.pem")
+        }
+
+        pub(super) fn server_key_pem(&self) -> String {
+            self.pem("server.key")
+        }
+
+        fn pem(&self, file: &str) -> String {
+            std::fs::read_to_string(self.directory.path().join(file))
+                .expect("the TLS fixture should be readable")
+        }
+
         fn client(
             &self,
             trust_authority: bool,
@@ -373,7 +430,7 @@ mod tests {
         ) -> StdArc<RustlsClientConfig> {
             let mut entries = Vec::new();
             if trust_authority {
-                entries.push(entry("tls_ca_file", &self.directory.path().join("ca.pem")));
+                entries.push(self.authority());
             }
             RustlsClientConfigProvider::new(&entries, &Default::default())
                 .build_with_server_trust(trust)
@@ -382,7 +439,11 @@ mod tests {
 
         /// Runs a handshake with this server in memory, as a client that dialled `name`, and
         /// returns what the client decided.
-        fn dial(&self, client: StdArc<RustlsClientConfig>, name: &str) -> Result<(), RustlsError> {
+        pub(super) fn dial(
+            &self,
+            client: StdArc<RustlsClientConfig>,
+            name: &str,
+        ) -> Result<(), RustlsError> {
             let name = ServerName::try_from(name.to_string()).expect("a valid fixture name");
             let mut client = rustls::ClientConnection::new(client, name)?;
             let mut server = rustls::ServerConnection::new(self.server.clone())?;
@@ -450,9 +511,23 @@ mod tests {
         RustlsClientConfigProvider::new(&entries, &Default::default())
             .build_with_default_roots()
             .expect("default-root TLS config should build");
-        RustlsClientConfigProvider::new(&entries, &Default::default())
-            .build_with_replacement_ca()
-            .expect("Redis's native-root TLS config should build");
+    }
+
+    #[test]
+    fn a_certificate_file_without_a_final_line_break_still_presents_its_identity() {
+        let fixture = TlsFixture::generate();
+        let certificate = fixture.directory.path().join("unterminated.pem");
+        std::fs::write(&certificate, fixture.server_certificate_pem().trim_end())
+            .expect("the certificate fixture should be writable");
+        let identity = [
+            entry("tls_cert_file", &certificate),
+            entry("tls_key_file", &fixture.directory.path().join("server.key")),
+        ];
+        let client = RustlsClientConfigProvider::new(&identity, &Default::default())
+            .build()
+            .expect("the certificate and its key are complete")
+            .assured("a client that names TLS files has a configuration");
+        assert!(client.client_auth_cert_resolver.has_certs());
     }
 
     #[test]
