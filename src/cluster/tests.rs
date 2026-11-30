@@ -1,6 +1,7 @@
 //! Harness checks for cluster topology and application-health observation.
 //! Layer: harness.
-//! Owns: tests of gossip errors, discovery and exact peer-health lifetimes.
+//! Owns: tests of gossip errors, discovery, how gossip judges a peer and exact peer-health
+//! lifetimes.
 //! Depends on: the cluster owner, interconnect contracts and primitive test adapters.
 //! Must not know: domain scheduling or runtime graph execution.
 
@@ -1412,6 +1413,135 @@ async fn the_end_of_a_gossip_server_that_is_stopped_is_reported_too() {
     interconnect
         .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
         .await;
+}
+
+/// A gossip network on which a member hears its peers' rounds but never their answers to its own,
+/// so it hears a peer's newest heartbeat once in each of that peer's rounds.
+struct RoundsOnlyNetwork(chitchat::transport::ChannelTransport);
+
+struct RoundsOnlySocket(Box<dyn GossipSocket>);
+
+#[async_trait]
+impl GossipTransport for RoundsOnlyNetwork {
+    async fn open(&self, listen_addr: SocketAddr) -> anyhow::Result<Box<dyn GossipSocket>> {
+        Ok(Box::new(RoundsOnlySocket(
+            GossipTransport::open(&self.0, listen_addr).await?,
+        )))
+    }
+}
+
+#[async_trait]
+impl GossipSocket for RoundsOnlySocket {
+    async fn send(&mut self, to: SocketAddr, message: ChitchatMessage) -> anyhow::Result<()> {
+        self.0.send(to, message).await
+    }
+
+    async fn recv(&mut self) -> anyhow::Result<(SocketAddr, ChitchatMessage)> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let (from, message) = self.0.recv().await?;
+            if let ChitchatMessage::Syn { .. } = message {
+                return Ok((from, message));
+            }
+        }
+    }
+}
+
+/// A gossip server of the member `node`, judging its peers as a node does. It joins through `seed`
+/// when that names a member.
+async fn gossip_server(
+    transport: &dyn GossipTransport,
+    membership: &MembershipSettings,
+    node: &str,
+    address: SocketAddr,
+    seed: Option<SocketAddr>,
+) -> ChitchatHandle {
+    let config = chitchat::ChitchatConfig {
+        chitchat_id: ChitchatId::new(node.to_owned(), 1, address),
+        cluster_id: "test".to_owned(),
+        gossip_interval: membership.gossip_interval(),
+        listen_addr: address,
+        seed_nodes: seed.into_iter().map(|seed| seed.to_string()).collect(),
+        failure_detector_config: membership.failure_detector_config(),
+        marked_for_deletion_grace_period: membership.gossip_tombstone_grace_period(),
+        catchup_callback: None,
+        extra_liveness_predicate: None,
+    };
+    spawn_chitchat(config, Vec::new(), transport)
+        .await
+        .assured("the in-process network opens each address once")
+}
+
+/// Whether `server` lists the run of the member `node` live.
+async fn lists_live(server: &ChitchatHandle, node: &str) -> bool {
+    let chitchat = server.chitchat();
+    let chitchat = chitchat.lock().await;
+    chitchat.live_nodes().any(|run| run.node_id == node)
+}
+
+/// How many gossip rounds of silence pass before a member that heard a peer once in each of
+/// `heard_rounds` rounds stops listing it live. The clock is the caller's, paused, so every round
+/// falls exactly one gossip interval after the last.
+async fn rounds_of_silence_until_dead(heard_rounds: u32) -> u32 {
+    let membership = MembershipSettings::default();
+    let round = membership.gossip_interval();
+    let observer_address = SocketAddr::from(([127, 0, 0, 1], 7001));
+    let peer_address = SocketAddr::from(([127, 0, 0, 1], 7002));
+    let network = chitchat::transport::ChannelTransport::default();
+    let hears_rounds = RoundsOnlyNetwork(network.clone());
+    let observer = gossip_server(
+        &hears_rounds,
+        &membership,
+        "node-1",
+        observer_address,
+        Some(peer_address),
+    )
+    .await;
+    let peer = gossip_server(&network, &membership, "node-2", peer_address, None).await;
+
+    // Half a round after a round, the observer has judged it, and the newest heartbeat it heard is
+    // that round's.
+    let half_a_round = round.checked_div(2).assured("two is not zero");
+    let heard_for = round
+        .checked_mul(heard_rounds)
+        .assured("these rounds fit a duration")
+        .checked_add(half_a_round)
+        .assured("these rounds and half of one fit a duration");
+    nervix_primitives::time::sleep(heard_for).await;
+    assert!(
+        lists_live(&observer, "node-2").await,
+        "a peer heard once in each of {heard_rounds} rounds is live"
+    );
+    network.remove_link(observer_address, peer_address).await;
+
+    let mut silent_rounds = 0_u32;
+    while lists_live(&observer, "node-2").await {
+        nervix_primitives::task::consume_budget().await;
+        nervix_primitives::time::sleep(round).await;
+        silent_rounds = silent_rounds
+            .checked_add(1)
+            .assured("the peer leaves the live set in far fewer rounds");
+        assert!(
+            silent_rounds <= 161,
+            "the peer stayed live for more than 161 gossip intervals of silence"
+        );
+    }
+    for server in [observer, peer] {
+        server.shutdown().await.assured("the gossip server stops");
+    }
+    silent_rounds
+}
+
+/// The documented rule, on the failure detector a node runs with: a peer stays live while its
+/// silence is at most eight of its usual intervals and is dead beyond them. A peer heard once in a
+/// round measures one interval a round, to which the smoothing adds five assumed ones of ten gossip
+/// intervals, and the sampling window keeps the newest 1,000. Heard for 300 rounds, its usual
+/// interval is 349 gossip intervals over 304, and eight of it are 9.18 rounds; heard for 1,200, it
+/// is 1,050 over 1,005, and eight of it are 8.36.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_peer_is_dead_once_it_is_silent_for_more_than_eight_of_its_usual_intervals() {
+    assert_eq!(rounds_of_silence_until_dead(300).await, 10);
+    assert_eq!(rounds_of_silence_until_dead(1_200).await, 9);
 }
 
 /// A digest lists the runs a member knows, and one that outgrew a message ended the gossip server.
