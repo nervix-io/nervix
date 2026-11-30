@@ -704,22 +704,6 @@ mod tests {
 
     use super::*;
 
-    /// A runtime with the host's resolver installed, as every node's runtime has one.
-    async fn runtime_with_dns() -> Runtime {
-        let dns = nervix_dns::DnsResolver::load(
-            nervix_dns::DnsConfiguration::system(),
-            nervix_dns::DnsSettings::default(),
-        )
-        .await
-        .expect("the host's resolver configuration should load");
-        let environment = RuntimeEnvironment {
-            dns: Some(dns),
-            ..RuntimeEnvironment::transient(nervix_execution::Executor::default())
-        };
-        Runtime::with_environment(environment, RuntimeSettings::default())
-            .expect("a runtime without persistence builds")
-    }
-
     #[nervix_primitives::test]
     async fn scheduled_mqtt_client_id_conflicts_are_visible_on_describe() {
         let runtime = runtime_with_dns().await;

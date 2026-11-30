@@ -717,7 +717,7 @@ use test_fixtures::{
     key_label, named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings,
     paced_domain_state, planned_entrypoints_for_test, processor_branched_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, row_value,
-    scheduled_model, string_branch_key, test_branching, test_domain_clock,
+    runtime_with_dns, scheduled_model, string_branch_key, test_branching, test_domain_clock,
     test_domain_clock_authority, test_execution_revision, test_ingestor_quiesce_control,
     test_named_branching, test_optional_schema, test_relay_boundary_services, test_schema,
     u32_branch_key, unbranched_subscription_definition, unpaced_domain_state,

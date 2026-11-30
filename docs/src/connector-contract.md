@@ -2415,11 +2415,12 @@ attempts the disconnect. A silent peer ends at the client's existing five-second
 budget, which encloses the whole network cleanup after configuration and client construction.
 The node resolver and the ordinary MQTT dialer remain in use.
 
-Cleanup of the preceding endpoint is best-effort and reports every failure. A replacement
-independently prepares each changed identity at its own endpoint, so an unreachable preceding
-endpoint cannot pin the input there or make the replacement inherit its filter. Matching sessions
-keep their queues; retired subscriptions lose theirs. Each phase runs at most its declared instance
-count of connections concurrently, and keeps no discovery-map guard while awaiting a connection.
+Cleanup of the preceding endpoint is best-effort and reports every failure. Each changed identity is
+retired at the replacement's own endpoint before the replacement subscribes, so an unreachable
+preceding endpoint cannot pin the input there or make the replacement inherit its filter. Matching
+sessions keep their queues; retired subscriptions lose theirs. Each phase runs at most its declared
+instance count of connections concurrently for each ingestor, and keeps no discovery-map guard while
+awaiting a connection.
 
 An entity swap orders these steps around the point after which it can no longer be undone. Before
 that point the host only prepares the replacement's changed sessions at a broker session the
@@ -2443,10 +2444,23 @@ session holds, and a move waits for that node as it waits for any node that has 
 revision. A retirement is forgotten once no instance on that node can owe it any more: the new
 revision runs the instance elsewhere under another subscription of the same session, whose next node
 records a retirement of its own, or under another session, which holds nothing of the preceding one,
-or it no longer runs the instance or declares the ingestor. A domain rebuild, which never puts a
-previous execution back, runs both steps at once, and a failure to prepare the replacement there
-remains a runtime installation failure. The [ingestor manual](./ingestors.md#mqtt) owns the public
-behavior.
+or it no longer runs the instance or declares the ingestor.
+
+A domain rebuild, which never puts a previous execution back, retires the preceding sessions of the
+instances that end on its node best-effort, and reports every failure. It retires those of every
+ingestor it replaces at once, so it waits for brokers that do not answer no longer than the budget of
+one connection. It does not clean the replacement's changed sessions first, and no broker that fails
+to answer these cleanups fails it: the change is already committed. Instead, every node that starts
+replacement instances records the same outstanding `MqttSessionRetirement` for each of them whose
+session may hold a subscription the replacement does not declare, because the broker, the identity,
+the filter, the session mode or the QoS it connects with differs from what the preceding input's
+instance of the same index connected with. It records none for a session its own cleanup just
+retired, for an instance the replacement adds, or for a replacement whose sessions start clean. A
+session a node cannot compare, because a client configuration does not resolve there, owes a
+retirement only where the declarations show a changed topic or QoS. The instance retires its session
+before it first subscribes, and a broker that does not answer is then the transient error of the
+instance, which its host retries. A rebuild that fails for another reason leaves what it recorded for
+the retry. The [ingestor manual](./ingestors.md#mqtt) owns the public behavior.
 
 ### Pulsar received metadata
 

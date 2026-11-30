@@ -480,6 +480,11 @@ again on what it left at its broker, with what the broker kept for it meanwhile.
 replacement instance still owes its shared session outlives the domain execution on its node. A
 swap or rebuild that would let that instance run elsewhere under the same session and subscription
 retires the session first, while the change can still fail, and its failure fails the change there.
+A rebuild never puts the previous execution back, so nothing else it owes at a broker fails it: it
+retires the preceding sessions and subscriptions best-effort, reports every failure, and, for MQTT,
+records what each replacement instance it starts owes the session the change left it. A broker that
+does not answer is then the transient error of the instance, which retires its session before it
+first subscribes ([MQTT session retirement](./connector-contract.md#mqtt-session-retirement)).
 
 The swap then fails. The node keeps the previous revision as the one it applied, records the
 failure and its reason in its [application progress](./command-completion.md#application-progress),
@@ -571,8 +576,10 @@ same plans, so removing an ingestor after `STOP` can still release its MQTT sess
 host prepares its rendered client configurations, connector plan and resource mounts once
 per logical declaration on a node. Unit starts clone that immutable plan with their own read-ahead
 metric handle, preserving the global instance indices and avoiding repeated identity scans.
-Its connector compares validated session identities and subscriptions, cleans up obsolete identities
-best-effort, and prepares changed sessions at the replacement endpoint before its ingestor starts.
+Its connector compares validated session identities and subscriptions and cleans up obsolete
+identities best-effort. An entity swap then prepares the changed sessions at the replacement
+endpoint before its ingestor starts; after a rebuild, the replacement instance that starts retires
+its own changed session before it first subscribes.
 No Model, ingestor driver, or registry guard is retained across this transition. Ordinary shutdown
 and ownership transfer with an unchanged input preserve external sessions. For Pulsar, a changed
 owned input reaches retirement too: the connector compares the two resolved service endpoints,

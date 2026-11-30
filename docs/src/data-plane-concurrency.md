@@ -82,8 +82,10 @@ installers a single winner, replacement, teardown, and observers.
 MQTT input retirement is a cold lifecycle path. It snapshots locally owned typed entrypoint
 plans from the installed execution, releases the registry guard, stops the ingestor tasks, and
 then performs replacement preparation and network cleanup; an entity swap cleans the preceding
-sessions only once nothing else of it can fail. Each connection has one mutable
-owner; simultaneous attempts are bounded by the declared ingestor instance count. The
+sessions only once nothing else of it can fail, and a domain rebuild retires them best-effort and
+records the retirement each replacement instance it starts owes its session. Each connection has one
+mutable owner; simultaneous attempts are bounded by the declared ingestor instance count, in a
+rebuild by the instances of every ingestor it replaces on that node, which retire at once. The
 `MqttSessionRetirement` a replacement instance carries is one flag on its own allocation: the
 instance completes it from its own task once subscribed, and the host completes it before any
 instance starts, or reads it when it starts the unit's next instance or settles it before a move,
