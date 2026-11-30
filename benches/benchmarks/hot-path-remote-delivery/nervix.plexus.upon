@@ -33,7 +33,6 @@ CREATE KAFKA TOPIC INGESTOR kafka_in_{{ lane }}
     INHERIT ALL
     UNPARAMETRIZED
     FLUSH EACH {{ parameters.ingestor_flush_each }} MAX BATCH SIZE {{ parameters.ingestor_max_batch_size }}
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 {% endfor %}
 CREATE KAFKA TOPIC EMITTER kafka_out
@@ -43,6 +42,5 @@ CREATE KAFKA TOPIC EMITTER kafka_out
     ENCODE USING benchmark_codec
   INHERIT ALL
   FLUSH EACH {{ parameters.emitter_flush_each }} MAX BATCH SIZE {{ parameters.emitter_max_batch_size }}
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 COMMIT;

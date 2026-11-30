@@ -80,7 +80,6 @@ CREATE WEBSOCKETS CONNECTION INGESTOR ingest_binance_ws
     INHERIT ALL
     PARAMETRIZED BY by_symbol SET symbol = message.symbol
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SUBSCRIPTION binance_ws_events_subscription TO binance_ws_events;

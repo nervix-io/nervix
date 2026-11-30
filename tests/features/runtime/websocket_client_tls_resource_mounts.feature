@@ -52,7 +52,6 @@ Feature: Websocket client TLS resource mounts
         PARAMETRIZED BY by_ws_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;

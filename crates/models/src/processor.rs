@@ -18,7 +18,7 @@ use std::{
     num::{NonZeroU32, NonZeroU64},
 };
 
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -26,8 +26,8 @@ use strum::{AsRefStr, EnumString, IntoStaticStr};
 use thiserror::Error;
 
 use crate::{
-    AckMode, CorrelatorName, DeduplicatorName, GeneralErrorPolicy, InferencerName, JunctionName,
-    MessageErrorPolicy, NodeParametrization, ParseAsType, ReingestorName, RelayName, ReordererName,
+    AckMode, CorrelatorName, DeduplicatorName, ErrorArms, GeneralErrorPolicy, InferencerName,
+    JunctionName, NodeParametrization, ParseAsType, ReingestorName, RelayName, ReordererName,
     ResourceName, WasmProcessorName, WindowProcessorName,
 };
 
@@ -40,7 +40,8 @@ pub struct ProcessorOutput {
     pub construction: crate::RouteConstruction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flush_policy: Option<FlushPolicy>,
-    pub message_error_policy: MessageErrorPolicy,
+    /// What the route does with the errors of its rows, tried in the order it writes them.
+    pub error_arms: ErrorArms,
     pub parametrization: Option<crate::RouteParametrization>,
 }
 
@@ -141,7 +142,7 @@ impl ProcessorOutput {
             relay,
             construction: crate::RouteConstruction::default(),
             flush_policy: None,
-            message_error_policy: MessageErrorPolicy::Log,
+            error_arms: ErrorArms::NONE,
             parametrization: None,
         }
     }
@@ -151,7 +152,7 @@ impl ProcessorOutput {
             relay,
             construction: crate::RouteConstruction::default(),
             flush_policy: Some(flush_policy),
-            message_error_policy: MessageErrorPolicy::Log,
+            error_arms: ErrorArms::NONE,
             parametrization: None,
         }
     }
@@ -1033,6 +1034,12 @@ pub enum AlterProcessorOperation {
     ReplaceRoute {
         route: ProcessorOutput,
     },
+    /// `ALTER ROUTE TO <relay> <alteration>`: changes the error arms of the one route to `relay`
+    /// where they stand.
+    AlterRouteErrorArms {
+        relay: RelayName,
+        alteration: crate::ErrorArmsAlteration,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1055,6 +1062,8 @@ pub enum AlterProcessorError {
     RouteTargetAmbiguous { relay: RelayName },
     #[error("a processor must retain at least one route")]
     CannotDropLastRoute,
+    #[error("ALTER ROUTE TO `{relay}` cannot change that route's error arms")]
+    RouteErrorArms { relay: RelayName },
     #[error("this processor configures parametrization per route")]
     ParametrizationUnsupported,
 }
@@ -1099,48 +1108,13 @@ where
                     });
                 }
             }
-            AlterProcessorOperation::DropFrom { relay } => {
-                let index = self.input_index(relay)?;
-                if self.from.from.len() == 1 {
-                    return Err(Self::reject(AlterProcessorError::CannotDropLastInput));
-                }
-                self.from.from.remove(index);
-                self.from
-                    .r#where
-                    .retain(|input_where| input_where.relay != *relay);
-            }
+            AlterProcessorOperation::DropFrom { relay } => self.drop_input(relay)?,
             AlterProcessorOperation::AlterFromSetWhere {
                 relay,
                 where_clause,
-            } => {
-                self.input_index(relay)?;
-                if let Some(input_where) = self
-                    .from
-                    .r#where
-                    .iter_mut()
-                    .find(|input_where| input_where.relay == *relay)
-                {
-                    input_where.where_clause = where_clause.clone();
-                } else {
-                    self.from.r#where.push(ProcessorInputWhere {
-                        relay: relay.clone(),
-                        where_clause: where_clause.clone(),
-                    });
-                }
-            }
+            } => self.set_input_where(relay, where_clause)?,
             AlterProcessorOperation::AlterFromDropWhere { relay } => {
-                self.input_index(relay)?;
-                let Some(index) = self
-                    .from
-                    .r#where
-                    .iter()
-                    .position(|input_where| input_where.relay == *relay)
-                else {
-                    return Err(Self::reject(AlterProcessorError::InputWhereNotConfigured {
-                        relay: relay.clone(),
-                    }));
-                };
-                self.from.r#where.remove(index);
+                self.drop_input_where(relay)?;
             }
             AlterProcessorOperation::SetCollect { policy } => {
                 self.from.collect_policy = Some(policy.clone());
@@ -1201,8 +1175,77 @@ where
                 let index = self.unique_route_index(&route.relay)?;
                 self.output_routes.routes[index] = route.clone();
             }
+            AlterProcessorOperation::AlterRouteErrorArms { relay, alteration } => {
+                self.alter_route_error_arms(relay, alteration)?;
+            }
         }
         Ok(())
+    }
+
+    fn drop_input(&mut self, relay: &RelayName) -> error_stack::Result<(), E> {
+        let index = self.input_index(relay)?;
+        if self.from.from.len() == 1 {
+            return Err(Self::reject(AlterProcessorError::CannotDropLastInput));
+        }
+        self.from.from.remove(index);
+        self.from
+            .r#where
+            .retain(|input_where| input_where.relay != *relay);
+        Ok(())
+    }
+
+    fn set_input_where(
+        &mut self,
+        relay: &RelayName,
+        where_clause: &crate::Expression,
+    ) -> error_stack::Result<(), E> {
+        self.input_index(relay)?;
+        if let Some(input_where) = self
+            .from
+            .r#where
+            .iter_mut()
+            .find(|input_where| input_where.relay == *relay)
+        {
+            input_where.where_clause = where_clause.clone();
+        } else {
+            self.from.r#where.push(ProcessorInputWhere {
+                relay: relay.clone(),
+                where_clause: where_clause.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn drop_input_where(&mut self, relay: &RelayName) -> error_stack::Result<(), E> {
+        self.input_index(relay)?;
+        let Some(index) = self
+            .from
+            .r#where
+            .iter()
+            .position(|input_where| input_where.relay == *relay)
+        else {
+            return Err(Self::reject(AlterProcessorError::InputWhereNotConfigured {
+                relay: relay.clone(),
+            }));
+        };
+        self.from.r#where.remove(index);
+        Ok(())
+    }
+
+    fn alter_route_error_arms(
+        &mut self,
+        relay: &RelayName,
+        alteration: &crate::ErrorArmsAlteration,
+    ) -> error_stack::Result<(), E> {
+        let index = self.unique_route_index(relay)?;
+        self.output_routes.routes[index]
+            .error_arms
+            .apply_alteration(alteration)
+            .change_context_lazy(|| {
+                E::from(AlterProcessorError::RouteErrorArms {
+                    relay: relay.clone(),
+                })
+            })
     }
 
     fn input_index(&self, relay: &RelayName) -> error_stack::Result<usize, E> {

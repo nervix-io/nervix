@@ -37,7 +37,6 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -46,7 +45,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         TO api METHOD 'POST' PATH concat('/events/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 3s WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id,
               error_code = error.class,
               operation = error.operation,
@@ -129,7 +128,6 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -138,7 +136,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         TO api METHOD 'POST' PATH concat('/events/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 5m WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, error_code = error.class
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
@@ -191,7 +189,6 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -200,7 +197,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         TO api METHOD 'POST' PATH concat('/events/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 0s WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
@@ -264,7 +261,6 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_main CONFIG {
         'endpoint' = '{{otlp_receiver.collector}}',
@@ -276,7 +272,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1s VALUES { 'time' = now(), 'body' = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET seq = input.seq, error_code = error.class
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;

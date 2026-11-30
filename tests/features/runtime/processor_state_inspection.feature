@@ -20,13 +20,13 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER held_notifications
         FROM incoming
         BY input.sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
-        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION ordered_evidence TO ordered;
       START;
       """
@@ -160,11 +160,11 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR order_ingestor FROM order_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR payment_ingestor FROM payment_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
         TO payments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE CORRELATOR settle_orders
         LEFT FROM orders
         RIGHT FROM payments
@@ -177,8 +177,7 @@ Feature: Bounded typed reorderer and correlator state inspection
           SET tenant = left.tenant,
             order_id = left.order_id,
             amount = right.amount
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION paid_evidence TO paid;
       START;
       """
@@ -279,13 +278,13 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER steady_notifications
         FROM incoming
         BY input.sequence
         MAX TIME 300ms
         PARAMETRIZED BY by_region
-        TO ordered INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        TO ordered INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION ordered_evidence TO ordered;
       START;
       """
@@ -352,13 +351,13 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER held_notifications
         FROM incoming
         BY input.sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
-        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE CORRELATOR settle_notifications
         LEFT FROM incoming
         RIGHT FROM settlements
@@ -370,8 +369,7 @@ Feature: Bounded typed reorderer and correlator state inspection
         TO settled
           SET region = left.region,
             sequence = left.sequence
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "stopped-state-{{test_id}}.example.com" path "/notifications"
@@ -410,6 +408,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       replicated state: false
       outputs: 1
       output 0: into=ordered construction=present parametrized_by=NODE-WIDE flush=1h max-batch-size=1MiB
+      output 0 error arms: none
       labels: {}
       branches: unavailable (owner_unavailable)
       rows: unavailable (owner_unavailable)
@@ -425,6 +424,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       replicated state: false
       outputs: 1
       output 0: into=settled construction=present parametrized_by=NODE-WIDE flush=IMMEDIATE
+      output 0 error arms: none
       labels: {}
       branches: unavailable (owner_unavailable)
       rows: unavailable (owner_unavailable)
@@ -471,13 +471,13 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER held
         FROM incoming
         BY input.value
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 64MiB ON MESSAGE ERROR LOG;
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 64MiB;
       START;
       """
     And http payload for tenant "east" with value 1 and a 1048576 byte message is posted to host "first-row-reorderer-{{test_id}}.example.com" path "/events"
@@ -526,13 +526,13 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER held
         FROM incoming
         BY input.value
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 64MiB ON MESSAGE ERROR LOG;
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 64MiB;
       START;
       """
     And http payload for tenant "east" with value 1 and a 1048576 byte message is posted to host "paged-reorderer-{{test_id}}.example.com" path "/events"

@@ -19,8 +19,7 @@ Feature: Declared public listener bounds
       CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"
@@ -46,8 +45,7 @@ Feature: Declared public listener bounds
       CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"
@@ -84,8 +82,7 @@ Feature: Declared public listener bounds
       CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"
@@ -151,8 +148,7 @@ Feature: Declared public listener bounds
       CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"
@@ -178,8 +174,7 @@ Feature: Declared public listener bounds
       CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_bodies TO events;
       START;
       """
@@ -397,8 +392,7 @@ Feature: Declared public listener bounds
       CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_bodies TO events;
       START;
       """
@@ -437,8 +431,7 @@ Feature: Declared public listener bounds
       CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/ws';
       CREATE WEBSOCKETS ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_events TO events;
       START;
       """
@@ -475,8 +468,7 @@ Feature: Declared public listener bounds
       CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/ws';
       CREATE WEBSOCKETS ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"

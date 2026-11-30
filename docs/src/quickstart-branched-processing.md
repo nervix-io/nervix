@@ -40,8 +40,7 @@ CREATE REINGESTOR partition_orders
   TO orders_by_customer
     INHERIT ALL
     PARAMETRIZED BY by_customer SET customer = message.customer
-    FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 `PARAMETRIZED BY by_customer SET customer = message.customer` builds the concrete key from each
@@ -62,8 +61,7 @@ CREATE DEDUPLICATOR dedupe_orders
   PARAMETRIZED BY by_customer
   TO orders_deduped
     INHERIT ALL
-    FLUSH EACH 250ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
 ```
 
 ## Emit The Deduplicated Stream
@@ -79,7 +77,6 @@ CREATE REDIS PUBSUB EMITTER redis_deduped
     ENCODE USING order_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

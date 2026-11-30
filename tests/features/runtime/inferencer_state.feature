@@ -25,14 +25,14 @@ Feature: Stateful inferencer tensors
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
-        TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO scored SET score = score FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -112,13 +112,13 @@ Feature: Stateful inferencer tensors
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/checked_running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
-        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION scores TO scored;
       START;
       """
@@ -152,13 +152,13 @@ Feature: Stateful inferencer tensors
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE '<model_file>' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = <mapping> }
         <state_clause>
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -201,7 +201,7 @@ Feature: Stateful inferencer tensors
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         <state_clause>
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
       """
 
     @inferencer_sensitivity_stateless
@@ -241,7 +241,7 @@ Feature: Stateful inferencer tensors
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -251,9 +251,9 @@ Feature: Stateful inferencer tensors
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
-        TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO scored SET score = score FLUSH IMMEDIATE
         TO audited SET model_score = score
-          FLUSH EACH 250ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+          FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION scored_subscription TO scored;
       CREATE SUBSCRIPTION audited_subscription TO audited;
       START;
@@ -326,7 +326,7 @@ Feature: Stateful inferencer tensors
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features FILTER WHERE input.wanted
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = [input.amount AS F32, input.other AS F32] }
@@ -335,7 +335,7 @@ Feature: Stateful inferencer tensors
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED
         TO scored SET score = score FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR SEND TO rejected
+          ON ANY ERROR SEND TO rejected
             SET failed_id = input.id, message = error.message;
       """
     When these Plexus commands are executed on the leader node
@@ -386,7 +386,7 @@ Feature: Stateful inferencer tensors
         STATE { '<state_input>' FROM '<state_output>' <tensor_type>[<state_dimensions>]
           INITIAL <initial> }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -425,14 +425,14 @@ Feature: Stateful inferencer tensors
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/checked_running_sum.onnx' WORKING MEMORY RETAINED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED TO scored SET score = score FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR SEND TO rejected SET failed_id = input.id;
+          ON ANY ERROR SEND TO rejected SET failed_id = input.id;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -481,7 +481,7 @@ Feature: Stateful inferencer tensors
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
-        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
       """
 
   @stateful_inferencer
@@ -503,6 +503,6 @@ Feature: Stateful inferencer tensors
         STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2]
           INITIAL [1 AS F32, 10 AS F32] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
-        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
       """
     Then inferencer "running" is recreated from SHOW CREATE as "running_copy" with its state declaration intact

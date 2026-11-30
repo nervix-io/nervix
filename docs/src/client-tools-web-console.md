@@ -381,11 +381,12 @@ typed field from the codec's output schema.
 Each ingestor route explicitly chooses an unparametrized or named branch and a relay with that exact
 parametrization. Routes can be added, removed, and moved in order. They edit inheritance,
 ordered output assignments and function invocations, an optional `WHERE` expression, branch key
-assignments, an explicit flush policy, and a route-local message error policy. An ingestor error
-route selects an unparametrized relay and its own field assignments. The node-wide general error
-policy is also required. The draft retains incomplete values and shows the canonical Plexus preview
-only when every required choice and expression is valid. It submits through the usual durable
-command path, including attached transactions and reconnect recovery.
+assignments, an explicit flush policy, and the route's error arms, each with its class, an optional
+`WHERE` expression, ordered actions and `RETHROW`. An arm's `SEND TO` selects an unparametrized
+relay and its own field assignments. The node-wide general error policy is also required. The draft
+retains incomplete values and shows the canonical Plexus preview only when every required choice and
+expression is valid. It submits through the usual durable command path, including attached
+transactions and reconnect recovery.
 
 A junction form chooses its exact unparametrized or named branch before its input relays. A reingestor
 chooses inputs first and gives each output route an independent branch action: preserve the input
@@ -395,7 +396,7 @@ Both forms keep input predicates, optional collection bounds, materialized depen
 output routes in visible order. A materialized dependency resolves against the incoming branch and
 requires `REQUIRED SKIP`, `REQUIRED WAIT`, or `DEFAULT` with ordered assignments. Each transforming
 route has ordered inheritance, output assignments, and invocations, an optional predicate, an
-explicit flush policy, and a route-local message error policy. Server-backed choices restrict
+explicit flush policy, and the route's error arms. Server-backed choices restrict
 output and error relays to the required branch and offer only materialized relays for state. A
 changed domain or dependent reference keeps the draft visible and requires the affected choice to
 be selected again. The preview and durable submission use the completed semantic Model; registry
@@ -495,12 +496,12 @@ cadence. External names retain their spelling, and configured client keys remain
 Payload controls choose a compatible encoding codec, direct ordered `VALUES` mappings, native
 client output, or HTTP `WITHOUT BODY`, as the entity permits. HTTP method and path expressions
 and supported header invocations remain editable independently of the body. Ordered construction,
-materialized dependencies, flush and error policies use the same semantic Models as the REPL.
-Materialized-state and error-relay choices must fit every input's parametrization. Changing a
-domain or prerequisite selection invalidates dependent references while retaining the draft.
-The canonical preview and submission use the existing command path, including transaction
-prefixes, final registry validation and reconnect recovery. See [Emitters](emitters.md) for the
-entity-specific types, sensitivity rules, external provisioning and delivery guarantees.
+materialized dependencies, flush, error arms and the general error policy use the same semantic
+Models as the REPL. Materialized-state and error-relay choices must fit every input's
+parametrization. Changing a domain or prerequisite selection invalidates dependent references while
+retaining the draft. The canonical preview and submission use the existing command path, including
+transaction prefixes, final registry validation and reconnect recovery. See [Emitters](emitters.md)
+for the entity-specific types, sensitivity rules, external provisioning and delivery guarantees.
 
 ### Creation Coverage
 
@@ -559,7 +560,7 @@ relay's records and looks up its materialized state draws one edge of each style
 Edge style carries meaning:
 
 - **solid** — records flowing
-- **dashed, error tint** — a route's `ON MESSAGE ERROR` destination
+- **dashed, error tint** — a destination of a route's error arms
 - **dashed, warning tint** — a correlator's `ON TIMEOUT` destination; a correlator's two inputs are
   labelled `LEFT` and `RIGHT`
 - **dotted, hollow arrow** — a materialized-state dependency, including the relay a generator reads

@@ -464,10 +464,13 @@ pub fn create_emitter_parser<'src>()
             .ignore_then(if_not_exists_clause())
             .then(declared_creation())
             .then(flush_each())
-            .then(message_error_policy())
+            .then(error_arms())
             .then(general_error_policy())
             .map(
-                |((((if_not_exists, declared), flush_policy), message), general)| {
+                |(
+                    (((if_not_exists, declared), flush_policy), error_arms),
+                    general_error_policy,
+                )| {
                     let parsed = declared.destination;
                     CreateStatement::new(
                         CreateEmitter {
@@ -483,7 +486,8 @@ pub fn create_emitter_parser<'src>()
                             construction: parsed.construction.unwrap_or_default(),
                             mode: declared.mode,
                             flush_policy,
-                            error_policies: ErrorPolicies { message, general },
+                            error_arms,
+                            general_error_policy,
                         },
                         if_not_exists,
                     )
@@ -597,8 +601,8 @@ fn input_operations<'src>() -> Vec<Operation<'src>> {
     vec![add_from.boxed(), drop_from.boxed(), alter_from.boxed()]
 }
 
-/// The operations every emitter accepts on how it collects, attaches, flushes and reports its
-/// general errors.
+/// The operations every emitter accepts on how it collects, attaches and flushes, and on what it
+/// does with the errors of its rows and its general errors.
 fn delivery_operations<'src>() -> Vec<Operation<'src>> {
     let set_collect = kw(Identifier::Set)
         .ignore_then(collect_for())
@@ -611,6 +615,8 @@ fn delivery_operations<'src>() -> Vec<Operation<'src>> {
     let set_flush = kw(Identifier::Set)
         .ignore_then(flush_each())
         .map(|flush_policy| AlterEmitterOperation::SetFlush { flush_policy });
+    let alter_error_arms = error_arms_alteration()
+        .map(|alteration| AlterEmitterOperation::AlterErrorArms { alteration });
     let set_general_error =
         set_general_error_policy().map(|policy| AlterEmitterOperation::SetGeneralError { policy });
     vec![
@@ -618,6 +624,7 @@ fn delivery_operations<'src>() -> Vec<Operation<'src>> {
         drop_collect.boxed(),
         set_attachment.boxed(),
         set_flush.boxed(),
+        alter_error_arms.boxed(),
         set_general_error.boxed(),
     ]
 }

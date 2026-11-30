@@ -33,8 +33,7 @@ ALTER JUNCTION route_orders
           ELSE "high"
         END
     WHERE output.amount >= 500
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 The result reports `quiesce level: DYNAMIC` — the domain never paused, buffered work stayed in

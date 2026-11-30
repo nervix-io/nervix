@@ -290,6 +290,7 @@ enum EmitterOperationForm {
     SetBatch,
     DropBatch,
     SetFlush,
+    ErrorArms,
     SetGeneralError,
     Envelope,
     SetInstances,
@@ -1307,7 +1308,7 @@ impl Arbitrary<'_> {
         } else {
             RouteBranch::PerRoute
         };
-        let choices = if parametrization { 16 } else { 15 };
+        let choices = if parametrization { 17 } else { 16 };
         match self.entropy.byte() % choices {
             0 => AlterProcessorOperation::AddFrom {
                 relay: self.name(),
@@ -1352,6 +1353,10 @@ impl Arbitrary<'_> {
             14 => AlterProcessorOperation::ReplaceRoute {
                 route: self.single_route(shape, RouteFlush::Required, route_branch),
             },
+            15 => AlterProcessorOperation::AlterRouteErrorArms {
+                relay: self.name(),
+                alteration: self.error_arms_alteration(),
+            },
             _ => AlterProcessorOperation::SetParametrization {
                 parametrization: self.branch_selection(),
             },
@@ -1386,6 +1391,7 @@ impl Arbitrary<'_> {
             EmitterOperationForm::DropCollect,
             EmitterOperationForm::SetAttachment,
             EmitterOperationForm::SetFlush,
+            EmitterOperationForm::ErrorArms,
             EmitterOperationForm::SetGeneralError,
         ];
         let capabilities = kind.capabilities();
@@ -1475,6 +1481,9 @@ impl Arbitrary<'_> {
             EmitterOperationForm::DropBatch => AlterEmitterOperation::DropBatch,
             EmitterOperationForm::SetFlush => AlterEmitterOperation::SetFlush {
                 flush_policy: self.flush_policy(),
+            },
+            EmitterOperationForm::ErrorArms => AlterEmitterOperation::AlterErrorArms {
+                alteration: self.error_arms_alteration(),
             },
             EmitterOperationForm::SetGeneralError => AlterEmitterOperation::SetGeneralError {
                 policy: self.general_error_policy(),
@@ -1650,7 +1659,7 @@ impl Arbitrary<'_> {
             IngestorReferenceKind::Client(_)
         );
         let holds_its_source_back = Source::KIND.capabilities().rate_limit.holds_in_some_mode();
-        match self.entropy.byte() % 15 {
+        match self.entropy.byte() % 16 {
             0 => AlterIngestorOperation::SetSource {
                 source: source(self),
             },
@@ -1704,6 +1713,10 @@ impl Arbitrary<'_> {
             13 if holds_its_source_back || self.domain != Domain::Plexus => {
                 AlterIngestorOperation::DropRateLimit
             }
+            14 => AlterIngestorOperation::AlterRouteErrorArms {
+                relay: self.name(),
+                alteration: self.error_arms_alteration(),
+            },
             _ => AlterIngestorOperation::SetGeneralError {
                 policy: self.general_error_policy(),
             },
@@ -1711,7 +1724,7 @@ impl Arbitrary<'_> {
     }
 
     fn alter_generator_operation(&mut self) -> AlterGeneratorOperation {
-        match self.entropy.byte() % 6 {
+        match self.entropy.byte() % 7 {
             0 => AlterGeneratorOperation::SetMaterializedState { relay: self.name() },
             1 => AlterGeneratorOperation::SetEach {
                 each: self.clock_period(),
@@ -1727,6 +1740,10 @@ impl Arbitrary<'_> {
                 ),
             },
             4 => AlterGeneratorOperation::DropRoute { relay: self.name() },
+            5 => AlterGeneratorOperation::AlterRouteErrorArms {
+                relay: self.name(),
+                alteration: self.error_arms_alteration(),
+            },
             _ => AlterGeneratorOperation::ReplaceRoute {
                 route: self.single_route(
                     RouteShape::SetOnly,

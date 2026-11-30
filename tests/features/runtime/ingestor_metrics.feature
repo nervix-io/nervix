@@ -31,7 +31,6 @@ Feature: Ingestor metrics
         PARAMETRIZED BY by_ingestor_metrics_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -176,7 +175,6 @@ Feature: Ingestor metrics
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 3s MAX BATCH SIZE 64B
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -243,7 +241,6 @@ Feature: Ingestor metrics
         INHERIT ALL
         <output_parametrization>
         FLUSH EACH 1h MAX BATCH SIZE 80B
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -330,7 +327,6 @@ Feature: Ingestor metrics
         PARAMETRIZED BY by_immediate_source
         SET user_id = message.user_id
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -379,7 +375,6 @@ Feature: Ingestor metrics
         PARAMETRIZED BY by_ingestor_metrics_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -454,7 +449,6 @@ Feature: Ingestor metrics
         PARAMETRIZED BY by_remote_owner_metrics_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
         DRAIN NODE node-1;
@@ -493,7 +487,6 @@ Feature: Ingestor metrics
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;

@@ -40,7 +40,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward
         FROM syslog_events
@@ -49,7 +48,6 @@ Feature: Syslog support
           ENCODE USING syslog_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -83,7 +81,8 @@ Feature: Syslog support
       batch: none
       batch container: SYSLOG record
       flush: FLUSH IMMEDIATE
-      errors: ON MESSAGE ERROR LOG ON GENERAL ERROR LOG
+      error arms: none
+      errors: ON GENERAL ERROR LOG
       from: syslog_events
       codec: syslog_codec
       body: codec
@@ -140,7 +139,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -210,7 +208,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward
         FROM syslog_events
@@ -219,7 +216,6 @@ Feature: Syslog support
           ENCODE USING syslog_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -279,7 +275,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "failed to initialize ingestor 'invalid_syslog_intake' in domain '{{domain}}'"
@@ -332,7 +327,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -388,7 +382,6 @@ Feature: Syslog support
           SET peer_addr = metadata.peer_addr
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -446,7 +439,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -502,7 +494,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -559,7 +550,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -618,7 +608,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -678,7 +667,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -734,7 +722,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -787,7 +774,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -855,7 +841,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -922,7 +907,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -985,7 +969,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -1056,7 +1039,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -1117,7 +1099,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -1175,7 +1156,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
@@ -1238,7 +1218,6 @@ Feature: Syslog support
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;

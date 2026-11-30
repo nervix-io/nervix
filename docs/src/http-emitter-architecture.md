@@ -73,7 +73,6 @@ CREATE HTTP REQUEST EMITTER deliver_event
          write_header('X-Body-Event', output.event_id),
          write_header('Idempotency-Key', input.event_id)
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -100,7 +99,6 @@ CREATE HTTP REQUEST EMITTER delete_event
     WITHOUT BODY
   INVOKE write_header('Idempotency-Key', input.event_id)
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -305,11 +303,11 @@ the status line is `200`.
 | `200`–`299`, including `202` and `204` | Deliver exactly this source record when final headers are complete. `202` does not promise later endpoint processing. |
 | `408`, `425`, `429`, or `500`–`599` | Retain the request and all later work; retry after the host's wait. |
 | `401`, `403`, or `407` | Retain and retry, reporting an authentication or authorization infrastructure cause. |
-| Other `300`–`499`, or `101` | Reject only that record through `ON MESSAGE ERROR`, then continue after the policy completes. A redirect the client does not follow is such a status, and its `Location` receives no request; `304` and `409` are not delivery. |
+| Other `300`–`499`, or `101` | Reject only that record through the emitter's error arms, then continue once they resolved it. A redirect the client does not follow is such a status, and its `Location` receives no request; `304` and `409` are not delivery. |
 | DNS, connection, TLS, send, timeout, malformed response, oversized head, or loss before complete final headers | Retain and retry as an infrastructure failure. |
 
 A delivered record leaves the pending set and is never included in a later local retry. A
-definitively rejected record follows its route's message error policy and likewise leaves the
+definitively rejected record follows the emitter's error arms and likewise leaves the
 pending set. Only unresolved prepared requests are sent again. A transient failure holds the
 current request and later records behind it, across the execution's relays and branches. The HTTP
 connector keeps its client after a failed publish, allowing the host to retain the reported
@@ -329,8 +327,8 @@ actual UTC and monotonic waits from domain time. `TIME RATE` scales `COLLECT FOR
 and the expression snapshot; it never scales HTTP timeouts, backoff, or `Retry-After`.
 `FLUSH IMMEDIATE` uses the existing physical minimum batching window.
 
-`ATTACHED` keeps each unresolved record's upstream ACK lease until HTTP delivery or its message
-error policy resolves it. `DETACHED` acknowledges the ingestor at relay fan-out, but still confirms
+`ATTACHED` keeps each unresolved record's upstream ACK lease until HTTP delivery or its error arms
+resolve it. `DETACHED` acknowledges the ingestor at relay fan-out, but still confirms
 HTTP responses, retries unresolved requests, applies backpressure, and routes terminal errors.
 Ingestor recovery depends on that ingestor's own acknowledged-delivery contract. A lost final response
 may mean the endpoint already applied the request; retrying it can duplicate the external effect.
@@ -348,8 +346,8 @@ errors use operation `publish` and name `method` or `path`. A header failure use
 zero-based invocation index. Codec failures use `encode`. A terminal response uses class
 `refused`, operation `publish`, and its numeric status. These errors identify the emitter and
 safe operation or field without quoting the evaluated method, target, header value, credential,
-request body, or response body. A message-error route sees the original eligible input and the
-captured materialized-state snapshot; a codec route also offers the attempted record as an
+request body, or response body. An error arm sees the original eligible input and the captured
+materialized-state snapshot; a codec route also offers the attempted record as an
 all-optional `partial_output`. The error stays in its source branch. A bodyless route has no
 `partial_output`. [Errors And Diagnostics](./errors-and-diagnostics.md#runtime-message-errors)
 owns the typed propagation and public redaction contract.

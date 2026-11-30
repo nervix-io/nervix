@@ -34,9 +34,9 @@ CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
 CREATE RELAY rule_middle SCHEMA rule_event UNPARAMETRIZED;
 CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
 CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
-  TO rule_middle INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+  TO rule_middle INHERIT ALL FLUSH IMMEDIATE;
 CREATE JUNCTION archiver FROM rule_middle UNPARAMETRIZED
-  TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+  TO rule_output INHERIT ALL FLUSH IMMEDIATE;
 ";
 
 /// A registry holding [`GRAPH`] and `rules`, removed when dropped.

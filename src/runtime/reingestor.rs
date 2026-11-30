@@ -100,7 +100,7 @@ pub(super) struct ReingestorDispatchContext<'a> {
     pub(super) domain: &'a DomainName,
     pub(super) reingestor: &'a ReingestorName,
     pub(super) mode: AckMode,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) parametrized_senders: &'a HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     pub(super) domain_clock: &'a DomainClock,
     pub(super) execution_now: Timestamp,
@@ -115,7 +115,7 @@ impl<'a> ReingestorDispatchContext<'a> {
             domain: self.domain,
             reingestor: self.reingestor,
             mode: self.mode,
-            error_policies: self.error_policies,
+            general_error_policy: self.general_error_policy,
             parametrized_senders: self.parametrized_senders,
             domain_clock: self.domain_clock,
         }
@@ -127,7 +127,7 @@ struct ReingestorOutputFlushContext<'a> {
     domain: &'a DomainName,
     reingestor: &'a ReingestorName,
     mode: AckMode,
-    error_policies: &'a ErrorPolicies,
+    general_error_policy: &'a GeneralErrorPolicy,
     parametrized_senders: &'a HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     domain_clock: &'a DomainClock,
 }
@@ -553,7 +553,7 @@ impl Runtime {
             routing,
             domain,
             reingestor,
-            error_policies,
+            general_error_policy,
             parametrized_senders,
             execution_now,
             ..
@@ -597,7 +597,7 @@ impl Runtime {
                         domain,
                         ModelKind::Reingestor,
                         reingestor,
-                        error_policies,
+                        general_error_policy,
                         batch.acks.iter(),
                         &error,
                     );
@@ -633,7 +633,7 @@ impl Runtime {
                         domain,
                         ModelKind::Reingestor,
                         reingestor,
-                        error_policies,
+                        general_error_policy,
                         failure.acks.iter(),
                         &failure.error,
                     );
@@ -685,7 +685,7 @@ impl Runtime {
                     domain,
                     ModelKind::Reingestor,
                     reingestor,
-                    error_policies,
+                    general_error_policy,
                     batch_acks.iter(),
                     &Report::new(ProcessorOutputError::SelectedRowAcks),
                 );
@@ -700,7 +700,7 @@ impl Runtime {
                         domain,
                         ModelKind::Reingestor,
                         reingestor,
-                        error_policies,
+                        general_error_policy,
                         error_acks.iter(),
                         &error,
                     );
@@ -713,14 +713,12 @@ impl Runtime {
             let Some(acks) = ack_queues[error.row].pop_front() else {
                 continue;
             };
-            let route = &input.routes[output_index].route;
             self.handle_structured_message_error(MessageErrorHandling {
                 routing: Some(routing),
                 domain,
                 node_kind: ModelKind::Reingestor,
                 node: &ModelName::from(reingestor),
-                source_route: Some(&route.relay),
-                policy: &route.message_error_policy,
+                arms: Some(ErrorArmsSite::Route(output_index)),
                 message: RelayMessage {
                     key: error.key,
                     record: error.record,
@@ -745,7 +743,7 @@ impl Runtime {
                     domain,
                     ModelKind::Reingestor,
                     reingestor,
-                    error_policies,
+                    general_error_policy,
                     batches_by_output
                         .iter()
                         .flatten()
@@ -764,7 +762,7 @@ impl Runtime {
                         domain,
                         ModelKind::Reingestor,
                         reingestor,
-                        error_policies,
+                        general_error_policy,
                         batch.acks.iter(),
                         &Report::new(RouteOutputError::MissingEntrypoint {
                             relay: relay.clone(),
@@ -798,7 +796,7 @@ impl Runtime {
                             domain,
                             ModelKind::Reingestor,
                             reingestor,
-                            error_policies,
+                            general_error_policy,
                             batch_acks.iter(),
                             &error.change_context(RouteOutputError::StartFlushDeadline {
                                 relay: relay.clone(),
@@ -820,7 +818,7 @@ impl Runtime {
             domain,
             reingestor,
             mode,
-            error_policies,
+            general_error_policy,
             parametrized_senders,
             ..
         } = context;
@@ -838,7 +836,7 @@ impl Runtime {
                     domain,
                     ModelKind::Reingestor,
                     reingestor,
-                    error_policies,
+                    general_error_policy,
                     pending_acks.iter(),
                     &error.change_context(RouteOutputError::Concatenate {
                         relay: output_relay.clone(),
@@ -852,7 +850,7 @@ impl Runtime {
                 domain,
                 ModelKind::Reingestor,
                 reingestor,
-                error_policies,
+                general_error_policy,
                 forwarded.acks.iter(),
                 &Report::new(RouteOutputError::MissingEntrypoint {
                     relay: output_relay.clone(),
@@ -872,7 +870,7 @@ impl Runtime {
                 domain,
                 ModelKind::Reingestor,
                 reingestor,
-                error_policies,
+                general_error_policy,
                 batch.acks.iter(),
                 &Report::new(RouteOutputError::Forward {
                     relay: output_relay.clone(),
@@ -904,7 +902,7 @@ impl Runtime {
                         context.domain,
                         ModelKind::Reingestor,
                         context.reingestor,
-                        context.error_policies,
+                        context.general_error_policy,
                         acks.iter(),
                         &error.change_context(RouteOutputError::ReleaseClock),
                     );
@@ -938,7 +936,7 @@ impl Runtime {
                             context.domain,
                             ModelKind::Reingestor,
                             context.reingestor,
-                            context.error_policies,
+                            context.general_error_policy,
                             acks.iter(),
                             &error.change_context(RouteOutputError::InspectFlushDeadline {
                                 relay: relay.clone(),
@@ -971,7 +969,7 @@ impl Runtime {
         let ReingestorDispatchContext {
             domain,
             reingestor,
-            error_policies,
+            general_error_policy,
             execution_now,
             routing,
             remote_ack_timing,
@@ -998,7 +996,7 @@ impl Runtime {
                     domain,
                     ModelKind::Reingestor,
                     reingestor,
-                    error_policies,
+                    general_error_policy,
                     failure.acks.iter(),
                     &failure.error,
                 );
@@ -1008,9 +1006,8 @@ impl Runtime {
         self.handle_planned_message_errors(
             Some(routing),
             domain,
-            ModelKind::Reingestor,
-            reingestor,
-            error_policies,
+            NodeRef::new(ModelKind::Reingestor, reingestor),
+            None,
             plan.message_errors,
         )
         .await;
@@ -1034,7 +1031,7 @@ impl Runtime {
         let task_reingestor = input.reingestor.clone();
         let task_from_relay = input.relay.clone();
         let task_mode = input.mode;
-        let task_error_policies = internal_processor_error_policies(GeneralErrorPolicy::Log);
+        let task_general_error_policy = GeneralErrorPolicy::Log;
         let quiesce_counters = self.node_quiesce_counters(
             domain,
             NodeRef::new(ModelKind::Reingestor, &input.reingestor),
@@ -1094,7 +1091,7 @@ impl Runtime {
                 domain: &task_domain,
                 reingestor: &task_reingestor,
                 mode: task_mode,
-                error_policies: &task_error_policies,
+                general_error_policy: &task_general_error_policy,
                 parametrized_senders: &task_parametrized_senders,
                 domain_clock: &domain_clock,
             };
@@ -1168,7 +1165,7 @@ impl Runtime {
                             &task_domain,
                             ModelKind::Reingestor,
                             &task_reingestor,
-                            &task_error_policies,
+                            &task_general_error_policy,
                             [&failure.acks],
                             &failure.error,
                         );
@@ -1223,7 +1220,7 @@ impl Runtime {
                                     &task_domain,
                                     ModelKind::Reingestor,
                                     ModelName::from(&task_reingestor),
-                                    &task_error_policies,
+                                    &task_general_error_policy,
                                     batch.acks.iter(),
                                     &error.change_context(ReingestorError::AcceptedInputClock),
                                 );
@@ -1260,7 +1257,7 @@ impl Runtime {
                                     &task_domain,
                                     ModelKind::Reingestor,
                                     &task_reingestor,
-                                    &task_error_policies,
+                                    &task_general_error_policy,
                                     dependency_error_acks.iter(),
                                     &error,
                                 );
@@ -1276,7 +1273,7 @@ impl Runtime {
                                     domain: &task_domain,
                                     reingestor: &task_reingestor,
                                     mode: task_mode,
-                                    error_policies: &task_error_policies,
+                                    general_error_policy: &task_general_error_policy,
                                     parametrized_senders: &task_parametrized_senders,
                                     domain_clock: &domain_clock,
                                     execution_now,
@@ -1394,8 +1391,8 @@ mod tests {
 
     use ahash::HashMap;
     use nervix_models::{
-        AckMode, CreateReingestor, ErrorPolicies, ModelKind, NodeRef, ParseAsType, ProcessorInputs,
-        ProcessorOutputs, ReingestorName, RelayName,
+        AckMode, CreateReingestor, GeneralErrorPolicy, ModelKind, NodeRef, ParseAsType,
+        ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName,
     };
     use nervix_primitives::{
         sync::{Arc, mpsc, watch},
@@ -1456,7 +1453,7 @@ mod tests {
             parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
-            error_policies: ErrorPolicies::handled_by_log(),
+            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 root_relay.clone(),
                 RelayProcessorRelayTemplate {
@@ -1608,7 +1605,7 @@ mod tests {
         let batch = accepted_large_value_batch(acks);
         let routing = DomainRoutingSnapshot::default();
         let reingestor = named("node");
-        let policies = ErrorPolicies::handled_by_log();
+        let policies = GeneralErrorPolicy::Log;
         let senders = HashMap::default();
         let mut events = runtime.subscribe_events();
         let output = accepted_work_after_cpu_room(
@@ -1620,7 +1617,7 @@ mod tests {
                     domain: &domain,
                     reingestor: &reingestor,
                     mode: AckMode::Attached,
-                    error_policies: &policies,
+                    general_error_policy: &policies,
                     parametrized_senders: &senders,
                     domain_clock: &clock,
                     execution_now: clock.snapshot().assured("the clock is running").now(),
@@ -1694,7 +1691,7 @@ mod tests {
             parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
-            error_policies: ErrorPolicies::handled_by_log(),
+            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 root_relay.clone(),
                 RelayProcessorRelayTemplate {
@@ -1878,7 +1875,7 @@ mod tests {
                     parametrizer: None,
                     branch_ttl: Some(Duration::from_secs(30)),
                     branch_max_branches: None,
-                    error_policies: ErrorPolicies::handled_by_log(),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     relays: [(
                         relay.clone(),
                         RelayProcessorRelayTemplate {
@@ -1952,14 +1949,14 @@ mod tests {
                 named::<ReingestorName>("tenant_partition"),
             ),
         );
-        let error_policies = internal_processor_error_policies(GeneralErrorPolicy::Log);
+        let general_error_policy = GeneralErrorPolicy::Log;
         let remote_ack_timing = SharedRemoteAckTiming::default();
         let mut context = ReingestorDispatchContext {
             routing: &routing,
             domain: &domain,
             reingestor: &input.reingestor,
             mode: AckMode::Attached,
-            error_policies: &error_policies,
+            general_error_policy: &general_error_policy,
             parametrized_senders: &parametrized_entrypoint_senders,
             domain_clock: &domain_clock,
             execution_now: domain_clock

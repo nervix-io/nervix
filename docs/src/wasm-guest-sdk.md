@@ -172,9 +172,8 @@ instead of accepting them silently.
 
 Row lineage follows the ABI contract: preserve the complete row sidecar for
 rows you keep, put dropped rows' tokens in `acked`, failed rows in `nacked`
-with a reason, and rows for the processor's `ON MESSAGE ERROR` policy in
-`message_errors`. The full validation rules are in
-[WASM Processor Guests](./wasm-processor-guests.md).
+with a reason, and rows for the route's error arms in `message_errors`. The full validation rules
+are in [WASM Processor Guests](./wasm-processor-guests.md).
 
 `ProcessorTypeArrow::arrow_data_type` maps ABI schema types to the exact Arrow
 types Nervix compares, including `Datetime` as
@@ -194,8 +193,7 @@ processor-specific meaning. The SDK renders the report only when it crosses the
 guest ABI, so its Rust callers can still inspect typed causes.
 
 - Message errors are lineage: route the affected tokens through the
-  `message_errors` sidecar of an emitted envelope. The host applies
-  `ON MESSAGE ERROR`.
+  `message_errors` sidecar of an emitted envelope. The host offers each to the route's error arms.
 - `GuestContext::report_global_error(reason)` reports a global processor error
   while the current callback still succeeds. The host applies
   `ON GLOBAL ERROR` and the guest latches into error state.
@@ -382,7 +380,6 @@ CREATE WASM PROCESSOR normalize_events
   TO normalized_events
     SET tenant = tenant,
         normalized = normalized
-    ON MESSAGE ERROR LOG
   ON GLOBAL ERROR LOG;
 ```
 

@@ -29,7 +29,6 @@ Feature: Pulsar receipt bounds and finishing accepted records
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_sink CONFIG {
         'addr' = '{{pulsar_stallable_addr}}'
@@ -40,7 +39,6 @@ Feature: Pulsar receipt bounds and finishing accepted records
         ENCODE USING delivery_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -95,7 +93,6 @@ Feature: Pulsar receipt bounds and finishing accepted records
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_sink CONFIG {
         'addr' = '{{pulsar_stallable_addr}}'
@@ -106,7 +103,6 @@ Feature: Pulsar receipt bounds and finishing accepted records
         ENCODE USING delivery_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

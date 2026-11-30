@@ -38,7 +38,6 @@ Feature: Materialized relay state
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;
@@ -83,7 +82,7 @@ Feature: Materialized relay state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_reading_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When http payload is posted to node "node-1" with host "readings-{{test_id}}.example.com" path "/readings"
@@ -163,7 +162,6 @@ Feature: Materialized relay state
         PARAMETRIZED BY by_state_notifications
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM ingress MODE NO ACK
@@ -173,7 +171,6 @@ Feature: Materialized relay state
         PARAMETRIZED BY by_state_notifications
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR enrich_notifications FROM incoming_notifications
         DEDUPLICATE ON input.user_id
@@ -183,8 +180,7 @@ Feature: Materialized relay state
         TO enriched_notifications
         INHERIT ALL
         SET source = relay_state.tenant_state.source
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION enriched_notifications_subscription TO enriched_notifications;
         START;
       """
@@ -291,7 +287,6 @@ Feature: Materialized relay state
           PARAMETRIZED BY by_dependency_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR second_state_ingestor
         FROM second_state_ingress MODE NO ACK
@@ -301,7 +296,6 @@ Feature: Materialized relay state
           PARAMETRIZED BY by_dependency_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR dependency_ingestor
         FROM dependency_ingress MODE NO ACK
@@ -311,7 +305,6 @@ Feature: Materialized relay state
           PARAMETRIZED BY by_dependency_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT PRODUCER INGESTOR dependency_acknowledged_ingestor
         FROM SCHEMA dependency_event
@@ -322,7 +315,6 @@ Feature: Materialized relay state
           PARAMETRIZED BY by_dependency_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION resolve_dependencies
         FROM dependency_input
@@ -333,8 +325,7 @@ Feature: Materialized relay state
           INHERIT ALL
           SET first_value = relay_state.first_dependency_state.value,
               second_value = relay_state.second_dependency_state.value
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION dependency_output_subscription TO dependency_output;
       START;
       """
@@ -434,7 +425,6 @@ Feature: Materialized relay state
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -511,7 +501,6 @@ Feature: Materialized relay state
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -578,7 +567,6 @@ Feature: Materialized relay state
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -659,7 +647,6 @@ Feature: Materialized relay state
         PARAMETRIZED BY by_tenant_notifications
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """

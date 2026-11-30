@@ -1469,7 +1469,7 @@ count. The delivered reply is the `$JS.ACK` subject used for settlement. Deliver
 decoded only for fields a program requests. The ingestor retains its opaque acknowledgement
 independently of metadata decoding. A malformed metadata field, a nonpositive sequence or delivery
 count, or an out-of-range publication timestamp carries a typed field failure through retention
-and replay. A requested invalid field refuses its row through `ON MESSAGE ERROR`, after
+and replay. A requested invalid field refuses its row through every route's error arms, after
 `FILTER WHERE` and before event-time selection. An unread field refuses nothing. One synchronous
 visit borrows and parses the acknowledgement once, only if a requested stream field needs it;
 no metadata is persisted.
@@ -1763,8 +1763,8 @@ text preserves omitted optional Model fields, while inspection includes their ef
 `DESCRIBE INGESTOR` and `DESCRIBE EMITTER` begin their configuration block with `from:` or `to:`,
 then `options:`, `mode:`, `quiesce:`, `envelope:`, `batch:`, `flush:` and `errors:`. Empty options,
 unavailable quiesce, an absent envelope and absent batching print `none`. An emitter's `envelope:`
-is the envelope section it writes, as one line of canonical Plexus. An ingestor's flush and message
-error policies name their output relays; its general error policy belongs to the node. Runtime
+is the envelope section it writes, as one line of canonical Plexus. An ingestor's flush policies and
+error arms name their output relays; its general error policy belongs to the node. Runtime
 health and counters follow configuration, including Kafka's observed partition assignments.
 
 `SHOW INGESTORS`, `SHOW EMITTERS` and graph transport labels use the same declared entity phrase.
@@ -1893,7 +1893,7 @@ declared fields its arrival filter, route programs and `TIMESTAMP AT metadata.<f
 group of the ingestor builds Arrow columns for those fields and no others. A group of an ingestor
 that reads none visits no metadata value at all. A message whose value for a read field is
 unrepresentable or invalid is refused once its ingestor's `FILTER WHERE` has kept it and before
-its event time is selected: each output route's `ON MESSAGE ERROR` policy receives a message error
+its event time is selected: each output route's error arms receive a message error
 with class `validation` and operation `admit` that names `metadata.<field>` and describes the value
 or typed failure. The message's ACK resolves through that policy as any other refused message's
 does. An unrepresentable or invalid value in a field no program reads refuses nothing, so the lazy
@@ -2879,7 +2879,7 @@ carries the result beside the batch as a string column from the declared express
 rows keep the reason they have no group. The expression can read the source's exact branch fields
 with their declared types and sensitivity. It selects that column
 through the rows the emitter's route keeps, so each record keeps the group of its own input row. A
-record without a group is rejected by the host under the emitter's message error policy and never
+record without a group is rejected by the host through the emitter's error arms and never
 reaches the connector, which receives each remaining record's group already evaluated. An emitter
 whose plan declares no group carries nothing beside its batches.
 
@@ -2903,7 +2903,7 @@ the fixed clauses with the row's own values, or the reason the row has none. Whe
 computes no value and selects no source partition, every row of every batch shares the one envelope
 its fixed clauses form. A source partition is resolved once per admitted branch batch and
 retained with its rows' envelopes. A record
-without an envelope is rejected by the host under the emitter's message error policy, as an
+without an envelope is rejected by the host through the emitter's error arms, as an
 `evaluation` error of the `publish` operation, and never reaches the connector. Packing seals a
 batch payload where two members' envelopes differ. A payload shares its members' envelope with the
 batch they came from rather than copying it, and a retained payload keeps it with its bytes. An
@@ -2974,9 +2974,9 @@ members of the requests before it in source order, so the retained requests are 
 the connector prepared them. A preparation that breaks any of these fails the attempt without a
 retry and retains nothing, because the same connector would prepare the same rows the same way
 again. The host
-applies the answers to the corresponding ACK roots and error policy. The emitter task owns its buffer, maximum batch size, flush cadence,
-the commit cadence of the rows a staging emitter holds, retry schedule, fault injection, stop deadline,
-and metrics. The connector owns the external
+applies the answers to the corresponding ACK roots and error arms. The emitter task owns its buffer,
+maximum batch size, flush cadence, the commit cadence of the rows a staging emitter holds, retry
+schedule, fault injection, stop deadline, and metrics. The connector owns the external
 operation and its completion point. A receiver's back-off hint, which a connector attaches to a
 transient failure as described in [Back-off hints](#back-off-hints), can extend, but cannot
 shorten, the host's retry backoff, and extends it only up to the retry policy's `MAX`; the backoff
@@ -3235,10 +3235,9 @@ one mutable owner. Force flushes, cadence or retry wakes, and input-triggered pu
 outcome transition: success clears retry state and records in the sent metrics the rows the emitter
 delivered, each once however many attempts that took and never a rejected one, a retryable failure
 defers the owned work and decides whether to reconnect, and a terminal failure records the rows
-delivered before it and routes every other still-owned source row through the emitter's message
-error policy. Stop requests retain their separate
-deadline-bounded final flush and transport finish, and a stopped interaction performs its final
-drain before the loop exits.
+delivered before it and offers every other still-owned source row to the emitter's error arms. Stop
+requests retain their separate deadline-bounded final flush and transport finish, and a stopped
+interaction performs its final drain before the loop exits.
 
 An ownership handoff closes ingestor admission and boundary dispatch while installed routes and
 emitters finish their admitted work and requested flush. Engagement confirms the closed admission
@@ -3258,10 +3257,10 @@ Generated ingestor loops flush pending work when paused and release their in-fli
 before waiting for resume. They acquire a new guard before executing again. This lets the host
 finish quiescence and capture fresh materialized state while the installed generator task waits.
 
-When that policy sends a failed emitter record to a DLQ, the host executes the message-error SET
-program bound during domain installation or replacement. The prepared route retains the input and
-optional attempted codec-record schemas, the source branch, relay target and flush cadence. The
-connector receives no error-record Model or VM program and makes no DLQ routing decision.
+When an error arm reads a failed emitter record, the host executes the condition and the SET
+programs bound during domain installation or replacement. The prepared arms retain the input and
+optional attempted codec-record schemas, the source branch, and each relay target and flush cadence.
+The connector receives no error-record Model or VM program and makes no error-arm decision.
 
 Terminal node or domain teardown is a different boundary from a successful stop request. After
 its drain budget ends, it cancels an emitter task even when the connector is waiting for an
@@ -3297,7 +3296,7 @@ The connector owns the destination's own limit on each record, whether the recor
 or a whole batch payload, because only the connector knows what it writes around the payload.
 Where it can learn that limit it measures the complete message and rejects a record that cannot
 fit before writing it, with a reason naming the size and the limit, so the rejection follows the
-message error policy instead of failing the transport: the MQTT emitter measures the `PUBLISH` packet
+error arms instead of failing the transport: the MQTT emitter measures the `PUBLISH` packet
 against the Maximum Packet Size of the broker's latest `CONNACK` and the largest packet MQTT can
 express, the SQS emitter counts attributes and the FIFO group against 1 MiB, and the Kafka producer,
 the NATS client and the Pulsar client check `message.max.bytes`, `max_payload` and the
@@ -3337,16 +3336,16 @@ their transport and service failures retain their existing retry boundaries.
 The host owns that membership. It keeps every payload it offers the emitter, with its exact bytes,
 key, headers, ordering group, envelope and member positions, in the buffer beside the batches the
 members came from, and marks the members prepared so that no later attempt packs them again. A
-confirmation delivers every member at the completion point `MODE` selects. A rejection routes every
-member through `ON MESSAGE ERROR` with the emitter's one error reference, each member keeping its own
-execution time, branch and acknowledgement. A payload the attempt left unanswered, because the emitter
-failed or its outcome is unknown, stays retained unchanged. The next attempt, whether a retry, a
-force flush or a drain, writes it again byte for byte with the same members, ahead of any payload
-packed after it, and never writes a payload the emitter already confirmed or rejected. The retry
-schedule keeps the members' acknowledgements alive while they wait, and the buffer counts them as
-work the node still holds until they resolve. The retained payloads live with the buffer rather
-than the connector, and transport resumption keeps them; only a failure that ends
-the attempt for good releases them, and their members then follow the error policy with every other
+confirmation delivers every member at the completion point `MODE` selects. A rejection offers every
+member to the emitter's error arms with the emitter's one error reference, each member keeping its
+own execution time, branch and acknowledgement. A payload the attempt left unanswered, because the
+emitter failed or its outcome is unknown, stays retained unchanged. The next attempt, whether a
+retry, a force flush or a drain, writes it again byte for byte with the same members, ahead of any
+payload packed after it, and never writes a payload the emitter already confirmed or rejected. The
+retry schedule keeps the members' acknowledgements alive while they wait, and the buffer counts them
+as work the node still holds until they resolve. The retained payloads live with the buffer rather
+than the connector, and transport resumption keeps them; only a failure that ends the attempt for
+good releases them, and their members are then offered to the error arms with every other
 unresolved row. A row emitter names every member itself, so its retry writes only the rows it left
 unresolved; MongoDB's per-document results shrink a retried bulk write this way. That includes a
 MongoDB write whose write concern failed: the server applied every document it did not refuse and
@@ -3456,8 +3455,8 @@ With `BATCH`, the typed
 start plan hands the row and byte limits to the connector. It projects selected rows onto the
 loaded table schema, counts the complete Parquet encoding on the bounded bulk CPU workers, and
 uses the shared fallible row division to make staged Arrow IPC segments. A row whose own file is
-too large is refused alone through `ON MESSAGE ERROR`; each accepted segment is one staged batch,
-which becomes one data file in the catalog commit. The connector retains a carrier's one
+too large is refused alone through the emitter's error arms; each accepted segment is one staged
+batch, which becomes one data file in the catalog commit. The connector retains a carrier's one
 acknowledgement handle on its final staged batch, so splitting it into segments neither
 acknowledges at staging nor repeats a commit acknowledgement. A carrier is staged whole or not at
 all: an append that fails cuts the staging file back to where the carrier's first batch began and
@@ -4176,7 +4175,7 @@ A connector keeps the typed cause of an external answer and classifies what it m
 affected work.
 
 - A record rejection identifies the record that cannot be accepted. The host resolves that
-  record through its error policy and keeps the outcomes of the other records independent.
+  record through its error arms and keeps the outcomes of the other records independent.
 - A transient failure leaves the affected work pending and uses the ordinary retry schedule.
 - A misconfiguration means the external setup prevents the operation, for example because the
   service refused the credentials or a required external entity is missing. The host retains
@@ -4287,8 +4286,8 @@ The emitter host observes one publish or due staged-commit attempt through retai
 children. Its existing typed result selects `succeeded`, `transient`, `misconfigured` or
 `violation`; cancellation before a definitive answer is transient. A settled record rejection
 does not itself fail the attempt. Unknown or repeated record answers remain contract violations.
-The observation keeps the original report, retry decision, pending acknowledgements and error
-policy intact. The owner reports the attempt and its duration under `destination:`.
+The observation keeps the original report, retry decision, pending acknowledgements, error arms and
+general error policy intact. The owner reports the attempt and its duration under `destination:`.
 
 Each entity's vocabulary declaration names its native payload format; codec formats and their
 batch container selection remain with the codec Model. Inspection projects the emitter and codec
@@ -4340,21 +4339,20 @@ records that failure held. The connector takes the code from the typed answer it
 status, a reason code or an error code its driver hands it, never from message text, and gives none
 for a refusal its own client made before the outside system answered; the entity's declaration
 states what the code holds. The host reports transient and misconfigured status and events,
-retries unresolved work, and preserves the configured message and
-general error policies. The general error policy receives the host's typed report of a failure
-that ended a batch's work and renders its whole chain once: the event and every negative
-acknowledgement carry it after the emitter's name and domain, and the log records it beside them.
-A general error the connector reports itself, through `EmitterHost::handle_general_error`, reaches
-the same policy with the connector's description and the error class the connector names, because
-only the connector knows what failed; the policy's event carries that class and the emitter as the
-producing node. An emitter that does not start on a node reports an `EmitterStartError` naming the
-emitter, its domain and the step that failed, such as a client configuration that does not
-resolve, a codec that cannot hold a batch, or a program that does not compile. A swap whose old
-task does not stop keeps that task installed and running, and fails with the task's own
-description of its drain failure, or with the stop failure when the task did not answer. A commit
-failure keeps staged ACKs pending and visible until retry or drain failure; it never turns staging
-into success. A forced ending loses in-memory batches and ACK state, leaving external redelivery to
-each ingestor's contract.
+retries unresolved work, and preserves the configured error arms and general error policy. The
+general error policy receives the host's typed report of a failure that ended a batch's work and
+renders its whole chain once: the event and every negative acknowledgement carry it after the
+emitter's name and domain, and the log records it beside them. A general error the connector reports
+itself, through `EmitterHost::handle_general_error`, reaches the same policy with the connector's
+description and the error class the connector names, because only the connector knows what failed;
+the policy's event carries that class and the emitter as the producing node. An emitter that does
+not start on a node reports an `EmitterStartError` naming the emitter, its domain and the step that
+failed, such as a client configuration that does not resolve, a codec that cannot hold a batch, or a
+program that does not compile. A swap whose old task does not stop keeps that task installed and
+running, and fails with the task's own description of its drain failure, or with the stop failure
+when the task did not answer. A commit failure keeps staged ACKs pending and visible until retry or
+drain failure; it never turns staging into success. A forced ending loses in-memory batches and ACK
+state, leaving external redelivery to each ingestor's contract.
 
 Connector-owned fallible helpers return contextual reports. Syslog TLS material and frame
 decoding create a report at the failed read or framing check; the ingestor adds its connection

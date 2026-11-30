@@ -293,7 +293,7 @@ pub(super) struct ReordererFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
     pub(super) execution_now: Timestamp,
@@ -306,7 +306,7 @@ pub(super) async fn flush_branch_reorderer_output(
 ) {
     let node_kind = context.node_kind;
     let processor = context.processor;
-    let error_policies = context.error_policies;
+    let general_error_policy = context.general_error_policy;
     let output_routes = context.output_routes;
     let materialized_state = context.materialized_state;
     let execution_now = context.execution_now;
@@ -324,7 +324,7 @@ pub(super) async fn flush_branch_reorderer_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 failure.batches.iter().flat_map(|batch| batch.acks.iter()),
                 &failure.error,
             );
@@ -338,7 +338,7 @@ pub(super) async fn flush_branch_reorderer_output(
             node_kind,
             entity_kind: ModelKind::Reorderer,
             processor,
-            error_policies,
+            general_error_policy,
             materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(materialized_state),
             execution_now,
         },

@@ -37,7 +37,6 @@ Feature: Web console visual ingestor creation
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_ingest_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='log']" is clicked
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP ENDPOINT INGESTOR visual_ingest_ingestor FROM visual_ingest_endpoint"
     When selector ".create-submit" is clicked
@@ -181,7 +180,6 @@ Feature: Web console visual ingestor creation
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='staged_ingest_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='log']" is clicked
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP ENDPOINT INGESTOR visual_tx_ingestor FROM visual_tx_endpoint"
     When selector ".create-submit" is clicked
@@ -238,7 +236,6 @@ Feature: Web console visual ingestor creation
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_reconnect_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='log']" is clicked
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     And leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     Then node "{{old_leader}}" eventually reports leader "{{new_leader}}"
@@ -301,16 +298,18 @@ Feature: Web console visual ingestor creation
     And selector ".create-ingestor-input-fields [data-value='secret']" is clicked
     And selector ".create-ingestor-inherited-field[data-field='secret'] .create-ingestor-leak" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='send']" is clicked
-    And selector ".create-ingestor-error-relay .create-choice-search" is filled with "visual_branch_error_relay"
-    Then selector ".create-ingestor-error-relay [data-value='visual_branch_error_relay']" exists
-    When selector ".create-ingestor-error-relay [data-value='visual_branch_error_relay']" is clicked
-    Then selector ".create-ingestor-error-fields [data-value='reason']" exists
-    When selector ".create-ingestor-error-fields [data-value='reason']" is clicked
-    And selector ".create-ingestor-error-assignments .create-ingestor-assignment-expression" is filled with "error.message"
+    And selector ".create-error-arm-add" is clicked
+    And selector ".create-error-arm-class" is set to option "ANY"
+    And selector ".create-error-action-add-send" is clicked
+    And selector ".create-error-relay .create-choice-search" is filled with "visual_branch_error_relay"
+    Then selector ".create-error-relay [data-value='visual_branch_error_relay']" exists
+    When selector ".create-error-relay [data-value='visual_branch_error_relay']" is clicked
+    Then selector ".create-error-fields [data-value='reason']" exists
+    When selector ".create-error-fields [data-value='reason']" is clicked
+    And selector ".create-error-assignment-expression" is filled with "error.message"
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "LEAK SENSITIVE"
-    And selector ".create-preview" contains "ON MESSAGE ERROR SEND TO visual_branch_error_relay"
+    And selector ".create-preview" contains "ON ANY ERROR SEND TO visual_branch_error_relay"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -377,7 +376,6 @@ Feature: Web console visual ingestor creation
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_http_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='log']" is clicked
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST INGESTOR visual_http_ingestor FROM visual_http_client METHOD 'GET'"
     And selector ".create-preview" contains "HEADERS { 'x-nervix-poll' = 'visual', 'authorization' = CLIENT SECRET 'secret.visual_token' } MAX BODY SIZE 1MiB"
@@ -441,7 +439,6 @@ Feature: Web console visual ingestor creation
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_pulsar_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='log']" is clicked
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "RATE LIMIT 1: enter a positive BURST count or byte size"

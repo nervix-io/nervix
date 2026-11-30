@@ -20,7 +20,7 @@ Feature: RabbitMQ queue declarations
         FROM broker QUEUE 'Orders.Éurope-01' <instances>
         MODE <mode>
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR incoming;
       """
@@ -68,7 +68,7 @@ Feature: RabbitMQ queue declarations
         ENCODE USING event_codec
         INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -109,7 +109,7 @@ Feature: RabbitMQ queue declarations
       CREATE RABBITMQ QUEUE INGESTOR incoming FROM broker QUEUE '<queue>'
         MODE ACK SEQUENTIAL ACK TIMEOUT 7s RETRY POLICY BACKOFF 200ms MAX 3s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
 
@@ -132,7 +132,7 @@ Feature: RabbitMQ queue declarations
       """
       CREATE RABBITMQ QUEUE EMITTER outgoing FROM events TO broker QUEUE '<queue>'
         MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 3s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:

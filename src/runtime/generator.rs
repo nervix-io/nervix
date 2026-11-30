@@ -233,7 +233,6 @@ impl GeneratorContextProjection {
 pub(super) struct GeneratorTaskRouteSpec {
     pub(super) relay: RelayName,
     pub(super) flush_policy: FlushPolicy,
-    pub(super) message_error_policy: MessageErrorPolicy,
     pub(super) program: CompiledProgramWithMaterializedInterest,
     pub(super) input_projection: GeneratorRouteInputProjection,
     pub(super) output_schema: Arc<CompiledSchema>,
@@ -250,7 +249,6 @@ impl GeneratorTaskRouteSpec {
         Self {
             relay: route.relay.clone(),
             flush_policy: route.flush_policy.clone(),
-            message_error_policy: route.message_error_policy.clone(),
             program,
             input_projection,
             output_schema: route.output_schema.clone(),
@@ -1050,8 +1048,9 @@ impl Runtime {
                                                         domain: &task_domain,
                                                         node_kind: ModelKind::Generator,
                                                         node: &ModelName::from(&task_generator),
-                                                        source_route: Some(&route.relay),
-                                                        policy: &route.message_error_policy,
+                                                        arms: Some(ErrorArmsSite::Route(
+                                                            route_index,
+                                                        )),
                                                         message: RelayMessage {
                                                             key: branch_key.clone(),
                                                             record: RuntimeRow::new(
@@ -1261,7 +1260,7 @@ impl GeneratorTask {
 )]
 mod tests {
     use nervix_models::{
-        CreateSchema, MessageErrorPolicy, ParseAsType, ProcessorOutput, SchemaField, Timestamp,
+        CreateSchema, ErrorArms, ParseAsType, ProcessorOutput, SchemaField, Timestamp,
     };
     use nervix_primitives::sync::StdArc;
     use nonzero_ext::nonzero;
@@ -1279,7 +1278,6 @@ mod tests {
             flush_policy: output
                 .flush_policy
                 .assured("the fixture declares an explicit flush policy"),
-            message_error_policy: output.message_error_policy,
             output_schema: schema,
         }
     }
@@ -1362,7 +1360,7 @@ mod tests {
                 interval: "100ms".to_string(),
                 max_batch_size: "1MiB".to_string(),
             }),
-            message_error_policy: MessageErrorPolicy::Log,
+            error_arms: ErrorArms::NONE,
             parametrization: None,
         };
         let route = planned_route(output, output_schema.clone());
@@ -1487,7 +1485,7 @@ mod tests {
             relay: named("generated_notifications"),
             construction: construction("SET tenant = branch.tenant"),
             flush_policy: Some(FlushPolicy::Immediate),
-            message_error_policy: MessageErrorPolicy::Log,
+            error_arms: ErrorArms::NONE,
             parametrization: None,
         };
         let route = planned_route(output, output_schema.clone());

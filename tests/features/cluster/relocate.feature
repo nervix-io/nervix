@@ -28,7 +28,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING state_event_codec
         TO moving_state INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       SHOW RELAY moving_state MATERIALIZED STATE;
       """
@@ -79,7 +79,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING state_event_codec
         TO moving_state INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       SHOW RELAY moving_state MATERIALIZED STATE;
       """
@@ -133,11 +133,11 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -217,11 +217,11 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed through the client on node "node-1"
       """
@@ -280,7 +280,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO raw_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR stateful_guest FROM raw_events
         USING RESOURCE rejecting_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -288,8 +288,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
-        TO restored_events SET value = value
-        ON MESSAGE ERROR LOG ON GLOBAL ERROR LOG;
+        TO restored_events SET value = value ON GLOBAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -343,7 +342,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY inbound SCHEMA event UNPARAMETRIZED;
       CREATE RELAY outbound SCHEMA event UNPARAMETRIZED;
       CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED
-        TO outbound INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outbound INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -416,7 +415,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY inbound SCHEMA event UNPARAMETRIZED;
       CREATE RELAY outbound SCHEMA event UNPARAMETRIZED;
       CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED
-        TO outbound INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outbound INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -501,14 +500,14 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION audit_route FROM inbound PARAMETRIZED BY by_tenant
         TO audited SET tenant = input.tenant, audited_id = input.transaction_id
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -640,11 +639,11 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -779,11 +778,11 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -907,7 +906,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY inbound SCHEMA event UNPARAMETRIZED;
       CREATE RELAY outbound SCHEMA event UNPARAMETRIZED;
       CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED
-        TO outbound INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outbound INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -954,7 +953,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY inbound SCHEMA event UNPARAMETRIZED;
       CREATE RELAY outbound SCHEMA event UNPARAMETRIZED;
       CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED
-        TO outbound INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outbound INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1002,7 +1001,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY inbound SCHEMA event UNPARAMETRIZED;
       CREATE RELAY outbound SCHEMA event UNPARAMETRIZED;
       CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED
-        TO outbound INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outbound INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1062,7 +1061,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING state_event_codec
         TO moving_state INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       SHOW RELAY moving_state MATERIALIZED STATE;
       """
@@ -1167,11 +1166,11 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1279,13 +1278,13 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY corridor_stage_two SCHEMA corridor_event UNPARAMETRIZED;
       CREATE RELAY corridor_output SCHEMA corridor_event UNPARAMETRIZED;
       CREATE JUNCTION corridor_source FROM corridor_input UNPARAMETRIZED
-        TO corridor_stage_one INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO corridor_stage_one INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION corridor_middle FROM corridor_stage_one UNPARAMETRIZED
-        TO corridor_stage_two INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO corridor_stage_two INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION corridor_bypass FROM corridor_stage_one UNPARAMETRIZED
-        TO corridor_stage_two INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO corridor_stage_two INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION corridor_emitter FROM corridor_stage_two UNPARAMETRIZED
-        TO corridor_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO corridor_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1365,9 +1364,9 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY group_middle SCHEMA group_event UNPARAMETRIZED;
       CREATE RELAY group_output SCHEMA group_event UNPARAMETRIZED;
       CREATE JUNCTION group_head FROM group_input UNPARAMETRIZED
-        TO group_middle INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO group_middle INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION group_tail FROM group_middle UNPARAMETRIZED
-        TO group_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO group_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT keep_group FROM group_head TO group_tail REQUIRE COLOCATION;
       START;
       """
@@ -1434,11 +1433,11 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY chain_second SCHEMA chain_event UNPARAMETRIZED;
       CREATE RELAY chain_third SCHEMA chain_event UNPARAMETRIZED;
       CREATE JUNCTION chain_head FROM chain_input UNPARAMETRIZED
-        TO chain_first INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO chain_first INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION chain_partner FROM chain_first UNPARAMETRIZED
-        TO chain_second INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO chain_second INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION chain_distant FROM chain_second UNPARAMETRIZED
-        TO chain_third INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO chain_third INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT prefer_first FROM chain_head TO chain_partner PREFER COLOCATION RANK 1;
       CREATE PLACEMENT prefer_second FROM chain_partner TO chain_distant PREFER COLOCATION RANK 1;
       START;
@@ -1547,9 +1546,9 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY split_first SCHEMA split_event UNPARAMETRIZED;
       CREATE RELAY split_second SCHEMA split_event UNPARAMETRIZED;
       CREATE JUNCTION split_head FROM split_input UNPARAMETRIZED
-        TO split_first INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO split_first INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION split_partner FROM split_first UNPARAMETRIZED
-        TO split_second INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO split_second INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT prefer_split FROM split_head TO split_partner PREFER COLOCATION RANK 2;
       CREATE PLACEMENT spread_split FROM split_head TO split_partner SUGGEST SEPARATION RANK 1;
       START;
@@ -1601,7 +1600,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY plan_input SCHEMA plan_event UNPARAMETRIZED;
       CREATE RELAY plan_output SCHEMA plan_event UNPARAMETRIZED;
       CREATE JUNCTION plan_route FROM plan_input UNPARAMETRIZED
-        TO plan_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO plan_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1648,7 +1647,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY noop_input SCHEMA noop_event UNPARAMETRIZED;
       CREATE RELAY noop_output SCHEMA noop_event UNPARAMETRIZED;
       CREATE JUNCTION noop_route FROM noop_input UNPARAMETRIZED
-        TO noop_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO noop_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1703,9 +1702,9 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM reject_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reject_event_codec
         TO reject_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION reject_route FROM reject_input UNPARAMETRIZED
-        TO reject_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO reject_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands fail with "junction 'missing_route' does not exist in domain '{{domain}}'"
@@ -1791,9 +1790,9 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM failover_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING failover_event_codec
         TO failover_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION failover_route FROM failover_input UNPARAMETRIZED
-        TO failover_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO failover_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1869,7 +1868,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO promote_output INHERIT ALL
         PARAMETRIZED BY promote_by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -1936,7 +1935,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY exclusive_input SCHEMA exclusive_event UNPARAMETRIZED;
       CREATE RELAY exclusive_output SCHEMA exclusive_event UNPARAMETRIZED;
       CREATE JUNCTION exclusive_route FROM exclusive_input UNPARAMETRIZED
-        TO exclusive_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO exclusive_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -1984,7 +1983,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY lease_input SCHEMA lease_event UNPARAMETRIZED;
       CREATE RELAY lease_output SCHEMA lease_event UNPARAMETRIZED;
       CREATE JUNCTION lease_route FROM lease_input UNPARAMETRIZED
-        TO lease_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO lease_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus statements are executed through the client on node "node-1"
@@ -2041,9 +2040,9 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM abort_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING abort_event_codec
         TO abort_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION abort_route FROM abort_input UNPARAMETRIZED
-        TO abort_staged INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO abort_staged INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT abort_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -2051,7 +2050,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE ZEROMQ PUSH EMITTER stalled_emitter FROM abort_staged
         TO abort_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms
           ENCODE USING abort_event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -2152,21 +2151,21 @@ Feature: Relocating runtime nodes onto a named cluster node
           RETRY POLICY BACKOFF 100ms MAX 500ms
         ON QUIESCE SUSPEND DECODE USING wait_event_codec
         TO untouched_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR state_ingestor
         FROM wait_kafka TOPIC 'untouched_state_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'nervix_cucumber_untouched_state_{{test_id}}' START AT EARLIEST
           MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING wait_event_codec
         TO untouched_state INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION untouched_waiter FROM untouched_input UNPARAMETRIZED
         USING MATERIALIZED STATE untouched_state REQUIRED WAIT
         TO untouched_output INHERIT ALL
         SET source = relay_state.untouched_state.source
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION moved_route FROM moved_input UNPARAMETRIZED
-        TO moved_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO moved_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -2220,7 +2219,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY durable_input SCHEMA durable_event UNPARAMETRIZED;
       CREATE RELAY durable_output SCHEMA durable_event UNPARAMETRIZED;
       CREATE JUNCTION durable_route FROM durable_input UNPARAMETRIZED
-        TO durable_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO durable_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -2299,7 +2298,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE SUSPEND DECODE USING state_event_codec
         TO moving_state INHERIT ALL PARAMETRIZED BY state_by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR reader_ingestor
         FROM state_kafka TOPIC 'relay_reader_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'nervix_cucumber_relay_reader_{{test_id}}' START AT EARLIEST
@@ -2308,12 +2307,12 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE SUSPEND DECODE USING state_event_codec
         TO reader_input INHERIT ALL PARAMETRIZED BY state_by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION state_reader FROM reader_input PARAMETRIZED BY state_by_tenant
         USING MATERIALIZED STATE moving_state REQUIRED WAIT
         TO reader_output INHERIT ALL
         SET source = relay_state.moving_state.source
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       SHOW RELAY moving_state MATERIALIZED STATE;
       """

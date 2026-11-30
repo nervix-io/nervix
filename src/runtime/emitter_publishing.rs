@@ -1575,8 +1575,8 @@ pub(super) async fn finish_rejected_records(
                 ))
             })?;
         let newly_rejected = batch
-            .mark_rejected_after_delivery(
-                row_index,
+            .mark_rejected_after_delivery(row_index, async {
+                // The arms resolve the row however they end, so every outcome rejects it here.
                 context
                     .runtime
                     .handle_structured_message_error(MessageErrorHandling {
@@ -1584,16 +1584,16 @@ pub(super) async fn finish_rejected_records(
                         domain: &context.domain,
                         node_kind: ModelKind::Emitter,
                         node: &ModelName::from(&context.emitter),
-                        source_route: None,
-                        policy: &context.error_policies.message,
+                        arms: Some(ErrorArmsSite::Emitter),
                         message: RelayMessage { key, record, acks },
                         error,
                         partial_output,
                         materialized_state,
                         ingest_metadata: None,
                         execution_now,
-                    }),
-            )
+                    })
+                    .await;
+            })
             .await?;
         if newly_rejected {
             outcomes.reject(class);

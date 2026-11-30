@@ -39,7 +39,6 @@ Feature: Pulsar clients authenticate to their broker
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR TOPIC EMITTER authenticated_out FROM notifications
         TO authenticated TOPIC 'authenticated_out_{{test_id}}'
@@ -47,7 +46,6 @@ Feature: Pulsar clients authenticate to their broker
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -102,7 +100,6 @@ Feature: Pulsar clients authenticate to their broker
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -151,7 +148,6 @@ Feature: Pulsar clients authenticate to their broker
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -202,7 +198,6 @@ Feature: Pulsar clients authenticate to their broker
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -254,7 +249,6 @@ Feature: Pulsar clients authenticate to their broker
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -318,7 +312,6 @@ Feature: Pulsar clients authenticate to their broker
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     And the stallable endpoint "pulsar" is paused

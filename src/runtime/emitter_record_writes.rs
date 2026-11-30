@@ -132,7 +132,7 @@ impl From<PerRecordOutcome<EmitterRecordPosition>> for RowAnswers {
 
 impl RowAnswers {
     /// Applies these answers to the rows they name: `acknowledgements` says who acknowledges a
-    /// delivered row, and a rejected row follows the emitter's message error policy. The write's
+    /// delivered row, and a rejected row follows the emitter's error arms. The write's
     /// failure, when it has one, is returned once both are applied.
     pub(super) async fn apply(
         self,

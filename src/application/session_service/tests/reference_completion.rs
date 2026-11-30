@@ -229,7 +229,7 @@ async fn codec_and_relay_positions_offer_what_their_statement_can_accept() {
         (
             format!(
                 "{INGESTOR} DECODE USING codec TO readings INHERIT ALL UNPARAMETRIZED FLUSH \
-                 IMMEDIATE ON MESSAGE ERROR SEND TO "
+                 IMMEDIATE ON ANY ERROR SEND TO "
             ),
             unparametrized,
         ),
@@ -286,7 +286,7 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
         ),
         (
             "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO more_readings INHERIT ALL FLUSH \
-             IMMEDIATE ON MESSAGE ERROR SEND TO "
+             IMMEDIATE ON ANY ERROR SEND TO "
                 .to_string(),
             vec![(
                 ChoiceTarget::ProcessorInputBranchRelay,
@@ -338,8 +338,8 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
         ),
         (
             format!(
-                "{EMITTER} ENCODE USING both_ways INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR \
-                 SEND TO "
+                "{EMITTER} ENCODE USING both_ways INHERIT ALL FLUSH IMMEDIATE ON ANY ERROR SEND \
+                 TO "
             ),
             vec![(
                 ChoiceTarget::EmitterErrorRelay,
@@ -349,7 +349,7 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
         (
             format!(
                 "{INGESTOR} DECODE USING codec TO readings INHERIT ALL UNPARAMETRIZED FLUSH \
-                 IMMEDIATE ON MESSAGE ERROR SEND TO "
+                 IMMEDIATE ON ANY ERROR SEND TO "
             ),
             vec![(ChoiceTarget::IngestUnparametrizedRelay, vec![domain()])],
         ),

@@ -44,7 +44,6 @@ Feature: ClickHouse name resolution
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLICKHOUSE CLIENT clickhouse_client MOUNT dev_tls VERSION 1 CONFIG {
         <client_config>,
@@ -60,7 +59,6 @@ Feature: ClickHouse name resolution
           "clickhouse_action" = LOWER(input.action)
         } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -120,7 +118,6 @@ Feature: ClickHouse name resolution
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLICKHOUSE CLIENT clickhouse_client MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '{{clickhouse_tls_dns_addr}}',
@@ -137,7 +134,6 @@ Feature: ClickHouse name resolution
           "clickhouse_action" = LOWER(input.action)
         } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -188,7 +184,6 @@ Feature: ClickHouse name resolution
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLICKHOUSE CLIENT clickhouse_client CONFIG {
         'addr' = '{{clickhouse_forwarded_addr}}',
@@ -204,7 +199,6 @@ Feature: ClickHouse name resolution
           "clickhouse_action" = LOWER(input.action)
         } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

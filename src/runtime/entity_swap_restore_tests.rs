@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use nervix_models::{
     CreateDeduplicator, CreateGenerator, CreateReingestor, CreateRelay, CreateSchema,
-    DomainSchedule, MaterializedRelayState, MessageErrorPolicy, NodeParametrization, ParseAsType,
+    DomainSchedule, ErrorArms, MaterializedRelayState, NodeParametrization, ParseAsType,
     ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayParametrization, RouteParametrization,
     SchemaField, StatePurge,
 };
@@ -99,7 +99,7 @@ fn mixed_schedule(domain: &DomainName) -> DomainSchedule {
                 )
                 .assured("the fixture route is valid Plexus"),
                 flush_policy: Some(FlushPolicy::Immediate),
-                message_error_policy: MessageErrorPolicy::Log,
+                error_arms: ErrorArms::NONE,
                 parametrization: None,
             }]),
         })),

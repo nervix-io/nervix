@@ -251,7 +251,7 @@ fn answered_server_error(error: &PulsarError) -> Option<ExternalErrorCode> {
 /// What a failed send, or a failed receipt for a sent message, means for the record it carried.
 #[derive(Debug)]
 enum PulsarSendFailure {
-    /// The message is refused for good, so the record follows the message error policy.
+    /// The message is refused for good, so the record follows the emitter's error arms.
     Rejected(PulsarRecordError),
     /// The client, its connection or the broker failed, so the record's outcome is unknown and the
     /// attempt is retried.

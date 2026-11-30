@@ -70,7 +70,6 @@ CREATE HTTP ENDPOINT INGESTOR metric_source
     INHERIT ALL
     UNPARAMETRIZED
     FLUSH EACH 100ms MAX BATCH SIZE 100kb
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE WASM PROCESSOR rust_filter_even_rows
@@ -84,11 +83,9 @@ CREATE WASM PROCESSOR rust_filter_even_rows
   UNPARAMETRIZED
   TO rust_filtered_metrics
     SET value = value
-    ON MESSAGE ERROR LOG
   TO rust_positive_metrics
     SET value = value
     WHERE output.value > 0 AS I32
-    ON MESSAGE ERROR LOG
   ON REJECTED STATE PRESERVE
   ON GLOBAL ERROR LOG;
 
@@ -103,11 +100,9 @@ CREATE WASM PROCESSOR go_filter_even_rows
   UNPARAMETRIZED
   TO go_filtered_metrics
     SET value = value
-    ON MESSAGE ERROR LOG
   TO go_positive_metrics
     SET value = value
     WHERE output.value > 0 AS I32
-    ON MESSAGE ERROR LOG
   ON REJECTED STATE PRESERVE
   ON GLOBAL ERROR LOG;
 

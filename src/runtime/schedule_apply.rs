@@ -68,7 +68,7 @@ struct SwapTargets<'a> {
 /// What publishing a swapped revision needs once every entity of it has been replaced.
 struct SwapPublication {
     processor_plans: HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
-    message_error_plans: Arc<BoundMessageErrorRoutes>,
+    error_arms: Arc<BoundErrorArms>,
     materialized_routing_changed: bool,
 }
 
@@ -1134,7 +1134,7 @@ impl Runtime {
         .await;
         let SwapPublication {
             processor_plans,
-            message_error_plans,
+            error_arms,
             materialized_routing_changed,
         } = match replaced {
             Ok(publication) => publication,
@@ -1177,7 +1177,7 @@ impl Runtime {
                 super::relay_repartition::relay_transitions(&revision);
             self.observe_partition_epochs(domain, &revision);
             execution.revision = revision;
-            execution.routing.message_error_plans = message_error_plans;
+            execution.routing.error_arms = error_arms;
             execution.routing.processor_plans = processor_plans;
             execution.routing.activate(self, domain);
             execution.routing.publish();
@@ -1357,7 +1357,7 @@ impl Runtime {
         let processor_plans = self
             .bind_installed_processor_plans(domain, revision)
             .await?;
-        let message_error_plans = {
+        let error_arms = {
             let Some(execution) = self.inner.executions.get(domain) else {
                 return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
                     step: ExecutionStep::MessageErrorBinding,
@@ -1365,11 +1365,12 @@ impl Runtime {
                 .change_context(build()));
             };
             Arc::new(
-                BoundMessageErrorRoutes::bind(
+                BoundErrorArms::bind(
                     revision.message_errors.clone(),
                     MessageErrorRouteBindingContext {
                         immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                         vm_settings: self.inner.vm_settings,
+                        counters: &execution.routing.message_errors,
                         relay_services: &execution.relay_services,
                         materialized_stream_specs: &execution.materialized_stream_specs,
                         lookups: &execution.lookups,
@@ -1385,7 +1386,7 @@ impl Runtime {
         self.complete_deferred_swap_work(domain, &registrations, deferred, journal)?;
         Ok(SwapPublication {
             processor_plans,
-            message_error_plans,
+            error_arms,
             materialized_routing_changed,
         })
     }
@@ -1470,12 +1471,13 @@ impl Runtime {
         self.apply_dynamic_model_updates(domain, &revision, updates)
             .await?;
         if let Some(mut execution) = self.inner.executions.get_mut(domain) {
-            let message_error_plans = Arc::new(
-                BoundMessageErrorRoutes::bind(
+            let error_arms = Arc::new(
+                BoundErrorArms::bind(
                     revision.message_errors.clone(),
                     MessageErrorRouteBindingContext {
                         immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                         vm_settings: self.inner.vm_settings,
+                        counters: &execution.routing.message_errors,
                         relay_services: &execution.relay_services,
                         materialized_stream_specs: &execution.materialized_stream_specs,
                         lookups: &execution.lookups,
@@ -1492,7 +1494,7 @@ impl Runtime {
                 super::relay_repartition::relay_transitions(&revision);
             self.observe_partition_epochs(domain, &revision);
             execution.revision = revision;
-            execution.routing.message_error_plans = message_error_plans;
+            execution.routing.error_arms = error_arms;
             execution.routing.processor_plans = processor_plans;
             execution.routing.activate(self, domain);
             execution.routing.publish();

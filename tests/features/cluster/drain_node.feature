@@ -10,7 +10,7 @@ Feature: Drain node
       CREATE RELAY handoff_input SCHEMA handoff_event UNPARAMETRIZED;
       CREATE RELAY handoff_output SCHEMA handoff_event UNPARAMETRIZED;
       CREATE JUNCTION handoff_junction FROM handoff_input UNPARAMETRIZED
-        TO handoff_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO handoff_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -40,7 +40,7 @@ Feature: Drain node
       CREATE RELAY transport_input SCHEMA transport_event UNPARAMETRIZED;
       CREATE RELAY transport_output SCHEMA transport_event UNPARAMETRIZED;
       CREATE JUNCTION transport_junction FROM transport_input UNPARAMETRIZED
-        TO transport_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO transport_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -70,7 +70,7 @@ Feature: Drain node
       CREATE RELAY owner_loss_input SCHEMA owner_loss_event UNPARAMETRIZED;
       CREATE RELAY owner_loss_output SCHEMA owner_loss_event UNPARAMETRIZED;
       CREATE JUNCTION owner_loss_junction FROM owner_loss_input UNPARAMETRIZED
-        TO owner_loss_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO owner_loss_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-1;
       UNCORDON NODE node-3;
@@ -118,7 +118,7 @@ Feature: Drain node
         FROM drain_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING drain_event_codec
         TO stalled_output INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT drain_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -126,9 +126,9 @@ Feature: Drain node
       CREATE ZEROMQ PUSH EMITTER stalled_emitter FROM stalled_output
         TO drain_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms
           ENCODE USING drain_event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION movable_junction FROM control_input UNPARAMETRIZED
-        TO control_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO control_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       UNCORDON NODE node-3;
@@ -231,7 +231,6 @@ Feature: Drain node
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
@@ -240,8 +239,7 @@ Feature: Drain node
         PARAMETRIZED BY by_source_txns
         TO deduped
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       DESCRIBE DEDUPLICATOR dedup_txns;
       """
@@ -315,7 +313,6 @@ Feature: Drain node
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR state_ingestor
         FROM wait_kafka TOPIC 'wait_state_{{test_id}}'
@@ -326,15 +323,13 @@ Feature: Drain node
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION wait_for_state FROM waiting_input UNPARAMETRIZED
         USING MATERIALIZED STATE event_state REQUIRED WAIT
         TO waiting_output
         INHERIT ALL
         SET source = relay_state.event_state.source
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PLACEMENT keep_waiting_ack_local
         FROM event_ingestor
         TO wait_for_state
@@ -438,7 +433,6 @@ Feature: Drain node
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE KAFKA TOPIC INGESTOR kafka_b
@@ -448,7 +442,6 @@ Feature: Drain node
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE KAFKA TOPIC INGESTOR kafka_c
@@ -458,7 +451,6 @@ Feature: Drain node
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       DRAIN NODE node-2;

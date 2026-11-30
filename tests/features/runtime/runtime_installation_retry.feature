@@ -44,7 +44,6 @@ Feature: Committed runtime installation recovers without another configuration c
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER retry_forward
         FROM retry_events
@@ -53,7 +52,6 @@ Feature: Committed runtime installation recovers without another configuration c
           ENCODE USING retry_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       SHOW CLUSTER STATUS;

@@ -17,14 +17,14 @@ Feature: Altering junctions
       CREATE JUNCTION route_events
         FROM incoming_a
         UNPARAMETRIZED
-        TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outgoing INHERIT ALL FLUSH IMMEDIATE;
 
       ALTER JUNCTION route_events
         ADD FROM incoming_b,
         SET COLLECT FOR 10ms MAX BATCH SIZE 1MiB,
         SET FILTER WHERE input.seq > 0,
         SET DETACHED,
-        ADD ROUTE TO audit INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        ADD ROUTE TO audit INHERIT ALL FLUSH IMMEDIATE;
       SHOW CREATE JUNCTION route_events;
       """
     Then the last command output contains
@@ -37,11 +37,9 @@ Feature: Altering junctions
         TO outgoing
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO audit
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -71,12 +69,11 @@ Feature: Altering junctions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events
         FROM incoming
         UNPARAMETRIZED
-        TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """
@@ -137,12 +134,11 @@ Feature: Altering junctions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events
         FROM incoming
         UNPARAMETRIZED
-        TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """

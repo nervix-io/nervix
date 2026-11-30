@@ -234,9 +234,9 @@ impl std::fmt::Debug for InferenceSession {
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "a message the model run refuses alone is a row outcome its routes' \
-                  message-error policies receive; the refusal is a fixed value-free projection, \
-                  because native diagnostics and the failures beneath them can carry tensor values"
+        reason = "a message the model run refuses alone is a row outcome its routes' error arms \
+                  receive; the refusal is a fixed value-free projection, because native \
+                  diagnostics and the failures beneath them can carry tensor values"
     )
 )]
 pub(in crate::runtime) enum MessageRefusal {

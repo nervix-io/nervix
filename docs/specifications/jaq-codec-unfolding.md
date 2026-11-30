@@ -138,7 +138,7 @@ Every message unfolded from a payload is an ordinary ingested message:
   message's branch key from its own fields. Messages from one payload may reach different routes and
   different branches.
 - A construction failure is a message error of that message alone, handled by the route's
-  `ON MESSAGE ERROR` policy. The other messages of the payload are unaffected.
+  error arms. The other messages of the payload are unaffected.
 - `metadata.<field>`, `read_header`, and `read_headers` describe the source payload, so every
   message of a payload sees the same topic, partition, offset, peer address, and headers.
 - Ingestor received and sent metrics count messages, so a payload that unfolds into `n` messages

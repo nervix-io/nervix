@@ -144,9 +144,7 @@ fn hash_map_and_roto_udf_forms_render_current_model_controls() {
 #[test]
 fn junction_and_reingestor_render_ordered_route_and_state_controls() {
     use super::{
-        ingestor_route_draft::{
-            AssignmentDraft, FlushDraft, InheritDraft, InheritedFieldDraft, MessageErrorDraft,
-        },
+        ingestor_route_draft::{AssignmentDraft, FlushDraft, InheritDraft, InheritedFieldDraft},
         processor_draft::StatePolicyDraft,
     };
 
@@ -189,10 +187,7 @@ fn junction_and_reingestor_render_ordered_route_and_state_controls() {
                 interval: "25ms".into(),
                 max_batch_size: "1MiB".into(),
             };
-            route.message_error = MessageErrorDraft::SendTo {
-                relay: None,
-                assignments: Vec::new(),
-            };
+            route.error_arms.start_send();
             route.invocations.push(Default::default());
         });
         let junction = render();
@@ -205,7 +200,8 @@ fn junction_and_reingestor_render_ordered_route_and_state_controls() {
             "create-processor-inherit",
             "create-processor-invocations",
             "create-processor-flush-interval",
-            "create-processor-error-relay",
+            "create-error-arm-class",
+            "create-error-relay",
         ] {
             assert!(junction.contains(control), "{control} must render");
         }
@@ -226,12 +222,9 @@ fn junction_and_reingestor_render_ordered_route_and_state_controls() {
             route.assignments[0].expression = "input.message".into();
             route.invocations[0].function = "lower".into();
             route.invocations[0].arguments = vec!["input.message".into()];
-            route.message_error = MessageErrorDraft::SendTo {
-                relay: None,
-                assignments: vec![AssignmentDraft::selected(
-                    FieldName::parse("reason").assured("valid field"),
-                )],
-            };
+            route
+                .error_arms
+                .add_assignment(FieldName::parse("reason").assured("valid field"));
         });
         let ordered_rows = render();
         for control in [
@@ -239,7 +232,7 @@ fn junction_and_reingestor_render_ordered_route_and_state_controls() {
             "create-processor-assignment-row",
             "create-processor-invocation-argument-row",
             "create-processor-state-assignment-expression",
-            "create-processor-error-assignment-expression",
+            "create-error-assignment-expression",
         ] {
             assert!(ordered_rows.contains(control), "{control} must render");
         }
@@ -377,10 +370,7 @@ fn processor_choices_follow_branch_schema_and_incoming_state_context() {
 
 #[test]
 fn processor_choices_update_each_selected_ordered_section() {
-    use super::{
-        ingestor_route_draft::{InheritDraft, MessageErrorDraft},
-        processor_draft::StatePolicyDraft,
-    };
+    use super::{ingestor_route_draft::InheritDraft, processor_draft::StatePolicyDraft};
 
     Owner::new().with(|| {
         let domain = DomainName::parse("orders").assured("valid domain");
@@ -406,10 +396,7 @@ fn processor_choices_update_each_selected_ordered_section() {
             let route = draft.active_route_mut().assured("route exists");
             route.parametrization.choose_parametrized();
             route.inherit = InheritDraft::Fields(Vec::new());
-            route.message_error = MessageErrorDraft::SendTo {
-                relay: None,
-                assignments: Vec::new(),
-            };
+            route.error_arms.start_send();
         });
 
         let state = ChoiceValue::Model(node(ModelKind::Relay, "profile"));
@@ -493,7 +480,7 @@ fn processor_choices_update_each_selected_ordered_section() {
         assert!(matches!(route.inherit, InheritDraft::Fields(ref fields) if fields.len() == 1));
         assert!(matches!(route.parametrization, super::ingestor_route_draft::RouteParametrizationDraft::Parametrized { ref assignments, .. } if assignments.len() == 1));
         assert_eq!(route.assignments.len(), 1);
-        assert!(matches!(route.message_error, MessageErrorDraft::SendTo { ref assignments, .. } if assignments.len() == 1));
+        assert!(route.error_arms.active_record().is_some_and(|record| record.assignments.len() == 1));
         assert!(open_form_controls(signals, CreateKind::Model(ModelKind::Reingestor))
             .contains(&ChoiceControl::ProcessorErrorField));
     });
@@ -609,7 +596,7 @@ fn ingestor_form_renders_every_source_and_keeps_its_typed_references_in_scope() 
             "create-ingestor-parametrization",
             "create-ingestor-relay",
             "create-ingestor-flush",
-            "create-ingestor-message-error",
+            "create-error-arm-add",
             "create-ingestor-general-error",
         ] {
             assert!(html.contains(control), "{control} must render");
@@ -671,41 +658,61 @@ fn ingestor_choices_follow_the_selected_source_codec_branch_and_relays() {
     Owner::new().with(|| {
         let domain = DomainName::parse("orders").assured("valid domain");
         let signals = CreateSignals::new();
-        signals.open(CreateKind::Model(ModelKind::Ingestor), Some(domain.clone()), "global-create-button");
+        signals.open(
+            CreateKind::Model(ModelKind::Ingestor),
+            Some(domain.clone()),
+            "global-create-button",
+        );
         assert_eq!(
             signals.choice_query(ChoiceControl::IngestSourceRef).err(),
             Some("Choose a source type before its client or endpoint")
         );
         for kind in IngestorEntityKind::modeled() {
-            signals.ingestor.update(|draft| draft.source.choose_kind(kind));
+            signals
+                .ingestor
+                .update(|draft| draft.source.choose_kind(kind));
             let query = signals
                 .choice_query(ChoiceControl::IngestSourceRef)
                 .assured("every selected source asks a typed question");
             assert_eq!(query.target, ChoiceTarget::for_ingest_source(kind));
-            assert_eq!(query.dependencies[0].value, ChoiceValue::Domain(domain.clone()));
+            assert_eq!(
+                query.dependencies[0].value,
+                ChoiceValue::Domain(domain.clone())
+            );
             let reference_kind = kind.capabilities().reference.model_kind();
             let source = ChoiceValue::Model(node(reference_kind, "source"));
             select_choice(signals, ChoiceControl::IngestSourceRef, source.clone());
-            assert!(selected_choice(signals, ChoiceControl::IngestSourceRef, &source));
+            assert!(selected_choice(
+                signals,
+                ChoiceControl::IngestSourceRef,
+                &source
+            ));
         }
 
         let codec = ChoiceValue::Model(node(ModelKind::Codec, "decode"));
         select_choice(signals, ChoiceControl::IngestCodec, codec.clone());
         assert!(selected_choice(signals, ChoiceControl::IngestCodec, &codec));
         assert_eq!(
-            signals.choice_query(ChoiceControl::IngestCodec).assured("domain captured").target,
+            signals
+                .choice_query(ChoiceControl::IngestCodec)
+                .assured("domain captured")
+                .target,
             ChoiceTarget::IngestCodec
         );
         signals.ingestor.update(|draft| {
             draft.timestamp = super::ingestor_draft::TimestampDraft::At(None);
             draft.routes[0].inherit.choose("fields");
         });
-        for control in [ChoiceControl::IngestTimestampField, ChoiceControl::IngestInputField] {
+        for control in [
+            ChoiceControl::IngestTimestampField,
+            ChoiceControl::IngestInputField,
+        ] {
             let query = signals.choice_query(control).assured("codec selected");
             assert_eq!(query.target, ChoiceTarget::CodecField);
             assert_eq!(query.dependencies[1].value, codec);
         }
-        let occurred_at = ChoiceValue::Field(FieldName::parse("occurred_at").assured("valid field"));
+        let occurred_at =
+            ChoiceValue::Field(FieldName::parse("occurred_at").assured("valid field"));
         select_choice(signals, ChoiceControl::IngestTimestampField, occurred_at);
         let inherited = ChoiceValue::Field(FieldName::parse("message").assured("valid field"));
         select_choice(signals, ChoiceControl::IngestInputField, inherited);
@@ -718,19 +725,34 @@ fn ingestor_choices_follow_the_selected_source_codec_branch_and_relays() {
             signals.choice_query(ChoiceControl::IngestRouteRelay).err(),
             Some("Choose the route’s parametrization before its relay")
         );
-        signals.ingestor.update(|draft| draft.choose_route_parametrized());
+        signals
+            .ingestor
+            .update(|draft| draft.choose_route_parametrized());
         assert_eq!(
             signals.choice_query(ChoiceControl::IngestRouteRelay).err(),
             Some("Choose the parametrizer before its relay")
         );
         let parametrizer = ChoiceValue::Model(node(ModelKind::Parametrizer, "by_tenant"));
-        select_choice(signals, ChoiceControl::IngestRouteParametrizer, parametrizer.clone());
-        assert!(selected_choice(signals, ChoiceControl::IngestRouteParametrizer, &parametrizer));
+        select_choice(
+            signals,
+            ChoiceControl::IngestRouteParametrizer,
+            parametrizer.clone(),
+        );
+        assert!(selected_choice(
+            signals,
+            ChoiceControl::IngestRouteParametrizer,
+            &parametrizer
+        ));
         assert_eq!(
-            signals.choice_query(ChoiceControl::IngestBranchField).assured("branch selected").target,
+            signals
+                .choice_query(ChoiceControl::IngestBranchField)
+                .assured("branch selected")
+                .target,
             ChoiceTarget::BranchField
         );
-        let route_query = signals.choice_query(ChoiceControl::IngestRouteRelay).assured("branch selected");
+        let route_query = signals
+            .choice_query(ChoiceControl::IngestRouteRelay)
+            .assured("branch selected");
         assert_eq!(route_query.target, ChoiceTarget::IngestParametrizedRelay);
         assert_eq!(route_query.dependencies[1].value, parametrizer);
         select_choice(
@@ -740,9 +762,17 @@ fn ingestor_choices_follow_the_selected_source_codec_branch_and_relays() {
         );
         let output = ChoiceValue::Model(node(ModelKind::Relay, "output"));
         select_choice(signals, ChoiceControl::IngestRouteRelay, output.clone());
-        assert!(selected_choice(signals, ChoiceControl::IngestRouteRelay, &output));
+        assert!(selected_choice(
+            signals,
+            ChoiceControl::IngestRouteRelay,
+            &output
+        ));
         assert_eq!(
-            signals.choice_query(ChoiceControl::IngestOutputField).assured("output relay selected").dependencies[1].value,
+            signals
+                .choice_query(ChoiceControl::IngestOutputField)
+                .assured("output relay selected")
+                .dependencies[1]
+                .value,
             output
         );
         select_choice(
@@ -752,20 +782,28 @@ fn ingestor_choices_follow_the_selected_source_codec_branch_and_relays() {
         );
 
         signals.ingestor.update(|draft| {
-            draft.routes[0].message_error = super::ingestor_route_draft::MessageErrorDraft::SendTo {
-                relay: None,
-                assignments: Vec::new(),
-            };
+            draft.routes[0].error_arms.start_send();
         });
         assert_eq!(
-            signals.choice_query(ChoiceControl::IngestErrorRelay).assured("domain captured").target,
+            signals
+                .choice_query(ChoiceControl::IngestErrorRelay)
+                .assured("domain captured")
+                .target,
             ChoiceTarget::IngestUnparametrizedRelay
         );
         let errors = ChoiceValue::Model(node(ModelKind::Relay, "errors"));
         select_choice(signals, ChoiceControl::IngestErrorRelay, errors.clone());
-        assert!(selected_choice(signals, ChoiceControl::IngestErrorRelay, &errors));
+        assert!(selected_choice(
+            signals,
+            ChoiceControl::IngestErrorRelay,
+            &errors
+        ));
         assert_eq!(
-            signals.choice_query(ChoiceControl::IngestErrorField).assured("error relay selected").dependencies[1].value,
+            signals
+                .choice_query(ChoiceControl::IngestErrorField)
+                .assured("error relay selected")
+                .dependencies[1]
+                .value,
             errors
         );
         select_choice(
@@ -773,12 +811,16 @@ fn ingestor_choices_follow_the_selected_source_codec_branch_and_relays() {
             ChoiceControl::IngestErrorField,
             ChoiceValue::Field(FieldName::parse("reason").assured("valid field")),
         );
-        assert!(matches!(
-            signals.ingestor.get().routes[0].message_error,
-            super::ingestor_route_draft::MessageErrorDraft::SendTo { ref assignments, .. } if assignments.len() == 1
-        ));
-        assert!(open_form_controls(signals, CreateKind::Model(ModelKind::Ingestor))
-            .contains(&ChoiceControl::IngestErrorField));
+        assert!(
+            signals.ingestor.get().routes[0]
+                .error_arms
+                .active_record()
+                .is_some_and(|record| record.assignments.len() == 1)
+        );
+        assert!(
+            open_form_controls(signals, CreateKind::Model(ModelKind::Ingestor))
+                .contains(&ChoiceControl::IngestErrorField)
+        );
     });
 }
 
@@ -899,10 +941,7 @@ fn ingestor_editor_shows_source_specific_fields_and_route_construction_sections(
                 interval: "1s".into(),
                 max_batch_size: "1MiB".into(),
             };
-            route.message_error = super::ingestor_route_draft::MessageErrorDraft::SendTo {
-                relay: None,
-                assignments: Vec::new(),
-            };
+            route.error_arms.start_send();
             route
                 .invocations
                 .push(super::ingestor_route_draft::InvocationDraft {
@@ -917,7 +956,7 @@ fn ingestor_editor_shows_source_specific_fields_and_route_construction_sections(
             "create-ingestor-branch-fields",
             "create-ingestor-input-fields",
             "create-ingestor-flush-interval",
-            "create-ingestor-error-relay",
+            "create-error-relay",
             "create-ingestor-invocation-argument",
         ] {
             assert!(html.contains(section), "{section} must render");
@@ -1665,7 +1704,7 @@ fn codec_and_signaling_choice_queries_follow_format_and_resource_dependencies() 
 
 #[test]
 fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() {
-    use super::ingestor_route_draft::{FlushDraft, InheritDraft, MessageErrorDraft};
+    use super::ingestor_route_draft::{FlushDraft, InheritDraft};
 
     /// One keyed processor form and what it must show and submit.
     struct KeyedForm {
@@ -1836,7 +1875,6 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
                 route.select_relay(&node(ModelKind::Relay, "keyed"));
                 route.inherit = InheritDraft::All;
                 route.flush = FlushDraft::Immediate;
-                route.message_error = MessageErrorDraft::Log;
             });
             let submission = signals.submission().assured("the keyed draft is complete");
             assert!(

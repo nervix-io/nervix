@@ -19,7 +19,6 @@ Feature: Session subscription lifecycle
         SET id = message.id, secret = message.secret
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -132,7 +131,6 @@ Feature: Session subscription lifecycle
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -194,7 +192,6 @@ Feature: Session subscription lifecycle
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -313,7 +310,6 @@ Feature: Session subscription lifecycle
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE GENERATOR flood_generator
         USING MATERIALIZED STATE seeds
@@ -321,16 +317,14 @@ Feature: Session subscription lifecycle
         UNPARAMETRIZED
         TO floods
           SET text = repeat(relay_state.seeds.text, 4096)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR probe_generator
         USING MATERIALIZED STATE seeds
         EACH 10ms
         UNPARAMETRIZED
         TO probes
           SET text = repeat(relay_state.seeds.text, 4096)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       CREATE UNPACED DOMAIN neighbor_{{test_id}};
       """
@@ -351,7 +345,6 @@ Feature: Session subscription lifecycle
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       CREATE SUBSCRIPTION neighbor_events TO events;

@@ -38,23 +38,20 @@ Feature: Parametrized branch expiration
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REINGESTOR reproject_notifications FROM notifications
         TO reingested_notifications
         INHERIT ALL
         PARAMETRIZED BY by_reproject_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR passthrough FROM reingested_notifications
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
         PARAMETRIZED BY by_reproject_notifications
         TO projected_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION projected_notifications_subscription TO projected_notifications;
         START;
       """
@@ -136,7 +133,6 @@ Feature: Parametrized branch expiration
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR passthrough FROM notifications
@@ -145,8 +141,7 @@ Feature: Parametrized branch expiration
         PARAMETRIZED BY by_http_notifications
         TO projected_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
       """
@@ -218,7 +213,6 @@ Feature: Parametrized branch expiration
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR right_ingestor
@@ -229,7 +223,6 @@ Feature: Parametrized branch expiration
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE CORRELATOR match_users
@@ -242,8 +235,7 @@ Feature: Parametrized branch expiration
         PARAMETRIZED BY by_correlated_users
         TO correlated_events
         SET user_id = left.user_id
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION correlated_events_subscription TO correlated_events;
 
@@ -346,7 +338,6 @@ Feature: Parametrized branch expiration
         PARAMETRIZED BY by_suppressed_users
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR suppress_users FROM notifications
@@ -355,8 +346,7 @@ Feature: Parametrized branch expiration
         PARAMETRIZED BY by_suppressed_users
         TO projected_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION projected_notifications_subscription TO projected_notifications;
 
@@ -440,7 +430,6 @@ Feature: Parametrized branch expiration
         PARAMETRIZED BY by_limited_users
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE REORDERER order_users
@@ -450,8 +439,7 @@ Feature: Parametrized branch expiration
         PARAMETRIZED BY by_limited_users
         TO ordered_notifications
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION ordered_notifications_subscription TO ordered_notifications;
 
