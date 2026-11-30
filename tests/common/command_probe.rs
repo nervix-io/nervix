@@ -17,6 +17,7 @@ use ahash::{HashMap, HashSet};
 use futures_util::{FutureExt as _, future::BoxFuture};
 use meticulous::OptionExt as _;
 use nervix_client_wire::{CommandDisposition, CommandOutcome, UnknownOutcomeCause};
+use nervix_consensus::LicensingWrite;
 use nervix_models::{ClusterNodeName, CommandExecutionReference, DomainName};
 use nervix_server::{DomainResumeBoundary, FaultInjection, StandaloneTransactionBoundary};
 
@@ -60,6 +61,18 @@ fn lease_was_unconfirmed(outcome: &CommandOutcome) -> bool {
 fn lacks_confirmed_lease(outcome: &CommandOutcome) -> bool {
     matches!(outcome.disposition, CommandDisposition::NotLeader(_))
         || lease_was_unconfirmed(outcome)
+}
+
+fn reports_unconfirmed_lease(outcome: &CommandOutcome) -> bool {
+    if let CommandDisposition::NotLeader(redirect) = &outcome.disposition {
+        return redirect.leader.is_none()
+            && outcome.diagnostics.iter().any(|diagnostic| {
+                diagnostic
+                    .message
+                    .starts_with("the leader could not confirm its lease in term ")
+            });
+    }
+    lease_was_unconfirmed(outcome)
 }
 
 pub(crate) enum ProbeReply {
@@ -144,11 +157,26 @@ struct ArmedRefusal {
     phase: CommandRefusalPhase,
 }
 
+#[derive(Debug)]
+struct ArmedLicensingRefusal {
+    node: ClusterNodeName,
+    write: LicensingWrite,
+}
+
+impl ArmedLicensingRefusal {
+    async fn reached(&self, faults: &FaultInjection) -> bool {
+        faults
+            .licensing_write_refused_as_lapsed_lease(&self.node, self.write)
+            .await
+    }
+}
+
 /// A scenario's current arms. Releasing a pause retires it before a later command is started.
 #[derive(Default, Debug)]
 pub(crate) struct CommandProbes {
     pauses: HashSet<ArmedPause>,
     refusal: Option<ArmedRefusal>,
+    licensing_refusal: Option<ArmedLicensingRefusal>,
     repeats_without_confirmed_lease: bool,
 }
 
@@ -172,6 +200,14 @@ impl CommandProbes {
         self.refusal = Some(ArmedRefusal { reference, phase });
     }
 
+    pub(crate) fn observe_next_licensing_refusal(
+        &mut self,
+        node: ClusterNodeName,
+        write: LicensingWrite,
+    ) {
+        self.licensing_refusal = Some(ArmedLicensingRefusal { node, write });
+    }
+
     /// Every later command that no other arm observes is repeated until a leader that confirmed its
     /// lease answers it. A loaded host delays a quorum past the lease of a leader that keeps leading.
     pub(crate) fn repeat_without_confirmed_lease(&mut self) {
@@ -179,7 +215,7 @@ impl CommandProbes {
     }
 
     pub(crate) fn for_command(
-        &self,
+        &mut self,
         reference: &CommandExecutionReference,
         faults: FaultInjection,
     ) -> Option<CommandProbe> {
@@ -206,6 +242,11 @@ impl CommandProbes {
                     armed: refusal.clone(),
                     reached: false,
                 },
+            });
+        }
+        if let Some(armed) = self.licensing_refusal.take() {
+            return Some(CommandProbe {
+                boundary: ProbeBoundary::LicensingRefusal { faults, armed },
             });
         }
         self.repeats_without_confirmed_lease
@@ -335,6 +376,10 @@ enum ProbeBoundary {
         armed: ArmedRefusal,
         reached: bool,
     },
+    LicensingRefusal {
+        faults: FaultInjection,
+        armed: ArmedLicensingRefusal,
+    },
     /// The first answer of a leader that confirmed its lease.
     ConfirmedLease,
 }
@@ -399,6 +444,17 @@ impl CommandProbe {
                     Ok(ProbeReply::BeforeBoundary(outcome))
                 }
             }
+            ProbeBoundary::LicensingRefusal { faults, armed } => {
+                let outcome = request.await?;
+                if node == Some(armed.node.as_str())
+                    && reports_unconfirmed_lease(&outcome)
+                    && armed.reached(faults).await
+                {
+                    Ok(ProbeReply::AfterBoundary(outcome))
+                } else {
+                    Ok(ProbeReply::BeforeBoundary(outcome))
+                }
+            }
             ProbeBoundary::ConfirmedLease => {
                 let outcome = request.await?;
                 if lacks_confirmed_lease(&outcome) {
@@ -433,6 +489,7 @@ impl CommandProbe {
                 }
                 *reached
             }
+            ProbeBoundary::LicensingRefusal { faults, armed } => armed.reached(faults).await,
             // Only an answer tells whether its leader confirmed its lease.
             ProbeBoundary::ConfirmedLease => false,
         }

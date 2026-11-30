@@ -19196,7 +19196,7 @@ async fn then_within_named_background_plexus_execution_reaches_a_successful_outc
     world.last_command_output = Some(output);
 }
 
-fn command_probe(world: &ScenarioWorld, reference: &str) -> Option<CommandProbe> {
+fn command_probe(world: &mut ScenarioWorld, reference: &str) -> Option<CommandProbe> {
     let reference = nervix_models::CommandExecutionReference::parse(reference)
         .assured("scenario references are UUIDv7 execution references");
     world
