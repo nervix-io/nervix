@@ -15,8 +15,8 @@ Feature: Cross-language client conformance
   JavaScript safe-integer boundary, an absent and a present-zero optional value, strings with
   multi-byte characters and an embedded NUL, bytes that are not UTF-8, empty strings and bytes,
   float sign and subnormal bits, the extreme DATETIME nanoseconds, the longest, the zero and the
-  shortest DURATION a literal writes, a redacted sensitive field and two interleaved concrete
-  branches, on both an unpartitioned relay and distinct units of a relay with four partitions. A
+  shortest DURATION a literal writes, a redacted sensitive field and two interleaved branches,
+  on both an unpartitioned relay and distinct units of a relay with four partitions. A
   client batch also carries the extreme signed DURATION nanoseconds both ways.
   Strings and bytes are reported as hex, floats as their bits.
 

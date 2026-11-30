@@ -117,7 +117,7 @@ Feature: Materialized relay state
       | 3            | node-1      |
       | 3            | node-2      |
 
-  Scenario Outline: Materialized relay state is resolved from the current concrete branch
+  Scenario Outline: Materialized relay state is resolved from the current branch
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

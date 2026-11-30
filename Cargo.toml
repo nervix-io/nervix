@@ -152,7 +152,7 @@ multer = { workspace = true }
 nervix-approx-into = { workspace = true }
 nervix-backup = { workspace = true }
 nervix-bounded-write = { workspace = true }
-nervix-branch-instances = { workspace = true }
+nervix-branches = { workspace = true }
 nervix-checkpoint-replication = { workspace = true }
 nervix-client-wire = { workspace = true, features = ["grpc"] }
 nervix-columnar-json = { workspace = true }
@@ -350,7 +350,7 @@ members = [
   "crates/backup",
   "crates/benchmark",
   "crates/bounded-write",
-  "crates/branch-instances",
+  "crates/branches",
   "crates/checkpoint-replication",
   "crates/client-core",
   "crates/client-ffi",
@@ -633,7 +633,7 @@ nervix-approx-into = { package = "nervix-approx-into", path = "crates/approx-int
 nervix-arbitrary = { package = "nervix-arbitrary", path = "crates/arbitrary" }
 nervix-backup = { package = "nervix-backup", path = "crates/backup" }
 nervix-bounded-write = { package = "nervix-bounded-write", path = "crates/bounded-write" }
-nervix-branch-instances = { package = "nervix-branch-instances", path = "crates/branch-instances" }
+nervix-branches = { package = "nervix-branches", path = "crates/branches" }
 nervix-checkpoint-replication = { package = "nervix-checkpoint-replication", path = "crates/checkpoint-replication" }
 nervix-client-core = { package = "nervix-client-core", path = "crates/client-core" }
 nervix-client-ffi = { package = "nervix-client-ffi", path = "crates/client-ffi" }

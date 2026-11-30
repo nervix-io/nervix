@@ -164,7 +164,7 @@ batch: none
 ### Which records may share a batch
 
 A payload may select rows from successive buffered Arrow carriers released by one emitter flush.
-Each carrier retains its source relay, concrete branch or typed absence, execution time and row
+Each carrier retains its source relay, branch or typed absence, execution time and row
 membership. A relay has one fixed named branch declaration, so the source relay and its concrete
 key identify the exact branch, including when another named branch has an equal key. One payload
 never mixes relays or branches. Each carrier's materialized dependencies and construction run in
@@ -174,7 +174,7 @@ another carrier's execution time for their error attribution.
 Within a flush, two records are batch-compatible when every attribute the container
 carries once is equal for both:
 
-- the message key, which is the record's concrete branch key where the emitter exposes one
+- the message key, which is the record's branch key where the emitter exposes one
 - the complete ordered sequence of written headers, including repeated values on the emitters that
   preserve them
 - the ordering group, where the emitter delivers in order per group
@@ -191,8 +191,8 @@ Compatibility is what keeps a batch from asserting something untrue about one of
 it is visible in how large batches get. A header written from a per-record value limits batches to
 runs of records that share that value, and so does a per-record ordering group; carrying the value
 in the payload instead, where every member has its own, restores full batching. An emitter without
-written headers or an ordering group can combine successive carriers of one relay and concrete
-branch until either declared limit seals the payload.
+written headers or an ordering group can combine successive carriers of one relay and branch
+until either declared limit seals the payload.
 
 ### Order, cadence and partial batches
 
@@ -548,7 +548,7 @@ runs after the batch failed, not a second way to publish.
 | --- | --- |
 | `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` | Unchanged. It decides when the emitter publishes and how many Arrow bytes it holds; batching divides what it holds. The two bounds measure different quantities and neither is derived from the other. |
 | `FLUSH IMMEDIATE` | Unchanged, including the 100 µs minimum batching window. Batching does not extend it. |
-| `COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]` | Unchanged. It changes the size of incoming Arrow carriers; compatible rows from successive carriers may share a payload within one emitter flush. Collection stays independent per source relay and concrete branch. |
+| `COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]` | Unchanged. It changes the size of incoming Arrow carriers; compatible rows from successive carriers may share a payload within one emitter flush. Collection stays independent per source relay and branch. |
 | `MODE` | Unchanged in form. A confirmation window counts publishes: without batching a publish is one record, with batching it is one batch. `ACK PARALLEL MAX 100` with `MAX MESSAGES 500` therefore exposes up to 50,000 records to one ambiguity window, which is the declaration's meaning, not a hidden multiplier. |
 | SQS `SEND BATCH` | Unchanged and orthogonal. `SEND BATCH` groups independent SQS messages into one service request; batching decides how many source records one SQS message carries. A request still holds at most ten messages and at most the service's request limit. |
 | Database `WITH MAX BATCH <n>` | Deleted. The batching clause declares the same bound for the four database emitters and adds the encoded-size bound. |

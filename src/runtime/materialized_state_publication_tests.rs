@@ -93,7 +93,7 @@ fn row(value: i64, low: i64, high: i64) -> RuntimeRow {
 fn owner(state: &Arc<ReplicatedMaterializedRelayState>) -> MaterializedRelayStateOriginator {
     ReplicatedMaterializedRelayState::bind(state, StateReplicationRoles::owned_by(None), None, 2)
         .originator
-        .assured("an unassigned concrete branch originates locally")
+        .assured("an unassigned branch originates locally")
 }
 
 fn assert_row(actual: &RuntimeRow, expected: &RuntimeRow) {
@@ -481,7 +481,7 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                 first.arrow_schema(),
             ));
             let mut originator = owner(&state);
-            // One relay is either unbranched or has concrete branch identities throughout its
+            // One relay is either unbranched or has branch identities throughout its
             // lifecycle. Exercise both layouts while preserving that public container contract.
             let keys = if bytes.first().is_some_and(|byte| byte & 1 == 0) {
                 vec![key("acme"), key("beta"), key("gamma")]

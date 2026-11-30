@@ -220,11 +220,11 @@ pub(super) enum WasmGeneratedIpcDefect {
 /// Why the acknowledgement token decisions one guest callback reported cannot be applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
 pub(super) enum WasmTokenDecisionDefect {
-    #[strum(to_string = "carried token is unknown to this branch instance")]
+    #[strum(to_string = "carried token is unknown to this branch")]
     UnknownCarried,
     #[strum(to_string = "token occurs more than once in one output row")]
     RepeatedInRow,
-    #[strum(to_string = "terminal {decision} token is unknown to this branch instance")]
+    #[strum(to_string = "terminal {decision} token is unknown to this branch")]
     UnknownTerminal { decision: WasmTerminalDecision },
     #[strum(to_string = "token receives more than one terminal decision in one callback")]
     RepeatedTerminal,
@@ -2601,7 +2601,7 @@ mod tests {
         assert_eq!(
             unknown_terminal.current_context().to_string(),
             "invalid WASM token decision for token 99: terminal ACK token is unknown to this \
-             branch instance"
+             branch"
         );
 
         for output_relay in ["not a relay", "elsewhere"] {

@@ -5,7 +5,7 @@
 An inferencer that declares `STATE` runs a model whose state lives between invocations: a recurrent
 detector, a forecaster whose residual is the score, a streaming model with a key-value cache. The
 model carries that state as explicit ports. Each `STATE` entry pairs a model input with the output
-that produces its successor, and Nervix carries the tensors from one message of a concrete branch
+that produces its successor, and Nervix carries the tensors from one message of a branch
 to the next. This chapter defines that contract end to end: who owns each piece of the carried
 state, what is durable and what is not, how a published generation becomes a snapshot, a replica
 copy, a handoff transfer and an archive section, which identity fences out every earlier
@@ -54,7 +54,7 @@ codec and every transfer act on those typed values.
 
 ## Branch Ownership
 
-Every concrete branch of an inferencer has its own native ONNX session and, with `STATE`, its own
+Every branch of an inferencer has its own native ONNX session and, with `STATE`, its own
 carried tensors. The branch task owns both and is the only task that changes them. The session
 keeps working memory from one model run to the next only under `WORKING MEMORY RETAINED`; see
 [Working memory](./processors.md#working-memory). Carried state never lives there: it enters a
@@ -77,7 +77,7 @@ Runtime](./branch-owned-runtime.md).
 
 The committed schedule gives each unit one owner and zero or more replicas. Only the owner runs the
 branch and publishes its tensors. A replica keeps durable copies of the owner's generations. The
-control plane, the inspection and the logs name a concrete branch by its fingerprint, never by its
+control plane, the inspection and the logs name a branch by its fingerprint, never by its
 field values.
 
 ## What Is Durable
@@ -160,7 +160,7 @@ after a restart.
 
 ### Eviction And Drop
 
-A branch evicted for its `TTL` or its instance limit discards its tensors and publishes an empty
+A branch evicted for its `TTL` or its branch limit discards its tensors and publishes an empty
 final generation before its replication route retires. A returning key therefore starts from
 `INITIAL`, as a window does, and quiet keys never accumulate state. Dropping the inferencer removes
 its stored snapshots.
@@ -168,7 +168,7 @@ its stored snapshots.
 ## Identity
 
 Every snapshot is stored, served, replicated, transferred, archived and restored under a
-placement: the domain, the inferencer, its scheduled unit, the concrete branch or the unbranched
+placement: the domain, the inferencer, its scheduled unit, the branch or the unbranched
 instance, and the runtime state `Inferencer { schema, model }`.
 
 - `schema` is the fingerprint of the schemas the inferencer's records are laid out by, as for every
@@ -213,7 +213,7 @@ section, the executor's `snapshot_section_bytes` operation limit of 8 MiB. `CREA
 checks the derived footprint before storing the inferencer, and preparing `INITIAL` checks it again
 before the processor plan is published. The bound derives from that section size; inferencer state
 has no limit or setting of its own. Total memory is the per-branch bytes times the live branches,
-which the branch's `MAX INSTANCES` bounds. See [Capacity Planning](./capacity-planning.md).
+which the parametrizer's `MAX BRANCHES` bounds. See [Capacity Planning](./capacity-planning.md).
 
 ### Publication, Persistence And Replicas
 

@@ -44,9 +44,9 @@ use nervix_recovery::NoReceiver as _;
 use tracing::{debug, warn};
 
 use super::{
-    BranchInstanceRegistry, BranchInstanceTemplate, BranchKey, BranchScope, DomainClock,
-    ProcessorBranchLifetime, ProcessorBranchTask, ProcessorNodeCommand, ProcessorRuntimeContext,
-    RetainedStateOpening, Runtime, RuntimeStateKind, RuntimeStatePlacement,
+    BranchKey, BranchRegistry, BranchScope, BranchTemplate, DomainClock, ProcessorBranchLifetime,
+    ProcessorBranchTask, ProcessorNodeCommand, ProcessorRuntimeContext, RetainedStateOpening,
+    Runtime, RuntimeStateKind, RuntimeStatePlacement,
     capacity_attempt::CapacityAttempt,
     partition_claims::{
         CatalogResolution, ClaimAdmission, ClaimRetries, ClaimStart, PartitionClaimError,
@@ -61,7 +61,7 @@ use super::{
 };
 
 /// The branches of one processor unit, each live or released to the unit claiming it.
-pub(super) type ProcessorBranches = BranchInstanceRegistry<Option<BranchKey>, ProcessorBranchSlot>;
+pub(super) type ProcessorBranches = BranchRegistry<Option<BranchKey>, ProcessorBranchSlot>;
 
 /// What one key's entry in a processor unit's branch registry holds.
 pub(super) enum ProcessorBranchSlot {
@@ -192,7 +192,7 @@ impl ProcessorPartitionMoves {
     pub(super) fn begin(
         runtime: &Runtime,
         domain: &DomainName,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
         transition: UnitPartitionTransition,
         instances: &ProcessorBranches,
         commands: nervix_primitives::sync::mpsc::Sender<ProcessorNodeCommand>,
@@ -246,7 +246,7 @@ impl ProcessorPartitionMoves {
         &mut self,
         runtime: &Runtime,
         domain: &DomainName,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
         instances: &ProcessorBranches,
         input: ProcessorBranchInput,
     ) -> Option<ProcessorBranchInput> {
@@ -343,7 +343,7 @@ impl ProcessorPartitionMoves {
         &self,
         runtime: &Runtime,
         domain: &DomainName,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
         key: BranchKey,
         holder: Unit,
     ) {
@@ -416,7 +416,7 @@ impl ProcessorPartitionMoves {
         &mut self,
         runtime: &Runtime,
         domain: &DomainName,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
     ) {
         let now = nervix_primitives::time::Instant::now();
         for step in self.retries.take_due(now) {
@@ -455,7 +455,7 @@ impl ProcessorPartitionMoves {
     pub(super) fn progress(
         &mut self,
         context: &ProcessorRuntimeContext,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
         instances: &mut ProcessorBranches,
         progress: ClaimProgress,
     ) -> ClaimProgressOutcome {
@@ -593,7 +593,7 @@ impl ProcessorPartitionMoves {
         &mut self,
         runtime: &Runtime,
         domain: &DomainName,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
         key: BranchKey,
         holder: Option<Unit>,
         released: &mut Vec<ProcessorBranchInput>,
@@ -628,7 +628,7 @@ impl ProcessorPartitionMoves {
     pub(super) fn finish_install(
         &mut self,
         context: &ProcessorRuntimeContext,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
         instances: &mut ProcessorBranches,
         install: ClaimedBranchInstall,
         built: ClaimedBranchBuild,
@@ -793,7 +793,7 @@ fn processor_state_kind(kind: ModelKind) -> RuntimeStateKind {
 /// lifetime its holder handed over.
 fn install_built_branch(
     context: &ProcessorRuntimeContext,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     key: &BranchKey,
     incarnation: u64,
@@ -814,7 +814,7 @@ fn install_built_branch(
     // The claimed branch is a lifecycle change of this unit: refreshing it advances the version, so
     // the lifecycle this unit persists next names it.
     instances.touch(&branch, last_activity);
-    context.runtime_handle.observe_branch_instance_created(
+    context.runtime_handle.observe_branch_created(
         &context.domain,
         template.parametrizer.as_ref(),
         &branch,
@@ -862,7 +862,7 @@ impl ClaimedBranchInstall {
     pub(super) fn begin(
         &self,
         context: &ProcessorRuntimeContext,
-        template: &Arc<BranchInstanceTemplate>,
+        template: &Arc<BranchTemplate>,
     ) -> CapacityAttempt<ClaimedBranchBuild> {
         let waits = CapacityWaits::new();
         let opening = RetainedStateOpening::ReportingWaits(
@@ -905,7 +905,7 @@ pub(super) struct HolderStep {
 )]
 pub(super) async fn answer_partition_key(
     context: &ProcessorRuntimeContext,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     restoring: bool,
     clock: &DomainClock,
@@ -948,7 +948,7 @@ pub(super) async fn answer_partition_key(
 /// key's state. Both are idempotent.
 async fn answer_holder_step(
     context: &ProcessorRuntimeContext,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     key: Option<BranchKey>,
     step: PartitionClaimStep,
@@ -965,7 +965,7 @@ async fn answer_holder_step(
 
 async fn release_key(
     context: &ProcessorRuntimeContext,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     key: Option<BranchKey>,
     now: Timestamp,
@@ -1029,7 +1029,7 @@ async fn release_key(
 
 async fn describe_released_checkpoints(
     context: &ProcessorRuntimeContext,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     key: &Option<BranchKey>,
 ) -> Result<Vec<ReleasedCheckpoint>, RemoteOperationFailure> {
     let runtime = &context.runtime_handle;
@@ -1070,7 +1070,7 @@ async fn describe_released_checkpoints(
 
 async fn forget_key(
     context: &ProcessorRuntimeContext,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     key: Option<BranchKey>,
 ) {
@@ -1078,7 +1078,7 @@ async fn forget_key(
         return;
     };
     let processor = ModelName::from(&template.owner.node.identifier);
-    context.runtime_handle.observe_branch_instance_removed(
+    context.runtime_handle.observe_branch_removed(
         &context.domain,
         template.parametrizer.as_ref(),
         &key,
@@ -1212,7 +1212,7 @@ impl Runtime {
     fn retire_moved_branch_state(
         &self,
         domain: &DomainName,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
         key: &Option<BranchKey>,
     ) {
         let state = processor_state_kind(template.owner.node.kind);

@@ -9,22 +9,21 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, alter_op_separator, if_not_exists_clause,
-        into_parse_error, kw, lex_input, nonzero_u16_value, nonzero_u64_value,
+        into_parse_error, kw, kw_phrase2, lex_input, nonzero_u16_value, nonzero_u64_value,
         parametrizer_definition_header, parametrizer_name, parametrizer_ref, suggest_from, tok,
     },
 };
 
-fn max_instances<'src>()
+fn max_branches<'src>()
 -> impl Parser<'src, &'src [Token], ParametrizerEviction, extra::Err<ParseError<'src>>> + Clone {
-    kw(Identifier::Max)
-        .ignore_then(kw(Identifier::Instances))
+    kw_phrase2(Identifier::Max, Identifier::Branches)
         .ignore_then(nonzero_u64_value(
-            "max_instances",
-            "MAX INSTANCES must be greater than 0",
+            "max_branches",
+            "MAX BRANCHES must be greater than 0",
         ))
         .then_ignore(kw(Identifier::Evict))
         .then_ignore(kw(Identifier::Lru))
-        .map(|max_instances| ParametrizerEviction::Lru { max_instances })
+        .map(|max_branches| ParametrizerEviction::Lru { max_branches })
 }
 
 /// Direct counts and discovered or grouped external partitions, shared by CREATE and ALTER.
@@ -55,7 +54,7 @@ pub fn create_parametrizer_parser<'src>()
             .then(parametrizer_name())
             .then(parametrizer_definition_header())
             .then(parametrizer_partitions().or_not())
-            .then(max_instances().or_not())
+            .then(max_branches().or_not())
             .map(
                 |((((if_not_exists, name), (schema, ttl)), partitions), eviction)| {
                     CreateStatement::new(
@@ -176,7 +175,7 @@ mod tests {
 
     #[test]
     fn parses_create_parametrizer_with_lru_eviction() {
-        let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX INSTANCES 1000 \
+        let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1000 \
                      EVICT LRU;";
 
         let parsed =
@@ -189,7 +188,7 @@ mod tests {
         assert_eq!(
             parsed.eviction,
             Some(ParametrizerEviction::Lru {
-                max_instances: nonzero!(1000u64)
+                max_branches: nonzero!(1000u64)
             })
         );
     }
@@ -273,7 +272,7 @@ mod tests {
     #[test]
     fn parses_create_parametrizer_partitions_before_eviction() {
         let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX \
-                     INSTANCES 10 EVICT LRU;";
+                     BRANCHES 10 EVICT LRU;";
 
         let parsed =
             parse_create_parametrizer_tokens(&to_tokens(input)).expect("parse should succeed");
@@ -285,7 +284,7 @@ mod tests {
         assert_eq!(
             parsed.eviction,
             Some(ParametrizerEviction::Lru {
-                max_instances: nonzero!(10u64)
+                max_branches: nonzero!(10u64)
             })
         );
     }
@@ -347,7 +346,7 @@ mod tests {
 
     #[test]
     fn rejects_partitions_after_eviction() {
-        let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX INSTANCES 10 \
+        let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 10 \
                      EVICT LRU PARTITIONS 4;";
 
         parse_create_parametrizer_tokens(&to_tokens(input))
@@ -372,10 +371,28 @@ mod tests {
     }
 
     #[test]
-    fn rejects_lru_without_max_instances() {
+    fn rejects_lru_without_max_branches() {
         let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m EVICT LRU;";
 
-        parse_create_parametrizer_tokens(&to_tokens(input)).expect_err("MAX INSTANCES is required");
+        parse_create_parametrizer_tokens(&to_tokens(input)).expect_err("MAX BRANCHES is required");
+    }
+
+    #[test]
+    fn rejects_max_branches_without_a_count() {
+        let input =
+            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES EVICT LRU;";
+
+        parse_create_parametrizer_tokens(&to_tokens(input))
+            .expect_err("MAX BRANCHES requires a positive count");
+    }
+
+    #[test]
+    fn rejects_zero_max_branches() {
+        let input =
+            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 0 EVICT LRU;";
+
+        let error = parse_create_parametrizer(input).expect_err("zero cannot bound live branches");
+        assert!(format!("{error:#}").contains("MAX BRANCHES must be greater than 0"));
     }
 
     #[test]
@@ -386,8 +403,8 @@ mod tests {
     }
 
     #[test]
-    fn suggests_evict_after_max_instances() {
-        let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX INSTANCES 1000 ";
+    fn suggests_evict_after_max_branches() {
+        let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1000 ";
         let suggestions = suggest_create_parametrizer(input, input.len());
         assert!(suggestions.contains(&"EVICT".to_string()));
     }

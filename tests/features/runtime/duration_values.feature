@@ -262,7 +262,7 @@ Feature: Duration values
       CREATE SCHEMA wait_sketch (tenant STRING, distinct_waits I64, frequent_waits <duration_list>);
       CREATE JAQ JSON CODEC attempt_codec TO SCHEMA attempt WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX INSTANCES 4 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 4 EVICT LRU;
       CREATE RELAY timed_attempts SCHEMA timed_attempt BRANCHED BY by_tenant;
       CREATE RELAY wait_summaries SCHEMA wait_summary BRANCHED BY by_tenant;
       CREATE RELAY wait_sketches SCHEMA wait_sketch BRANCHED BY by_tenant;

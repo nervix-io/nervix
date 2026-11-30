@@ -1,7 +1,7 @@
-//! Concrete branch lifetime registry and least-recently-used eviction order.
+//! Branch lifetime registry and least-recently-used eviction order.
 //!
 //! Layer: data plane.
-//! - **Owns.** Branch instance identity, incarnation assignment, activity order, and eviction.
+//! - **Owns.** Branch identity, incarnation assignment, activity order, and eviction.
 //! - **Depends on.** Typed branch keys, domain timestamps, and branch-owned runtime handles.
 //! - **Must not know.** Plexus parsing, control-plane transactions, connector protocols, or
 //!   persisted payloads.
@@ -18,15 +18,15 @@ use meticulous::OptionExt as _;
 use nervix_models::Timestamp;
 use nervix_primitives::sync::Arc;
 
-pub struct BranchInstanceRegistry<K, V>
+pub struct BranchRegistry<K, V>
 where
     K: Clone + Eq + Hash,
 {
-    entries: IndexMap<K, BranchInstanceEntry<V>, ahash::RandomState>,
+    entries: IndexMap<K, BranchEntry<V>, ahash::RandomState>,
     version: u64,
 }
 
-struct BranchInstanceEntry<V> {
+struct BranchEntry<V> {
     last_ingestion: Timestamp,
     incarnation: u64,
     state: Arc<V>,
@@ -34,18 +34,18 @@ struct BranchInstanceEntry<V> {
 
 /// The branch lifetime recorded by the lifecycle checkpoint, independent of later LRU touches.
 #[derive(Debug, Clone)]
-pub struct BranchInstanceSnapshotEntry<K> {
+pub struct BranchSnapshotEntry<K> {
     pub key: K,
     pub last_ingestion: Timestamp,
     pub incarnation: u64,
 }
 
-pub struct GetOrCreateBranchInstance<V> {
+pub struct GetOrCreateBranch<V> {
     pub state: Arc<V>,
     pub created: bool,
 }
 
-impl<K, V> BranchInstanceRegistry<K, V>
+impl<K, V> BranchRegistry<K, V>
 where
     K: Clone + Eq + Hash,
 {
@@ -56,7 +56,7 @@ where
         }
     }
 
-    /// Whether this registry holds any concrete branch instance.
+    /// Whether this registry holds any branch.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -68,8 +68,8 @@ where
             .collect()
     }
 
-    /// Every live branch instance with its key, least recently active first.
-    pub fn instances(&self) -> impl Iterator<Item = (&K, &Arc<V>)> {
+    /// Every live branch with its key, least recently active first.
+    pub fn branches(&self) -> impl Iterator<Item = (&K, &Arc<V>)> {
         self.entries.iter().map(|(key, entry)| (key, &entry.state))
     }
 
@@ -85,10 +85,10 @@ where
         self.version = version;
     }
 
-    pub fn snapshot_entries(&self) -> Vec<BranchInstanceSnapshotEntry<K>> {
+    pub fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<K>> {
         self.entries
             .iter()
-            .map(|(key, entry)| BranchInstanceSnapshotEntry {
+            .map(|(key, entry)| BranchSnapshotEntry {
                 key: key.clone(),
                 last_ingestion: entry.last_ingestion,
                 incarnation: entry.incarnation,
@@ -143,7 +143,7 @@ where
         let state = Arc::new(state);
         self.entries.insert(
             key,
-            BranchInstanceEntry {
+            BranchEntry {
                 last_ingestion,
                 incarnation,
                 state: state.clone(),
@@ -170,10 +170,10 @@ where
         key: K,
         now: Timestamp,
         create: impl FnOnce(&K) -> V,
-    ) -> GetOrCreateBranchInstance<V> {
+    ) -> GetOrCreateBranch<V> {
         match self.get_or_try_create_with(key, now, |key, _| Ok::<_, ()>(create(key))) {
             Ok(result) => result,
-            Err(()) => unreachable!("infallible branch_instance constructor cannot fail"),
+            Err(()) => unreachable!("infallible branch constructor cannot fail"),
         }
     }
 
@@ -182,9 +182,9 @@ where
         key: K,
         now: Timestamp,
         create: impl FnOnce(&K, u64) -> Result<V, E>,
-    ) -> Result<GetOrCreateBranchInstance<V>, E> {
+    ) -> Result<GetOrCreateBranch<V>, E> {
         if let Some(state) = self.touch(&key, now) {
-            return Ok(GetOrCreateBranchInstance {
+            return Ok(GetOrCreateBranch {
                 state,
                 created: false,
             });
@@ -194,14 +194,14 @@ where
         let state = Arc::new(create(&key, incarnation)?);
         self.entries.insert(
             key,
-            BranchInstanceEntry {
+            BranchEntry {
                 last_ingestion: now,
                 incarnation,
                 state: state.clone(),
             },
         );
         self.bump_version();
-        Ok(GetOrCreateBranchInstance {
+        Ok(GetOrCreateBranch {
             state,
             created: true,
         })
@@ -303,7 +303,7 @@ where
     fn next_version(&self) -> u64 {
         self.version
             .checked_add(1)
-            .assured("a registry cannot record 2^64 branch instance changes")
+            .assured("a registry cannot record 2^64 branch changes")
     }
 
     fn bump_version(&mut self) {
@@ -311,7 +311,7 @@ where
     }
 }
 
-impl<K, V> Default for BranchInstanceRegistry<K, V>
+impl<K, V> Default for BranchRegistry<K, V>
 where
     K: Clone + Eq + Hash,
 {
@@ -335,7 +335,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use super::BranchInstanceRegistry;
+    use super::BranchRegistry;
 
     #[derive(Clone, Debug)]
     struct KeyWitness {
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn replacing_a_key_witness_preserves_incarnation_activity_rank_and_captured_metadata() {
-        let mut registry = BranchInstanceRegistry::new();
+        let mut registry = BranchRegistry::new();
         let key = KeyWitness {
             identity: 1,
             origin: 7,
@@ -416,7 +416,7 @@ mod tests {
         }
     }
 
-    impl<K, V> BranchInstanceRegistry<K, V>
+    impl<K, V> BranchRegistry<K, V>
     where
         K: Clone + Eq + std::hash::Hash,
     {
@@ -435,8 +435,8 @@ mod tests {
     }
 
     #[test]
-    fn reusing_branch_instance_promotes_it_to_the_back() {
-        let mut registry = BranchInstanceRegistry::<String, usize>::new();
+    fn reusing_branch_promotes_it_to_the_back() {
+        let mut registry = BranchRegistry::<String, usize>::new();
         let now = timestamp(1, 0);
 
         registry.get_or_create_with("acme".to_string(), now, |_| 1);
@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn instances_lists_every_live_branch_once_with_its_state_in_activity_order() {
-        let mut registry = BranchInstanceRegistry::<String, usize>::new();
+        let mut registry = BranchRegistry::<String, usize>::new();
         registry.get_or_create_with("acme".to_string(), timestamp(1, 0), |_| 1);
         registry.get_or_create_with("globex".to_string(), timestamp(2, 0), |_| 2);
         registry.get_or_create_with("initech".to_string(), timestamp(3, 0), |_| 3);
@@ -461,7 +461,7 @@ mod tests {
         registry.remove(&"globex".to_string());
 
         let listed = registry
-            .instances()
+            .branches()
             .map(|(key, state)| (key.clone(), **state))
             .collect::<Vec<_>>();
         assert_eq!(
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn recreated_key_gets_a_new_incarnation_while_a_touch_keeps_its_lifetime() {
-        let mut registry = BranchInstanceRegistry::<String, usize>::new();
+        let mut registry = BranchRegistry::<String, usize>::new();
         registry.get_or_create_with("acme".to_string(), timestamp(1, 0), |_| 1);
         let first = registry.snapshot_entries()[0].incarnation;
         registry.get_or_create_with("acme".to_string(), timestamp(2, 0), |_| 2);
@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn get_and_replace_state_keep_the_lifetime_activity_and_order() {
-        let mut registry = BranchInstanceRegistry::<String, usize>::new();
+        let mut registry = BranchRegistry::<String, usize>::new();
         registry.get_or_create_with("acme".to_string(), timestamp(1, 0), |_| 1);
         registry.get_or_create_with("globex".to_string(), timestamp(2, 0), |_| 2);
         let version = registry.version();
@@ -517,9 +517,9 @@ mod tests {
     }
 
     #[test]
-    fn expire_removes_the_oldest_idle_branch_instances() {
+    fn expire_removes_the_oldest_idle_branches() {
         let base = timestamp(31, 0);
-        let mut registry = BranchInstanceRegistry::<String, usize>::new();
+        let mut registry = BranchRegistry::<String, usize>::new();
 
         registry.get_or_create_with("acme".to_string(), timestamp(0, 0), |_| 1);
         registry.get_or_create_with("globex".to_string(), timestamp(26, 0), |_| 2);
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn evict_lru_to_capacity_removes_front_entries() {
-        let mut registry = BranchInstanceRegistry::<String, usize>::new();
+        let mut registry = BranchRegistry::<String, usize>::new();
 
         registry.get_or_create_with("acme".to_string(), timestamp(1, 0), |_| 1);
         registry.get_or_create_with("globex".to_string(), timestamp(2, 0), |_| 2);
@@ -562,7 +562,7 @@ mod tests {
 
     #[test]
     fn evict_lru_to_capacity_keeps_recently_touched_entries() {
-        let mut registry = BranchInstanceRegistry::<String, usize>::new();
+        let mut registry = BranchRegistry::<String, usize>::new();
 
         registry.get_or_create_with("acme".to_string(), timestamp(1, 0), |_| 1);
         registry.get_or_create_with("globex".to_string(), timestamp(2, 0), |_| 2);
@@ -585,7 +585,7 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
 
         {
-            let mut registry = BranchInstanceRegistry::<String, DropCounter>::new();
+            let mut registry = BranchRegistry::<String, DropCounter>::new();
             registry.get_or_create_with("acme".to_string(), timestamp(1, 0), |_| {
                 DropCounter(drops.clone())
             });

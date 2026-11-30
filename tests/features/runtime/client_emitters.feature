@@ -3,7 +3,7 @@ Feature: Client emitters
   acknowledge their processing before an attached producer completes.
 
   @client_emitter @emitter_payload_observations
-  Scenario Outline: A client emitter keeps two source relays and two concrete branches distinct
+  Scenario Outline: A client emitter keeps two source relays and two branches distinct
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -49,7 +49,7 @@ Feature: Client emitters
     Then batch "two tenants" remains pending for "200ms"
     When output batch "third" is acknowledged
     And consumer "output" reads output batch "fourth"
-    Then output batches "first, second, third, fourth" cover both sources and concrete branches
+    Then output batches "first, second, third, fourth" cover both sources and branches
     And batch "two tenants" remains pending for "200ms"
     When output batch "fourth" is acknowledged
     Then batch "two tenants" completes

@@ -406,5 +406,5 @@ and stays scalar. Checked 64-bit multiplication lacks a wider exact lane. VM flo
 and platform-libm transcendental calls keep their current contracts. Branch keys, deduplicator and
 reorderer keys, lookups, correlator keys, and subscription sampling still contain irregular
 string/map/hash work: typed keys and a demonstrated buffer algorithm must precede SIMD there.
-No kernel may combine state across concrete branches, weaken schema/sensitivity checks, change
+No kernel may combine state across branches, weaken schema/sensitivity checks, change
 clock authority, hide an error, or persist hot-path payloads.

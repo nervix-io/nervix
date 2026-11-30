@@ -7,7 +7,7 @@ periodic re-publication of the latest known value.
 
 ## Materialize The Relay
 
-Materialized state keeps the latest full record per branch instance. It is a relay property, and
+Materialized state keeps the latest full record per branch. It is a relay property, and
 an existing relay can adopt it with `ALTER RELAY`
 ([Altering Relays](relay.md#altering-relays)):
 

@@ -51,7 +51,7 @@ struct OpenWindowFixture {
     input_relay: RelayName,
     input_schema: Arc<CompiledSchema>,
     plan: WindowAccumulatorPlan,
-    template: BranchInstanceTemplate,
+    template: BranchTemplate,
 }
 
 /// A processor task the fixture started, with the channels that drive it.
@@ -113,7 +113,7 @@ impl OpenWindowFixture {
                 compiled_aggregates: vec![compiled],
             },
         };
-        let template = BranchInstanceTemplate {
+        let template = BranchTemplate {
             revision: ProcessorPlanRevision::new(),
             owner: NodeUnitRef::new(
                 NodeRef::new(ModelKind::WindowProcessor, RelayName::from(&processor)),
@@ -122,7 +122,7 @@ impl OpenWindowFixture {
             root_relay: input_relay.clone(),
             parametrizer: Some(named::<ParametrizerName>("by_tenant")),
             branch_ttl: None,
-            branch_max_instances: None,
+            branch_max_branches: None,
             error_policies: ErrorPolicies::handled_by_log(),
             relays: [(
                 output_relay,
@@ -204,7 +204,7 @@ impl OpenWindowFixture {
             .expect("the runtime has a state store");
         let mut lifetimes = Vec::with_capacity(branches.len());
         for branch in branches {
-            lifetimes.push(BranchInstanceSnapshotEntry {
+            lifetimes.push(BranchSnapshotEntry {
                 key: branch.key.clone(),
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation: branch.incarnation,
@@ -491,7 +491,7 @@ impl RunningProcessor {
 async fn attempt_once(
     restore: &mut PendingProcessorBranchRestore,
     context: &ProcessorRuntimeContext,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     last_persisted_lru_lsm: &mut u64,
 ) -> error_stack::Result<(), ProcessorBranchTaskError> {

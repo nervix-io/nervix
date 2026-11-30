@@ -897,9 +897,7 @@ fn typed_cells(world: &mut ScenarioWorld) {
             assert_eq!(section.schema.fields[0].name.as_str(), "tenant");
             for frame in &section.frames {
                 let batch = frame.batch();
-                let key = batch
-                    .branch_key()
-                    .assured("a concrete branch key per frame");
+                let key = batch.branch_key().assured("a branch key per frame");
                 assert_eq!(key.get(0), Some(CellView::Redacted));
                 for row in batch.rows() {
                     for (index, field) in section.schema.fields.iter().enumerate() {

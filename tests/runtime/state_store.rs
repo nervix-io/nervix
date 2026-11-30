@@ -568,7 +568,7 @@ fn an_earlier_generation_never_addresses_the_current_guest_state() {
 }
 
 /// Purging a domain against its committed identities removes exactly the guest state of the
-/// generations a transition replaced: a concrete-branch transition leaves every other branch in
+/// generations a transition replaced: a branch transition leaves every other branch in
 /// place, and a transition of every branch fences all of them at once, including branches that
 /// exist only as persisted state. The purge survives a restart of the store.
 #[test]
@@ -800,7 +800,7 @@ fn orders_placement(state: RuntimeState, branch_key: Option<BranchKey>) -> Runti
 
 /// Every runtime state keeps its whole identity in its storage key: state that depends on no
 /// schema is keyed by its kind alone, schema-bound state also by its schema fingerprint, and
-/// WASM guest state also by its generation, for unbranched execution and a concrete branch.
+/// WASM guest state also by its generation, for unbranched execution and a branch.
 #[test]
 fn every_runtime_state_round_trips_through_its_storage_key() {
     let schema = SchemaFingerprint::from_digest([3; 32]);

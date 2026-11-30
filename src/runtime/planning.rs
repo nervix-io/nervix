@@ -633,13 +633,13 @@ pub(in crate::runtime) fn materialize_ingestor_route_template(
         &route.flush_policy,
         immediate_minimum,
     )?;
-    let mut branch = BranchInstanceTemplate {
+    let mut branch = BranchTemplate {
         revision: ProcessorPlanRevision::new(),
         owner: NodeUnitRef::new(NodeRef::new(kind, identifier), unit),
         root_relay: route.relay.clone(),
         parametrizer: None,
         branch_ttl: None,
-        branch_max_instances: None,
+        branch_max_branches: None,
         error_policies: route.error_policies.clone(),
         relays,
         processors: HashMap::default(),
@@ -649,7 +649,7 @@ pub(in crate::runtime) fn materialize_ingestor_route_template(
     if let Some(retention) = route.branch.retention() {
         branch.parametrizer = Some(retention.parametrizer.clone());
         branch.branch_ttl = Some(retention.ttl);
-        branch.branch_max_instances = retention.max_instances;
+        branch.branch_max_branches = retention.max_branches;
     }
     Ok(IngestorRouteTemplate {
         branch,
@@ -673,7 +673,7 @@ pub(in crate::runtime) fn materialize_processor_instance_template(
     relay_services: &HashMap<RelayName, Arc<RelayBoundaryServices>>,
     udfs: Option<&UdfExecutor>,
     settings: ProcessorTemplateSettings,
-) -> error_stack::Result<BranchInstanceTemplate, PlanningError> {
+) -> error_stack::Result<BranchTemplate, PlanningError> {
     let spec = &node.spec;
     let Some(root_relay) = spec.input_relays.first().cloned() else {
         return Err(Report::new(PlanningError::MissingInputRelay {
@@ -698,7 +698,7 @@ pub(in crate::runtime) fn materialize_processor_instance_template(
     .verified("materialize_nodes answers one template per spec and this call passes one spec");
     let mut processors = HashMap::default();
     processors.insert(spec.processor.clone(), template);
-    Ok(BranchInstanceTemplate {
+    Ok(BranchTemplate {
         revision: ProcessorPlanRevision::new(),
         owner: NodeUnitRef::new(
             NodeRef::new(spec.kind, RelayName::from(&spec.processor)),
@@ -711,7 +711,7 @@ pub(in crate::runtime) fn materialize_processor_instance_template(
             spec.kind,
             &spec.processor,
         )?,
-        branch_max_instances: node.branch_max_instances.map(addressable_count),
+        branch_max_branches: node.branch_max_branches.map(addressable_count),
         error_policies: spec.error_policies.clone(),
         relays,
         processors,
@@ -729,7 +729,7 @@ pub(in crate::runtime) async fn bound_test_template(
     node: &BranchedProcessorNodeSpec,
     relay_schemas: &HashMap<RelayName, Arc<CompiledSchema>>,
     relay_services: &HashMap<RelayName, Arc<RelayBoundaryServices>>,
-) -> error_stack::Result<BranchInstanceTemplate, PlanningError> {
+) -> error_stack::Result<BranchTemplate, PlanningError> {
     let mut template = materialize_processor_instance_template(
         node,
         Unit::SINGLE,
@@ -763,7 +763,7 @@ pub(in crate::runtime) async fn bound_test_template(
 }
 
 fn bind_processor_template_programs(
-    template: &mut BranchInstanceTemplate,
+    template: &mut BranchTemplate,
     relay_schemas: &HashMap<RelayName, Arc<CompiledSchema>>,
     relay_branchings: &HashMap<RelayName, ResolvedBranching>,
     materialized_stream_specs: &HashMap<RelayName, RuntimeMaterializedRelaySpec>,

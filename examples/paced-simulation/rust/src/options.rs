@@ -52,7 +52,7 @@ pub struct Options {
     /// How many tick centers to submit readings for. Zero submits only what `--replay` resubmits.
     #[arg(long, default_value_t = 50)]
     pub(crate) ticks: u64,
-    /// How many sensors report at each tick center; each is a concrete branch of the graph.
+    /// How many sensors report at each tick center; each is a branch of the graph.
     #[arg(long, default_value_t = 3)]
     pub(crate) sensors: u32,
     /// How many readings each sensor reports at each tick center.

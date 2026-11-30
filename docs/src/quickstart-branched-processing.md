@@ -10,7 +10,7 @@ one customer's duplicates can never suppress another customer's orders.
 
 ## Declare The Parametrizer
 
-A parametrizer names its key schema and a TTL. When a branch instance goes idle for the TTL, its
+A parametrizer names its key schema and a TTL. When a branch goes idle for the TTL, its
 branch-local relay and processor state is dropped as a whole ([TTL](relay.md#ttl)). In an unpaced
 domain the TTL uses wall clock time.
 
@@ -68,7 +68,7 @@ CREATE DEDUPLICATOR dedupe_orders
 
 ## Emit The Deduplicated Stream
 
-An emitter consumes every concrete branch and collapses branch identity at the external boundary
+An emitter consumes every branch and collapses branch identity at the external boundary
 ([Branch Semantics](emitters.md#branch-semantics)) — the Redis channel receives all customers:
 
 ```plexus

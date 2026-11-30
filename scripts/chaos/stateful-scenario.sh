@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sourced by run-baseline.sh after the external cluster, the baseline graph and the stateful graph
-# are ready. Drives two interleaved concrete branches through a deduplicator, a window processor, a
+# are ready. Drives two interleaved branches through a deduplicator, a window processor, a
 # junction reading materialized relay state, a checkpointed WASM processor and a stateful
 # inferencer, holds the stateful source at an observed durability milestone, composes one fault with
 # that state, and judges every processor's output against the external ledger of what the source

@@ -2,7 +2,7 @@
 Feature: Relay partition failover
   Every partition of a relay is its own placement unit with its own owner. When the cluster node
   owning some partitions fails, only those partitions move: the owners of the other partitions keep
-  running, with their concrete branch presence intact, and records keep flowing through every
+  running, with their branch presence intact, and records keep flowing through every
   partition once the failed ones have new owners. With PARTITIONS 4 the keys eta, beta, lambda and
   acme land in partitions 0, 1, 2 and 3.
 

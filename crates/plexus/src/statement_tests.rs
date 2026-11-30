@@ -55,8 +55,8 @@ fn numeric_slots_offer_a_named_placeholder_rather_than_nothing() {
             "mqtt_qos",
         ),
         (
-            "CREATE PARAMETRIZER b SCHEMA s TTL 1s MAX INSTANCES ",
-            "max_instances",
+            "CREATE PARAMETRIZER b SCHEMA s TTL 1s MAX BRANCHES ",
+            "max_branches",
         ),
         (
             "CREATE PARAMETRIZER b SCHEMA s TTL 1s PARTITIONS ",
@@ -635,7 +635,10 @@ fn create_parametrizer_tail_suggestions_offer_partitions_before_eviction_only() 
         suggestions.contains(&"PARTITIONS".to_string()),
         "{suggestions:?}"
     );
-    assert!(suggestions.contains(&"MAX".to_string()), "{suggestions:?}");
+    assert!(
+        suggestions.contains(&"MAX BRANCHES".to_string()),
+        "{suggestions:?}"
+    );
     assert!(!suggestions.contains(&"SET".to_string()), "{suggestions:?}");
     assert!(
         !suggestions.contains(&"CAPACITY".to_string()),
@@ -644,13 +647,16 @@ fn create_parametrizer_tail_suggestions_offer_partitions_before_eviction_only() 
 
     let input = "CREATE PARAMETRIZER b SCHEMA s TTL 1s PARTITIONS 4 ";
     let suggestions = suggest_statement(input, input.len());
-    assert!(suggestions.contains(&"MAX".to_string()), "{suggestions:?}");
+    assert!(
+        suggestions.contains(&"MAX BRANCHES".to_string()),
+        "{suggestions:?}"
+    );
     assert!(
         !suggestions.contains(&"PARTITIONS".to_string()),
         "{suggestions:?}"
     );
 
-    let input = "CREATE PARAMETRIZER b SCHEMA s TTL 1s MAX INSTANCES 3 EVICT LRU ";
+    let input = "CREATE PARAMETRIZER b SCHEMA s TTL 1s MAX BRANCHES 3 EVICT LRU ";
     let suggestions = suggest_statement(input, input.len());
     assert!(
         !suggestions.contains(&"PARTITIONS".to_string()),

@@ -828,7 +828,7 @@ Feature: Configuration backup into a public archive
       physical_node_id="{{wasm_owner}}"
       reason="ttl"
       """
-    And node "{{wasm_owner}}" observability metric "nervix_branch_instances" with labels eventually equals 0
+    And node "{{wasm_owner}}" observability metric "nervix_branches" with labels eventually equals 0
       """
       domain="{{domain}}"
       parametrizer="by_tenant"

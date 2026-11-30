@@ -148,7 +148,7 @@ Feature: Branched branch behavior
       | 3            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: Window processor aggregates only within each concrete branch
+  Scenario Outline: Window processor aggregates only within each branch
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

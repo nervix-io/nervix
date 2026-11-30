@@ -3,7 +3,7 @@
 //! Layer: data plane.
 //! - **Owns.** Binding one emitter's lowered `VALUES` mapping once, evaluating it once per batch
 //!   into an Arrow batch of mapped columns, the rows each batch still has to write, handing a row
-//!   emitter every run of successive projected batches of one source relay and concrete branch in one
+//!   emitter every run of successive projected batches of one source relay and branch in one
 //!   write, and handing a row request emitter each projected batch to prepare requests from, whose
 //!   prepared requests the emitter retains and hands back until the emitter answers for them.
 //! - **Depends on.** The VM's compile and execute API, Arrow batches, the connector contract's row
@@ -89,7 +89,7 @@ impl EmitterConnector for MappedRowEmitter {
     }
 
     /// Writes every buffered batch, projecting each once and handing the emitter each run of
-    /// successive batches of one source relay and concrete branch in one call.
+    /// successive batches of one source relay and branch in one call.
     ///
     /// A row emitter answers for each mapped row by its position, so a row it left unresolved is
     /// projected again by the next attempt and nothing is retained between attempts.
@@ -206,7 +206,7 @@ impl MappedRowEmitter {
     }
 }
 
-/// The source relay and concrete branch a buffered batch came from, which every batch of one write
+/// The source relay and branch a buffered batch came from, which every batch of one write
 /// shares. A relay has one fixed named branch declaration, so the relay and the concrete key
 /// together identify the exact branch.
 #[derive(PartialEq)]
@@ -215,7 +215,7 @@ struct CarrierSource {
     branch: Option<BranchKey>,
 }
 
-/// Successive projected batches of one source relay and concrete branch, which one write carries.
+/// Successive projected batches of one source relay and branch, which one write carries.
 struct ProjectedRun {
     source: CarrierSource,
     carriers: Vec<ProjectedValueRows>,
@@ -775,7 +775,7 @@ mod tests {
                 named::<FieldName>("tenant"),
                 RuntimeValue::String(tenant.to_string()),
             )])
-            .expect("one string field makes a concrete branch key")
+            .expect("one string field makes a branch key")
         });
         EmitterPublishBatch::from_input(named(relay), batch, Timestamp::from_unix_nanos(7))
     }

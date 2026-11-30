@@ -806,7 +806,7 @@ impl Runtime {
                         }
                     };
 
-                    // Records arrive with the concrete branch they were materialized in, so
+                    // Records arrive with the branch they were materialized in, so
                     // the generator groups by that typed identity instead of rediscovering it
                     // from the columns.
                     #[cfg_attr(

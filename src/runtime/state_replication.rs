@@ -53,10 +53,8 @@ impl RestorableBranchLifecycle {
     /// The branches the lifecycle names, least recently active first.
     pub(in crate::runtime) fn branches(
         &self,
-    ) -> error_stack::Result<
-        Vec<BranchInstanceSnapshotEntry<Option<BranchKey>>>,
-        BranchLruSnapshotError,
-    > {
+    ) -> error_stack::Result<Vec<BranchSnapshotEntry<Option<BranchKey>>>, BranchLruSnapshotError>
+    {
         decode_branch_lru_snapshot(&self.snapshot.payload)
     }
 }
@@ -1227,7 +1225,7 @@ impl Runtime {
             )
         )]
         let mut entries =
-            HashMap::<Option<BranchKey>, BranchInstanceSnapshotEntry<Option<BranchKey>>>::default();
+            HashMap::<Option<BranchKey>, BranchSnapshotEntry<Option<BranchKey>>>::default();
         let mut lsm = 0_u64;
         for snapshot in snapshots {
             lsm = lsm.max(snapshot.lsm);

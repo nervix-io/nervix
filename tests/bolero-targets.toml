@@ -732,16 +732,16 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "crates/branch-instances/src/__fuzz__/membership__tests__bolero_owned_branches_publish_exactly_the_current_owners_membership/corpus"
+corpus = "crates/branches/src/__fuzz__/membership__tests__bolero_owned_branches_publish_exactly_the_current_owners_membership/corpus"
 domain_version = 1
 features = []
 id = "branch-membership"
 invariant = "Every owner step publishes exactly the current owner lifetime's branch membership, and a step that changes none publishes nothing."
 manifest = "Cargo.toml"
 max_input_bytes = 256
-package = "nervix-branch-instances"
+package = "nervix-branches"
 random_iterations = 256
-source = "crates/branch-instances/src/membership_tests.rs"
+source = "crates/branches/src/membership_tests.rs"
 test = "membership::tests::bolero_owned_branches_publish_exactly_the_current_owners_membership"
 test_target = "lib"
 
@@ -3271,7 +3271,7 @@ corpus = "src/runtime/__fuzz__/runtime__remote_dispatch__properties__bolero_rout
 domain_version = 30
 features = []
 id = "remote-relay-rows"
-invariant = "A relay batch a node routes to a consumer on another node decodes on the receiver into the same rows of the relay's exact schema with floats by their bits, the same concrete branch or its absence with key values to the bit and its partition seed, every row's watermarks and one registration per row, under the payload's unit, which owns the decoded key."
+invariant = "A relay batch a node routes to a consumer on another node decodes on the receiver into the same rows of the relay's exact schema with floats by their bits, the same branch or its absence with key values to the bit and its partition seed, every row's watermarks and one registration per row, under the payload's unit, which owns the decoded key."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"
@@ -4036,7 +4036,7 @@ corpus = "src/runtime/__fuzz__/runtime__emitter_batch_packing__tests__bolero_pac
 domain_version = 28
 features = []
 id = "emitter-batch-packing"
-invariant = "Packing generated carriers of a generated schemaful codec across relays, concrete branches, envelopes and seals ends every selected row once in order: in a payload whose bytes are the format's container of exactly its members' own encodings, within MAX SIZE and MAX MESSAGES and one relay, branch and envelope, or alone when its own container exceeds MAX SIZE, as the documented rule packs them."
+invariant = "Packing generated carriers of a generated schemaful codec across relays, branches, envelopes and seals ends every selected row once in order: in a payload whose bytes are the format's container of exactly its members' own encodings, within MAX SIZE and MAX MESSAGES and one relay, branch and envelope, or alone when its own container exceeds MAX SIZE, as the documented rule packs them."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-server"

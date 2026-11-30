@@ -214,7 +214,7 @@ fn exact_element_bits(element: &nervix_models::RemoteRuntimeElementValue) -> Str
 
 /// A relay batch a node routes to a consumer on another node arrives there as exactly that batch:
 /// the receiver decodes the routed payload into the same rows of the relay's exact schema, every
-/// value and null with floats by their bits, the same concrete branch or the absence of one, every
+/// value and null with floats by their bits, the same branch or the absence of one, every
 /// row's watermarks, and one acknowledgement registration per row exactly as the sender
 /// registered them. The payload names the unit of the relay that owns its key, and the key the
 /// receiver decodes keeps its partition seed, so it lands in that same unit.
@@ -250,7 +250,7 @@ fn bolero_routed_batches_arrive_with_their_rows_branch_and_watermarks() {
                 assert_eq!(
                     decoded.key.as_ref().map(BranchKey::as_str),
                     case.batch.key.as_ref().map(BranchKey::as_str),
-                    "the concrete branch, or its absence, is kept"
+                    "the branch, or its absence, is kept"
                 );
                 assert_eq!(
                     exact_key(&BranchKey::to_remote_key(&decoded.key)),

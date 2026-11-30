@@ -235,7 +235,7 @@ The baseline graph has three parts:
 - the Kafka ingestor `chaos_ingestor`, which reads `chaos_input` with
   `OFFSET BY CONSUMER GROUP 'chaos_baseline' START AT EARLIEST`, `MODE ACK SEQUENTIAL` and
   `ACK TIMEOUT 30s`
-- the relay `chaos_records`, branched by `chaos_branch` with `TTL 5m MAX INSTANCES 16 EVICT LRU`
+- the relay `chaos_records`, branched by `chaos_branch` with `TTL 5m MAX BRANCHES 16 EVICT LRU`
 - the attached Kafka emitter `chaos_emitter`, which writes `chaos_output` with
   `MODE ACK PARALLEL MAX 16`
 

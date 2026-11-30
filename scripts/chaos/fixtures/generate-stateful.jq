@@ -1,4 +1,4 @@
-# Stateful chaos input. Two concrete branches interleave strictly: even sequences belong to alpha
+# Stateful chaos input. Two branches interleave strictly: even sequences belong to alpha
 # and odd sequences to beta, so after 2n records each branch has n. branch_index counts a record's
 # position within its branch from 1.
 #
