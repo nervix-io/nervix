@@ -39,15 +39,13 @@ Feature: Window processor metrics
         PARAMETRIZED BY by_window_metrics_source
         SET tenant = message.tenant
         FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR window_metrics_node FROM metrics_input
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
         PARAMETRIZED BY by_window_metrics_source
         TO metrics_summary
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), adjusted_total = SUM(input.latency * 2)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), adjusted_total = SUM(input.latency * 2);
         CREATE SUBSCRIPTION metrics_summary_subscription TO metrics_summary;
         START;
       """

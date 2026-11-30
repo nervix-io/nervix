@@ -122,7 +122,6 @@ Feature: Guest-rendered WASM state sections
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR failing_guest FROM limited_input_events
         USING RESOURCE wasm_failing_guest VERSION 1
@@ -134,7 +133,6 @@ Feature: Guest-rendered WASM state sections
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
@@ -221,7 +219,6 @@ Feature: Guest-rendered WASM state sections
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR failing_guest FROM limited_input_events
         USING RESOURCE wasm_failing_guest VERSION 1
@@ -233,7 +230,6 @@ Feature: Guest-rendered WASM state sections
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
@@ -567,7 +563,6 @@ Feature: Guest-rendered WASM state sections
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR failing_guest FROM limited_input_events
         USING RESOURCE wasm_failing_guest VERSION 1
@@ -579,7 +574,6 @@ Feature: Guest-rendered WASM state sections
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
@@ -629,7 +623,6 @@ Feature: Guest-rendered WASM state sections
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter VERSION 1
@@ -640,7 +633,6 @@ Feature: Guest-rendered WASM state sections
         UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;

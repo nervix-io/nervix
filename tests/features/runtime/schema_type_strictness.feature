@@ -19,7 +19,6 @@ Feature: Schema type strictness
         PARAMETRIZED BY by_kafka_notifications
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
 
@@ -84,8 +83,7 @@ Feature: Schema type strictness
         UNPARAMETRIZED
         TO unknown_set_events
           SET extra = "x"
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed
       """
@@ -96,8 +94,7 @@ Feature: Schema type strictness
         UNPARAMETRIZED
         TO valid_projected_events
           SET id = input.id
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -136,8 +133,7 @@ Feature: Schema type strictness
         TO required_projected_events
           SET id = input.id,
               memo = NULL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed
       """
@@ -149,8 +145,7 @@ Feature: Schema type strictness
         TO nullable_projected_events
           SET id = input.id,
               memo = NULL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

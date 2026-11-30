@@ -43,7 +43,6 @@ Feature: Roto user-defined functions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION apply_udf
         FROM udf_inputs
@@ -52,8 +51,7 @@ Feature: Roto user-defined functions
           SET id = LOWER(input.id),
               result = udf::add_one(ABS(input.value))
           WHERE udf::add_one(input.value) > 0
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION udf_outputs_subscription TO udf_outputs;
       START;
       """
@@ -159,7 +157,6 @@ Feature: Roto user-defined functions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION validate_cards
         FROM card_events
@@ -167,8 +164,7 @@ Feature: Roto user-defined functions
         TO valid_cards
           INHERIT ALL
           WHERE udf::luhn_valid(input.pan)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION valid_cards_subscription TO valid_cards;
       START;
       """

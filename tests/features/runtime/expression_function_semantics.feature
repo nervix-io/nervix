@@ -40,7 +40,6 @@ Feature: Expression function semantics
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION normalize_greetings
         FROM greetings
@@ -55,8 +54,7 @@ Feature: Expression function semantics
               aliases_agree = substr(input.raw, 1, 3) = substring(input.raw, 1, 3)
                 AND length(input.raw) = char_length(input.raw)
           WHERE output.agrees AND output.aliases_agree
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION normalized_greetings_subscription TO normalized_greetings;
       START;
       """
@@ -114,7 +112,6 @@ Feature: Expression function semantics
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION compare_measurements
         FROM measurements
@@ -123,8 +120,7 @@ Feature: Expression function semantics
           INHERIT ALL
           SET equal = (input.left_text AS F64) = (input.right_text AS F64),
               nullified = is_null(nullif((input.left_text AS F64), (input.right_text AS F64)))
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION compared_measurements_subscription TO compared_measurements;
       START;
       """
@@ -202,7 +198,6 @@ Feature: Expression function semantics
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION match_notes
         FROM notes
@@ -219,7 +214,7 @@ Feature: Expression function semantics
                 ELSE false
               END
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO note_errors
+          ON ANY ERROR SEND TO note_errors
             SET source_id = input.id,
                 error_code = error.class,
                 error_message = error.message;
@@ -303,7 +298,6 @@ Feature: Expression function semantics
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION grow
         FROM growths
@@ -315,7 +309,7 @@ Feature: Expression function semantics
             ELSE 0.0
           END
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO growth_errors
+          ON ANY ERROR SEND TO growth_errors
             SET source_id = input.id,
                 error_message = error.message;
       CREATE SUBSCRIPTION grown_values_subscription TO grown_values;
@@ -383,7 +377,6 @@ Feature: Expression function semantics
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION total_readings
         FROM readings
@@ -392,7 +385,7 @@ Feature: Expression function semantics
           INHERIT ALL
           SET total = sum(input.samples)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO reading_errors
+          ON ANY ERROR SEND TO reading_errors
             SET source_id = input.id,
                 error_message = error.message;
       CREATE SUBSCRIPTION reading_totals_subscription TO reading_totals;
@@ -464,7 +457,6 @@ Feature: Expression function semantics
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION size_texts
         FROM sizings
@@ -483,7 +475,7 @@ Feature: Expression function semantics
               left_padded = lpad(input.text, input.width, '*'),
               right_padded = rpad(input.text, input.width, '*')
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO sizing_errors
+          ON ANY ERROR SEND TO sizing_errors
             SET source_id = input.id,
                 error_message = error.message;
       CREATE SUBSCRIPTION sized_texts_subscription TO sized_texts;

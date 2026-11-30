@@ -54,7 +54,7 @@ fn inferencer_node(input_relays: Vec<RelayName>) -> ParametrizedProcessorSpec {
         input_relays,
         input_collect_policies: HashMap::default(),
         mode: AckMode::Attached,
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
@@ -64,7 +64,6 @@ fn inferencer_node(input_relays: Vec<RelayName>) -> ParametrizedProcessorSpec {
                     relay: named("scores"),
                     construction: RouteConstruction::default(),
                     flush_policy: Some(FlushPolicy::Immediate),
-                    message_error_policy: MessageErrorPolicy::Log,
                 }],
             },
             resource: named("fraud_model"),
@@ -86,7 +85,7 @@ fn window_node(output_routes: ParametrizedProcessorOutputsSpec) -> ParametrizedP
         input_relays: vec![named("metrics")],
         input_collect_policies: HashMap::default(),
         mode: AckMode::Attached,
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
@@ -108,7 +107,6 @@ fn output_spec(
         relay: named(relay),
         construction: construction(construction_text),
         flush_policy,
-        message_error_policy: MessageErrorPolicy::Log,
     }
 }
 
@@ -124,7 +122,7 @@ fn processor_spec(
         input_relays,
         input_collect_policies: HashMap::default(),
         mode: AckMode::Attached,
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
@@ -496,7 +494,6 @@ fn eager_binding_classifies_incomplete_published_inputs() {
             flush_policy: Some(RuntimeFlushPolicy::Immediate {
                 minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
             }),
-            message_error_policy: MessageErrorPolicy::Log,
             compiled_program: None,
         });
     }
@@ -730,7 +727,6 @@ fn planning_parsers_preserve_typed_contract_failures() {
             interval: "1s".to_string(),
             max_batch_size: "not-a-size".to_string(),
         }),
-        message_error_policy: MessageErrorPolicy::Log,
     };
     let flush_size = materialize_output(
         ModelKind::Deduplicator,
@@ -852,7 +848,6 @@ fn planning_parsers_keep_why_duration_text_is_too_long() {
             interval: TOO_LONG_DURATION_TEXT.to_string(),
             max_batch_size: "1MiB".to_string(),
         }),
-        message_error_policy: MessageErrorPolicy::Log,
     };
     let flush_interval = materialize_output(
         ModelKind::Deduplicator,
@@ -949,7 +944,6 @@ fn window_materialization_classifies_output_contract_failures() {
                 relay: named("metric_summary"),
                 construction: inherited,
                 flush_policy: None,
-                message_error_policy: MessageErrorPolicy::Log,
             }],
         })],
         &HashMap::default(),
@@ -970,7 +964,6 @@ fn window_materialization_classifies_output_contract_failures() {
                 relay: named("metric_summary"),
                 construction: construction("SET count = COUNT(input.value)"),
                 flush_policy: None,
-                message_error_policy: MessageErrorPolicy::Log,
             }],
         })],
         &HashMap::default(),
@@ -1050,7 +1043,7 @@ fn processor_instance_materialization_requires_an_input_relay() {
             input_relays: Vec::new(),
             input_collect_policies: HashMap::default(),
             mode: AckMode::Attached,
-            error_policies: ErrorPolicies::handled_by_log(),
+            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             filter_where: None,
             materialized_state: Vec::new(),
@@ -1110,7 +1103,7 @@ fn inferencer_input_mappings_compile_when_template_is_materialized() {
         input_relays: vec![input_relay.clone()],
         input_collect_policies: HashMap::default(),
         mode: AckMode::Attached,
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
@@ -1120,7 +1113,6 @@ fn inferencer_input_mappings_compile_when_template_is_materialized() {
                     relay: named("scores"),
                     construction: RouteConstruction::default(),
                     flush_policy: Some(FlushPolicy::Immediate),
-                    message_error_policy: MessageErrorPolicy::Log,
                 }],
             },
             resource: named("fraud_model"),
@@ -1168,7 +1160,6 @@ fn missing_flush_policy_identifies_the_node_and_route() {
         relay: route.clone(),
         construction: RouteConstruction::default(),
         flush_policy: None,
-        message_error_policy: MessageErrorPolicy::Log,
     };
 
     let error = materialize_output(
@@ -1203,7 +1194,6 @@ fn invalid_flush_interval_identifies_the_node_and_route() {
             interval: "not-a-duration".to_string(),
             max_batch_size: "1MiB".to_string(),
         }),
-        message_error_policy: MessageErrorPolicy::Log,
     };
 
     let error = materialize_output(
@@ -1336,7 +1326,8 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
                         max_batch_size: "1MiB".to_string(),
                     },
                     mode: AckMode::Attached,
-                    error_policies: ErrorPolicies::handled_by_log(),
+                    error_arms: nervix_models::ErrorArms::NONE,
+                    general_error_policy: GeneralErrorPolicy::Log,
                     construction: nervix_models::RouteConstruction::default(),
                     materialized_state: Vec::new(),
                 }),
@@ -1749,14 +1740,14 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
                             )
                             .expect("route construction must parse"),
                             flush_policy: None,
-                            message_error_policy: MessageErrorPolicy::Log,
+                            error_arms: nervix_models::ErrorArms::NONE,
                             parametrization: None,
                         },
                         ProcessorOutput {
                             relay: named("default_orders"),
                             construction: nervix_models::RouteConstruction::default(),
                             flush_policy: None,
-                            message_error_policy: MessageErrorPolicy::Log,
+                            error_arms: nervix_models::ErrorArms::NONE,
                             parametrization: None,
                         },
                     ]))
@@ -2277,12 +2268,8 @@ fn parametrized_wasm_processor_specs_preserve_global_error_policy() {
 
     assert_eq!(specs.processors.len(), 1);
     assert_eq!(
-        specs.processors[0].spec.error_policies.general,
+        specs.processors[0].spec.general_error_policy,
         GeneralErrorPolicy::Ignore
-    );
-    assert_eq!(
-        specs.processors[0].spec.error_policies.message,
-        MessageErrorPolicy::Log
     );
 }
 
@@ -2373,7 +2360,7 @@ fn window_route_demands_are_offset_by_the_routes_written_before_them() {
         input_relays: vec![input_relay.clone()],
         input_collect_policies: HashMap::default(),
         mode: AckMode::Attached,
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         from_where: HashMap::default(),
         filter_where: None,
         materialized_state: Vec::new(),
@@ -2384,13 +2371,11 @@ fn window_route_demands_are_offset_by_the_routes_written_before_them() {
                         relay: totals_relay.clone(),
                         construction: construction(totals_set),
                         flush_policy: Some(FlushPolicy::Immediate),
-                        message_error_policy: MessageErrorPolicy::Log,
                     },
                     ParametrizedProcessorOutputSpec {
                         relay: extremes_relay.clone(),
                         construction: construction(extremes_set),
                         flush_policy: Some(FlushPolicy::Immediate),
-                        message_error_policy: MessageErrorPolicy::Log,
                     },
                 ],
             },

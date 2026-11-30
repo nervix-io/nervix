@@ -35,7 +35,6 @@ Feature: MQTT emission
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
@@ -45,7 +44,6 @@ Feature: MQTT emission
         CREATE MQTT TOPIC EMITTER mqtt_notifications_out FROM notifications TO mqtt_main TOPIC 'notifications_out_{{test_id}}' QOS 1 MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -119,7 +117,6 @@ Feature: MQTT emission
           PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_stallable_addr}}',
@@ -133,7 +130,7 @@ Feature: MQTT emission
         INHERIT ALL
         <batch>
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO emitter_errors
+        ON ANY ERROR SEND TO emitter_errors
           SET error_code = error.class,
               source_user_id = input.user_id
         ON GENERAL ERROR LOG;
@@ -204,7 +201,6 @@ Feature: MQTT emission
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_filtered_addr}}',
@@ -218,7 +214,6 @@ Feature: MQTT emission
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -276,7 +271,6 @@ Feature: MQTT emission
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -288,7 +282,6 @@ Feature: MQTT emission
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -355,7 +348,6 @@ Feature: MQTT emission
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_filtered_addr}}',
@@ -368,7 +360,6 @@ Feature: MQTT emission
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -440,7 +431,6 @@ Feature: MQTT emission
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_held CONFIG {
         'addr' = '{{mqtt_stallable_addr}}',
@@ -452,7 +442,6 @@ Feature: MQTT emission
         ENCODE USING held_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -482,7 +471,7 @@ Feature: MQTT emission
       | 3            |
 
   @mqtt_publish_refusal
-  Scenario Outline: A publish the MQTT broker refuses follows ON MESSAGE ERROR with the broker's reason code
+  Scenario Outline: A publish the MQTT broker refuses reaches the error arms with the broker's reason code
     Given MQTT is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -515,7 +504,6 @@ Feature: MQTT emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_main CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'refused_publisher_{{test_id}}'
@@ -526,7 +514,7 @@ Feature: MQTT emission
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,

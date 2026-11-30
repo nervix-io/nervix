@@ -211,7 +211,7 @@ mod tests {
         crate::conformance_support::assert_input_acknowledgement_clause(
             "CREATE DEDUPLICATOR tested FROM incoming",
             "DEDUPLICATE ON input.value MAX TIME 1m UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG",
+             IMMEDIATE",
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE DEDUPLICATOR tested FROM incoming DETACHED ",
@@ -235,8 +235,7 @@ mod tests {
                 DEDUPLICATE ON input.transaction_id
                 MAX TIME 10m
                 PARAMETRIZED BY tenant
-                TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG;
+                TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -266,8 +265,7 @@ mod tests {
         let parsed = parse_alter_deduplicator(
             "ALTER DEDUPLICATOR dedup_txns SET DEDUPLICATE ON concat(input.source, ','), \
              input.transaction_id, SET MAX TIME 20m, SET FILTER WHERE concat(input.source, ',') \
-             != '', ADD FROM ss2 WHERE input.active, ADD ROUTE TO ss3 INHERIT ALL FLUSH IMMEDIATE \
-             ON MESSAGE ERROR LOG;",
+             != '', ADD FROM ss2 WHERE input.active, ADD ROUTE TO ss3 INHERIT ALL FLUSH IMMEDIATE;",
         )
         .expect("ALTER DEDUPLICATOR should parse");
 
@@ -284,7 +282,7 @@ mod tests {
         let parsed = parse_create_deduplicator(
             "CREATE DEDUPLICATOR distinct_peaks FROM readings FILTER WHERE max(input.readings) > \
              output.total DEDUPLICATE ON max(input.readings), input.id MAX TIME 10m \
-             UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH IMMEDIATE;",
         )
         .expect("a call to max must stay in the filter and the key");
 
@@ -309,8 +307,7 @@ mod tests {
     fn a_bare_max_after_a_comma_is_a_key_and_the_next_max_begins_max_time() {
         let parsed = parse_create_deduplicator(
             "CREATE DEDUPLICATOR distinct_peaks FROM readings DEDUPLICATE ON input.id, max MAX \
-             TIME 10m UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE \
-             ERROR LOG;",
+             TIME 10m UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH IMMEDIATE;",
         )
         .expect("a key is due after the comma, so the bare max is a field");
 
@@ -359,7 +356,7 @@ mod tests {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 WHERE input.value = 1 DEDUPLICATE ON \
              input.transaction_id MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH \
-             EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+             EACH 100ms MAX BATCH SIZE 1MiB;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.from.from[0].as_str(), "ss1");
@@ -376,7 +373,7 @@ mod tests {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 WHERE input.value = 1, ss2 WHERE input.value \
              != 2 DEDUPLICATE ON input.transaction_id MAX TIME 10m PARAMETRIZED BY tenant TO ss3 \
-             INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+             INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
@@ -407,7 +404,7 @@ mod tests {
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON \
              concat(lower(input.transaction_id), '-', trim(input.source)), abs(input.amount) MAX \
              TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE \
-             1MiB ON MESSAGE ERROR LOG;",
+             1MiB;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.deduplicate_on.len(), 2);
@@ -418,7 +415,7 @@ mod tests {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 DETACHED DEDUPLICATE ON input.transaction_id \
              MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB ON MESSAGE ERROR LOG;",
+             SIZE 1MiB;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(parsed.mode, AckMode::Detached);
@@ -428,8 +425,7 @@ mod tests {
     fn parses_deduplicator_flush_each() {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX TIME \
-             10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB \
-             ON MESSAGE ERROR LOG;",
+             10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         );
         let parsed = parse_create_deduplicator_tokens(&tokens).expect("parse should succeed");
         assert_eq!(
@@ -448,7 +444,7 @@ mod tests {
     fn rejects_missing_time_keyword() {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX 100 \
-             PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH IMMEDIATE;",
         );
         let errors = parse_create_deduplicator_tokens(&tokens).expect_err("parse must fail");
         let debug = format!("{errors:?}");
@@ -460,7 +456,7 @@ mod tests {
         let tokens = to_tokens(
             "CREATE DEDUPLICATOR dedup_txns FROM ss1 WHERE DEDUPLICATE ON input.transaction_id \
              MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB ON MESSAGE ERROR LOG;",
+             SIZE 1MiB;",
         );
         let errors = parse_create_deduplicator_tokens(&tokens).expect_err("parse must fail");
         assert!(!errors.is_empty());

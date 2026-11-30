@@ -37,7 +37,6 @@ Feature: Redis emission
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
@@ -47,7 +46,6 @@ Feature: Redis emission
         CREATE REDIS PUBSUB EMITTER redis_notifications FROM notifications TO redis_main CHANNEL '<channel>_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -112,7 +110,6 @@ Feature: Redis emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{refused_redis_addr}}'
@@ -123,7 +120,7 @@ Feature: Redis emission
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,

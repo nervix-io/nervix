@@ -10,9 +10,9 @@
 use std::fs;
 
 use nervix_models::{
-    AckMode, CreateJunction, CreateReingestor, CreateWireSchema, InferencerTensorSchemaError,
-    InputCollectPolicy, JsonType, MessageErrorPolicy, Model, NodeParametrization, ParseAsType,
-    ProcessorInputs, RouteParametrization, WireSchemaField, WireSchemaName,
+    AckMode, CreateJunction, CreateReingestor, CreateWireSchema, ErrorArms,
+    InferencerTensorSchemaError, InputCollectPolicy, JsonType, Model, NodeParametrization,
+    ParseAsType, ProcessorInputs, RouteParametrization, WireSchemaField, WireSchemaName,
 };
 
 use super::*;
@@ -54,7 +54,7 @@ fn apply_batch_accepts_inferencer_generated_output() {
           INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector }
           OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] }
           PARAMETRIZED BY by_tenant_branch
-          TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          TO scored SET score = score FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -82,7 +82,7 @@ fn apply_batch_rejects_mixed_inferencer_execution_modes() {
           INPUTS { "features" DENSE TENSOR<F32>[BATCH, 2] = input.vector }
           OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] }
           UNPARAMETRIZED
-          TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          TO scored SET score = score FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -116,7 +116,7 @@ fn apply_batch_rejects_multiple_batch_axes_in_one_tensor() {
           INPUTS { "features" DENSE TENSOR<F32>[BATCH, BATCH, 2] = input.vector }
           OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[BATCH, 1] }
           UNPARAMETRIZED
-          TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          TO scored SET score = score FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -165,8 +165,7 @@ fn apply_batch_accepts_window_processor_generated_output_schema() {
           PARAMETRIZED BY by_tenant_branch
           TO metric_summaries
             SET tenant = FIRST(input.tenant),
-                sample_count = COUNT(input.latency)
-            ON MESSAGE ERROR LOG;
+                sample_count = COUNT(input.latency);
         "#,
     );
     let path = temp_db_path();
@@ -206,8 +205,7 @@ fn apply_batch_rejects_window_processor_unassigned_output_field() {
           STEP 5s DURATION
           PARAMETRIZED BY by_tenant_branch
           TO metric_summaries
-            SET total_latency = SUM(input.latency)
-            ON MESSAGE ERROR LOG;
+            SET total_latency = SUM(input.latency);
         "#,
     );
     let path = temp_db_path();
@@ -259,12 +257,10 @@ fn apply_batch_accepts_window_output_route_filter_on_generated_output() {
                 sample_count = COUNT(input.latency),
                 total_latency = SUM(input.latency)
             WHERE total_latency >= 100
-            ON MESSAGE ERROR LOG
           TO low_summaries
             SET tenant = FIRST(input.tenant),
                 sample_count = COUNT(input.latency),
-                total_latency = SUM(input.latency)
-            ON MESSAGE ERROR LOG;
+                total_latency = SUM(input.latency);
         "#,
     );
     let path = temp_db_path();
@@ -303,8 +299,7 @@ fn apply_batch_rejects_window_output_route_filter_on_live_input() {
           TO metric_summaries
             SET tenant = FIRST(input.tenant),
                 total_latency = SUM(input.latency)
-            WHERE input.latency > 0
-            ON MESSAGE ERROR LOG;
+            WHERE input.latency > 0;
         "#,
     );
     let path = temp_db_path();
@@ -351,12 +346,10 @@ fn apply_batch_accepts_wasm_output_routes_on_generated_output() {
           TO even_metrics
             SET value = value, source = source
             WHERE value >= 10
-            ON MESSAGE ERROR LOG
           TO projected_metrics
             SET value = value,
                 source = source,
                 bucket = lower(bucket)
-            ON MESSAGE ERROR LOG
           ON GLOBAL ERROR LOG;
         "#,
     );
@@ -388,7 +381,7 @@ fn apply_batch_accepts_processor_from_where() {
           DEDUPLICATE ON input.source
           MAX TIME 10m
           UNPARAMETRIZED
-          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -419,7 +412,7 @@ fn apply_batch_rejects_non_boolean_processor_from_where() {
           DEDUPLICATE ON input.source
           MAX TIME 10m
           UNPARAMETRIZED
-          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -459,7 +452,7 @@ fn apply_batch_rejects_processor_from_where_unavailable_scope() {
           DEDUPLICATE ON input.source
           MAX TIME 10m
           UNPARAMETRIZED
-          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -500,8 +493,8 @@ fn apply_batch_rejects_duplicate_wasm_output_route() {
           FILE 'processors/filter_even.wasm'
           MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
           UNPARAMETRIZED
-          TO projected_metrics SET value = value ON MESSAGE ERROR LOG
-          TO projected_metrics SET value = value WHERE value >= 0 ON MESSAGE ERROR LOG
+          TO projected_metrics SET value = value
+          TO projected_metrics SET value = value WHERE value >= 0
           ON GLOBAL ERROR LOG;
         "#,
     );
@@ -839,8 +832,7 @@ fn apply_batch_rejects_correlate_where_non_boolean_predicate() {
           UNPARAMETRIZED
           TO correlated_events
             SET value = left.value
-            FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG;
+            FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -895,8 +887,7 @@ fn apply_batch_accepts_correlator_side_scoped_from_where() {
           UNPARAMETRIZED
           TO correlated_events
             SET value = left.value
-            FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG;
+            FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -943,8 +934,7 @@ fn apply_batch_rejects_correlate_where_non_input_namespace() {
           PARAMETRIZED BY by_tenant_branch
           TO correlated_events
             SET value = left.value
-            FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG;
+            FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -1000,11 +990,9 @@ fn apply_batch_validates_each_correlator_output_against_its_destination_schema()
           TO correlated_events
             SET value = left.value
             FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG
           TO correlation_counts
             SET count = left.value
-            FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG;
+            FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -1059,8 +1047,7 @@ fn apply_batch_rejects_correlator_left_side_schema_mismatch() {
           UNPARAMETRIZED
           TO correlated_events
             SET value = left.value
-            FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG;
+            FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -1229,7 +1216,7 @@ fn apply_batch_rejects_output_predicate_missing_from_schema() {
                                 )
                                 .expect("route construction must parse"),
                                 flush_policy: None,
-                                message_error_policy: MessageErrorPolicy::Log,
+                                error_arms: ErrorArms::NONE,
                                 parametrization: None,
                             },
                             ProcessorOutput::new(named("info")),

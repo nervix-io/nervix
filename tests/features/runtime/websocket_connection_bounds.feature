@@ -12,7 +12,7 @@ Feature: Outbound WebSocket connection bounds
       CREATE WEBSOCKETS CLIENT socket CONFIG { 'endpoint' = '{{websocket_peer}}', 'idle_timeout_ms' = '250' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "60s" DESCRIBE INGESTOR "socket_events" on the leader node contains
@@ -42,7 +42,7 @@ Feature: Outbound WebSocket connection bounds
         CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -74,7 +74,7 @@ Feature: Outbound WebSocket connection bounds
         CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "10s" DESCRIBE INGESTOR "socket_events" on the leader node contains
@@ -100,7 +100,7 @@ Feature: Outbound WebSocket connection bounds
       CREATE WEBSOCKETS CLIENT socket CONFIG { 'endpoint' = '{{websocket_peer}}', 'ping_interval_ms' = '100' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -133,7 +133,7 @@ Feature: Outbound WebSocket connection bounds
       CREATE WEBSOCKETS CLIENT socket CONFIG { 'endpoint' = '{{websocket_peer}}', 'max_message_size' = '16' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -165,7 +165,7 @@ Feature: Outbound WebSocket connection bounds
         CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -201,7 +201,7 @@ Feature: Outbound WebSocket connection bounds
         CONFIG { 'endpoint' = '{{websocket_peer}}', 'max_message_size' = '16' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the WebSocket bounds peer's unread connection ends with Close status 1011 before any message
@@ -232,7 +232,7 @@ Feature: Outbound WebSocket connection bounds
         CONFIG { 'endpoint' = '{{websocket_peer}}', 'ping_interval_ms' = '500', 'idle_timeout_ms' = '30000' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """

@@ -52,8 +52,7 @@ Feature: Duration arithmetic
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING attempt_codec
         TO attempts INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE JUNCTION plan_retries FROM attempts PARAMETRIZED BY by_tenant
         TO attempt_plans
           SET tenant = input.tenant,
@@ -75,8 +74,7 @@ Feature: Duration arithmetic
               spare_seconds_round = duration_round('second', output.spare),
               retry_after_seconds = duration_ceil('second', output.backoff),
               quarter_hour = date_bin(15m, input.finished_at, input.started_at)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION attempt_plans_subscription TO attempt_plans;
       START;
       """
@@ -139,8 +137,7 @@ Feature: Duration arithmetic
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING span_codec
         TO span_events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE JUNCTION measure_spans FROM span_events PARAMETRIZED BY by_tenant
         TO span_results
           SET tenant = input.tenant,
@@ -154,7 +151,7 @@ Feature: Duration arithmetic
               shortened = output.days - output.length,
               doubled = output.length + output.length
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO span_errors
+          ON ANY ERROR SEND TO span_errors
           SET tenant = input.tenant,
               input_id = input.id,
               error_message = error.message;
@@ -196,7 +193,7 @@ Feature: Duration arithmetic
       """
     When these Plexus commands fail with "<diagnostic>"
       """
-      CREATE JUNCTION check_arithmetic FROM timed_events UNPARAMETRIZED TO timed_results SET <assignment> FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE JUNCTION check_arithmetic FROM timed_events UNPARAMETRIZED TO timed_results SET <assignment> FLUSH IMMEDIATE;
       """
 
     Examples:

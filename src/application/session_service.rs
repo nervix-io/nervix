@@ -2191,7 +2191,7 @@ mod tests {
         let ingestor: ModelName = named("logs");
         let query = "CREATE SYSLOG LISTENER INGESTOR logs FROM forwarder MODE NO ACK ON QUIESCE \
                      SUSPEND DECODE USING lines TO events INHERIT ALL UNPARAMETRIZED FLUSH \
-                     IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;";
+                     IMMEDIATE ON GENERAL ERROR LOG;";
         let err =
             error_stack::Report::new(nervix_models::ClientConfigSchemaError::ReadByOtherSide {
                 key: "timeout_ms",
@@ -2221,7 +2221,7 @@ mod tests {
 
         let query = "CREATE SYSLOG LISTENER INGESTOR logs FROM cache MODE NO ACK ON QUIESCE \
                      SUSPEND DECODE USING lines TO events INHERIT ALL UNPARAMETRIZED FLUSH \
-                     IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;";
+                     IMMEDIATE ON GENERAL ERROR LOG;";
         let err = error_stack::Report::new(RegistryError::IngestorClientConnectorMismatch {
             domain: domain.clone(),
             ingestor: ingestor.clone(),
@@ -2242,7 +2242,7 @@ mod tests {
 
         let query = "CREATE HTTP ENDPOINT INGESTOR logs FROM socket MODE NO ACK ON QUIESCE BUFFER \
                      MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING lines TO events INHERIT ALL \
-                     UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;";
+                     UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
         let err = error_stack::Report::new(RegistryError::IngestorEndpointTypeMismatch {
             domain: domain.clone(),
             ingestor: ingestor.clone(),
@@ -2300,7 +2300,7 @@ mod tests {
                             MATERIALIZED STATE LAST BY TIMESTAMP; CREATE RELAY plain_output \
                             SCHEMA placement_event UNPARAMETRIZED; CREATE JUNCTION \
                             eligible_processor FROM plain_input UNPARAMETRIZED TO plain_output \
-                            INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG; COMMIT;"
+                            INHERIT ALL FLUSH IMMEDIATE; COMMIT;"
                         .to_string(),
                     domain: Some(named("default")),
                     execution_reference: test_execution_reference(),

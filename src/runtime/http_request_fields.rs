@@ -277,9 +277,9 @@ impl HttpRequestInput {
 }
 
 /// The rows of one batch whose request fields are all valid, the request of each, and what the
-/// error route of each row reads once its request fails after admission: its original source
-/// record, the materialized state its batch was admitted with and, with a codec, its attempted
-/// codec record, which the emitter keeps only when its message-error policy reads them.
+/// error arms read of each row once its request fails after admission: its original source record,
+/// the materialized state its batch was admitted with and, with a codec, its attempted codec
+/// record, which the emitter keeps only when its error arms read them.
 pub(in crate::runtime) struct AcceptedHttpRequests {
     pub(in crate::runtime) batch: RelayRecordBatch,
     pub(in crate::runtime) requests: AdmittedHttpRequests,

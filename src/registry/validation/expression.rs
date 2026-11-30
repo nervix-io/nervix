@@ -16,9 +16,9 @@ use ahash::{HashMap, HashSet};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt};
 use nervix_models::{
-    DomainName, EmitterEntity, Expression, FieldName, HttpEmitter, HttpRequestEmitter, LookupName,
-    MaterializedStatePolicy, MessageErrorPolicy, Model, ModelIndex, ModelKind, ModelName, NodeRef,
-    ProcessorOutputs,
+    DomainName, EmitterEntity, ErrorArmAction, ErrorArms, Expression, FieldName, HttpEmitter,
+    HttpRequestEmitter, LookupName, MaterializedStatePolicy, Model, ModelIndex, ModelKind,
+    ModelName, NodeRef, ProcessorOutputs,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -50,10 +50,20 @@ pub(in crate::registry) fn visit_model_expressions(
             visitor(&source_filter.where_clause);
         }
     }
-    fn visit_error_policy(policy: &MessageErrorPolicy, visitor: &mut impl FnMut(&Expression)) {
-        if let MessageErrorPolicy::Dlq { assignments, .. } = policy {
-            for assignment in assignments {
-                visitor(&assignment.value);
+    fn visit_error_arms(arms: &ErrorArms, visitor: &mut impl FnMut(&Expression)) {
+        for arm in arms {
+            if let Some(condition) = &arm.where_clause {
+                visitor(condition);
+            }
+            for action in arm.actions() {
+                match action {
+                    ErrorArmAction::SendTo { assignments, .. } => {
+                        for assignment in assignments {
+                            visitor(&assignment.value);
+                        }
+                    }
+                    ErrorArmAction::Log | ErrorArmAction::Drop => {}
+                }
             }
         }
     }
@@ -75,7 +85,7 @@ pub(in crate::registry) fn visit_model_expressions(
                     visitor(argument);
                 }
             }
-            visit_error_policy(&output.message_error_policy, visitor);
+            visit_error_arms(&output.error_arms, visitor);
         }
     }
     fn visit_filter(filter: &Option<Expression>, visitor: &mut impl FnMut(&Expression)) {
@@ -176,7 +186,7 @@ pub(in crate::registry) fn visit_model_expressions(
             for value in model.connector.direct_value_mappings() {
                 visitor(&value.expression);
             }
-            visit_error_policy(&model.error_policies.message, visitor);
+            visit_error_arms(&model.error_arms, visitor);
         }
         _ => {}
     }
@@ -737,8 +747,7 @@ mod tests {
                       TO located_metrics
                         INHERIT ALL
                         SET city = {call}
-                        FLUSH IMMEDIATE
-                        ON MESSAGE ERROR LOG;
+                        FLUSH IMMEDIATE;
                     "#
                 ),
             );

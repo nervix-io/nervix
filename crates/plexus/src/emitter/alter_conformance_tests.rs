@@ -425,7 +425,7 @@ fn set_general_error_replaces_the_general_error_policy() {
         let emitter = altered(&Generated::of(kind), "SET GENERAL ERROR IGNORE");
 
         assert_eq!(
-            emitter.error_policies.general,
+            emitter.general_error_policy,
             GeneralErrorPolicy::Ignore,
             "{kind}"
         );

@@ -6,8 +6,8 @@ use std::{collections::VecDeque, time::Duration};
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use nervix_models::{
-    CommandExecutionReference, ErrorPolicies, MessageErrorPolicy, ModelKind, ModelName,
-    ParametrizerName, ParseAsType, RelayName, WasmStateResetReason, WasmStateResetScope,
+    CommandExecutionReference, GeneralErrorPolicy, ModelKind, ModelName, ParametrizerName,
+    ParseAsType, RelayName, WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::{
     publication::ArcSwap,
@@ -87,7 +87,7 @@ impl OpenWindowFixture {
             processor: processor.clone(),
             input_relays: vec![input_relay.clone()],
             input_collect_policies: HashMap::default(),
-            error_policies: ErrorPolicies::handled_by_log(),
+            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,
@@ -99,7 +99,6 @@ impl OpenWindowFixture {
                         output_relay: output_relay.clone(),
                         construction: nervix_models::RouteConstruction::default(),
                         flush_policy: None,
-                        message_error_policy: MessageErrorPolicy::Log,
                         compiled_program: None,
                     }],
                 },
@@ -123,7 +122,7 @@ impl OpenWindowFixture {
             parametrizer: Some(named::<ParametrizerName>("by_tenant")),
             branch_ttl: None,
             branch_max_branches: None,
-            error_policies: ErrorPolicies::handled_by_log(),
+            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 output_relay,
                 RelayProcessorRelayTemplate {

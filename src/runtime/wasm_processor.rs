@@ -401,7 +401,7 @@ pub(super) async fn flush_branch_wasm_processor(
         branch,
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
         input_relays,
         output_routes,
         resource,
@@ -438,7 +438,7 @@ pub(super) async fn flush_branch_wasm_processor(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 grouped_batches.iter().flat_map(|batch| batch.acks.iter()),
                 &error.change_context(WasmInstanceError::ConcatenateInput),
             );
@@ -451,7 +451,7 @@ pub(super) async fn flush_branch_wasm_processor(
             &branch.domain,
             node_kind,
             processor,
-            error_policies,
+            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(WasmInstanceError::NoOutputs),
         );
@@ -462,7 +462,7 @@ pub(super) async fn flush_branch_wasm_processor(
             &branch.domain,
             node_kind,
             processor,
-            error_policies,
+            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(WasmInstanceError::NoInputs),
         );
@@ -475,7 +475,7 @@ pub(super) async fn flush_branch_wasm_processor(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 forwarded.acks.iter(),
                 &error,
             );
@@ -491,7 +491,7 @@ pub(super) async fn flush_branch_wasm_processor(
                     &branch.domain,
                     node_kind,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     forwarded.acks.iter(),
                     &error,
                 );
@@ -523,7 +523,7 @@ pub(super) async fn flush_branch_wasm_processor(
         branch.runtime.handle_general_error_for_acks(
             &branch.domain,
             &NodeRef::new(node_kind, processor),
-            error_policies,
+            general_error_policy,
             forwarded.acks.iter(),
             MessageErrorClass::INTERNAL,
             &error,
@@ -535,7 +535,7 @@ pub(super) async fn flush_branch_wasm_processor(
             &branch.domain,
             node_kind,
             processor,
-            error_policies,
+            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(WasmInstanceError::InstanceUnavailable),
         );
@@ -555,7 +555,7 @@ pub(super) async fn flush_branch_wasm_processor(
             branch.runtime.handle_general_error_for_acks(
                 &branch.domain,
                 &NodeRef::new(node_kind, processor),
-                error_policies,
+                general_error_policy,
                 forwarded.acks.iter(),
                 MessageErrorClass::INTERNAL,
                 &error,
@@ -600,7 +600,7 @@ pub(super) async fn flush_branch_wasm_processor(
                     branch,
                     node_kind,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     output_routes,
                     input_schema: &input_schema,
                     output_schemas: &output_schemas,
@@ -624,7 +624,7 @@ pub(super) async fn flush_branch_wasm_processor(
                     &branch.domain,
                     node_kind,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     holds.acks(),
                     &error,
                 );
@@ -636,7 +636,7 @@ pub(super) async fn flush_branch_wasm_processor(
                 domain: &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
             };
             reporting.fail_callback(error, instance, ack_map, &mut holds);
         }
@@ -646,7 +646,7 @@ pub(super) async fn flush_branch_wasm_processor(
         domain: &branch.domain,
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
     };
     reporting
         .complete_callback(

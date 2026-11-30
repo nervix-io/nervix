@@ -40,7 +40,6 @@ Feature: MongoDB emission
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE MONGODB CLIENT mongodb_client
         POOL SIZE MIN 2 MAX 8
@@ -50,7 +49,6 @@ Feature: MongoDB emission
         };
         CREATE MONGODB COLLECTION EMITTER to_mongodb FROM notifications TO mongodb_client COLLECTION 'notifications_mongodb_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mongodb_user_id" = input.user_id, "mongodb_small" = 42 AS I32, "mongodb_date" = '2000-01-01T00:00:00Z' AS DATETIME, "mongodb_now" = NOW() AS STRING, "mongodb_action" = CASE WHEN NOW() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
@@ -123,7 +121,6 @@ Feature: MongoDB emission
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE MONGODB CLIENT mongodb_client
         POOL SIZE MIN 2 MAX 8
@@ -134,7 +131,6 @@ Feature: MongoDB emission
         CREATE MONGODB COLLECTION EMITTER to_mongodb FROM notifications TO mongodb_client COLLECTION 'notifications_mongodb_conflict_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mongodb_user_id" = input.user_id, "mongodb_now" = NOW() AS STRING, "mongodb_action" = LOWER(input.action) } ON CONFLICT ("mongodb_user_id") <conflict_action>
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -204,7 +200,6 @@ Feature: MongoDB emission
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MONGODB CLIENT mongodb_client
       POOL SIZE MIN 2 MAX 8
@@ -221,7 +216,7 @@ Feature: MongoDB emission
         "mongodb_action" = LOWER(input.action)
       } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
       FLUSH EACH 2s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR SEND TO emitter_errors
+      ON ANY ERROR SEND TO emitter_errors
       SET error_code = error.class,
           source_user_id = input.user_id,
           source_action = input.action
@@ -285,7 +280,6 @@ Feature: MongoDB emission
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MONGODB CLIENT mongodb_client POOL SIZE MIN 2 MAX 8 CONFIG {
         'addr' = '{{mongodb_addr}}',
@@ -296,7 +290,6 @@ Feature: MongoDB emission
       TO mongodb_client COLLECTION 'batch_mongodb_{{test_id}}'
       MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { "mongodb_user_id" = input.user_id } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
       FLUSH EACH 2s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -353,7 +346,6 @@ Feature: MongoDB emission
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MONGODB CLIENT mongodb_client
       POOL SIZE MIN 2 MAX 8
@@ -370,7 +362,7 @@ Feature: MongoDB emission
       }
       <conflict_clause> BATCH MAX MESSAGES 10 MAX SIZE 1MiB
       FLUSH EACH 2s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR SEND TO emitter_errors
+      ON ANY ERROR SEND TO emitter_errors
       SET error_code = error.class,
           error_operation = error.operation,
           error_message = error.message,
@@ -455,7 +447,6 @@ Feature: MongoDB emission
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MONGODB CLIENT mongodb_client
       POOL SIZE MIN 2 MAX 8
@@ -474,7 +465,6 @@ Feature: MongoDB emission
       <conflict_clause>
       BATCH MAX MESSAGES 2 MAX SIZE 1MiB
       FLUSH EACH 2s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """

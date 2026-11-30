@@ -218,7 +218,7 @@ fn constrained_slots_do_not_hide_behind_a_generic_literal_label() {
 fn a_bare_keyword_is_not_accepted_as_a_duration() {
     let error = parse_statement(
         "CREATE JUNCTION j FROM r UNPARAMETRIZED TO o SET x = 1 FLUSH EACH UNPARAMETRIZED MAX \
-         BATCH SIZE 1MiB ON MESSAGE ERROR LOG",
+         BATCH SIZE 1MiB",
     )
     .expect_err("a keyword is not a duration");
     assert!(
@@ -228,7 +228,7 @@ fn a_bare_keyword_is_not_accepted_as_a_duration() {
 
     parse_statement(
         "CREATE JUNCTION j FROM r UNPARAMETRIZED TO o SET x = 1 FLUSH EACH oops MAX BATCH SIZE \
-         1MiB ON MESSAGE ERROR LOG",
+         1MiB",
     )
     .expect("an identifier parses and is validated where it is consumed");
 }
@@ -243,7 +243,7 @@ fn a_bare_keyword_is_not_accepted_as_a_duration() {
 fn a_cross_clause_constraint_is_reported_where_it_was_broken() {
     let error = parse_statement(
         "CREATE KAFKA TOPIC EMITTER e FROM r TO c TOPIC 't' MODE NO ACK RETRY POLICY BACKOFF \
-         250ms MAX 30s FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG",
+         250ms MAX 30s FLUSH IMMEDIATE ON GENERAL ERROR LOG",
     )
     .expect_err("an encoded emitter needs a codec");
     let rendered = format!("{error:?}");
@@ -288,7 +288,7 @@ fn ingestor_branch_context_suggests_only_branch_selection_keywords() {
 fn ingestor_bare_by_is_rejected() {
     let input = "CREATE HTTP ENDPOINT INGESTOR i FROM ep MODE NO ACK ON QUIESCE BUFFER MAX SIZE \
                  1MiB RESPOND IMMEDIATE DECODE USING sch TO s BY u_branch FLUSH EACH 100ms MAX \
-                 BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;";
+                 BATCH SIZE 1MiB ON GENERAL ERROR LOG;";
 
     let error = parse_statement(input).expect_err("bare BY is not a branch selection mode");
     assert!(!error.current_context().diagnostics().is_empty());
@@ -559,8 +559,7 @@ fn list_conversion_body_does_not_change_route_completion_context() {
 
 #[test]
 fn reingestor_output_context_suggestions_do_not_leak_schema_keywords() {
-    let input = "CREATE REINGESTOR log_splitter FROM incoming_logs TO errors_ss FLUSH IMMEDIATE \
-                 ON MESSAGE ERROR LOG ";
+    let input = "CREATE REINGESTOR log_splitter FROM incoming_logs TO errors_ss FLUSH IMMEDIATE ";
     let suggestions = suggest_statement(input, input.len());
     assert!(suggestions.contains(&"UNPARAMETRIZED".to_string()));
     assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
@@ -1110,8 +1109,7 @@ fn rejects_client_only_upload_resource_statement() {
 fn parses_junction_statement_with_implicit_attached_mode() {
     let parsed = parse_statement(
         "CREATE JUNCTION join_streams FROM notifications_a, notifications_b PARAMETRIZED BY \
-         tenant TO merged_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON \
-         MESSAGE ERROR LOG;",
+         tenant TO merged_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     )
     .expect("parse should succeed");
 
@@ -1129,8 +1127,7 @@ fn parses_junction_statement_with_implicit_attached_mode() {
 fn parses_deduplicator_statement_with_implicit_attached_mode() {
     let parsed = parse_statement(
         "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX TIME 10m \
-         PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON \
-         MESSAGE ERROR LOG;",
+         PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     )
     .expect("parse should succeed");
 
@@ -1147,7 +1144,7 @@ fn parses_deduplicator_statement_with_implicit_attached_mode() {
 #[test]
 fn parses_inferencer_statement() {
     let parsed = parse_statement(
-            r#"CREATE INFERENCER score_model FROM features USING RESOURCE fraud_model VERSION 3 FILE 'models/fraud.onnx' WORKING MEMORY RELEASED INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] } UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;"#,
+            r#"CREATE INFERENCER score_model FROM features USING RESOURCE fraud_model VERSION 3 FILE 'models/fraud.onnx' WORKING MEMORY RELEASED INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] } UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;"#,
         )
         .expect("parse should succeed");
 
@@ -1183,8 +1180,7 @@ fn parses_inferencer_statement() {
 fn parses_reingestor_statement_with_flush_each() {
     let parsed = parse_statement(
         "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications PARAMETRIZED BY \
-         tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON \
-         MESSAGE ERROR LOG;",
+         tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     )
     .expect("parse should succeed");
 
@@ -1209,7 +1205,7 @@ fn parses_reingestor_statement_with_flush_each() {
 #[test]
 fn parses_reingestor_statement_with_multiple_output_routes() {
     let parsed = parse_statement(
-            r#"CREATE REINGESTOR log_splitter FROM incoming_logs FILTER WHERE input.active TO errors_ss SET severity = lower(input.level) WHERE output.severity = "error" PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG TO warnings_ss WHERE input.level = "warn" PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG TO info_ss INHERIT ALL PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;"#,
+            r#"CREATE REINGESTOR log_splitter FROM incoming_logs FILTER WHERE input.active TO errors_ss SET severity = lower(input.level) WHERE output.severity = "error" PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB TO warnings_ss WHERE input.level = "warn" PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB TO info_ss INHERIT ALL PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"#,
         )
         .expect("parse should succeed");
 
@@ -1250,7 +1246,7 @@ fn parses_single_reingestor_output_route_with_filter_map() {
     let parsed = parse_statement(
         "CREATE REINGESTOR fw1 FROM ss1 TO ss3 SET normalized = lower(input.raw) WHERE \
          output.normalized != '' PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH \
-         EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+         EACH 100ms MAX BATCH SIZE 1MiB;",
     )
     .expect("parse should succeed");
 
@@ -1288,8 +1284,7 @@ fn parses_emitter_statement_with_implicit_attached_mode() {
     let parsed = parse_statement(
         "CREATE KAFKA TOPIC EMITTER emit FROM notifications TO kafka_main TOPIC \
          'notifications_out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING \
-         notification_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL \
-         ERROR LOG;",
+         notification_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
     )
     .expect("parse should succeed");
 
@@ -1303,36 +1298,29 @@ fn parses_emitter_statement_with_implicit_attached_mode() {
 }
 
 #[test]
-fn runtime_nodes_require_supported_error_policy_blocks() {
+fn runtime_nodes_take_a_general_error_policy_only_where_they_declare_one() {
     let external_cases = [
         (
             "ingestor",
             "CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint \
              MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING \
              notification_codec TO notifications PARAMETRIZED BY user_id_branch SET user_id = \
-             message.user_id FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG",
+             message.user_id FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
             " ON GENERAL ERROR LOG;",
         ),
         (
             "emitter",
             "CREATE KAFKA TOPIC EMITTER kafka_emit FROM notifications TO kafka_main TOPIC \
              'notifications_out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING \
-             notification_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG",
+             notification_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
             " ON GENERAL ERROR LOG;",
         ),
     ];
 
     for (node, prefix, suffix) in external_cases {
         let full = format!("{prefix}{suffix}");
-        parse_statement(&full).unwrap_or_else(|error| {
-            panic!("{node} should parse with message and general error policies: {error:?}")
-        });
-
-        let missing_both = format!("{};", prefix.replace(" ON MESSAGE ERROR LOG", ""));
-        assert!(
-            parse_statement(&missing_both).is_err(),
-            "{node} should reject missing error policies"
-        );
+        parse_statement(&full)
+            .unwrap_or_else(|error| panic!("{node} should parse without error arms: {error:?}"));
 
         let missing_general = format!("{prefix};");
         assert!(
@@ -1346,50 +1334,41 @@ fn runtime_nodes_require_supported_error_policy_blocks() {
             "reingestor",
             "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
              PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB ON MESSAGE ERROR LOG",
+             SIZE 1MiB",
         ),
         (
             "junction",
             "CREATE JUNCTION join_streams FROM notifications_a, notifications_b PARAMETRIZED BY \
-             tenant_branch TO notifications_all INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB \
-             ON MESSAGE ERROR LOG",
+             tenant_branch TO notifications_all INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
         ),
         (
             "deduplicator",
             "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX \
              TIME 10m PARAMETRIZED BY tenant_branch TO deduped INHERIT ALL FLUSH EACH 100ms MAX \
-             BATCH SIZE 1MiB ON MESSAGE ERROR LOG",
+             BATCH SIZE 1MiB",
         ),
         (
             "window processor",
             "CREATE WINDOW PROCESSOR latency_window FROM metrics WIDTH 10s DURATION STEP 5s \
              DURATION PARAMETRIZED BY tenant_branch TO metric_summaries SET total_latency = \
-             SUM(input.latency) ON MESSAGE ERROR LOG",
+             SUM(input.latency)",
         ),
         (
             "generator",
             "CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms \
              PARAMETRIZED BY tenant_branch TO alerts SET user_id = \
-             relay_state.notifications.user_id FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE \
-             ERROR LOG",
+             relay_state.notifications.user_id FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
         ),
         (
             "inferencer",
-            r#"CREATE INFERENCER score_model FROM features USING RESOURCE fraud_model VERSION 3 FILE 'models/fraud.onnx' WORKING MEMORY RELEASED INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] } UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG"#,
+            r#"CREATE INFERENCER score_model FROM features USING RESOURCE fraud_model VERSION 3 FILE 'models/fraud.onnx' WORKING MEMORY RELEASED INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] } UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE"#,
         ),
     ];
 
     for (node, prefix) in processor_cases {
         let full = format!("{prefix};");
-        parse_statement(&full).unwrap_or_else(|error| {
-            panic!("{node} should parse with message error policy: {error:?}")
-        });
-
-        let missing_both = format!("{};", prefix.replace(" ON MESSAGE ERROR LOG", ""));
-        assert!(
-            parse_statement(&missing_both).is_err(),
-            "{node} should reject missing error policies"
-        );
+        parse_statement(&full)
+            .unwrap_or_else(|error| panic!("{node} should parse without error arms: {error:?}"));
 
         let with_general =
             format!("{prefix} ON GENERAL ERROR LOG FLUSH EACH 100ms MAX BATCH SIZE 1MiB;");
@@ -1401,71 +1380,29 @@ fn runtime_nodes_require_supported_error_policy_blocks() {
 }
 
 #[test]
-fn message_error_policy_accepts_send_to_and_rejects_legacy_dlq() {
-    let parsed = parse_statement(
-        "CREATE REINGESTOR pass_through FROM notifications TO forwarded_notifications \
-         PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
-         SIZE 1MiB ON MESSAGE ERROR SEND TO error_stream SET error_message = error.message;",
-    )
-    .expect("message error SEND TO policy should parse");
-    let Statement::Create(parsed) = parsed else {
-        panic!("expected create statement");
-    };
-    let canonical = parsed.to_canonical_plexus().expect("policy should render");
-    assert!(
-        canonical
-            .contains("ON MESSAGE ERROR SEND TO error_stream SET error_message = error.message")
-    );
-    assert!(!canonical.contains("ON MESSAGE ERROR DLQ"));
-
-    assert!(
-        parse_statement(
-            "CREATE REINGESTOR pass_through FROM notifications TO forwarded_notifications \
-             PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB ON MESSAGE ERROR DLQ error_stream SET error_message = error.message;",
-        )
-        .is_err(),
-        "legacy DLQ syntax must be rejected"
-    );
-}
-
-#[test]
-fn message_error_policy_completion_suggests_send_to_without_branch_leakage() {
-    let input = "CREATE REINGESTOR pass_through FROM notifications TO forwarded_notifications \
-                 UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR ";
-    let suggestions = suggest_statement(input, input.len());
-
-    assert!(suggestions.contains(&"SEND TO".to_string()));
-    assert!(!suggestions.contains(&"DLQ".to_string()));
-    assert!(!suggestions.contains(&"PARAMETRIZED BY".to_string()));
-    assert!(!suggestions.contains(&"UNPARAMETRIZED".to_string()));
-}
-
-#[test]
 fn parametrization_clauses_parse_and_complete_across_runtime_definitions() {
     for statement in [
         "CREATE RELAY raw SCHEMA metric UNPARAMETRIZED;",
         "CREATE DEDUPLICATOR dedup FROM raw DEDUPLICATE ON input.value MAX TIME 10m \
-         UNPARAMETRIZED TO projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE \
-         ERROR LOG;",
+         UNPARAMETRIZED TO projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE REORDERER reorder FROM raw BY input.value MAX TIME 10s UNPARAMETRIZED TO \
-         projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+         projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE JUNCTION join_streams FROM left, right UNPARAMETRIZED TO joined INHERIT ALL FLUSH \
-         EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+         EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE WINDOW PROCESSOR window_metrics FROM raw WIDTH 2 MESSAGES STEP 2 MESSAGES \
-         UNPARAMETRIZED TO projected SET value = COUNT(input.value) ON MESSAGE ERROR LOG;",
+         UNPARAMETRIZED TO projected SET value = COUNT(input.value);",
         "CREATE INFERENCER score FROM features USING RESOURCE fraud_model VERSION 1 FILE \
          'models/simple_score.onnx' WORKING MEMORY RELEASED INPUTS { \"features\" DENSE \
          TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { \"score\" DENSE TENSOR<F32>[1] } \
-         UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+         UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;",
         "CREATE WASM PROCESSOR filter_even FROM raw USING RESOURCE wasm_filter VERSION 1 FILE \
          'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS \
-         4096 UNPARAMETRIZED TO projected ON MESSAGE ERROR LOG ON GLOBAL ERROR LOG;",
+         4096 UNPARAMETRIZED TO projected ON GLOBAL ERROR LOG;",
         "CREATE CORRELATOR joined LEFT FROM incoming RIGHT FROM settlements CORRELATE WHERE \
          left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
-         UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+         UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
         "CREATE GENERATOR sample USING MATERIALIZED STATE readings EACH 100ms UNPARAMETRIZED TO \
-         samples SET value = relay_state.readings.value FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+         samples SET value = relay_state.readings.value FLUSH IMMEDIATE;",
         "ALTER RELAY raw SET UNPARAMETRIZED;",
         "ALTER JUNCTION join_streams SET UNPARAMETRIZED;",
         "ALTER GENERATOR sample SET UNPARAMETRIZED;",
@@ -1588,21 +1525,21 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         "ALTER JUNCTION route_events ADD FROM incoming_b WHERE input.kind = 'event', SET \
              COLLECT FOR 10ms MAX BATCH SIZE 1MiB, SET FILTER WHERE input.kind != '', ADD \
              MATERIALIZED STATE profiles REQUIRED WAIT, ADD ROUTE TO projected INHERIT ALL FLUSH \
-             IMMEDIATE ON MESSAGE ERROR SEND TO errors SET class = error.class, SET DETACHED;",
+             IMMEDIATE ON ANY ERROR SEND TO errors SET class = error.class, SET DETACHED;",
         None,
         &[]
     )]
 #[case::alter_deduplicator(
         "ALTER DEDUPLICATOR dedup_events ADD FROM incoming_b WHERE input.active, SET \
              DEDUPLICATE ON concat(input.tenant, ','), input.id, SET MAX TIME 20m, ADD ROUTE TO \
-             audit INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG, SET DETACHED;",
+             audit INHERIT ALL FLUSH IMMEDIATE, SET DETACHED;",
         None,
         &[]
     )]
 #[case::alter_reorderer(
         "ALTER REORDERER order_events ADD FROM incoming_b WHERE input.active, SET BY \
              concat(input.tenant, ','), input.id, SET MAX TIME 20m, ADD ROUTE TO audit INHERIT \
-             ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG, SET DETACHED;",
+             ALL FLUSH IMMEDIATE, SET DETACHED;",
         None,
         &[]
     )]
@@ -1617,7 +1554,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         "ALTER HTTP ENDPOINT INGESTOR event_source SET FROM ingress_b MODE NO ACK ON \
              QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE, SET DECODE USING event_codec_v2, SET TIMESTAMP AT \
              occurred_at, SET FILTER WHERE input.active, REPLACE ROUTE TO events INHERIT ALL \
-             UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG, SET GENERAL ERROR IGNORE;",
+             UNPARAMETRIZED FLUSH IMMEDIATE, SET GENERAL ERROR IGNORE;",
         None,
         &[]
     )]
@@ -1630,14 +1567,14 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
 #[case::alter_reingestor(
         "ALTER REINGESTOR repartition ADD FROM incoming_b WHERE input.active, SET FILTER \
              WHERE concat(input.tenant, ',') != '', SET DETACHED, REPLACE ROUTE TO outgoing \
-             INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;",
         None,
         &[]
     )]
 #[case::alter_generator(
         "ALTER GENERATOR synth SET MATERIALIZED STATE state_v2, SET EACH 250ms, SET \
              UNPARAMETRIZED, REPLACE ROUTE TO outgoing SET value = relay_state.state_v2.value FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG;",
+             IMMEDIATE;",
         None,
         &[]
     )]
@@ -1768,7 +1705,6 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                     INHERIT ALL
                     PARAMETRIZED BY by_customer SET customer_id = message.customer_id
                     FLUSH EACH 10ms MAX BATCH SIZE 1MiB
-                    ON MESSAGE ERROR LOG
                 ON GENERAL ERROR LOG;
         "#,
         None,
@@ -1787,7 +1723,6 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                     PARAMETRIZED BY user_id_kind_branch
                     SET user_id = message.user_id, kind = message.kind
                     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                    ON MESSAGE ERROR LOG
                 ON GENERAL ERROR LOG;
         "#,
         None,
@@ -1803,7 +1738,6 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
                 TO samples UNPARAMETRIZED
                     FLUSH IMMEDIATE
-                    ON MESSAGE ERROR LOG
                 ON GENERAL ERROR LOG;
         "#,
         None,
@@ -1819,7 +1753,6 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 TO samples
                     PARAMETRIZED BY source_branch SET source = message.source
                     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                    ON MESSAGE ERROR LOG
                 ON GENERAL ERROR LOG;
         "#,
         None,
@@ -1842,7 +1775,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 MAX MEMORY 64MiB
                 MAX TABLE ELEMENTS 4096
                 UNPARAMETRIZED
-                TO normalized_events ON MESSAGE ERROR LOG
+                TO normalized_events
                 ON GLOBAL ERROR LOG;
         "#,
         None,
@@ -1854,8 +1787,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 FROM ss1, ss2, ss3
                 COLLECT FOR 25ms MAX BATCH SIZE 2MiB
                 PARAMETRIZED BY tenant
-                TO ss10 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG;
+                TO ss10 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#,
         None,
         &[]
@@ -1872,8 +1804,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                         capped = clamp(greatest(input.weight, 0.0), 1.0, least(input.limit, 50.0))
                     WHERE input.weight NOT BETWEEN 60.0 AND 70.0
                         AND input.carrier IS NOT DISTINCT FROM 'dhl'
-                    FLUSH IMMEDIATE
-                    ON MESSAGE ERROR LOG;
+                    FLUSH IMMEDIATE;
         "#,
         None,
         &[
@@ -1899,8 +1830,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 UNPARAMETRIZED
                 TO matched
                     SET id = left.id
-                    FLUSH IMMEDIATE
-                    ON MESSAGE ERROR LOG;
+                    FLUSH IMMEDIATE;
         "#,
         None,
         &[]
@@ -1921,8 +1851,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                         searched_result = CASE
                             WHEN input.active THEN 1
                         END
-                    FLUSH IMMEDIATE
-                    ON MESSAGE ERROR LOG;
+                    FLUSH IMMEDIATE;
         "#,
         None,
         &[
@@ -1938,8 +1867,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 DEDUPLICATE ON input.transaction_id
                 MAX TIME 10m
                 PARAMETRIZED BY tenant
-                TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG;
+                TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#,
         None,
         &[]
@@ -1952,8 +1880,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 MAX TIME 10m
                 PARAMETRIZED BY tenant
                 TO ss2 INHERIT ALL WHERE note = $s$line\nbreak$s$
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG;
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         ",
         None,
         &[]
@@ -1978,8 +1905,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 MAX TIME 10m
                 PARAMETRIZED BY tenant
                 TO ss2 INHERIT ALL WHERE battery_pct < 15.0 AND score >= 80.0
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG;
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#,
         None,
         &[]
@@ -1990,8 +1916,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 FROM p99
                 COLLECT FOR 50ms
                 TO broker1 TOPIC 'topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-                ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+                ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
         "#,
         None,
         &[]
@@ -2002,8 +1927,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 FROM p99
                 TO pulsar_main TOPIC 'topic' MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s
                 RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
         "#,
         None,
         &[]
@@ -2014,8 +1938,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 FROM p99
                 TO broker1 QUEUE 'outbox' MODE ACK SEQUENTIAL ACK TIMEOUT 30s
                 RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
         "#,
         None,
         &[]
@@ -2025,8 +1948,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
             CREATE REDIS PUBSUB EMITTER emit
                 FROM p99
                 TO broker1 CHANNEL 'outbox' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-                ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+                ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
         "#,
         None,
         &[]

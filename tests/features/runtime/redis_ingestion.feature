@@ -26,7 +26,6 @@ Feature: Redis ingestion
         ON QUIESCE <handling> DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -104,7 +103,6 @@ Feature: Redis ingestion
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -171,7 +169,6 @@ Feature: Redis ingestion
         PARAMETRIZED BY by_redis_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -227,7 +224,6 @@ Feature: Redis ingestion
         SET channel = metadata.channel, pattern = metadata.pattern
         WHERE channel != 'orders_{{test_id}}.skip'
         UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -343,7 +339,6 @@ Feature: Redis ingestion
         PARAMETRIZED BY by_redis_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;

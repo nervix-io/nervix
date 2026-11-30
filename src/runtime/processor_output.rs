@@ -28,7 +28,7 @@ pub(super) struct ProcessorOutputDispatchContext<'a> {
     pub(super) node_kind: ModelKind,
     pub(super) entity_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) materialized_state: ProcessorMaterializedState<'a>,
     pub(super) execution_now: Timestamp,
 }
@@ -399,7 +399,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.error_policies,
+                    context.general_error_policy,
                     batch.acks.iter(),
                     &error,
                 );
@@ -435,7 +435,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                         &context.branch.domain,
                         context.node_kind,
                         context.processor,
-                        context.error_policies,
+                        context.general_error_policy,
                         batch.acks.iter(),
                         &error,
                     );
@@ -461,7 +461,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.error_policies,
+                    context.general_error_policy,
                     batch.acks.iter(),
                     &error,
                 );
@@ -502,7 +502,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                         &context.branch.domain,
                         context.node_kind,
                         context.processor,
-                        context.error_policies,
+                        context.general_error_policy,
                         failure.acks.iter(),
                         &failure.error,
                     );
@@ -557,7 +557,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.error_policies,
+                    context.general_error_policy,
                     batch_acks.iter(),
                     &Report::new(ProcessorOutputError::SelectedRowAcks),
                 );
@@ -575,7 +575,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                         &context.branch.domain,
                         context.node_kind,
                         context.processor,
-                        context.error_policies,
+                        context.general_error_policy,
                         error_acks.iter(),
                         &error,
                     );
@@ -596,8 +596,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                 domain: &context.branch.domain,
                 node_kind: context.node_kind,
                 node: context.processor,
-                source_route: Some(&outputs.routes[output_index].relay),
-                policy: &outputs.routes[output_index].message_error_policy,
+                arms: Some(ErrorArmsSite::Route(output_index)),
                 message: RelayMessage {
                     key: error.key,
                     record: error.record,
@@ -628,7 +627,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.error_policies,
+                    context.general_error_policy,
                     acks.iter(),
                     &error.change_context(RouteOutputError::BufferClock),
                 );
@@ -659,7 +658,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                             &context.branch.domain,
                             context.node_kind,
                             context.processor,
-                            context.error_policies,
+                            context.general_error_policy,
                             acks.iter(),
                             &error.change_context(RouteOutputError::StartFlushDeadline {
                                 relay: relay.clone(),
@@ -692,7 +691,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                         &context.branch.domain,
                         context.node_kind,
                         context.processor,
-                        context.error_policies,
+                        context.general_error_policy,
                         pending_acks.iter(),
                         &error.change_context(RouteOutputError::Concatenate {
                             relay: relay.clone(),
@@ -716,7 +715,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.error_policies,
+                    context.general_error_policy,
                     forwarded.acks.iter(),
                     &Report::new(RouteOutputError::Forward {
                         relay: relay.clone(),
@@ -774,7 +773,7 @@ async fn flush_processor_outputs(
                         &context.branch.domain,
                         context.node_kind,
                         context.processor,
-                        context.error_policies,
+                        context.general_error_policy,
                         acks.iter(),
                         &error.change_context(RouteOutputError::ReleaseClock),
                     );
@@ -804,7 +803,7 @@ async fn flush_processor_outputs(
                                 &context.branch.domain,
                                 context.node_kind,
                                 context.processor,
-                                context.error_policies,
+                                context.general_error_policy,
                                 acks.iter(),
                                 &error.change_context(RouteOutputError::InspectFlushDeadline {
                                     relay: output.relay.clone(),
@@ -833,7 +832,7 @@ async fn flush_processor_outputs(
                         &context.branch.domain,
                         context.node_kind,
                         context.processor,
-                        context.error_policies,
+                        context.general_error_policy,
                         pending_acks.iter(),
                         &error.change_context(RouteOutputError::Concatenate {
                             relay: output.relay.clone(),
@@ -859,7 +858,7 @@ async fn flush_processor_outputs(
                     &context.branch.domain,
                     context.node_kind,
                     context.processor,
-                    context.error_policies,
+                    context.general_error_policy,
                     forwarded.acks.iter(),
                     &Report::new(RouteOutputError::Forward {
                         relay: output.relay.clone(),

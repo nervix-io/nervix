@@ -1277,16 +1277,16 @@ mod tests {
     use std::{collections::BTreeSet, fs};
 
     use nervix_models::{
-        Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-        MaterializedRelayState, MaterializedStateDependency, MaterializedStatePolicy,
-        MessageErrorPolicy, NodeParametrization, RouteParametrization,
+        CorrelationTimeoutAction, CorrelationTimeoutPolicy, MaterializedRelayState,
+        MaterializedStateDependency, MaterializedStatePolicy, NodeParametrization,
+        RouteParametrization,
     };
 
     use super::*;
     use crate::registry::{
         storage::Registry,
         test_fixtures::{
-            branch_for_relay, branch_schema, client_model, codec, emitter,
+            branch_for_relay, branch_schema, client_model, codec, emitter, error_arms,
             explicitly_unparametrized_relay, full_graph_batch, ingestor_with_params, junction,
             materialized_relay, named, processor, relay_parametrized_by_relay_branch,
             relay_parametrized_like, schema, temp_db_path, unparametrized_correlator,
@@ -1706,15 +1706,9 @@ mod tests {
                                 relay: named("uncorrelated_right_events"),
                             },
                         };
-                        correlator.output_routes.routes[0].message_error_policy =
-                            MessageErrorPolicy::Dlq {
-                                relay: named("correlator_errors"),
-                                assignments: vec![Assignment {
-                                    target: AssignmentTarget::bare(named("value")),
-                                    value: nervix_plexus::parse_expression("left.value")
-                                        .expect("error assignment must parse"),
-                                }],
-                            };
+                        correlator.output_routes.routes[0].error_arms = error_arms(
+                            "ON ANY ERROR SEND TO correlator_errors SET value = left.value",
+                        );
                         Model::Correlator(correlator)
                     },
                 ],

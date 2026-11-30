@@ -85,12 +85,15 @@ pub(in crate::runtime) enum RuntimeVmCompileError {
     },
     #[error("message-error metadata is missing the filter operation")]
     MissingMessageErrorFilterOperation,
-    #[error("failed to rewrite LOOKUP_HASH_MAP calls in message-error SET for '{node}'")]
+    #[error("failed to rewrite LOOKUP_HASH_MAP calls in an error arm of '{node}'")]
     RewriteMessageErrorLookups { node: ModelName },
-    #[error("failed to compile LOOKUP_HASH_MAP calls in message-error SET for '{node}'")]
+    #[error("failed to compile LOOKUP_HASH_MAP calls in an error arm of '{node}'")]
     CompileMessageErrorLookups { node: ModelName },
-    #[error("message-error SET compile failed for '{node}'")]
-    CompileMessageErrorSet { node: ModelName },
+    #[error("error arm {} compile failed for '{node}'", .part.clause())]
+    CompileMessageError {
+        node: ModelName,
+        part: MessageErrorProgramPart,
+    },
     #[error("{target} requires at least one input relay")]
     MissingKeyProjectionInput { target: KeyProjectionTarget },
     #[error("{target} is invalid")]
@@ -613,6 +616,24 @@ pub(super) fn all_optional_arrow_schema(schema: &CompiledSchema) -> StdArc<arrow
     ))
 }
 
+/// The part of an error arm a program computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MessageErrorProgramPart {
+    Where,
+    Set,
+}
+
+impl MessageErrorProgramPart {
+    const fn clause(self) -> &'static str {
+        match self {
+            Self::Where => "WHERE",
+            Self::Set => "SET",
+        }
+    }
+}
+
+/// Compiles the `SET` that constructs the record a `SEND TO` of an error arm sends to a relay of
+/// `output_schema`.
 pub(super) fn compile_message_error_set_program(
     node: &ModelName,
     program: &nervix_vm::program::SpannedNode<nervix_vm::program::Program>,
@@ -620,11 +641,62 @@ pub(super) fn compile_message_error_set_program(
     schemas: MessageErrorCompileSchemas,
     context: RuntimeVmCompileContext<'_>,
 ) -> RuntimeVmCompileResult<CompiledProgramWithMaterializedInterest> {
+    compile_message_error_program(
+        node,
+        program,
+        MessageErrorProgramPart::Set,
+        RuntimeVmSchema {
+            schema: output_schema.arrow_schema(),
+            sensitivity: output_schema.vm_sensitivity(),
+        },
+        schemas,
+        context,
+    )
+}
+
+/// Compiles the `WHERE` that decides whether an error arm handles an error. It constructs nothing,
+/// so its output namespace holds no field.
+pub(super) fn compile_message_error_condition(
+    node: &ModelName,
+    program: &nervix_vm::program::SpannedNode<nervix_vm::program::Program>,
+    schemas: MessageErrorCompileSchemas,
+    context: RuntimeVmCompileContext<'_>,
+) -> RuntimeVmCompileResult<CompiledProgramWithMaterializedInterest> {
+    compile_message_error_program(
+        node,
+        program,
+        MessageErrorProgramPart::Where,
+        RuntimeVmSchema {
+            schema: StdArc::new(arrow_schema::Schema::empty()),
+            sensitivity: VmSchemaSensitivity::default(),
+        },
+        schemas,
+        context,
+    )
+}
+
+/// Compiles one program of an error arm against every scope an arm reads.
+fn compile_message_error_program(
+    node: &ModelName,
+    program: &nervix_vm::program::SpannedNode<nervix_vm::program::Program>,
+    part: MessageErrorProgramPart,
+    output: RuntimeVmSchema,
+    schemas: MessageErrorCompileSchemas,
+    context: RuntimeVmCompileContext<'_>,
+) -> RuntimeVmCompileResult<CompiledProgramWithMaterializedInterest> {
+    let RuntimeVmSchema {
+        schema: output_schema,
+        sensitivity: output_sensitivity,
+    } = output;
     let set_operations = vec![MessageErrorOperation::Set; program.inner.set.len()];
-    let error_sites = compiled_message_error_sites(program, &set_operations, None)?;
+    let error_sites = compiled_message_error_sites(
+        program,
+        &set_operations,
+        Some(MessageErrorOperation::RouteWhere),
+    )?;
     let mut bindings = vec![
-        VmCompileBinding::writable("error_output", output_schema.arrow_schema())
-            .with_sensitivity(output_schema.vm_sensitivity()),
+        VmCompileBinding::writable("error_output", output_schema.clone())
+            .with_sensitivity(output_sensitivity.clone()),
     ];
     if let Some(input) = schemas.input {
         bindings.push(
@@ -690,11 +762,10 @@ pub(super) fn compile_message_error_set_program(
     if let Some(lookup_binding) = lookup_binding {
         bindings.push(lookup_binding);
     }
-    let output_sensitivity = output_schema.vm_sensitivity();
     let compiled = compile_vm_program_with_options_for_bindings_with_sensitivity(
         &parsed,
-        output_schema.arrow_schema(),
-        output_sensitivity.clone(),
+        output_schema,
+        output_sensitivity,
         bindings,
         context.compile_options(VmCompileOptions {
             output_mode: VmOutputMode::ExplicitOnly,
@@ -702,7 +773,10 @@ pub(super) fn compile_message_error_set_program(
             ..VmCompileOptions::default()
         }),
     )
-    .change_context(RuntimeVmCompileError::CompileMessageErrorSet { node: node.clone() })?;
+    .change_context_lazy(|| RuntimeVmCompileError::CompileMessageError {
+        node: node.clone(),
+        part,
+    })?;
     Ok(CompiledProgramWithMaterializedInterest {
         compiled: Arc::new(compiled),
         materialized_interest,

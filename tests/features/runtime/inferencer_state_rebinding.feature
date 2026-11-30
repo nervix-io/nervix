@@ -25,7 +25,7 @@ Feature: Stateful inference resource and declaration identity
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
@@ -33,7 +33,7 @@ Feature: Stateful inference resource and declaration identity
           INITIAL [1 AS F32, 10 AS F32] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
-        TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO scored SET score = score FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -220,7 +220,7 @@ Feature: Stateful inference resource and declaration identity
           INITIAL [10 AS F32, 100 AS F32] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
-        TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO scored SET score = score FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION scores_redeclared TO scored;
       """
     And http payload is posted to node "node-1" with host "infer-rebind-{{test_id}}.example.com" path "/features"

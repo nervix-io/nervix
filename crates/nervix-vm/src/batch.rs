@@ -215,18 +215,20 @@ impl TypedBatch {
         })
     }
 
+    /// Builds a typed batch of the rows `errors` describes, which is also how many rows a batch
+    /// without columns holds, such as the output of a program that only filters.
     pub fn with_errors(
         schema: StdArc<Schema>,
         columns: Vec<TypedArray>,
         errors: RowErrors,
     ) -> error_stack::Result<Self, RuntimeError> {
-        let row_count = validate_batch(&schema, &columns)?;
-        if errors.row_count() != row_count {
+        let inferred_row_count = validate_batch(&schema, &columns)?;
+        let row_count = errors.row_count();
+        if !columns.is_empty() && inferred_row_count != row_count {
             return Err(Report::new(RuntimeError::InvalidBatch {
                 message: format!(
-                    "error row count {} does not match batch row count {}",
-                    errors.row_count(),
-                    row_count
+                    "error row count {row_count} does not match batch row count \
+                     {inferred_row_count}"
                 ),
             }));
         }
@@ -543,6 +545,16 @@ mod tests {
                 .num_rows(),
             3
         );
+    }
+
+    #[test]
+    fn typed_batch_without_columns_holds_the_rows_its_errors_describe() {
+        let batch =
+            TypedBatch::with_errors(StdArc::new(Schema::empty()), Vec::new(), RowErrors::new(1))
+                .expect("a zero-column batch takes its row count from its errors");
+
+        assert_eq!(batch.row_count(), 1);
+        assert_eq!(batch.errors().row_count(), 1);
     }
 
     #[test]

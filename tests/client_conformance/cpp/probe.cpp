@@ -1790,7 +1790,7 @@ void Endpoints::run() {
     retained_batch.reset();
     print_outcome(producer, first);
 
-    // An application rejection finishes the batch through the emitter's message error policy.
+    // An application rejection finishes the batch through the emitter's error arms.
     uint64_t second = submit(producer, build_batch(input_schema.get(), {plain_row(10, "beta")}));
     std::cout << "SUBMITTED second" << std::endl;
     Delivery rejected = next(consumer);

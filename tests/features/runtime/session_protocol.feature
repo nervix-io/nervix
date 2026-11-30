@@ -447,7 +447,6 @@ Feature: Session protocol
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION held_subscription TO held_events;
       """

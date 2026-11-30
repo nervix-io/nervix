@@ -31,7 +31,6 @@ CREATE KAFKA TOPIC INGESTOR chaos_state_ingestor
     INHERIT ALL
     PARAMETRIZED BY chaos_state_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE RELAY chaos_unique SCHEMA chaos_state_record PARAMETRIZED BY chaos_state_branch CAPACITY 1;
@@ -44,8 +43,7 @@ CREATE DEDUPLICATOR chaos_dedup
   PARAMETRIZED BY chaos_state_branch
   TO chaos_unique
     INHERIT ALL
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC EMITTER chaos_unique_emitter
   FROM chaos_unique
@@ -55,7 +53,6 @@ CREATE KAFKA TOPIC EMITTER chaos_unique_emitter
     ENCODE USING chaos_state_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SCHEMA chaos_window_summary (
@@ -106,8 +103,7 @@ CREATE WINDOW PROCESSOR chaos_window
         sequences = collect_array(input.sequence),
         sequence_vector = collect_vec(input.sequence),
         first_sequence = first(input.sequence),
-        last_sequence = last(input.sequence)
-    ON MESSAGE ERROR LOG;
+        last_sequence = last(input.sequence);
 
 CREATE KAFKA TOPIC EMITTER chaos_window_emitter
   FROM chaos_windows
@@ -117,7 +113,6 @@ CREATE KAFKA TOPIC EMITTER chaos_window_emitter
     ENCODE USING chaos_window_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SCHEMA chaos_profile (
@@ -143,7 +138,6 @@ CREATE KAFKA TOPIC INGESTOR chaos_profile_ingestor
     INHERIT ALL
     PARAMETRIZED BY chaos_state_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SCHEMA chaos_enriched_record (
@@ -183,8 +177,7 @@ CREATE JUNCTION chaos_enrich
     INHERIT ALL
     SET profile_branch = relay_state.chaos_profiles.branch_name,
         profile_version = relay_state.chaos_profiles.profile_version
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC EMITTER chaos_enriched_emitter
   FROM chaos_enriched
@@ -194,7 +187,6 @@ CREATE KAFKA TOPIC EMITTER chaos_enriched_emitter
     ENCODE USING chaos_enriched_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE SCHEMA chaos_counted_record (
@@ -240,7 +232,6 @@ CREATE WASM PROCESSOR chaos_counter
         dedup_key = dedup_key,
         content = content,
         branch_count = branch_count
-    ON MESSAGE ERROR LOG
   ON REJECTED STATE PRESERVE
   ON GLOBAL ERROR LOG;
 
@@ -252,7 +243,6 @@ CREATE KAFKA TOPIC EMITTER chaos_counted_emitter
     ENCODE USING chaos_counted_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

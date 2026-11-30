@@ -163,7 +163,7 @@ fn an_attempt_in_flight_when_the_limit_runs_out_never_fails_a_confirmed_row() {
                 vec![true, true, false, false],
                 "the confirmed rows are delivered and only the unanswered ones are given up"
             );
-            // The emitter's message-error policy fails every unresolved row once.
+            // The emitter, which writes no error arm, fails every unresolved row once.
             for (acks, resolved) in batch.relay_batch().acks.iter().zip(resolved) {
                 if !resolved {
                     acks.no_ack(given_up.message.clone());

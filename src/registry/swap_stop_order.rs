@@ -24,8 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    CorrelationTimeoutAction, DomainSchedule, IngestorName, MessageErrorPolicy, Model, ModelKind,
-    NodeRef, RelayName,
+    CorrelationTimeoutAction, DomainSchedule, IngestorName, Model, ModelKind, NodeRef, RelayName,
 };
 
 use crate::registry::entity_gate::entity_input_relays;
@@ -211,7 +210,7 @@ impl RecordFlow {
 }
 
 /// The relays `model` delivers rows into, each with the inputs whose rows reach it. Its routes,
-/// the error routes of its routes and an emitter's own error route carry rows from every input in
+/// the error arms of its routes and an emitter's own error arms carry rows from every input in
 /// `record_inputs`; a correlator's timeout action sends only its own side's unmatched rows.
 fn deliveries_of(model: &Model, record_inputs: &[RelayName]) -> Vec<Delivery> {
     let mut sources = BTreeMap::<RelayName, BTreeSet<RelayName>>::new();
@@ -224,14 +223,14 @@ fn deliveries_of(model: &Model, record_inputs: &[RelayName]) -> Vec<Delivery> {
     if let Some(outputs) = model.output_routes() {
         for output in outputs.outputs() {
             deliver(&output.relay, record_inputs);
-            if let MessageErrorPolicy::Dlq { relay, .. } = &output.message_error_policy {
+            for relay in output.error_arms.send_relays() {
                 deliver(relay, record_inputs);
             }
         }
     }
     match model {
         Model::Emitter(emitter) => {
-            if let MessageErrorPolicy::Dlq { relay, .. } = &emitter.error_policies.message {
+            for relay in emitter.error_arms.send_relays() {
                 deliver(relay, record_inputs);
             }
         }
