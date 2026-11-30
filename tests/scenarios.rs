@@ -277,6 +277,7 @@ mod processor_state_inspection;
 mod pulsar_delivery;
 mod pulsar_emission;
 mod pulsar_metadata;
+mod pulsar_producers;
 mod pulsar_readiness;
 mod pulsar_subscription_types;
 mod pulsar_subscriptions;
@@ -518,6 +519,7 @@ struct ScenarioWorld {
     mqtt_publication_endpoint: Option<mqtt_publish_properties::Endpoint>,
     rabbitmq_envelope_broker:
         Option<nervix_test_environment::restartable_rabbitmq::RestartableRabbitMq>,
+    pulsar_producers: pulsar_producers::PulsarProducers,
     mqtt_fixture_publication: Option<mqtt_fixtures::Publication>,
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
     postgres_fixture_observations: Option<postgres_fixtures::Observations>,
@@ -41066,6 +41068,12 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                         "scenario teardown failed: isolated RabbitMQ: {error}"
                     ));
                 }
+                let pulsar_cleanup = world.pulsar_producers.shutdown().await;
+                if let Some(Err(error)) = &pulsar_cleanup {
+                    append_cucumber_log_line(&format!(
+                        "scenario teardown failed: isolated Pulsar: {error}"
+                    ));
+                }
                 world.enter_phase(
                     ScenarioPhase::Finished,
                     &format!("body={body} {cluster_cleanup}"),
@@ -41079,6 +41087,11 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 if let Some(cleanup) = rabbitmq_cleanup {
                     cleanup.assured(
                         "the scenario-owned RabbitMQ broker is removed after all other cleanup",
+                    );
+                }
+                if let Some(cleanup) = pulsar_cleanup {
+                    cleanup.assured(
+                        "the scenario-owned Pulsar broker is removed after all other cleanup",
                     );
                 }
             })

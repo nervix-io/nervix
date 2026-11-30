@@ -2751,6 +2751,8 @@ emitter before publishing the domain execution. The plan resolves its emitter cl
 retains its ordered source relay edges and lowered source predicates, and lowers its route, HTTP
 request fields, SQS ordering group, envelope and the mappings of row and row request emitters. It
 also converts OTEL resource literals and the Iceberg commit cadence and size into connector values.
+A Pulsar emitter's plan keeps the window and timeout its `MODE` declares, and the composition root
+converts them to the confirmation its connector publishes under.
 Initial startup, reassignment and an entity swap use that same plan. A swap publishes new ingestor and
 remote consumer edges from the new plan; it does not reconstruct the emitter from a Model in the
 host. The host resolves resource mounts and binds the lowered VM programs to installed schemas and
@@ -2787,6 +2789,18 @@ failure retains a typed lifecycle context and
 its driver cause and is transient. A resume may return `Waiting { retry_after }`; the host waits
 at least that long before trying again. Drivers that own reconnect keep their native client and its
 existing internal reconnect behavior; the host never repeats connector configuration preparation.
+
+The Pulsar emitter keeps the producer its first resume opened. A broker stops holding that producer
+when the connection ends, and when it closes the producer on a connection that stays open, as it does
+to unload the topic or to move it to another broker. A broker neither stores nor answers a message of
+a producer it does not hold, so the emitter then needs a resume before it publishes. The resume
+registers the same producer again, under the id and name it has, and its messages go on in their
+sequence, which a broker that deduplicates reads. A registration the broker refuses, such as one past
+a topic's `maxProducers`, fails the resume with the broker's server error, which a record the emitter
+gives up on names as `error.external_code`; the emitter keeps its records meanwhile, in either mode.
+A partitioned topic has one producer for each partition. The emitter publishes while a broker holds
+any of them, and each other partition registers with the next message routed to it, so one
+unavailable partition does not hold the others back.
 
 RabbitMQ isolates an uncertain publish's connection and channel before recovery and repeats its
 passive destination-existence check under the original connect budget. This is readiness validation,
@@ -3198,12 +3212,12 @@ within `ACK TIMEOUT`, because its connection stopped draining what it queued, en
 through the window, so the retry resends none of the records JetStream confirmed before it.
 
 The Pulsar emitter awaits its send receipts through the same window. A receipt confirms the record,
-a refusal about the record itself rejects it, and a driver or connection failure leaves it
-unresolved with its typed cause. An enqueue failure ends through the window, which settles every
-answer already given before the retry. The emitter sets the driver's `operation_timeout` to the
-declared `ACK TIMEOUT`, so the driver's thirty-second default cannot end a longer declared wait.
-Driver retries remain disabled; the host's declared retry policy owns another attempt. RabbitMQ
-settles its records when it loses a channel instead.
+a refusal about the record itself rejects it, and a driver or connection failure, or a broker that
+closes the producer, leaves it unresolved with its typed cause. An enqueue failure ends through the
+window, which settles every answer already given before the retry. The emitter sets the driver's
+`operation_timeout` to the declared `ACK TIMEOUT`, so the driver's thirty-second default cannot end
+a longer declared wait. Driver retries remain disabled; the host's declared retry policy owns
+another attempt. RabbitMQ settles its records when it loses a channel instead.
 
 Under Pulsar `NO ACK`, accepting a record still delivers it. The emitter retains its receipt until
 it resolves, without retaining the payload or its upstream acknowledgement. Completed receipts
@@ -3780,13 +3794,22 @@ answer:
   command, and resolves the acknowledgement with the broker's `CommandAckResponse`, its server
   error, or the client's operation timeout. A negative acknowledgement returns whether the consumer
   sent its redelivery request, with the connection error that kept it from being sent, where the
-  released crate only logs that error. A TLS connection takes a complete rustls client
-  configuration from Nervix, because the released crate's rustls path presents no client certificate
-  and reads neither of its insecure options, so the shared TLS provider owns trust and identity for
-  this connector as it does for the others. A connection that failed for good returns its error,
-  where the released crate replaces it with a fixed message, so a broker's `AuthenticationError`
-  reaches the host, and the fork logs neither the `CONNECT` frame nor an authentication response,
-  which carry the client's credential.
+  released crate only logs that error. A producer holds a registration or none. It takes one only
+  together with the connection the broker took it on, where 6.9.0, which the fork builds on, moves
+  the producer to its new connection before the broker answers, so that a broker which refuses the
+  producer receives its messages and stores none. The fork reads the broker's
+  `CommandCloseProducer`, which 6.9.0 drops: the close ends the producer's registration, and the
+  messages that wait for a receipt resolve with it. `Producer::is_registered` says whether a producer
+  has to register first, and `Producer::reconnect`, which the emitter's resume calls, registers it
+  without a message. A send registers by itself, once, only a partition no broker holds a producer
+  of, or a producer whose registration ended since the emitter looked. A connection attempt runs to
+  its end although its caller was dropped, where 6.9.0 leaves every later operation on that broker
+  waiting for it. A TLS connection takes a complete rustls client configuration from Nervix, because
+  the released crate's rustls path presents no client certificate and reads neither of its insecure
+  options, so the shared TLS provider owns trust and identity for this connector as it does for the
+  others. A connection that failed for good returns its error, where the released crate replaces it
+  with a fixed message, so a broker's `AuthenticationError` reaches the host, and the fork logs
+  neither the `CONNECT` frame nor an authentication response, which carry the client's credential.
   The connector authenticates a token under the broker's `token` method. A certificate without a
   token authenticates under `tls`, the method that makes a broker read the TLS session, and carries
   no data. With both, the token names the role and the certificate satisfies a broker's

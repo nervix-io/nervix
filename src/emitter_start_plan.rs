@@ -52,10 +52,10 @@ use nervix_models::{
     MongoDbEmitter, MqttEmitter, MqttQos, MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter,
     MySqlTableEmitter, NatsEmitter, NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter,
     OtelMappings, OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter,
-    PulsarTopicEmitter, RabbitMqEmitter, RabbitMqExchangeEmitter, RabbitMqQueueEmitter,
-    RedisEmitter, RedisPubSubEmitter, RetryPolicy, RouteConstruction, SchemaName, SentryEmitter,
-    SqsEmitter, SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement,
-    ZeroMqEmitter, ZeroMqPushEmitter, parse_duration_text,
+    PulsarTopicEmitter, PulsarTopicPublishingMode, RabbitMqEmitter, RabbitMqExchangeEmitter,
+    RabbitMqQueueEmitter, RedisEmitter, RedisPubSubEmitter, RetryPolicy, RouteConstruction,
+    SchemaName, SentryEmitter, SqsEmitter, SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter,
+    UnmetPublishingRequirement, ZeroMqEmitter, ZeroMqPushEmitter, parse_duration_text,
 };
 use nervix_vm::{
     SemanticScopePolicy, lower_route_construction,
@@ -826,10 +826,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 ack_timeout,
                 ..
             } = mode;
-            let ack_timeout = EmitterDurationSetting::AckTimeout.parse(ack_timeout)?;
-            if ack_timeout.is_zero() {
-                return Err(Report::new(EmitterStartPlanError::ZeroAckTimeout));
-            }
+            let ack_timeout = decide_ack_timeout(ack_timeout)?;
             let batch = emitter
                 .batch
                 .verified("the registry checked this entity's required BATCH declaration");
@@ -913,7 +910,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                     &client.config,
                 )?,
                 topic: topic.clone(),
-                mode: decide_pulsar_publication(mode)?,
+                publication: decide_pulsar_publication(mode)?,
                 partition_from_branch: emitter.envelope.partition_from_branch,
             })),
             (
@@ -1460,15 +1457,38 @@ impl EmitterStartPlan<DeclaredClientConfig> {
     }
 }
 
+/// The time an acknowledging publishing mode gives each acknowledgement.
+fn decide_ack_timeout(ack_timeout: &str) -> Result<Duration, Report<EmitterStartPlanError>> {
+    let timeout = EmitterDurationSetting::AckTimeout.parse(ack_timeout)?;
+    if timeout.is_zero() {
+        return Err(Report::new(EmitterStartPlanError::ZeroAckTimeout));
+    }
+    Ok(timeout)
+}
+
+/// How a Pulsar emitter learns that a record was accepted, as its `MODE` declares it.
+fn decide_pulsar_publication(
+    mode: &PulsarTopicPublishingMode,
+) -> Result<BrokerPublication, Report<EmitterStartPlanError>> {
+    match mode {
+        PulsarTopicPublishingMode::NoAck { .. } => Ok(BrokerPublication::NoAck),
+        PulsarTopicPublishingMode::Ack {
+            window,
+            ack_timeout,
+            ..
+        } => Ok(BrokerPublication::Ack {
+            window: *window,
+            ack_timeout: decide_ack_timeout(ack_timeout)?,
+        }),
+    }
+}
+
 /// The confirmation window and timeout an acknowledging publishing mode declares.
 fn decide_ack_confirmation(
     window: &AckWindow,
     ack_timeout: &str,
 ) -> Result<AckConfirmation, Report<EmitterStartPlanError>> {
-    let timeout = EmitterDurationSetting::AckTimeout.parse(ack_timeout)?;
-    if timeout.is_zero() {
-        return Err(Report::new(EmitterStartPlanError::ZeroAckTimeout));
-    }
+    let timeout = decide_ack_timeout(ack_timeout)?;
     let max_in_flight = match window {
         AckWindow::Sequential => NonZeroUsize::MIN,
         AckWindow::Parallel { max } => NonZeroUsize::new(max.get().arch_into())
@@ -1501,7 +1521,6 @@ macro_rules! broker_publication {
     };
 }
 broker_publication!(decide_kafka_publication, KafkaTopicPublishingMode);
-broker_publication!(decide_pulsar_publication, PulsarTopicPublishingMode);
 broker_publication!(decide_rabbitmq_publication, RabbitMqQueuePublishingMode);
 broker_publication!(
     decide_rabbitmq_exchange_publication,

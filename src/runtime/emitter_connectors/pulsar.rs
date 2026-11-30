@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Converting the decided Pulsar topic plan to its connector's plan.
-//! - **Depends on.** The composition path, the connector and the decided start plan.
+//! - **Depends on.** The composition path, the conversion of a declared broker publication, the
+//!   connector and the decided start plan.
 //! - **Must not know.** Models, placement, buffering, flush cadence or retry scheduling.
 
 #![cfg_attr(
@@ -22,6 +23,18 @@ const _: () = assert!(matches!(
     nervix_models::EmitterEntityKind::Pulsar(nervix_models::PulsarEmitterEntity::Topic)
 ));
 
+impl PulsarTopicEmitterPlan {
+    /// The plan its connector opens with.
+    fn connector_config(&self) -> PulsarTopicEmitterConfig {
+        PulsarTopicEmitterConfig {
+            config: self.client.config.entries.clone(),
+            topic: self.topic.clone(),
+            mode: self.publication.connector_mode(),
+            partition_from_branch: self.partition_from_branch,
+        }
+    }
+}
+
 impl EmitterComposition for PulsarTopicEmitterPlan {
     type Connector = PulsarTopicEmitter;
     type Input = EncodedRecords;
@@ -31,11 +44,14 @@ impl EmitterComposition for PulsarTopicEmitterPlan {
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
     ) -> PulsarTopicEmitterConfig {
-        PulsarTopicEmitterConfig {
-            config: self.client.config.entries.clone(),
-            topic: self.topic.clone(),
-            mode: self.mode,
-            partition_from_branch: self.partition_from_branch,
-        }
+        self.connector_config()
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "pulsar_properties.rs"]
+mod properties;

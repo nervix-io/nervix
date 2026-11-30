@@ -569,6 +569,16 @@ on its accepted connection, and an ended connection cannot satisfy the readiness
 A queued producer's `producer_ready=false` reply does not satisfy it either. The thirty-second
 setup wait precedes the fault; it sends no extra record and changes no receipt or drain bound.
 
+The outline of a producer its broker closes unloads the emitter's own topic through the broker's
+admin API. The forwarder records on the accepted connection when the broker's close of a producer
+was flushed to its client, and the scenario posts its next record only then: a record written before
+the client read the close would be one whose outcome nobody knows, which `NO ACK` does not send again.
+The outline of a refused producer bounds its own topic to one producer, pauses and resets the
+forwarder's connections, and lets a producer of the harness take the place on a connection of its
+own, so the broker answers the emitter's registration with `ProducerBusy` until the harness's
+producer leaves. Each outline compares the producer id and name the broker's topic statistics report
+before and after, which a producer opened anew would not keep.
+
 The Pulsar producer-finish outline posts through an acknowledged HTTP endpoint, `MODE ACK MAX
 100 ACK TIMEOUT 60s` with `ON QUIESCE REJECT RETRY AFTER 1s`. Its window holds the fixture's maximum
 of one hundred concurrent posts. One client posts them concurrently and requires HTTP 200 with a
@@ -4960,6 +4970,20 @@ Stopping the domain before restarting the broker rules out replay by
 Nervix as the explanation for the surviving message. This broker is separate from the suite's
 shared RabbitMQ service, so the restart cannot disrupt another scenario. The after hook removes it
 explicitly after node teardown, including when the scenario fails before its restart step.
+
+### Scenario-owned Pulsar restarts
+
+The Pulsar restart outline owns an ephemeral standalone broker through the test environment, with the
+small memory settings of the authenticating broker. Its container runs a shell that starts the broker
+process again each time it ended, unless a step holds it, so a stopped broker keeps the container,
+its data and its published ports: an emitter keeps the one address its client declares across the
+restart. Stopping sends the process `SIGTERM`, as an operator's restart does, and returns once the
+process ended; starting again returns once the admin API serves the default namespace within the
+environment's 120-second startup budget. The scenario posts records while the broker is down, reads
+the emitter's transient error first, and reads what the broker stored from a subscription it
+provisioned before the first record. Each record must be there and no other may; a record whose
+receipt the stopping broker did not bring may be there twice, as `ACK` allows. The outline takes two
+run slots for its broker, and the after hook removes the broker after node teardown.
 
 ### NATS authentication selection
 

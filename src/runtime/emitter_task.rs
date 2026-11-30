@@ -1791,9 +1791,11 @@ impl EmitterTaskLoop<'_> {
                             .retry
                             .include_acks(self.state.connector.pending_acks(&self.state.buffer));
                         // Not reaching the destination fails every batch the emitter holds.
-                        self.state
-                            .give_up
-                            .record_unavailable(&mut self.state.buffer, &reason);
+                        self.state.give_up.record_unavailable(
+                            &mut self.state.buffer,
+                            &reason,
+                            self.state.connector.unavailable_code(),
+                        );
                         self.state
                             .give_up_due_work(self.context, &self.batch_context)
                             .await;
@@ -2049,9 +2051,11 @@ impl EmitterTaskLoop<'_> {
                         if let Some(reason) = self.state.connector.unavailable_reason() {
                             let reason = reason.to_owned();
                             // A reconnect that failed is a failed attempt for every batch held.
-                            self.state
-                                .give_up
-                                .record_unavailable(&mut self.state.buffer, &reason);
+                            self.state.give_up.record_unavailable(
+                                &mut self.state.buffer,
+                                &reason,
+                                self.state.connector.unavailable_code(),
+                            );
                             self.state
                                 .give_up_due_work(self.context, &self.batch_context)
                                 .await;
@@ -2182,9 +2186,11 @@ impl EmitterTaskLoop<'_> {
                         // has failed its first attempt. One that only waits for a retry already
                         // scheduled has not been attempted yet.
                         if let Some(reason) = unavailable.as_deref() {
-                            self.state
-                                .give_up
-                                .record_unavailable(&mut self.state.buffer, reason);
+                            self.state.give_up.record_unavailable(
+                                &mut self.state.buffer,
+                                reason,
+                                self.state.connector.unavailable_code(),
+                            );
                         }
                         if !self.state.retry.is_active() {
                             self.state.retry.defer(

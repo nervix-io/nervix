@@ -478,6 +478,7 @@ class InventoryTests(unittest.TestCase):
             "pulsar-unconfirmed-receipts",
             "pulsar-message-times",
             "pulsar-record-destinations",
+            "pulsar-emitter-plan",
             "emitter-batch-subdivision",
             "emitter-batch-packing",
             "codec-bounded-encodings",
