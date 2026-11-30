@@ -498,6 +498,7 @@ class InventoryTests(unittest.TestCase):
             "postgres-insert-measures",
             "mysql-insert-measures",
             "prometheus-sample-encoding",
+            "prometheus-query-plan",
             "mongodb-write-answers",
             "mongodb-bson-mapping",
             "websocket-signaling-protobuf-values",
