@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The observation a leadership refusal carries, and the classification of a write Raft
 //!   refused, from the leader it names and the tenure this node observed around the refusal, and of
-//!   a tenure that ended while this node worked under it.
+//!   a tenure this node worked under, which it still leads or which ended.
 //! - **Depends on.** The vocabulary's node names and this crate's leader tenure.
 //! - **Must not know.** How a refusal is answered, retried or worded for a client.
 
@@ -71,12 +71,25 @@ impl LeadershipObservation {
         }
     }
 
+    /// What this node observes about the end of `led`, a tenure it led, from its current tenure, or
+    /// nothing while it still leads `led`.
+    pub(crate) fn of_end(
+        local: &ClusterNodeName,
+        led: &LeaderTenure,
+        current: Option<&LeaderTenure>,
+    ) -> Option<Self> {
+        if current == Some(led) {
+            return None;
+        }
+        Some(Self::of_ended_tenure(local, current))
+    }
+
     /// What this node observes once a tenure it worked under as the leader has ended, from its
     /// current tenure.
     ///
     /// Another node that leads now is the one a redirect can name. A node that leads again does so
     /// in a later tenure, which nothing of the ended one is part of, so it names no leader.
-    pub fn of_ended_tenure(local: &ClusterNodeName, current: Option<&LeaderTenure>) -> Self {
+    pub(crate) fn of_ended_tenure(local: &ClusterNodeName, current: Option<&LeaderTenure>) -> Self {
         match current {
             Some(tenure) if tenure.leader_id() != local => Self::Leader(tenure.leader_id().clone()),
             Some(_) | None => Self::NoLeader,
@@ -153,6 +166,35 @@ mod tests {
             LeadershipObservation::of_ended_tenure(&local, None),
             LeadershipObservation::NoLeader
         );
+    }
+
+    #[test]
+    fn a_tenure_this_node_still_leads_has_no_end_to_observe() {
+        let local = node("node-1");
+        let led = tenure("node-1", 3);
+        assert_eq!(
+            LeadershipObservation::of_end(&local, &led, Some(&led)),
+            None
+        );
+        for (current, observed) in [
+            (None, LeadershipObservation::NoLeader),
+            (
+                Some(tenure("node-2", 4)),
+                LeadershipObservation::Leader(node("node-2")),
+            ),
+            // Another node can lead the same term, and this node can lead a later one.
+            (
+                Some(tenure("node-2", 3)),
+                LeadershipObservation::Leader(node("node-2")),
+            ),
+            (Some(tenure("node-1", 5)), LeadershipObservation::NoLeader),
+        ] {
+            assert_eq!(
+                LeadershipObservation::of_end(&local, &led, current.as_ref()),
+                Some(observed),
+                "current tenure {current:?}"
+            );
+        }
     }
 
     #[test]
