@@ -556,23 +556,35 @@ typedef enum nx_stop_ending {
     NX_STOP_ENFORCED_BY_LICENSING = 3
 } nx_stop_ending;
 
-/* What a stop's teardown cut. */
+/* What a stop's teardown cut. The first five are states of motion, whose counts overlap: counts of
+ * different kinds do not add up to a number of records. */
 typedef enum nx_stop_cut_kind {
-    /* Work still in motion that an enforcement cut. */
-    NX_STOP_CUT_ENFORCED = 1,
-    NX_STOP_CUT_WINDOW_ACKNOWLEDGEMENTS = 2,
-    NX_STOP_CUT_REORDERER_ROWS = 3,
-    NX_STOP_CUT_CORRELATOR_RECORDS = 4,
-    NX_STOP_CUT_REQUIRED_WAIT_MESSAGES = 5,
-    NX_STOP_CUT_EMITTER_UNDELIVERED = 6,
-    NX_STOP_CUT_BRANCH_LIMIT_ENTRY = 7,
-    NX_STOP_CUT_RELAY_BATCHES = 8,
-    NX_STOP_CUT_NODE_BATCHES = 9,
-    NX_STOP_CUT_INGESTOR_PAUSE_BUFFER = 10
+    /* Steps a node had in hand, and batches it had queued, collected or buffered for a route. */
+    NX_STOP_CUT_NODE_WORK_IN_MOTION = 1,
+    /* Batches a relay was still delivering to consumers that take them. */
+    NX_STOP_CUT_RELAY_BATCHES_IN_MOTION = 2,
+    /* A relay that took a batch while the node looked at what the domain held. */
+    NX_STOP_CUT_RELAY_ADMITTING = 3,
+    /* Records an emitter held to publish, the records of a publish on the wire included. A batch
+     * published in part counts whole until the rest of it is published. */
+    NX_STOP_CUT_EMITTER_RECORDS_IN_MOTION = 4,
+    /* Publish attempts of an emitter that were on the wire. */
+    NX_STOP_CUT_PUBLISH_ON_THE_WIRE = 5,
+    NX_STOP_CUT_WINDOW_ACKNOWLEDGEMENTS = 6,
+    NX_STOP_CUT_REORDERER_ROWS = 7,
+    NX_STOP_CUT_CORRELATOR_RECORDS = 8,
+    NX_STOP_CUT_REQUIRED_WAIT_MESSAGES = 9,
+    NX_STOP_CUT_EMITTER_UNDELIVERED = 10,
+    NX_STOP_CUT_BRANCH_LIMIT_ENTRY = 11,
+    NX_STOP_CUT_RELAY_BATCHES = 12,
+    NX_STOP_CUT_NODE_BATCHES = 13,
+    NX_STOP_CUT_INGESTOR_PAUSE_BUFFER = 14
 } nx_stop_cut_kind;
 
 /* Why a stop's teardown cut what an entity held. */
 typedef enum nx_stop_cut_reason {
+    /* The stop ended work that was still in motion: an enforcement's, or a completed stop's, when
+     * work moved again after its drain had rested. */
     NX_STOP_CUT_REASON_ENFORCEMENT = 1,
     /* The kind has no saved form yet, so a stop cuts what it holds rather than wait for it. */
     NX_STOP_CUT_REASON_NOT_SAVED_YET = 2,
@@ -768,9 +780,10 @@ size_t nx_stop_report_node_count(const nx_stop_report *report);
 bool nx_stop_report_node(const nx_stop_report *report, size_t index, const uint8_t **name,
                          size_t *name_len, bool *reported, size_t *cuts);
 /* One cut of one entity's work on one node: the entity's kind as Plexus names it, its name, what was
-   cut, why, and how many rows, records, messages, batches or payloads. An entity can have several
-   cuts of one kind, one for each state of motion its work was in. Returns false when either index
-   is outside its list. The bytes borrow the report. */
+   cut, why, and how many rows, records, messages, batches, steps, publishes or payloads. A node has
+   at most one cut of an entity for each kind, and the counts of the states of motion overlap, so
+   counts of different kinds do not add up. Returns false when either index is outside its list. The
+   bytes borrow the report. */
 bool nx_stop_report_cut(const nx_stop_report *report, size_t node, size_t index,
                         const uint8_t **entity_kind, size_t *entity_kind_len,
                         const uint8_t **entity, size_t *entity_len, nx_stop_cut_kind *kind,

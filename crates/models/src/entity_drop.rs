@@ -150,16 +150,13 @@ impl DropReport {
     }
 }
 
-fn add_items(
-    discarded: &mut BTreeMap<DiscardedWorkKind, u64>,
-    kind: DiscardedWorkKind,
-    items: u64,
-) {
-    let total = discarded.entry(kind).or_default();
+/// Counts `items` more of `kind`.
+pub(crate) fn add_items<Kind: Ord>(counts: &mut BTreeMap<Kind, u64>, kind: Kind, items: u64) {
+    let total = counts.entry(kind).or_default();
     *total = nervix_primitives::expect_lint!(
         nervix::clamped_arithmetic,
-        "an operator reads the sum of the counts the nodes reported, and a sum past u64::MAX \
-         reads as the most the answer can say",
+        "an operator reads the sum of the counts a report collects, and a sum past u64::MAX reads \
+         as the most the answer can say",
         total.saturating_add(items)
     );
 }

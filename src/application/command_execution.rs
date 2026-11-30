@@ -1522,7 +1522,7 @@ mod tests {
     use nervix_models::{
         ClusterNodeName, CreateStatement, CreateUser, DiscardedWork, DiscardedWorkKind,
         DomainStopReport, DropReport, ImpactPlanningBasis, ModelKind, ModelName, NodeRef,
-        NodeStopReport, ResetWasmState, StateBranchSelection, StopCut, StopCutKind, StopEnding,
+        NodeStopReport, ResetWasmState, StateBranchSelection, StopCutKind, StopCuts, StopEnding,
         StopReport, StopRequestId, TransactionLifecycle, TransactionOperationAdmission,
         TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity,
         WasmProcessorName,
@@ -2140,12 +2140,12 @@ mod tests {
                 nodes: BTreeMap::from([(
                     ClusterNodeName::parse("node-1").assured("the test cluster node name is valid"),
                     NodeStopReport::Reported {
-                        cuts: vec![StopCut {
-                            entity_kind: reorderer.kind,
-                            entity: reorderer.identifier,
-                            kind: StopCutKind::Enforced,
-                            items: 3,
-                        }],
+                        cuts: {
+                            let mut cuts = StopCuts::default();
+                            cuts.add(reorderer.clone(), StopCutKind::ReordererRows, 3);
+                            cuts.add(reorderer, StopCutKind::NodeWorkInMotion, 1);
+                            cuts
+                        },
                     },
                 )]),
             },

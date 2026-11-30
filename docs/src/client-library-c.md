@@ -148,8 +148,11 @@ names borrow the report, which outlives the outcome and is released with `nx_dro
 `nx_stop_report_ending` says how it ended, and `nx_stop_report_enforcing_request` returns true with
 the execution reference of the operator's request that enforced it. `nx_stop_report_node` says
 whether a node reported and how many cuts it has; `nx_stop_report_cut` reads the entity, an
-`nx_stop_cut_kind`, an `nx_stop_cut_reason` and a count. Release it with `nx_stop_report_free`. C++
-can own both handles with a typed deleter.
+`nx_stop_cut_kind`, an `nx_stop_cut_reason` and a count. A node has at most one cut of an entity for
+each kind. The kinds that name a state of motion, such as a publish on the wire, count their own
+state and overlap, so their counts do not add up to a number of records ([Drop And Stop
+Reports](client-session-protocol.md#drop-and-stop-reports)). Release it with `nx_stop_report_free`.
+C++ can own both handles with a typed deleter.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:stop_report}}

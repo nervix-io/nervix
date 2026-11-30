@@ -785,7 +785,7 @@ mod tests {
             .assured("the fixture node applies the stopped domain");
         assert_eq!(
             service.inner.runtime.stop_report(&domain, start_version),
-            StopReportAnswer::Reported(Vec::new()),
+            StopReportAnswer::Reported(nervix_models::StopCuts::default()),
             "the node's teardown ran whole, so it reports the stop, which cut nothing"
         );
 
