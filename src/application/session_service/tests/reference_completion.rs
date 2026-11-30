@@ -147,10 +147,10 @@ async fn codec_and_relay_positions_offer_what_their_statement_can_accept() {
         (
             "CREATE JUNCTION copy FROM ".to_string(),
             vec![
-                "parametrized_readings",
-                "parametrized_state",
                 "labels",
                 "more_readings",
+                "parametrized_readings",
+                "parametrized_state",
                 "reading_ids",
                 "readings",
                 "state_readings",
@@ -207,15 +207,15 @@ async fn codec_and_relay_positions_offer_what_their_statement_can_accept() {
             vec!["parametrized_state", "state_readings"],
         ),
         (
-            "CREATE GENERATOR synth USING MATERIALIZED STATE br".to_string(),
+            "CREATE GENERATOR synth USING MATERIALIZED STATE pa".to_string(),
             vec!["parametrized_state"],
         ),
         (
             "CREATE KAFKA TOPIC EMITTER sink FROM readings, ".to_string(),
             vec![
+                "more_readings",
                 "parametrized_readings",
                 "parametrized_state",
-                "more_readings",
                 "readings",
                 "state_readings",
             ],
