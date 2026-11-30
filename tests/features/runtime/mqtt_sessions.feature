@@ -202,6 +202,167 @@ Feature: MQTT sessions belong to their declared ingestor
       | 3            |
 
   @mqtt_session_ownership
+  Scenario Outline: A domain rebuilt with an altered MQTT topic applies while the broker cannot clean its shared session, and the replacement retires it before it subscribes
+    Given MQTT is running
+    And a stallable MQTT endpoint is configured
+    And a <cluster_size> node nervix cluster is started
+    And an MQTT session ingestor named "events" runs with client id "rebuilt_{{test_id}}"
+    When these Plexus statements are executed
+      """
+      CREATE MQTT CLIENT proxied CONFIG { 'addr' = '{{mqtt_stallable_addr}}', 'client_id' = 'rebuilt_{{test_id}}' };
+      ALTER MQTT TOPIC INGESTOR events
+        SET FROM proxied TOPIC 'session_{{test_id}}'
+        SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
+      CREATE VHOST edge rebuilt-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/items';
+      CREATE HTTP ENDPOINT INGESTOR posted FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING item_codec
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION session_output TO output;
+      """
+    And MQTT QoS 1 message is published to topic "session_{{test_id}}"
+      """
+      {"user_id":121}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":121
+      """
+    # The endpoint stops answering, so the node that runs the ingestor cannot clean the broker
+    # session the replacement shares with the preceding topic. The transaction also creates a
+    # junction, which no relay of the domain feeds, so every node rebuilds the whole domain, and it
+    # still applies: the replacement retires that session itself before it first subscribes, once
+    # the endpoint answers again, so it never reads what the broker queued for the preceding topic.
+    # The domain's other sources deliver as soon as the change has applied.
+    When the stallable endpoint "mqtt" is paused
+    And these Plexus statements are executed
+      """
+      BEGIN;
+      ALTER MQTT TOPIC INGESTOR events
+        SET FROM proxied TOPIC 'replacement_{{test_id}}'
+        SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
+      CREATE RELAY spare SCHEMA item UNPARAMETRIZED;
+      CREATE RELAY spare_copy SCHEMA item UNPARAMETRIZED;
+      CREATE JUNCTION copier FROM spare UNPARAMETRIZED
+        TO spare_copy SET user_id = input.user_id
+        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      COMMIT;
+      """
+    And MQTT QoS 2 message is published directly to broker topic "session_{{test_id}}"
+      """
+      {"user_id":122}
+      """
+    And http payload is posted to node "node-1" with host "rebuilt-{{test_id}}.example.com" path "/items"
+      """
+      {"user_id":124}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":124
+      """
+    When the stallable endpoint "mqtt" resets its connections and each one ends
+    And the stallable endpoint "mqtt" is resumed
+    Then within "60s" DESCRIBE INGESTOR "events" on the leader node contains
+      """
+      ready: true
+      """
+    And the relay subscription does not receive a payload within "1s"
+    When MQTT QoS 1 message is published to topic "replacement_{{test_id}}"
+      """
+      {"user_id":123}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":123
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @mqtt_session_ownership
+  Scenario Outline: An MQTT ingestor left with another topic and fewer instances applies while the broker cannot clean its sessions, and never reads what they hold
+    Given MQTT is running
+    And a stallable MQTT endpoint is configured
+    And a <cluster_size> node nervix cluster is started
+    And an MQTT session ingestor named "events" runs with client id "reduced_{{test_id}}"
+    When these Plexus statements are executed
+      """
+      CREATE MQTT CLIENT proxied CONFIG { 'addr' = '{{mqtt_stallable_addr}}', 'client_id' = 'reduced_{{test_id}}_{{instance}}' };
+      ALTER MQTT TOPIC INGESTOR events
+        SET FROM proxied TOPIC 'session_{{test_id}}' INSTANCES 2
+        SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
+      CREATE VHOST edge reduced-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/items';
+      CREATE HTTP ENDPOINT INGESTOR posted FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING item_codec
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION session_output TO output;
+      """
+    Then within "60s" every instance of MQTT ingestor "events" is ready
+    # Each of the two instances holds a session of its own, so each delivers the message.
+    When MQTT QoS 1 message is published to topic "session_{{test_id}}"
+      """
+      {"user_id":131}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":131
+      """
+    And the relay subscription receives a payload
+      """
+      "user_id":131
+      """
+    # One statement gives the ingestor another topic and leaves it one instance, so every node
+    # rebuilds the whole domain. The endpoint does not answer, so no node can clean the session of
+    # the instance that stays, which the change left with the preceding topic, nor the session of
+    # the instance that goes. The change still applies, and the domain's other sources deliver.
+    When the stallable endpoint "mqtt" is paused
+    And these Plexus statements are executed
+      """
+      ALTER MQTT TOPIC INGESTOR events
+        SET FROM proxied TOPIC 'replacement_{{test_id}}' INSTANCES 1
+        SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
+      """
+    And MQTT QoS 2 message is published directly to broker topic "session_{{test_id}}"
+      """
+      {"user_id":132}
+      """
+    And http payload is posted to node "node-1" with host "reduced-{{test_id}}.example.com" path "/items"
+      """
+      {"user_id":134}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":134
+      """
+    When the stallable endpoint "mqtt" resets its connections and each one ends
+    And the stallable endpoint "mqtt" is resumed
+    Then within "60s" DESCRIBE INGESTOR "events" on the leader node contains
+      """
+      ready: true
+      """
+    And the relay subscription does not receive a payload within "1s"
+    When MQTT QoS 1 message is published to topic "replacement_{{test_id}}"
+      """
+      {"user_id":133}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":133
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @mqtt_session_ownership
   @mqtt_source_retirement @deloxide_stress
   Scenario Outline: A stopped and started domain still retires the MQTT session its altered topic owed before the replacement subscribes
     Given MQTT is running

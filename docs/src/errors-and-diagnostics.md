@@ -1250,9 +1250,11 @@ ingestor, above the connector's `MqttTopicIngestorError::RetireInstance` and ins
 keeps typed client and connection causes, an unsubscribe refusal's reason codes, or the cleanup
 deadline's budget. An invalid client configuration keeps the vocabulary's refusal, and client
 construction keeps its driver cause. Cleanup failures at the preceding endpoint are rendered once
-into runtime error events and do not fail a drop or prevent moving to another reachable endpoint. Failure to prepare
-the replacement's changed sessions remains an installation failure. Neither path rejects a record
-or confirms payload delivery.
+into runtime error events and do not fail a drop or a domain rebuild, or prevent moving to another
+reachable endpoint. In an entity swap, failure to prepare the replacement's sessions the preceding
+input never connects remains an installation failure. A domain rebuild prepares none: an instance
+that owes its session a retirement reports a failed one as its transient error until a retry
+succeeds. Neither path rejects a record or confirms payload delivery.
 
 Pulsar input retirement reports `RuntimeError::RetireIngestorEntity` above the connector's
 `PulsarTopicIngestorError::RemoveSubscription`, which names the subscription and its qualified topic.

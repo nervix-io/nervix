@@ -487,8 +487,9 @@ Cleanup failure at a preceding endpoint is reported separately from failure to p
 replacement. A failed preceding configuration supplies no preservation proof: the explicit
 replacement must prepare all of its sessions. An entity swap keeps the preceding sessions until it
 can no longer be undone, so its preparation reaches only the replacement sessions the preceding
-input never connects. An absent `client_id` selects the domain-qualified
-default, with an instance suffix when needed.
+input never connects. A domain rebuild prepares none: each instance it starts whose session may hold
+a subscription the replacement does not declare starts with an outstanding `MqttSessionRetirement`.
+An absent `client_id` selects the domain-qualified default, with an instance suffix when needed.
 
 **Pulsar received messages.** The driver message crosses one conversion boundary into checked
 publish and optional event `Timestamp` values and an `I64` sequence. The admitted message retains

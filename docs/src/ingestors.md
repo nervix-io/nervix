@@ -2657,21 +2657,30 @@ reported and does not prevent the drop. Its retained state can remain until the 
 or the operator clears it.
 
 Changing the input with `ALTER MQTT TOPIC INGESTOR`, by `SET FROM ...` or by an operation such as
-`SET TOPIC`, retires the preceding filter and prepares the changed sessions at the new endpoint before the replacement starts. A failure to
-clean up the preceding endpoint does not prevent moving to a reachable new endpoint. Sessions
-whose broker, identity, filter, session mode and QoS still match are retained, including across
-an instance-count change. Changing a filter discards the retired filter's broker queue.
-Ordinary `STOP`, reconnect and ownership transfer retain persistent broker sessions.
+`SET TOPIC`, retires the preceding filter. A failure to clean up the preceding endpoint does not
+prevent moving to a reachable new endpoint. A change that replaces the ingestor without rebuilding
+its domain cleans, before the replacement starts, each session the replacement opens under another
+broker, transport or client identity than the preceding input, and fails while that endpoint does not
+answer. A change that rebuilds the domain, such as one that also creates a processor or that leaves
+the ingestor with fewer instances, does not wait for that: each replacement instance cleans its
+changed session itself before it first subscribes. Sessions whose broker, identity, filter, session
+mode and QoS still match are retained, including across an instance-count change. Changing a filter
+discards the retired filter's broker queue. Ordinary `STOP`, reconnect and ownership transfer retain
+persistent broker sessions.
 
 A node retires the preceding sessions only once the change can no longer be undone there. An
 alteration that fails on a node keeps the preceding ingestor running there on its sessions, with
 what the broker queued in them meanwhile. An alteration that keeps the broker and client identity
 but changes the topic or QoS of a persistent session applies even when that session cannot be
 cleaned while it applies: the replacement retires the session itself before it first subscribes,
-once the broker answers, so it never reads what the broker queued for the preceding filter. Until it
-has, that retirement outlives a `STOP` and `START` of the domain, and a relocation, drain or other
-move that keeps the session retires it on the node it leaves first, waiting for the broker as a
-node that has not prepared the move does.
+once the broker answers, so it never reads what the broker queued for the preceding filter. The
+same holds for every changed session of a change that rebuilds the domain: each node tries once, for
+at most five seconds, to clean the preceding sessions, and a broker that does not answer delays the
+change by no more than that. Its silence is then the transient error of each instance that must
+retire its session first. Until an instance has retired its session, that retirement outlives a
+`STOP` and `START` of the domain, and a relocation, drain or other move that keeps the session
+retires it on the node it leaves first, waiting for the broker as a node that has not prepared the
+move does.
 
 `SUSPEND` is valid only with `SESSION PERSISTENT` at `QOS 1` or `QOS 2`. CREATE refuses any other
 pairing with `MQTT ON QUIESCE SUSPEND requires SESSION PERSISTENT and QOS 1 or 2`, underlining

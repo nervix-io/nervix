@@ -297,6 +297,13 @@ impl Runtime {
         // Their futures stay indirect to bound this coordinator's debug poll frame.
         let retiring =
             self.retiring_ingestor_inputs(domain, revision.as_deref(), Some(local_node_id));
+        // The installed revision covers the whole domain, whatever units of it run here. It goes
+        // with the execution, which is removed below.
+        let previous_revision = self
+            .inner
+            .executions
+            .get(domain)
+            .map(|execution| execution.revision.clone());
         Box::pin(self.stop_replaced_ingestor_layouts(domain, revision.as_deref())).await?;
         Box::pin(self.stop_domain_ingestors(domain, self.domain_route_stop(domain))).await;
         // What an MQTT ingestor instance owes its broker session here outlives the execution; the
@@ -307,10 +314,26 @@ impl Runtime {
             Some(local_node_id),
         ))
         .await?;
-        for retirement in retiring.into_values() {
+        // What a replaced MQTT input leaves at its broker is retired on every node that runs units of
+        // the domain, and the instances that start here owe their sessions what it leaves behind.
+        // Nothing here fails the rebuild: a broker that does not answer is the transient error of
+        // the instance that retires its session as it starts.
+        let mut retiring_mqtt = BTreeMap::new();
+        for (name, retirement) in retiring {
             nervix_primitives::task::consume_budget().await;
-            Box::pin(self.retire_ingestor_input(retirement)).await?;
+            if retirement.mqtt_previous().is_some() {
+                retiring_mqtt.insert(name, retirement);
+            } else {
+                Box::pin(self.retire_ingestor_input(retirement)).await;
+            }
         }
+        Box::pin(self.retire_rebuilt_mqtt_inputs(
+            previous_revision.as_deref(),
+            revision.as_deref(),
+            Some(local_node_id),
+            retiring_mqtt,
+        ))
+        .await;
 
         let desired_start_version = match self.inner.domains.get(domain) {
             Some(state) => state.start_version,

@@ -58,6 +58,22 @@ use crate::{
 /// a duration holds, and fractions of exactly one more second.
 pub(super) const TOO_LONG_DURATION_TEXT: &str = "18446744073709551615s 1000000000ns";
 
+/// A runtime with the host's resolver installed, as every node's runtime has one.
+pub(super) async fn runtime_with_dns() -> Runtime {
+    let dns = nervix_dns::DnsResolver::load(
+        nervix_dns::DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
+    .await
+    .expect("the host's resolver configuration should load");
+    let environment = RuntimeEnvironment {
+        dns: Some(dns),
+        ..RuntimeEnvironment::transient(nervix_execution::Executor::default())
+    };
+    Runtime::with_environment(environment, RuntimeSettings::default())
+        .expect("a runtime without persistence builds")
+}
+
 pub(super) fn named<N>(raw: &str) -> N
 where
     N: for<'a> TryFrom<&'a str>,
