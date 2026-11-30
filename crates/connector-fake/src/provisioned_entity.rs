@@ -56,14 +56,41 @@ impl ProvisionedTopic {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a test changes the availability of its scripted topic",
+            key = "one fake provisioned topic",
+            bound = "one mutex acquisition replaces the topic state"
+        )
+    )]
     pub fn set_state(&self, state: ProvisionedTopicState) {
         self.topic.lock().state = state;
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a test scripts the answer to one write",
+            key = "one fake provisioned topic",
+            bound = "one mutex acquisition arms one scripted refusal"
+        )
+    )]
     pub fn fail_next_write_as_missing(&self) {
         self.topic.lock().fail_next_write_as_missing = true;
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a test observes the current lookup and write counts",
+            key = "one fake provisioned topic",
+            bound = "one mutex acquisition copies the two counters"
+        )
+    )]
     pub fn attempts(&self) -> ProvisionedTopicAttempts {
         self.topic.lock().attempts
     }
