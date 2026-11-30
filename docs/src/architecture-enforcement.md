@@ -227,8 +227,12 @@ after the caller's own flags:
   carry into every recipe that compiles on the nightly: Miri, and the tooling workspace's builds,
   tests, documentation tests and Clippy lane.
 - The analysis runner adds its `configuration::TOOLCHAIN_RUSTFLAGS` to the `RUSTFLAGS`, or the
-  `CARGO_ENCODED_RUSTFLAGS` a caller set, of every Cargo command it starts. The dependencies compile
-  with these, because the workspace wrapper hands only workspace crates to the driver.
+  `CARGO_ENCODED_RUSTFLAGS` a caller set, of every Cargo command it starts on the nightly. The
+  dependencies compile with these, because the workspace wrapper hands only workspace crates to the
+  driver. A command that selects its own compiler receives the caller's flags without them: a `just`
+  recipe the cache qualification runs adds them to its nightly compilations itself and leaves its
+  stable ones the caller's flags, and a nested runner selects them once, so it keeps the identity of
+  the runner that started it.
 - The driver passes it for every crate it analyzes, the contract fixtures the runner compiles
   without Cargo included, so the analysis checks the code with the product compiler's solver.
 - `scripts/native_coverage.py` declares it as `NIGHTLY_RUSTFLAGS` and starts the instrumented build

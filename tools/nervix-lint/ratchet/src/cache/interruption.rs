@@ -86,7 +86,7 @@ pub fn qualify(root: &Path, target: &Path, directory: &Path) -> Result<Interrupt
         .args(["--fixture-mode", "ordinary", "--recompile", "--output"])
         .arg(&output)
         .current_dir(root)
-        .envs(&runner.environment)
+        .envs(&runner.caller_environment)
         .stdout(Stdio::from(stream))
         .stderr(Stdio::from(error_stream))
         .process_group(0)
