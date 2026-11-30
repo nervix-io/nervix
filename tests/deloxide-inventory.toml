@@ -5847,7 +5847,7 @@ scenario = "A RabbitMQ publisher resumes after the broker restarts and reuses it
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Queue emitter resume after an isolated RabbitMQ application restart under scheduling stress. Connection reuse is observed through broker management. The async confirmation and external driver are outside the detector."
+coverage = "Under scheduling stress: queue emitter resume after an isolated RabbitMQ application restart. Connection reuse is observed through broker management. The async confirmation and external driver are outside the detector."
 examples = 2
 feature = "tests/features/runtime/rabbitmq_emission.feature"
 id = "stress.rabbitmq-publisher-recovery"
