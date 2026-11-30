@@ -46,6 +46,7 @@ mod emitter_envelope;
 mod emitter_instances;
 mod entity_drop;
 mod entity_labels;
+mod error_arm;
 mod execution_unit;
 mod expression;
 mod http_request;
@@ -313,6 +314,10 @@ pub use emitter_instances::{
 };
 pub use entity_drop::{DiscardedWork, DiscardedWorkKind, DropReport};
 pub use entity_labels::*;
+pub use error_arm::{
+    ErrorArm, ErrorArmAction, ErrorArmActions, ErrorArmBody, ErrorArmPosition, ErrorArms,
+    ErrorArmsAlteration, ErrorArmsAlterationError, ErrorClassSelector, UnreachableErrorArm,
+};
 pub use execution_unit::{Unit, UnitIndexError, UnitKind};
 pub use expression::{
     Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator, CaseBranch, Expression,
@@ -483,9 +488,9 @@ pub use statement::{
     DescribeResource, DescribeTransaction, DescribeUdf, DescribeWindowProcessor, DomainConfig,
     DomainLifecycleCommand, DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainTick,
     DrainNode, DropModel, DropNode, DurationRounding, EmitterRetryPolicy, EndpointKind,
-    EndpointType, ErrorPolicies, GeneralErrorPolicy, IngestTimestampSource, InspectionFormat,
-    LookupQuery, MaterializedRelayState, MessageErrorPolicy, Model, ModelKind, NodeParametrization,
-    ParametrizerEviction, PartitionSeed, RelayParametrization, Relocation, RelocationMember,
+    EndpointType, GeneralErrorPolicy, IngestTimestampSource, InspectionFormat, LookupQuery,
+    MaterializedRelayState, Model, ModelKind, NodeParametrization, ParametrizerEviction,
+    PartitionSeed, RelayParametrization, Relocation, RelocationMember,
     RelocationPreferenceOverride, RelocationPreferenceStrategy, RelocationSelection,
     RelocationUnitSelection, ResolvedCodecWireFormat, ResolvedParametrization, RetryPolicy,
     ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowPlacements,

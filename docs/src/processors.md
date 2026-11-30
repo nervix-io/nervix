@@ -24,7 +24,7 @@ Model. Merely having structurally equal schemas is not enough. The relays must a
 exact parametrizer, or all be unparametrized.
 
 A domain's graph has no loops. Data never comes back to a relay it already passed: no chain of
-routes, `ON MESSAGE ERROR SEND TO` routes, `ON CORRELATION TIMEOUT SEND TO` actions and reads of a
+routes, `SEND TO` actions of error arms, `ON CORRELATION TIMEOUT SEND TO` actions and reads of a
 relay's materialized state, a generator's `USING MATERIALIZED STATE` source included, leads from a
 relay back to itself. A node never writes into a relay it reads or whose state it reads, and two
 nodes never feed each other. Nervix refuses a statement, a transaction or a restore that would
@@ -134,7 +134,6 @@ TO projected_notifications
       normalized = lower(trim(input.raw))
   WHERE output.amount > 10
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
 ```
 
 `INHERIT ALL`, `INHERIT ALL EXCEPT ...`, and explicit field lists require exact type and nullability
@@ -153,8 +152,8 @@ Every flush-based processor route declares `FLUSH EACH <duration> MAX BATCH SIZE
 `FLUSH IMMEDIATE`. The [Plexus Overview](plexus-overview.md) defines the system-owned 100 µs minimum
 batching window and its forced-flush exceptions. `FLUSH EACH` is domain-logical, while the Immediate
 minimum is physical; both start on the empty-to-buffered transition and remain independent for
-each branch. A route using `ON MESSAGE ERROR SEND TO` buffers its error records
-independently and emits them on that route's same interval or maximum batch-size boundary.
+each branch. An error arm's `SEND TO` buffers its error records independently and emits them on its
+route's same interval or maximum batch-size boundary.
 
 ## Materialized relay state
 
@@ -202,11 +201,9 @@ CREATE JUNCTION route_notifications
     INHERIT ALL
     WHERE relay_state.profiles.enabled
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   TO audit
     INHERIT ALL
-    FLUSH EACH 1s MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 1s MAX BATCH SIZE 1MiB;
 ```
 
 `DESCRIBE JUNCTION <junction>` reports the stored inputs, branch and attachment contracts, route
@@ -226,8 +223,7 @@ ALTER JUNCTION route_notifications
   ALTER MATERIALIZED STATE profiles SET REQUIRED WAIT,
   REPLACE ROUTE TO accepted
     INHERIT ALL
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG,
+    FLUSH IMMEDIATE,
   SET DETACHED;
 ```
 
@@ -245,9 +241,11 @@ Routes support `ADD ROUTE TO <relay> <full route body>`, `DROP ROUTE TO <relay>`
 `REPLACE ROUTE TO <relay> <full route body>`. Adding appends and replacing keeps the route's index.
 Multiple routes may target the same relay, so drop and replace require that their target identify
 exactly one route. A junction must retain at least one route.
+`ALTER ROUTE TO <relay>` changes the [error arms](#altering-error-arms) of one route where it
+stands.
 
-Filter, per-input `WHERE`, construction, flush, collect, and same-target message-error policy
-changes are classified dynamic and hot-applied from the published schedule. Existing input
+Filter, per-input `WHERE`, construction, flush, collect, and error arm changes that keep the same
+error relays are classified dynamic and hot-applied from the published schedule. Existing input
 collectors, buffered route output, pending materialized-state work, subscriptions, and branch-local
 processor state remain in place. Before publication, the runtime binds a complete typed plan for
 each changed processor against its installed schemas, branch contract, lookups and UDFs. Existing
@@ -276,8 +274,7 @@ CREATE DEDUPLICATOR unique_notifications
   PARAMETRIZED BY by_tenant
   TO unique_events
     INHERIT ALL
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 Deduplication state is branch-local. Duplicate details are logged at `debug` or `trace`, never at
@@ -319,18 +316,17 @@ ALTER DEDUPLICATOR unique_notifications
   SET FILTER WHERE input.active,
   REPLACE ROUTE TO unique_events
     INHERIT ALL
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
-The deduplicator-specific operations are `SET DEDUPLICATE ON <expr>, ...` and
-`SET MAX TIME <duration>`. It also supports the junction-style input, collection, filter,
-attachment, parametrization, materialized-state, and route operations described above. A processor must
-retain at least one input and one route. Duplicate materialized dependencies are rejected, and
+The deduplicator-specific operations are `SET DEDUPLICATE ON <expr>, ...` and `SET MAX TIME
+<duration>`. It also supports the junction-style input, collection, filter, attachment,
+parametrization, materialized-state, route, and error arm operations described above. A processor
+must retain at least one input and one route. Duplicate materialized dependencies are rejected, and
 drop/replace route operations require a unique target when multiple routes use the same relay.
 
-Changing only `MAX TIME`, filters, per-input `WHERE`, collection, route construction/flush, or a
-same-target message-error policy is dynamic. Changing the deduplication expressions is an
+Changing only `MAX TIME`, filters, per-input `WHERE`, collection, route construction/flush, or error
+arms that keep the same error relays is dynamic. Changing the deduplication expressions is an
 entity-pause operation: Nervix gates and drains the input relays, stops the old task, purges its
 branch-local and persisted deduplication keyspace, then starts the replacement. Input/route
 topology, attachment, parametrization, dependencies, and changed error-route targets also use entity
@@ -350,8 +346,7 @@ CREATE REORDERER ordered_notifications
   PARAMETRIZED BY by_tenant
   TO ordered_events
     INHERIT ALL
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 Ordering buffers and maximum-time release are independent per branch.
@@ -370,9 +365,9 @@ ALTER REORDERER ordered_notifications
 ```
 
 `SET BY <expr>, ...` replaces the complete ordering expression list. `SET MAX TIME <duration>`
-changes only the maximum holding time. The shared input, filter, route, materialized-state,
-attachment, and parametrization operations have the same validation and ordering semantics as
-deduplicators and junctions.
+changes only the maximum holding time. The shared input, filter, route, error arm,
+materialized-state, attachment, and parametrization operations have the same validation and ordering
+semantics as deduplicators and junctions.
 
 `MAX TIME` and the shared expression/configuration-only aspects are dynamic. Changing `BY` uses
 entity pause: the old ordering buffers are force-flushed while the input relays are gated, then the
@@ -463,8 +458,7 @@ CREATE WINDOW PROCESSOR latency_windows
         minimum = MIN(input.latency),
         maximum = MAX(input.latency),
         tenant = FIRST(input.tenant)
-    WHERE output.count > 0
-    ON MESSAGE ERROR LOG;
+    WHERE output.count > 0;
 ```
 
 Aggregate calls may participate in larger scalar expressions and combine with constants. Route
@@ -606,8 +600,7 @@ CREATE INFERENCER score_events
   TO scores
     SET tenant = branch.tenant,
         score = score
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 Every required route-output field is explicit. The source input is not implicitly inherited.
@@ -617,7 +610,7 @@ Shape a fixed sequence to the model's exact input dimensions with the
 `ARRAY<F32, 6>` field maps to `DENSE TENSOR<F32>[2, 3]` with
 `list_reshape(input.sequence, 2, 3)`. `INPUTS` accepts shape operations checked when the
 statement is applied. Put conversions or arithmetic that can fail for a message in an upstream
-route with an `ON MESSAGE ERROR` policy. The final tensor field must be required and have the
+route with an `ON EVALUATION ERROR` arm. The final tensor field must be required and have the
 model's exact `F32` element type.
 
 `USING RESOURCE` requires `VERSION <n>` or `VERSION LATEST`. The inferencer loads the model file
@@ -680,7 +673,7 @@ The tensor declarations select one of two execution modes:
   acknowledges them negatively.
 
 In both modes, a message whose `INPUTS` evaluation fails, or whose mapped values do not form the
-declared tensors, fails alone. A message that fails alone reaches each route's `ON MESSAGE ERROR`
+declared tensors, fails alone. A message that fails alone is offered to each route's error arms
 with a value-free diagnostic, and the messages around it are delivered.
 
 Model calls run on the node's bounded extension workers. A full extension class holds the admitted
@@ -714,7 +707,7 @@ CREATE INFERENCER running_total
   }
   OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
   PARAMETRIZED BY by_tenant
-  TO scores SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+  TO scores SET score = score FLUSH IMMEDIATE;
 ```
 
 `INITIAL ZEROS` initializes every element to zero. `INITIAL [1 AS F32, 10 AS F32]` supplies a
@@ -876,7 +869,6 @@ CREATE WASM PROCESSOR normalize_events
     SET tenant = tenant,
         normalized = normalized
     WHERE output.normalized != ""
-    ON MESSAGE ERROR LOG
   ON REJECTED STATE PRESERVE
   ON GLOBAL ERROR LOG;
 ```
@@ -1001,8 +993,7 @@ CREATE CORRELATOR correlate_orders
     SET order_id = left.order_id,
         amount = right.amount,
         label = concat("paid:", output.amount AS STRING)
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 Relays on each side share one declared schema; left and right schemas may differ. Correlators reject
@@ -1051,8 +1042,7 @@ CREATE REINGESTOR repartition_events
     PARAMETRIZED BY by_user
     SET tenant = message.tenant,
         user_id = message.user_id
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 Creation and alteration reject a matching name and identify the parametrization and both relays.
@@ -1081,12 +1071,11 @@ ALTER REINGESTOR repartition_events
     PARAMETRIZED BY by_user
     SET tenant = message.tenant,
         user_id = message.user_id
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
-The input, collection, filter, attachment, and materialized-state forms are the same as for
-junctions. Parametrization is set on each route. Added and replaced routes declare
+The input, collection, filter, attachment, materialized-state, and error arm forms are the same as
+for junctions. Parametrization is set on each route. Added and replaced routes declare
 `PARAMETRIZED BY <parametrizer> SET ...` or `UNPARAMETRIZED` for their destination.
 
 Every reingestor change uses entity pause because inputs, route construction, attachment, and
@@ -1112,8 +1101,7 @@ CREATE GENERATOR synth_notifications
   TO generated_notifications
     SET user_id = relay_state.notifications.user_id,
         amount = relay_state.notifications.amount
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 The first occurrence is immediate. Later occurrences remain anchored to the declared `EACH`
@@ -1124,8 +1112,9 @@ execution snapshot taken after the materialized-state read.
 ### Altering Generators
 
 `ALTER GENERATOR` supports `SET MATERIALIZED STATE <relay>`, `SET EACH <duration>`,
-`SET PARAMETRIZED BY <parametrizer>`, `SET UNPARAMETRIZED`, and the ordered `ADD ROUTE`, `DROP ROUTE`, and
-`REPLACE ROUTE` operations:
+`SET PARAMETRIZED BY <parametrizer>`, `SET UNPARAMETRIZED`, the ordered `ADD ROUTE`, `DROP ROUTE`,
+and `REPLACE ROUTE` operations, and the [error arm](#altering-error-arms) changes of `ALTER ROUTE
+TO`:
 
 ```plexus
 ALTER GENERATOR synth_notifications
@@ -1133,8 +1122,7 @@ ALTER GENERATOR synth_notifications
   REPLACE ROUTE TO generated_notifications
     SET user_id = relay_state.notifications.user_id,
         amount = relay_state.notifications.amount
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 Generator route bodies remain set-only and must contain at least one `SET` assignment. Drop and
@@ -1154,11 +1142,63 @@ before the replacement starts.
 [Errors And Diagnostics](./errors-and-diagnostics.md) owns the typed failure and structured
 message-error model; this section defines the route behavior and available expressions.
 
-`ON MESSAGE ERROR` terminates each route. `SEND TO` constructs an error relay record with ordered
-`SET` assignments:
+When an operation fails for one row, the row's error is offered to the **error arms** its route
+writes after its construction and flush:
 
 ```plexus,ignore
-ON MESSAGE ERROR SEND TO processing_errors
+TO order_totals
+  SET total = input.price * input.quantity
+  FLUSH IMMEDIATE
+  ON EVALUATION ERROR
+    SEND TO bad_orders SET reason = error.message, order_id = input.order_id
+  ON REFUSED ERROR WHERE error.external_code = '23505' DROP
+  ON REJECTED ERROR LOG RETHROW
+```
+
+An arm is `ON <class> ERROR [WHERE <condition>] <action> … [RETHROW]`:
+
+- `<class>` is one of the [error classes](./errors-and-diagnostics.md#the-message-error-record),
+  such as `EVALUATION` or `DESTINATION LIMIT`, a group of them, `REJECTED` or `FAILED`, or `ANY`. A
+  class covers the classes that refine it, so `LIMIT` covers `DESTINATION LIMIT`. Every arm writes
+  its class.
+- `WHERE` takes a condition over what the arm reads. It holds when it is true; a condition that is
+  false or null does not hold.
+- The actions run in the order the arm writes them. `SEND TO <relay> SET …` constructs a record and
+  sends it to an error relay, and an arm may send several. `LOG` reports the error as a runtime
+  event and a warning. `DROP` does nothing more.
+- `RETHROW` ends the arm and leaves the row failed. It may stand alone. An arm with neither an
+  action nor `RETHROW` is refused.
+
+Arms are tried from top to bottom. The first whose class covers the error's class and whose `WHERE`
+holds handles the error, and no other arm of the route runs. An arm that can never run, because an
+arm above it has no `WHERE` and covers every class it covers, is refused when the statement is
+applied: `ON LIMIT ERROR …` below `ON REJECTED ERROR …`, for example.
+
+How the error ends decides what the row's source is told:
+
+| The error | The row |
+| --- | --- |
+| An arm handles it and ends normally | Acknowledged, once every record the arm sends is accepted by its relay |
+| An arm handles it and ends with `RETHROW` | Not acknowledged, with the error's message as the reason |
+| No arm handles it, or the route writes none | Reported as `LOG` reports it, and not acknowledged, with the error's message as the reason |
+| The arm itself fails: its `WHERE` cannot be evaluated, or a record it sends cannot be constructed or is refused | The failure is reported as a runtime event and the row is not acknowledged, with that failure as the reason. What the arm sent before it failed stays sent, and no other arm is tried |
+
+No arm is added that a route does not write, so dropping a row is always a written choice. `RETHROW`
+reports nothing by itself: a route that expects failures at a high rate returns them to its source
+without an event and a warning for each row, and an arm that should report them as well writes
+`LOG RETHROW`. [`nervix_message_errors_total`](./metrics-and-observability.md) counts every error by
+class, whatever handles it.
+
+An error in a processor's or reingestor's input `WHERE` or `FILTER WHERE`, or in admitting a row to
+a window, comes before any route and is offered to no arm: it is reported as `LOG` reports it, and
+the row is not acknowledged. An ingestor offers such an error to the arms of every route, and an
+emitter to its own. A failure that names a batch and no row of it is offered to no arm either; the
+node's general or global error policy handles it.
+
+`SEND TO` constructs its record with ordered `SET` assignments:
+
+```plexus,ignore
+ON ANY ERROR SEND TO processing_errors
 SET error_reference = error.reference,
     error_class = error.class,
     failed_node = error.node,
@@ -1173,14 +1213,53 @@ SET error_reference = error.reference,
 classes](./errors-and-diagnostics.md#the-message-error-record), `error.node` and `error.node_kind`
 name the node whose route failed, and `error.external_code`, when an outside system refused the
 row with a code of its own such as a PostgreSQL SQLSTATE, holds that code and is null otherwise.
-`partial_output` is an all-optional view of the failed route output. Eligible
-handlers may also read the original `input` (or correlator `left` and `right`) and the exact
-`relay_state` snapshot. Error routes preserve the branch in which the failed operation executed and
-never construct a new key. Error-route assignments run through the same typed expression VM as
-ordinary `SET`, so deterministic scalar functions, casts, unary expressions, binary expressions,
-and ordered reads of earlier error-record assignments are supported. Window aggregates and
-side-effect functions are not available in error construction.
+`partial_output` is an all-optional view of the failed route output. An arm may also read the
+original `input` (or correlator `left` and `right`; a generator and a window offer none) and the
+exact `relay_state` snapshot. Its `WHERE` and the `SET` of each `SEND TO` read the same scopes, and
+both name the scope of every field. Error records preserve the branch in which the failed operation
+executed and never construct a new key. The condition and the assignments run through the same typed
+expression VM as ordinary `WHERE` and `SET`, so deterministic scalar functions, casts, unary
+expressions and binary expressions are supported, and an assignment may read the error-record
+assignments before it. Window aggregates and side-effect functions are not available in an error
+arm.
 
 The error relay must declare the same exact parametrizer as the source route, or be unparametrized
 when the source is unparametrized. A rejected binding identifies the node, source route, error relay,
 and both parametrizers.
+
+### Altering Error Arms
+
+A route's arms are numbered from 1 in written order, separately for each route, and `DESCRIBE` shows
+every arm with its number; a generator, which has no `DESCRIBE`, lists its arms in that order in
+`SHOW CREATE GENERATOR`. `ALTER JUNCTION`, `ALTER DEDUPLICATOR`, `ALTER REORDERER`, `ALTER
+REINGESTOR`, `ALTER GENERATOR` and the ingestors' `ALTER` change them inside `ALTER ROUTE TO
+<relay>`, and an emitter's `ALTER` changes the emitter's one list directly:
+
+| Change | Result |
+| --- | --- |
+| `ADD <arm>` | The arm is appended |
+| `ADD <arm> AT <n>` | The arm is inserted at position `n`, and the arms from `n` on move down |
+| `DROP ON ERROR <n>` | The arm at position `n` is removed, and the arms below it move up |
+| `REPLACE ON ERROR <n> <arm>` | The arm replaces the one at position `n` |
+| `SET <arm> …` | The complete list the operation writes replaces the route's list |
+| `DROP ON ERROR` | Every arm is removed |
+
+```plexus,ignore
+ALTER JUNCTION total_orders
+  ALTER ROUTE TO order_totals ADD ON LIMIT ERROR DROP AT 1,
+  ALTER ROUTE TO order_totals REPLACE ON ERROR 2
+    ON EVALUATION ERROR SEND TO bad_orders SET reason = error.message, order_id = input.order_id;
+```
+
+Operations apply in written order, so each position counts the arms as the operations before it left
+them. A position outside the list, removing a list that is empty, and a route that does not exist or
+is not the only one to its relay are refused. The resulting list is validated exactly as the
+`CREATE` that writes it would be, so a change that leaves an arm unreachable is refused too. Window
+processors, correlators, inferencers and WASM processors have no `ALTER`; their arms change by
+dropping and creating the processor in one transaction.
+
+On a junction, deduplicator or reorderer, a change of arms that sends to the same set of relays is
+dynamic: the next row that fails is offered to the new list, and nothing is paused. A change of that
+set is an entity pause, as is every change of an ingestor, a reingestor, a generator or an emitter.
+A row that failed under the preceding list is handled by it, and records its arms had buffered are
+delivered.

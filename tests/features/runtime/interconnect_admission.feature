@@ -28,12 +28,10 @@ Feature: Interconnect relay admission
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP NOW
-        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """
     Given the active domain is "runnable_{{test_id}}"
@@ -53,12 +51,10 @@ Feature: Interconnect relay admission
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP NOW
-        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 100.0;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -124,19 +120,16 @@ Feature: Interconnect relay admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO input INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR runnable_ingestor
         FROM runnable_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO input INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -201,12 +194,10 @@ Feature: Interconnect relay admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO input INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -280,23 +271,19 @@ Feature: Interconnect relay admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO active_events INHERIT ALL PARAMETRIZED BY by_active_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR idle_ingestor
         FROM idle_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO idle_events INHERIT ALL PARAMETRIZED BY by_idle_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER active_output FROM active_events
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER idle_output FROM idle_events
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -370,19 +357,16 @@ Feature: Interconnect relay admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR idle_ingestor
         FROM idle_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM events
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH EACH 8s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH EACH 8s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -470,12 +454,10 @@ Feature: Interconnect relay admission
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER output FROM events
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When these Plexus statements are executed through the client on node "node-1"
@@ -550,12 +532,10 @@ Feature: Interconnect relay admission
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER output FROM events
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When these Plexus statements are executed through the client on node "node-1"
@@ -621,12 +601,10 @@ Feature: Interconnect relay admission
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER output FROM events
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When these Plexus statements are executed through the client on node "node-1"
@@ -691,13 +669,11 @@ Feature: Interconnect relay admission
           MODE ACK SEQUENTIAL ACK TIMEOUT 500ms RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications
         TO kafka_main TOPIC 'held_admission_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed on the leader node
@@ -758,12 +734,10 @@ Feature: Interconnect relay admission
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When these Plexus commands are executed through the client on node "node-1"

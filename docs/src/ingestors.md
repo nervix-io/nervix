@@ -23,7 +23,6 @@ CREATE IF NOT EXISTS KAFKA TOPIC INGESTOR kafka_notifications
     PARAMETRIZED BY by_user
     SET user_id = message.user_id
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -58,8 +57,8 @@ its `from:` line, such as `from: KAFKA TOPIC kafka_main TOPIC 'Orders'`. The fol
 `options: OFFSET BY CONSUMER GROUP 'Readers' START AT LATEST INSTANCES 1`, `mode: NO ACK`, and
 `quiesce: SUSPEND`.
 The shared [inspection block](connector-contract.md#shared-entity-presentation) then reports its
-envelope, batching, output flush policies and error policies. `SHOW INGESTORS` prints the pair
-alone, such as `from=KAFKA TOPIC`.
+envelope, batching, output flush policies, general error policy and every route's numbered error
+arms. `SHOW INGESTORS` prints the pair alone, such as `from=KAFKA TOPIC`.
 
 A connector that verifies a provisioned input checks it before reading. If the input is missing,
 `DESCRIBE INGESTOR` names it and shows a misconfiguration. See
@@ -73,7 +72,7 @@ Every ingestor defines:
   batches carry
 - a route-local outgoing parametrization
 - a flush policy for every destination relay
-- a message error policy for every destination relay
+- the error arms of every destination relay, when it handles errors of its rows
 - the timestamp source
 - the connector and entity it reads, and the ingestor body that follows `FROM`
 - the delivery mode
@@ -82,11 +81,12 @@ Every ingestor defines:
 
 `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or `FLUSH IMMEDIATE` is required after every `TO
 <relay>`. The [Plexus Overview](plexus-overview.md) defines the system-owned 100 µs minimum batching
-window for `FLUSH IMMEDIATE`. It has no size boundary. Every route also requires its own
-`ON MESSAGE ERROR <policy>`. Each route buffers and handles message-specific construction failures
-independently. `ON MESSAGE ERROR SEND TO` uses that same route's interval and maximum batch-size
-boundaries for error-record delivery. `ON GENERAL ERROR` remains node-level because it handles
-ingestor or transport failures that are not tied to one message or output route.
+window for `FLUSH IMMEDIATE`. It has no size boundary. Every route handles the errors of its rows
+with its own [error arms](processors.md#message-errors), and a route that writes none has every
+error reported and its row refused. Each route buffers and handles message-specific construction
+failures independently. The `SEND TO` of an arm uses that same route's interval and maximum
+batch-size boundaries for error-record delivery. `ON GENERAL ERROR` remains node-level because it
+handles ingestor or transport failures that are not tied to one message or output route.
 
 `MAX BATCH SIZE` counts logical Arrow value, offset, and validity bytes. It excludes unused Arrow
 buffer capacity and object overhead. In delivery modes, `MAX <n>` bounds the in-flight window of
@@ -132,8 +132,8 @@ from delivery and observation time throughout the graph. The 5 ms idle close and
 `FLUSH IMMEDIATE` 100 µs minimum are physical monotonic waits. `FLUSH EACH` and paced admission use
 domain-logical time. See [Domains And Time](domains-and-time.md#ingestion-timestamps).
 For a decoded group, timestamp selection and paced admission operate on Arrow columns. The group
-keeps admitted rows together; each rejected or missing event timestamp follows the ingestor route's
-`ON MESSAGE ERROR` policy with class `validation` and operation `admit`, preserving that row's ACK
+keeps admitted rows together; each rejected or missing event timestamp is offered to the ingestor
+route's error arms with class `validation` and operation `admit`, preserving that row's ACK
 and ingestor metadata. A batch containing both kinds can therefore deliver its accepted rows while
 its rejected rows reach the configured error route.
 
@@ -224,7 +224,7 @@ CREATE KAFKA TOPIC INGESTOR orders FROM broker TOPIC 'orders' OFFSET BY DOMAIN
     RATE LIMIT 16MiB OF payload.bytes PER 1s BURST 64MiB
     ON QUIESCE SUSPEND
     DECODE USING orders_codec
-    TO order_events UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+    TO order_events UNPARAMETRIZED FLUSH IMMEDIATE
     ON GENERAL ERROR LOG;
 ```
 
@@ -354,6 +354,7 @@ ALTER <CONNECTOR> <ENTITY> INGESTOR <ingestor>
   | DROP ROUTE TO <relay>
   | REPLACE ROUTE TO <relay> <full ingestor route body>
   | ALTER ROUTE TO <relay> <construction change>
+  | ALTER ROUTE TO <relay> <error arm change>
   | SET GENERAL ERROR IGNORE
   | SET GENERAL ERROR LOG
   [, ...];
@@ -413,6 +414,8 @@ change one part of the stored body and keep the rest of it as it was:
   `DROP WHERE` replace and remove the route's filter. A route the ingestor does not write, or
   writes more than once, is refused, and so is a `DROP` of a part the route does not write, such
   as ``the construction writes no assignment to `note` ``.
+- `ALTER ROUTE TO <relay>` also changes the route's error arms by position, with the changes
+  [Altering Error Arms](processors.md#altering-error-arms) defines.
 
 An option, mode or quiesce mode whose pairing with the rest of the body the entity does not keep
 is refused once every operation of the statement has applied, by the registry check every
@@ -716,7 +719,6 @@ CREATE IF NOT EXISTS HTTP ENDPOINT INGESTOR notifications_in
     WHERE output.tenant = 'acme'
     PARAMETRIZED BY by_tenant SET tenant = message.tenant
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -770,7 +772,7 @@ General notes:
 - a message whose connector hands over a value its field's declared type cannot hold, such as a
   `RABBITMQ QUEUE` AMQP timestamp after 2262-04-11 or a `KAFKA TOPIC` record timestamp before
   1677-09-21 or after 2262-04-11, is refused once `FILTER WHERE` keeps it, wherever a route or
-  `TIMESTAMP AT` reads that field: every route's `ON MESSAGE ERROR` policy receives a message error
+  `TIMESTAMP AT` reads that field: every route's error arms receive a message error
   with class `validation` and operation `admit` that names `metadata.<field>` and describes the
   value. The field never reads as null for it, and a field no program reads refuses nothing. An
   `SQS QUEUE` system attribute out of range fails the read instead, as its reference states
@@ -821,7 +823,7 @@ body to measure it. For example:
 ```plexus,ignore
 FILTER WHERE payload.bytes > (1024 AS U64)
 TO measured INHERIT ALL SET size = payload.bytes
-  UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  UNPARAMETRIZED FLUSH IMMEDIATE
 ```
 
 `CREATE` and `ALTER` refuse an undeclared payload field, naming the entity and its declared fields.
@@ -886,8 +888,8 @@ lowercase: `read_header("x-tenant")` finds the field an HTTP peer sent as `X-Ten
 `read_header("X-Tenant")` finds nothing. Every other ingestor matches a name exactly, letter case
 included.
 
-The same captured ingestor envelope remains available while a supported ingestor constructs an
-`ON MESSAGE ERROR SEND TO` record, so its error-route `SET` may also call `read_header` and
+The same captured ingestor envelope remains available to the error arms of a supported ingestor, so
+an arm's `WHERE` and the `SET` of its `SEND TO` may also call `read_header` and
 `read_headers`.
 
 Header values are non-sensitive strings and do not propagate through relays unless explicitly
@@ -930,9 +932,9 @@ Transport-specific schemes and keys:
 - `NATS`: use `tls://...` in `addr`. Nervix trusts the platform's native roots, or only `tls_ca_file` when it is set, and presents `tls_cert_file` with `tls_key_file` as its client certificate; a `nats://` address uses TLS only when the server requires it. See [NATS](#nats).
 - `PULSAR`: use `pulsar+ssl://...` in `addr`. Nervix honors `tls_ca_file`, presents `tls_cert_file` with `tls_key_file` as its client certificate, and honors optional `tls_allow_insecure_connection` plus `tls_hostname_verification_enabled`, all of which `CREATE PULSAR CLIENT` refuses with a plaintext `pulsar://...` address; see [Pulsar](#pulsar).
 - `RABBITMQ`: use `amqps://...` in `addr`. Nervix honors `tls_ca_file` and presents `tls_cert_file` with `tls_key_file` as its client certificate; see [RabbitMQ](#rabbitmq).
-- `REDIS`: use `rediss://...` in `addr`. Nervix trusts the host's trust store, or only
-  `tls_ca_file` when it is set, and presents `tls_cert_file` with `tls_key_file` as its client
-  certificate. A plaintext `redis://` address reads none of the three files; see
+- `REDIS`: use `rediss://...` or `valkeys://...` in `addr`. Nervix trusts the host's trust store, or
+  only `tls_ca_file` when it is set, and presents `tls_cert_file` with `tls_key_file` as its client
+  certificate. A plaintext `redis://` or `valkey://` address reads none of the three files; see
   [Redis Pub/Sub](#redis-pubsub).
 - `SQS`: use an `https://...` `endpoint`. Nervix trusts the platform's native roots, or only
   `tls_ca_file` when it is set, so a CA file written for an SQS-compatible local or test endpoint
@@ -1050,7 +1052,6 @@ CREATE CLIENT PRODUCER INGESTOR orders_in
     SET amount_cents = input.amount * 100
     PARAMETRIZED BY by_region SET region = message.region
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -1060,7 +1061,7 @@ CREATE CLIENT PRODUCER INGESTOR <name>
   FROM SCHEMA <schema>
   MODE <mode>
   ON QUIESCE <quiesce>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -1115,7 +1116,7 @@ Every clause is required and there are no defaults:
   `suspended`, and the producer keeps them to send again once admission reopens.
 
 Timestamp selection, `FILTER WHERE`, route construction, `WHERE`, branch construction, route
-`FLUSH`, `ON MESSAGE ERROR`, and `ON GENERAL ERROR` behave as for every ingestor; `message` and
+`FLUSH`, error arms, and `ON GENERAL ERROR` behave as for every ingestor; `message` and
 `input` read the submitted row. `metadata.user` is the opening session's authenticated user name,
 shared by every row of every batch that producer submits. It is a `STRING` field with the metadata
 namespace's optional type, and an authenticated producer always supplies it. The name is canonical
@@ -1162,10 +1163,11 @@ acknowledging emitter resolves its rows at its own success boundary, such as the
 headers of an HTTP emitter. The defects of an invalid batch are `malformed`, `unexpected message`,
 `compressed`, `schema mismatch`, `not one batch`, `too many rows`, `too large`, and `invalid data`.
 
-A row that fails on a route of an admitted batch is handled by that route's `ON MESSAGE ERROR`
-policy exactly as for any other ingestor: `IGNORE` acknowledges it, `LOG` negatively acknowledges
-it, so its batch fails processing as `rejected`, and `SEND TO` acknowledges it once its error record
-is published to the error relay. The other rows of the batch are processed either way.
+A row that fails on a route of an admitted batch is handled by that route's error arms exactly as
+for any other ingestor: an arm that ends normally acknowledges it, once every record it sends is
+published to its error relay, and a row that is rethrown or that no arm handles is negatively
+acknowledged, so its batch fails processing as `rejected`. The other rows of the batch are processed
+either way.
 
 Only `suspended` and `busy` are temporary: sending the same batch again on the same producer may
 succeed, and the Rust client does so on the declared backoff. Every other outcome is final for that
@@ -1198,9 +1200,9 @@ producer is ended as a protocol violation; the batches it already submitted stil
 outcomes.
 
 A producer stays attached while the ingestor's endpoint contract holds. The contract is the
-ingestor as producers see it — its input schema, mode, timestamp, filter, routes, error policies,
-and the parametrizations its routes construct — without the routes' `FLUSH` cadence. The server
-ends a producer, as the last event about it, with one of these reasons:
+ingestor as producers see it — its input schema, mode, timestamp, filter, routes, error arms,
+general error policy, and the parametrizations its routes construct — without the routes' `FLUSH`
+cadence. The server ends a producer, as the last event about it, with one of these reasons:
 
 | Reason | When |
 | --- | --- |
@@ -1309,7 +1311,7 @@ CREATE HTTP REQUEST INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -1380,7 +1382,7 @@ CREATE HTTP REQUEST INGESTOR order_status_poll
     SET http_status = metadata.status,
         polled_at = metadata.polled_at,
         request_id = read_header('x-request-id')
-  UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -1590,7 +1592,7 @@ CREATE KAFKA TOPIC INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -1645,13 +1647,13 @@ unavailable timestamp cannot satisfy `TIMESTAMP AT metadata.timestamp`; it never
 2262-04-11, which no `DATETIME` holds, such as microseconds a producer wrote where Kafka specifies
 milliseconds, keeps its record. Wherever a route or `TIMESTAMP AT` reads `metadata.timestamp`, the
 record is refused with a `validation` message error of operation `admit` that names the field and
-those milliseconds. Under an acknowledged mode, send each such route's `ON MESSAGE ERROR` to a
-relay: `LOG` negatively acknowledges the record, so the ingestor reads it again before any later
-record. `metadata.timestamp_type` still reads its kind, and an ingestor that reads neither field
-ingests the record like any other. A topic whose `message.timestamp.after.max.ms` is shorter than
-such a timestamp's distance from the broker's clock refuses the record when it is produced, so it
-never reaches an ingestor; the setting's default in Kafka 3.9 is 9223372036854775807, which accepts
-it.
+those milliseconds. Under an acknowledged mode, handle it with an `ON VALIDATION ERROR` arm of each
+such route, such as one that sends it to a relay: a record no arm handles is negatively
+acknowledged, so the ingestor reads it again before any later record. `metadata.timestamp_type`
+still reads its kind, and an ingestor that reads neither field ingests the record like any other. A
+topic whose `message.timestamp.after.max.ms` is shorter than such a timestamp's distance from the
+broker's clock refuses the record when it is produced, so it never reaches an ingestor; the
+setting's default in Kafka 3.9 is 9223372036854775807, which accepts it.
 
 A null Kafka value is a tombstone and reaches the codec as an empty payload with
 `metadata.tombstone = true`. An empty non-null value has `metadata.tombstone = false`. The codec
@@ -1837,7 +1839,7 @@ CREATE PULSAR TOPIC INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -2114,7 +2116,7 @@ CREATE RABBITMQ QUEUE INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -2287,7 +2289,7 @@ CREATE REDIS PUBSUB INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -2375,15 +2377,21 @@ asynchronous DNS resolver on initial subscribe and every resume after a disconne
 consume a pooled command connection. DNS and connection failures follow the ingestor's existing
 retry cadence; Redis Pub/Sub does not replay messages missed while disconnected.
 
-For `rediss://`, TLS verifies the original hostname. It trusts the host's trust store, or only
-the certificates in `tls_ca_file` when the client sets it, and presents `tls_cert_file` with
-`tls_key_file` as its client certificate. A plaintext `redis://` address reads none of these
-files. The subscription and an emitter's command connections build TLS separately, and they
-differ in one case: when part of the host's trust store cannot be read, such as an unreadable file
-or a malformed certificate, the subscription logs a warning and trusts the certificates it could
-read, while every command connection fails to open. `CREATE REDIS CLIENT` accepts an address with
-the driver's `#insecure` fragment, but neither the subscription nor a command connection connects
-with it; each reports the failure as its transient error and retries on its policy.
+The subscription and an emitter's command connections of one client reach the server the same way.
+For `rediss://`, or `valkeys://`, TLS verifies the original hostname and negotiates only the
+algorithms the cluster's [outward TLS policy](cryptography.md#outward-tls-policy) allows when the
+connection opens. It trusts the host's trust store, or only the certificates in `tls_ca_file` when
+the client sets it, and presents `tls_cert_file` with `tls_key_file` as its client certificate.
+These files are read once, when the ingestor or the pool opens; one that cannot be read or used keeps
+it from opening, and its transient error says what is wrong. A plaintext `redis://` or `valkey://`
+address reads none of them. Without `tls_ca_file`, an ingestor reads the host's trust store once, when
+it opens, and the pool reads it again for each command connection. A certificate added to the store or
+withdrawn from it therefore counts from the next command connection on, and for a subscription from
+the next time its ingestor starts. When part of the store cannot be read, such as an unreadable file
+or a malformed certificate, Nervix logs a warning and trusts the certificates it could read.
+`CREATE REDIS CLIENT` accepts an address with the driver's `#insecure` fragment, but no connection is
+opened with it; the ingestor and the emitter each report the refusal as their transient error and
+retry on their policy.
 
 A Redis ingestor's client must set `subscription_buffer_messages` and `idle_timeout_ms` in its
 `CONFIG`; neither key has an implicit default. The message capacity bounds read-ahead separately
@@ -2393,7 +2401,7 @@ For example, choose `'subscription_buffer_messages' = '1024'` and `'idle_timeout
 for a 1,024-message handoff and a 30-second idle interval. A full message handoff stops TCP reads;
 quiesced intake still applies its declared `BUFFER` overflow policy or counts the messages `DROP`
 discards. Malformed capacity values are refused at CREATE CLIENT, including after template
-rendering. The ingestor still requires both keys when its plan is built. This handoff applies TCP
+rendering. The ingestor still requires both keys when it opens. This handoff applies TCP
 backpressure when full; it does not discard a message to make room. Redis Pub/Sub still offers no
 replay or delivery acknowledgement, so neither buffer recovers messages missed during a disconnect.
 
@@ -2426,7 +2434,7 @@ CREATE MQTT TOPIC INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -2726,7 +2734,7 @@ CREATE NATS SUBJECT INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -2815,7 +2823,7 @@ CREATE NATS STREAM INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -2894,7 +2902,7 @@ publication and can supply `TIMESTAMP AT metadata.timestamp`. A stream delivery'
 is the server's `$JS.ACK` acknowledgement subject. Header reads preserve the received order.
 Delivery metadata is decoded only where a program reads it. A malformed requested field, a
 nonpositive sequence or delivery count, or a timestamp outside Nervix's signed Unix-nanosecond
-range refuses that row through `ON MESSAGE ERROR`, after `FILTER WHERE` and before event-time
+range refuses that row through every route's error arms, after `FILTER WHERE` and before event-time
 selection; none becomes a null or a zero. Unread metadata does not change settlement through the
 delivery's opaque acknowledgement subject. Buffering retains each field's typed value or failure.
 
@@ -2918,7 +2926,7 @@ CREATE ZEROMQ PULL INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -2968,7 +2976,7 @@ returned by `CREATE CLIENT` instead.
 
 Each received message contributes only frame 0 as the payload. Additional multipart frames are
 discarded; a message with no frames is skipped. A present but empty first frame is still a payload
-and follows the configured codec and message-error policy. ZeroMQ supplies neither transport
+and follows the configured codec and the routes' error arms. ZeroMQ supplies neither transport
 headers nor peer identity or a position to acknowledge.
 
 The ingestor reads no deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms` bound
@@ -3006,7 +3014,7 @@ CREATE SYSLOG LISTENER INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -3065,7 +3073,7 @@ CREATE SQS QUEUE INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -3220,7 +3228,7 @@ CREATE PROMETHEUS QUERY INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -3285,7 +3293,7 @@ CREATE PROMETHEUS QUERY INGESTOR node_up
   DECODE USING sample_codec
   TIMESTAMP AT metadata.evaluated_at
   TO samples INHERIT ALL SET evaluated_at = metadata.evaluated_at
-  UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -3470,7 +3478,7 @@ CREATE HTTP ENDPOINT INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -3512,7 +3520,7 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -3605,7 +3613,7 @@ CREATE HTTP ENDPOINT INGESTOR tenant_requests
     INHERIT ALL
     SET peer = metadata.remote_addr, query = metadata.query
     WHERE metadata.query = 'tenant=acme'
-    UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+    UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -3625,13 +3633,12 @@ CREATE HTTP ENDPOINT INGESTOR acknowledged
   FROM intake MODE ACK MAX 8 ACK TIMEOUT 5s
   ON QUIESCE REJECT RETRY AFTER 1s
   DECODE USING event_codec
-  TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+  TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
 ```
 
 | HTTP result in `MODE ACK` | `outcome` | `cause` | Meaning |
 | --- | --- | --- | --- |
-| 200 | `completed` | `none` | The payload's graph acknowledgement root completed under the declared error policies. |
+| 200 | `completed` | `none` | The payload's graph acknowledgement root completed under the declared error arms and general error policy. |
 | 400 | `processing_failed` | `rejected` | The codec or local route construction refused the input. |
 | 503 | `not_admitted` | `busy` | The response window or pause buffer is full, or the node could not unfold the payload at all: it is stopping, or the unfolding needs a charge larger than its whole memory class. A full extension class holds the payload back instead. |
 | 503 | `not_admitted` | `suspended` | Intake is quiesced, or the deadline or intake ended while the payload was still waiting to enter the graph. |
@@ -3745,7 +3752,7 @@ CREATE WEBSOCKETS CONNECTION INGESTOR <name>
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
-  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
 
@@ -3837,7 +3844,6 @@ CREATE WEBSOCKETS CONNECTION INGESTOR market_trades
         frame_type = metadata.frame_type
     UNPARAMETRIZED
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 

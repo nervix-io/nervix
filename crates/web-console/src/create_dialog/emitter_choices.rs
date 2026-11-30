@@ -17,7 +17,7 @@ use nervix_models::{EmitterBodyForm, ModelKind, NodeRef};
 use super::{
     ChoiceControl, ChoiceQuery, CreateSignals,
     emitter_draft::BodyChoice,
-    ingestor_route_draft::{AssignmentDraft, InheritDraft, MessageErrorDraft},
+    ingestor_route_draft::{AssignmentDraft, InheritDraft},
     processor_draft::StatePolicyDraft,
 };
 
@@ -165,7 +165,7 @@ impl CreateSignals {
             }
             ChoiceControl::EmitterErrorField => {
                 let relay = draft
-                    .message_error
+                    .error_arms
                     .current_relay()
                     .ok_or("Choose an error relay before its fields")?;
                 self.emitter_model_question(
@@ -212,7 +212,7 @@ impl CreateSignals {
         {
             controls.push(ChoiceControl::EmitterStateField);
         }
-        if let MessageErrorDraft::SendTo { .. } = draft.message_error {
+        if draft.error_arms.active_record().is_some() {
             controls.extend([
                 ChoiceControl::EmitterErrorRelay,
                 ChoiceControl::EmitterErrorField,
@@ -260,7 +260,7 @@ impl CreateSignals {
                 None => false,
             },
             ChoiceControl::EmitterErrorRelay => {
-                draft.message_error.current_relay().is_some_and(|relay| {
+                draft.error_arms.current_relay().is_some_and(|relay| {
                     node.kind == ModelKind::Relay && relay.as_str() == node.identifier.as_str()
                 })
             }
@@ -305,12 +305,10 @@ impl CreateSignals {
                 }
             }
             (ChoiceControl::EmitterErrorRelay, ChoiceValue::Model(node)) => {
-                draft.message_error.select_relay(&node)
+                draft.error_arms.select_relay(&node)
             }
             (ChoiceControl::EmitterErrorField, ChoiceValue::Field(field)) => {
-                if let MessageErrorDraft::SendTo { assignments, .. } = &mut draft.message_error {
-                    assignments.push(AssignmentDraft::selected(field));
-                }
+                draft.error_arms.add_assignment(field)
             }
             _ => {}
         });

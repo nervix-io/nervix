@@ -44,7 +44,6 @@ Feature: Replica catch-up of branch-keyed state
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_catch_up_filter VERSION 1
@@ -55,7 +54,6 @@ Feature: Replica catch-up of branch-keyed state
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET value = value, tenant = tenant
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
@@ -119,15 +117,14 @@ Feature: Replica catch-up of branch-keyed state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       DESCRIBE DEDUPLICATOR dedup_txns;
       """

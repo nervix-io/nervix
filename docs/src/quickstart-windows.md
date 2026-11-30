@@ -42,8 +42,7 @@ CREATE WINDOW PROCESSOR customer_order_window
         total_amount = SUM(input.amount),
         amounts = COLLECT_VEC(input.amount),
         max_amount = MAX(input.amount),
-        avg_amount = AVG(input.amount)
-  ON MESSAGE ERROR LOG;
+        avg_amount = AVG(input.amount);
 
 COMMIT;
 ```

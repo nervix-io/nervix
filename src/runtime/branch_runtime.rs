@@ -89,7 +89,7 @@ pub(super) struct BranchRuntime {
     pub(super) domain_clock: DomainClock,
     pub(super) owner: NodeUnitRef,
     pub(super) root_relay: RelayName,
-    pub(super) error_policies: ErrorPolicies,
+    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) relays: HashMap<RelayName, ConcreteRelayRuntime>,
     pub(super) materialized_states: HashMap<RelayName, MaterializedRelayStateOriginator>,
     pub(super) relay_state_epoch: Option<u64>,
@@ -193,13 +193,6 @@ impl Drop for PendingMaterializedBatch {
                 ack.no_ack(reason.clone());
             }
         }
-    }
-}
-
-pub(super) fn internal_processor_error_policies(general: GeneralErrorPolicy) -> ErrorPolicies {
-    ErrorPolicies {
-        message: MessageErrorPolicy::Log,
-        general,
     }
 }
 
@@ -740,7 +733,7 @@ impl BranchRuntime {
                 self.runtime.handle_general_error_for_acks(
                     &self.domain,
                     &self.owner.node,
-                    &self.error_policies,
+                    &self.general_error_policy,
                     batch.acks.iter(),
                     // The entrypoint's own route machinery failed, as a processor's internal error.
                     MessageErrorClass::INTERNAL,
@@ -751,7 +744,7 @@ impl BranchRuntime {
                     &self.domain,
                     self.owner.node.kind,
                     &self.owner.node.identifier,
-                    &self.error_policies,
+                    &self.general_error_policy,
                     batch.acks.iter(),
                     &error,
                 );
@@ -809,7 +802,7 @@ impl BranchRuntime {
                     &self.domain,
                     processor.kind,
                     &processor.processor,
-                    &processor.error_policies,
+                    &processor.general_error_policy,
                     batch.acks.iter(),
                     &error.change_context(RelayProcessorError::ExecutionTime),
                 );
@@ -948,7 +941,7 @@ impl IngestorRouteTask {
             self.runtime_handle.handle_general_error_for_acks(
                 &self.domain,
                 &NodeRef::new(self.template.branch.owner.node.kind, &self.ingestor),
-                &self.template.branch.error_policies,
+                &self.template.branch.general_error_policy,
                 acks.iter(),
                 // The entrypoint's own route machinery failed, as a processor's internal error.
                 MessageErrorClass::INTERNAL,
@@ -960,7 +953,7 @@ impl IngestorRouteTask {
                     &self.domain,
                     self.template.branch.owner.node.kind,
                     &self.ingestor,
-                    &self.template.branch.error_policies,
+                    &self.template.branch.general_error_policy,
                     acks.iter(),
                     error,
                 );
@@ -1681,7 +1674,7 @@ impl BranchExecutionRuntime {
             runtime_handle.handle_general_error_for_acks(
                 domain,
                 &NodeRef::new(template.owner.node.kind, ingestor),
-                &template.error_policies,
+                &template.general_error_policy,
                 acks,
                 // The entrypoint's own route machinery failed, as a processor's internal error.
                 MessageErrorClass::INTERNAL,
@@ -1692,7 +1685,7 @@ impl BranchExecutionRuntime {
                 domain,
                 template.owner.node.kind,
                 ingestor,
-                &template.error_policies,
+                &template.general_error_policy,
                 acks,
                 error,
             );
@@ -1716,7 +1709,7 @@ impl BranchExecutionRuntime {
                     domain,
                     template.owner.node.kind,
                     ingestor,
-                    &template.error_policies,
+                    &template.general_error_policy,
                     completion.acks.iter(),
                     &Report::new(error).change_context(BranchEntrypointError::DispatchTask {
                         branch: BranchScope::from(&completion.key),
@@ -2610,7 +2603,7 @@ pub(super) async fn flush_branch_junction(
         branch,
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
         output_routes,
         materialized_values,
         execution_now,
@@ -2621,7 +2614,7 @@ pub(super) async fn flush_branch_junction(
             node_kind,
             entity_kind: ModelKind::Junction,
             processor,
-            error_policies,
+            general_error_policy,
             materialized_state: ProcessorMaterializedState::Admitted(materialized_values),
             execution_now,
         },

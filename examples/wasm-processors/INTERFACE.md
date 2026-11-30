@@ -198,8 +198,8 @@ expressions such as `input.field`.
 
 Multiple tokens represent merged lineage. `acked` contains token sets consumed
 without output, `nacked` contains token sets failed directly, and
-`message_errors` contains token sets routed through `ON MESSAGE ERROR`. A token
-may be carried into multiple routed output rows or output groups, but it cannot be both
+`message_errors` contains token sets handed to the error arms of their route. A
+token may be carried into multiple routed output rows or output groups, but it cannot be both
 carried and terminally completed in one callback.
 
 Every output group must contain at least one routed output, and every generated

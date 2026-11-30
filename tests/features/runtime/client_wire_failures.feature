@@ -145,7 +145,7 @@ Feature: Client wire failure regressions
         FROM held_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING held_codec
         TO held_records INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "held_leader"
@@ -1020,7 +1020,6 @@ Feature: Client wire failure regressions
         PARAMETRIZED BY relocation_by_tenant
         SET tenant = 'tenant'
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -1032,7 +1031,7 @@ Feature: Client wire failure regressions
       """
       CREATE JUNCTION relocation_route FROM relocation_input UNPARAMETRIZED
         TO relocation_output INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CLUSTER STATUS;
       """
     Then the last cluster status owner for scheduled "junction" "relocation_route" is saved as placeholder "source_owner"
@@ -1088,7 +1087,7 @@ Feature: Client wire failure regressions
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "old_leader"
@@ -1158,7 +1157,7 @@ Feature: Client wire failure regressions
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1229,7 +1228,7 @@ Feature: Client wire failure regressions
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1290,7 +1289,7 @@ Feature: Client wire failure regressions
         FROM wire_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wire_record_codec
         TO wire_records INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1408,7 +1407,7 @@ Feature: Client wire failure regressions
         FROM wire_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wire_record_codec
         TO wire_records INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1472,7 +1471,7 @@ Feature: Client wire failure regressions
         TO wire_records
         SET tenant = message.tenant, sequence = message.sequence
         UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1558,7 +1557,7 @@ Feature: Client wire failure regressions
         TO wide_records
         SET sequence = message.sequence, note = message.note
         UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And client "subscriber" is connected to node "node-1"

@@ -17,7 +17,7 @@ Feature: Local engine and client capabilities
       CREATE HTTP ENDPOINT INGESTOR event_intake FROM intake
         MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events SET value = input.value + 1 UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observed TO events;
       START;
       """
@@ -79,11 +79,11 @@ Feature: Local engine and client capabilities
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE JUNCTION copy_slowly FROM accepted UNPARAMETRIZED
         TO delivered SET id = input.id, value = udf::slow_copy(input.value)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION output TO delivered;
       START;
       """
@@ -170,7 +170,7 @@ Feature: Local engine and client capabilities
       CREATE HTTP ENDPOINT INGESTOR wasm_input_ingestor FROM ingress
         MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wasm_input_codec
         TO wasm_input_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR stack_guest FROM wasm_input_events
         USING RESOURCE wasm_stack_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -180,7 +180,6 @@ Feature: Local engine and client capabilities
         UNPARAMETRIZED
         TO wasm_output_events
         SET value = value, note = note, untouched = untouched, note = coalesce(note, "fallback")
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION wasm_output_events_subscription TO wasm_output_events;
       START;
@@ -247,7 +246,7 @@ Feature: Local engine and client capabilities
       CREATE HTTP ENDPOINT INGESTOR wasm_input_ingestor FROM ingress
         MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wasm_input_codec
         TO wasm_input_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR reserve_guest FROM wasm_input_events
         USING RESOURCE wasm_reserve_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -257,7 +256,6 @@ Feature: Local engine and client capabilities
         UNPARAMETRIZED
         TO wasm_output_events
         SET value = value, note = note, untouched = untouched, note = coalesce(note, "fallback")
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION wasm_output_events_subscription TO wasm_output_events;
       START;

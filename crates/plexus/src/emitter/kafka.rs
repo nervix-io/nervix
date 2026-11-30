@@ -77,7 +77,7 @@ mod tests {
     fn statement(topic: &str, mode: &str) -> String {
         format!(
             "{HEAD} '{topic}' MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON \
-             MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             GENERAL ERROR LOG;"
         )
     }
 

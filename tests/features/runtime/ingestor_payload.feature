@@ -23,7 +23,7 @@ Feature: Ingestor payload facts
         FILTER WHERE payload.bytes > (9 AS U64)
         TO events INHERIT ALL SET bytes = payload.bytes, remote_ip = metadata.remote_ip
           WHERE payload.bytes < (11 AS U64)
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -63,7 +63,7 @@ Feature: Ingestor payload facts
         FILTER WHERE payload.bytes > (9 AS U64)
         TO events INHERIT ALL SET bytes = payload.bytes
           WHERE payload.bytes < (11 AS U64)
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -100,7 +100,7 @@ Feature: Ingestor payload facts
         ON QUIESCE SUSPEND TIMESTAMP NOW
         FILTER WHERE payload.rows = (2 AS U64) AND payload.bytes > (0 AS U64)
         TO events INHERIT ALL SET bytes = payload.bytes, rows = payload.rows
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -140,7 +140,7 @@ Feature: Ingestor payload facts
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         FILTER WHERE payload.bytes > (1024 AS U64)
         TO events INHERIT ALL SET bytes = payload.bytes
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;

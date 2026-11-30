@@ -28,8 +28,8 @@ use thiserror::Error;
 #[cfg(test)]
 use super::ActiveGraph;
 use super::{
-    DomainActivationPlan, EntrypointPlans, MessageErrorRouteSpecs, ResourceExecutionPlans,
-    ScheduleDelta, SwapStopOrder, entity_pause_relays_for_schedule,
+    DomainActivationPlan, EntrypointPlans, ErrorArmsSpecs, ResourceExecutionPlans, ScheduleDelta,
+    SwapStopOrder, entity_pause_relays_for_schedule,
     processor_plan::{ParametrizedNodeSpecs, parametrized_node_specs_from_scheduled_nodes},
 };
 use crate::emitter_execution_plan::EmitterExecutionPlans;
@@ -334,7 +334,7 @@ pub(crate) struct ExecutionRevision {
     pub(crate) entrypoints: EntrypointPlans,
     pub(crate) emitters: EmitterExecutionPlans,
     pub(crate) processors: ParametrizedNodeSpecs,
-    pub(crate) message_errors: MessageErrorRouteSpecs,
+    pub(crate) message_errors: ErrorArmsSpecs,
     pub(crate) ownership_handoff_fingerprint: [u8; 32],
     /// The partition epoch of every branch whose count changed since it was created; a branch
     /// absent here is in its first epoch, with every key in its partition.
@@ -390,7 +390,7 @@ impl ExecutionRevision {
             })?;
         let processors = parametrized_node_specs_from_scheduled_nodes(&schedule.nodes);
         let message_errors =
-            MessageErrorRouteSpecs::from_scheduled_nodes(domain, &schedule.nodes, &activation)
+            ErrorArmsSpecs::from_scheduled_nodes(domain, &schedule.nodes, &activation)
                 .change_context_lazy(|| ExecutionRevisionError::MessageErrors {
                     domain: domain.clone(),
                 })?;

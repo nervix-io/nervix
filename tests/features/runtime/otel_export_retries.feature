@@ -3,8 +3,8 @@ Feature: OTEL Export requests through unknown outcomes
   timestamps, within the limits of its batching clause. A request whose outcome the emitter did not
   learn, because the receiver closed the connection before it answered or the request timed out, is
   sent again byte for byte with the same records, after the requests the receiver answered, over
-  both OTLP transports. A request the receiver refused routes every record it carried through ON
-  MESSAGE ERROR with one shared reference and is never sent again.
+  both OTLP transports. A request the receiver refused hands every record it carried to the error
+  arms with one shared reference and is never sent again.
 
   @otel_export_retries @emitter_payload_observations
   Scenario Outline: An OTEL Export request whose answer was lost is sent again byte for byte
@@ -46,7 +46,6 @@ Feature: OTEL Export requests through unknown outcomes
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_main CONFIG {
         'endpoint' = '{{otlp_receiver.collector}}',
@@ -62,7 +61,7 @@ Feature: OTEL Export requests through unknown outcomes
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'retry-test' VERSION '1.0' BATCH MAX MESSAGES 2 MAX SIZE 1KiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_reference = error.reference,
               error_code = error.class,
@@ -158,7 +157,6 @@ Feature: OTEL Export requests through unknown outcomes
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_main CONFIG {
         'endpoint' = '{{otlp_receiver.collector}}',
@@ -172,7 +170,7 @@ Feature: OTEL Export requests through unknown outcomes
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'refusal-test' VERSION '1.0'
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -234,7 +232,6 @@ Feature: OTEL Export requests through unknown outcomes
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_main CONFIG {
         'endpoint' = '{{otlp_receiver.collector}}',
@@ -246,7 +243,6 @@ Feature: OTEL Export requests through unknown outcomes
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { 'time' = now(), 'body' = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'timeout-test' VERSION '1.0' FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -296,8 +292,7 @@ Feature: OTEL Export requests through unknown outcomes
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_main CONFIG {
         'endpoint' = '{{http_receiver.collector}}',
         'protocol' = 'http/protobuf',
@@ -308,7 +303,7 @@ Feature: OTEL Export requests through unknown outcomes
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s VALUES { 'time' = now(), 'body' = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           BATCH MAX MESSAGES 1 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "otel-hint-{{test_id}}.example.com" path "/events"
@@ -352,8 +347,7 @@ Feature: OTEL Export requests through unknown outcomes
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_main CONFIG {
         'endpoint' = '{{otlp_receiver.collector}}',
         'protocol' = 'grpc',
@@ -364,7 +358,7 @@ Feature: OTEL Export requests through unknown outcomes
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 15s VALUES { 'time' = now(), 'body' = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           BATCH MAX MESSAGES 1 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "otel-retry-info-{{test_id}}.example.com" path "/events"

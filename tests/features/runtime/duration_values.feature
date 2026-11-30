@@ -48,8 +48,7 @@ Feature: Duration values
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
         TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE JUNCTION plan_jobs FROM jobs PARAMETRIZED BY by_tenant
         TO job_plans
           SET tenant = input.tenant,
@@ -73,14 +72,12 @@ Feature: Duration values
               clamped = clamp(output.wait, 1m, 1h),
               unless_default = nullif(output.wait, 30s)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO quick_plans
           SET tenant = input.tenant,
               id = input.id,
               quick_wait = CASE input.priority WHEN 2 THEN 1h 30m ELSE 30s END
           WHERE output.quick_wait <= 1m
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION job_plans_subscription TO job_plans;
       CREATE SUBSCRIPTION quick_plans_subscription TO quick_plans WHERE input.quick_wait BETWEEN 10s AND 1m;
       START;
@@ -136,14 +133,12 @@ Feature: Duration values
           PARAMETRIZED BY by_window
           SET window = message.window
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR count_windows FROM timed_samples WIDTH 2 MESSAGES STEP 2 MESSAGES
         PARAMETRIZED BY by_window TO window_counts
         SET window = FIRST(input.window),
             samples = COUNT(input.id),
-            first_id = FIRST(input.id)
-        ON MESSAGE ERROR LOG;
+            first_id = FIRST(input.id);
       CREATE SUBSCRIPTION window_counts_subscription TO window_counts;
       START;
       """
@@ -199,19 +194,18 @@ Feature: Duration values
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR first_per_wait FROM timed_requests
         DEDUPLICATE ON input.wait
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO first_waits INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO first_waits INHERIT ALL FLUSH IMMEDIATE;
       CREATE REORDERER order_by_wait FROM timed_requests
         COLLECT FOR 2s MAX BATCH SIZE 1MiB
         BY input.wait
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
-        TO ordered_waits INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO ordered_waits INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION first_waits_subscription TO first_waits;
       START;
       """
@@ -277,7 +271,6 @@ Feature: Duration values
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR summarize_waits FROM timed_attempts WIDTH 3 MESSAGES STEP 3 MESSAGES
         PARAMETRIZED BY by_tenant TO wait_summaries
@@ -289,14 +282,12 @@ Feature: Duration values
             waits = COLLECT_VEC(input.wait),
             quickest_id = ARG_MIN(input.id, input.wait),
             slowest_id = ARG_MAX(input.id, input.wait),
-            attempts = COUNT(input.wait)
-        ON MESSAGE ERROR LOG;
+            attempts = COUNT(input.wait);
       CREATE WINDOW PROCESSOR sketch_waits FROM timed_attempts WIDTH 10s DURATION STEP 5s DURATION
         MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO wait_sketches
         SET tenant = FIRST(input.tenant),
             distinct_waits = APPROX_COUNT_DISTINCT(input.wait, 10),
-            frequent_waits = APPROX_TOP_K(input.wait, 2, 16)
-        ON MESSAGE ERROR LOG;
+            frequent_waits = APPROX_TOP_K(input.wait, 2, 16);
       CREATE SUBSCRIPTION wait_summaries_subscription TO wait_summaries;
       CREATE SUBSCRIPTION wait_sketches_subscription TO wait_sketches;
       START;
@@ -349,14 +340,12 @@ Feature: Duration values
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR call_ingestor FROM call_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING call_codec
         TO calls INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION judge_calls FROM calls PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE policies REQUIRED WAIT
         TO judged_calls
@@ -364,8 +353,7 @@ Feature: Duration values
               id = input.id,
               timeout = relay_state.policies.timeout,
               strict = relay_state.policies.timeout < 1m
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION judged_calls_subscription TO judged_calls;
       START;
       """
@@ -409,7 +397,7 @@ Feature: Duration values
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'id' = input.id, 'wait' = input.wait }
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -431,7 +419,7 @@ Feature: Duration values
       """
     When these Plexus commands fail with "<diagnostic>"
       """
-      CREATE JUNCTION check_wait FROM timed_events UNPARAMETRIZED TO <target> SET id = input.id, <assignment> FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE JUNCTION check_wait FROM timed_events UNPARAMETRIZED TO <target> SET id = input.id, <assignment> FLUSH IMMEDIATE;
       """
 
     Examples:

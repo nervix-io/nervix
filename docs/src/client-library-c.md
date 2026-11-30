@@ -345,7 +345,7 @@ injected `IN_TRANSACTION` refusal:
 A server notice tells your application about something that belongs to no request and deserves an
 operator's attention: a node joined or left the cluster, leadership changed, a cluster parameter
 revision was installed, a licensing event happened, or the runtime or control plane recovered from a
-failure, such as a row that a graph node's `ON MESSAGE ERROR LOG` route reported.
+failure, such as a row that no error arm of a graph node's route handled.
 `nx_session_next_notice` blocks until the next notice arrives, bounded by the same `nx_cancel`
 tokens and deadlines as every blocking call, so an application usually reads notices on a thread of
 its own. It hands out an `nx_notice` reference. A notice never changes and stays valid after the

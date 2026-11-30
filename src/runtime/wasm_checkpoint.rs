@@ -67,7 +67,7 @@ pub(super) struct WasmCallbackReporting<'a> {
     pub(super) domain: &'a DomainName,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
 }
 
 impl WasmCallbackReporting<'_> {
@@ -88,7 +88,7 @@ impl WasmCallbackReporting<'_> {
         self.runtime.handle_general_error_for_acks(
             self.domain,
             &NodeRef::new(self.node_kind, self.processor),
-            self.error_policies,
+            self.general_error_policy,
             held.values().map(|context| &context.acks),
             class,
             error,
@@ -169,7 +169,7 @@ impl WasmCallbackReporting<'_> {
                     self.domain,
                     self.node_kind,
                     self.processor,
-                    self.error_policies,
+                    self.general_error_policy,
                     withheld,
                     &failure,
                 );

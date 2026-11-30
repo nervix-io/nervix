@@ -59,7 +59,7 @@ async fn a_teardown_begun_by_a_dropped_interconnect_handler_still_completes_the_
                 "BEGIN; CREATE SCHEMA event ( id I64 ); CREATE RELAY events SCHEMA event \
                  UNPARAMETRIZED; CREATE RELAY forwarded SCHEMA event UNPARAMETRIZED; CREATE \
                  JUNCTION forward FROM events UNPARAMETRIZED TO forwarded INHERIT ALL FLUSH \
-                 IMMEDIATE ON MESSAGE ERROR LOG; COMMIT;",
+                 IMMEDIATE; COMMIT;",
                 "default",
             ),
             &mut subscriptions,

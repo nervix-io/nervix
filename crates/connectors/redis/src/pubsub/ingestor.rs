@@ -3,12 +3,13 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The dedicated subscription connection each ingestor instance reads a channel or the
-//!   channels of a pattern through, including DNS, TCP, TLS and protocol setup within
-//!   `connect_timeout_ms`, the bounded read-ahead handoff, liveness probes within
-//!   `idle_timeout_ms`, and the channel and pattern each delivered message carries as metadata.
-//! - **Depends on.** The connector contract, node DNS resolver, typed client configuration
-//!   entries, `error-stack`, Tokio and `redis`.
-//! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
+//!   channels of a pattern through, whose protocol setup shares the client's `connect_timeout_ms`
+//!   with its opening, the bounded read-ahead handoff, liveness probes within `idle_timeout_ms`,
+//!   and the channel and pattern each delivered message carries as metadata.
+//! - **Depends on.** The connector contract, the connections of the plan's client, typed client
+//!   configuration entries, `error-stack`, Tokio and `redis`.
+//! - **Must not know.** How the server is resolved, dialled or secured, runtime collectors, relays,
+//!   branches, schedules, registry state, or Plexus.
 
 #![cfg_attr(
     nervix_lint,
@@ -25,72 +26,59 @@
     nervix_lint,
     nervix::host_services(
         dns,
+        executor,
         tls_policy,
         reason = "the Redis Pub/Sub ingestor dials its subscription through its node's resolver \
-                  under the node's outward TLS policy"
+                  under the node's outward TLS policy, and reads TLS files on the node's bounded \
+                  executor"
     )
 )]
 
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod plan_tests;
 mod subscription;
 
-use std::{io, num::NonZeroUsize};
+use std::num::NonZeroUsize;
 
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, ConfiguredDeadline, IngestMessageHeaders, IngestMessageMetadata,
-    IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest,
-    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
-    IngestorResult, IngestorResume, NoIngestHeaders, RustlsClientConfigProvider,
-    client_config_value, optional_client_config_value,
+    BrokerIngestorConnector, ConfiguredDeadline, HostTrustReading, IngestMessageHeaders,
+    IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
+    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
+    IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume, NoIngestHeaders,
+    optional_client_config_value,
 };
-use nervix_dns::{DnsLookupFailure, DnsResolver, LookupShare, OperationBudget};
+use nervix_dns::{DnsResolver, LookupShare};
 use nervix_models::{ClientConfigEntry, ConnectorKind, RedisSubscriptionTarget};
-use nervix_primitives::{
-    net::TcpStream,
-    sync::{Semaphore, StdArc},
-    time::timeout,
-};
-use redis::{Client as RedisClient, ConnectionAddr};
-use rustls_pki_types::ServerName;
+use nervix_primitives::{sync::Semaphore, time::timeout};
 use subscription::{DeliveredMessage, RedisSubscription};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_rustls::TlsConnector;
 
-use super::redis_client;
+use crate::connection::{Dialling, RedisServer};
 
 const REDIS: &str = "redis";
 
-/// Why a Redis Pub/Sub ingestor could not open its subscription.
+/// Why a Redis Pub/Sub ingestor could not open, or lost its subscription.
 #[derive(Debug, Error)]
 pub enum RedisPubSubIngestorError {
-    #[error("invalid Redis client configuration")]
-    ClientConfig,
-    /// The client's `connect_timeout_ms` breaks the deadline rule, which the cause beneath names.
-    #[error("invalid Redis client connect_timeout_ms")]
-    InvalidConnectTimeout,
+    /// The plan's client could not be opened, as its cause beneath says.
+    #[error("failed to open the {connector} client of the subscription", connector = ConnectorKind::Redis)]
+    Client,
     #[error("invalid {connector} client idle_timeout_ms", connector = ConnectorKind::Redis)]
     InvalidIdleTimeout,
     #[error("{connector} subscription requires client config key '{key}'", connector = ConnectorKind::Redis)]
     MissingConfiguration { key: &'static str },
     #[error("{connector} subscription_buffer_messages must be between 1 and {maximum}", connector = ConnectorKind::Redis)]
     InvalidBufferCapacity { maximum: usize },
-    #[error("failed to build Redis client")]
-    BuildClient,
-    #[error("resolving Redis subscription host '{host}' failed: {failure}")]
-    Resolve {
-        host: String,
-        failure: DnsLookupFailure,
-    },
-    #[error("failed to connect Redis subscription: {reason}")]
-    Connect { reason: String },
-    /// The subscription's connection or Redis's setup on it ran out of the client's
-    /// `connect_timeout_ms`; the cause beneath names the step and the bound.
-    #[error("the Redis subscription connection was not established")]
-    NotEstablished,
-    #[error("unsupported Redis connection address")]
-    UnsupportedAddress,
+    /// The subscription's connection could not be opened, or Redis's setup of it ran out of the
+    /// client's `connect_timeout_ms`, as the client's cause beneath says.
+    #[error("failed to connect the {connector} subscription", connector = ConnectorKind::Redis)]
+    Connect,
     #[error("failed to subscribe to {connector} {subscription}", connector = ConnectorKind::Redis)]
     Subscribe {
         subscription: RedisSubscriptionTarget,
@@ -111,67 +99,23 @@ pub enum RedisPubSubIngestorError {
 
 type RedisPubSubIngestorResult<T> = Result<T, Report<RedisPubSubIngestorError>>;
 
-/// What one Redis Pub/Sub ingestor subscribes to: its configured client, channel or pattern, and
-/// the deadline its subscription is established within.
+/// What one Redis Pub/Sub ingestor subscribes to: its client's resolved entries, and the channel or
+/// pattern.
 ///
-/// The node resolver its subscription dials through reaches the ingestor through its host handle
-/// each time it resumes. The TLS configuration of a `rediss://` client is built when the plan is,
-/// under the outward TLS policy of the node whose handle the plan is built with.
-#[derive(Debug, Clone)]
+/// What an instance takes from its node to connect, its resolver, its bounded executor and its
+/// outward TLS policy, reaches it through its host handle when it opens and resumes.
+#[derive(Clone)]
 pub struct RedisPubSubIngestorPlan {
-    client: RedisClient,
-    tls: Option<StdArc<rustls::ClientConfig>>,
+    config: Vec<ClientConfigEntry>,
     subscription: RedisSubscriptionTarget,
-    connect_timeout: ConfiguredDeadline,
-    idle_timeout: ConfiguredDeadline,
-    buffer_messages: NonZeroUsize,
 }
 
-trait RedisStream: AsyncRead + AsyncWrite {}
-impl<T: AsyncRead + AsyncWrite> RedisStream for T {}
-type ConnectedStream = Box<dyn RedisStream + Send + Unpin>;
-
 impl RedisPubSubIngestorPlan {
-    /// The plan of `subscription` through the client `config` declares, built while the host
-    /// composes the ingestor that `host` is the handle of.
-    pub fn new(
-        config: Vec<ClientConfigEntry>,
-        subscription: RedisSubscriptionTarget,
-        host: &IngestorHost,
-    ) -> RedisPubSubIngestorResult<Self> {
-        let addr = client_config_value(&config, "addr", "Redis")
-            .change_context(RedisPubSubIngestorError::ClientConfig)?;
-        let client =
-            redis_client(&addr, &config).change_context(RedisPubSubIngestorError::BuildClient)?;
-        let connect_timeout = ConfiguredDeadline::connect(&config)
-            .change_context(RedisPubSubIngestorError::InvalidConnectTimeout)?;
-        let idle_timeout = ConfiguredDeadline::idle(&config)
-            .change_context(RedisPubSubIngestorError::InvalidIdleTimeout)?;
-        let Some(idle_timeout) = idle_timeout else {
-            return Err(Report::new(
-                RedisPubSubIngestorError::MissingConfiguration {
-                    key: "idle_timeout_ms",
-                },
-            ));
-        };
-        let buffer_messages = Self::buffer_messages(&config)?;
-        let tls = match client.get_connection_info().addr() {
-            ConnectionAddr::TcpTls { .. } => {
-                let config = RustlsClientConfigProvider::new(&config, &host.tls_policy())
-                    .build_with_replacement_ca()
-                    .change_context(RedisPubSubIngestorError::BuildClient)?;
-                Some(config)
-            }
-            _ => None,
-        };
-        Ok(Self {
-            client,
-            tls,
+    pub fn new(config: Vec<ClientConfigEntry>, subscription: RedisSubscriptionTarget) -> Self {
+        Self {
+            config,
             subscription,
-            connect_timeout,
-            idle_timeout,
-            buffer_messages,
-        })
+        }
     }
 
     pub(crate) fn buffer_messages(
@@ -197,146 +141,98 @@ impl RedisPubSubIngestorPlan {
         }
         Ok(capacity)
     }
+}
 
-    /// The operation budget one subscription is established within.
-    fn budget(&self) -> OperationBudget {
-        OperationBudget::start(self.connect_timeout.bound(), LookupShare::Whole)
+/// The bounds a plan's client entries set on the subscription's reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SubscriptionBounds {
+    idle_timeout: ConfiguredDeadline,
+    buffer_messages: NonZeroUsize,
+}
+
+impl SubscriptionBounds {
+    fn read(config: &[ClientConfigEntry]) -> RedisPubSubIngestorResult<Self> {
+        let idle_timeout = ConfiguredDeadline::idle(config)
+            .change_context(RedisPubSubIngestorError::InvalidIdleTimeout)?;
+        let Some(idle_timeout) = idle_timeout else {
+            return Err(Report::new(
+                RedisPubSubIngestorError::MissingConfiguration {
+                    key: "idle_timeout_ms",
+                },
+            ));
+        };
+        let buffer_messages = RedisPubSubIngestorPlan::buffer_messages(config)?;
+        Ok(Self {
+            idle_timeout,
+            buffer_messages,
+        })
+    }
+}
+
+/// What one opened instance subscribes with: the server its client reaches, what it subscribes to,
+/// and the bounds of the reader.
+struct Subscriber {
+    server: RedisServer,
+    subscription: RedisSubscriptionTarget,
+    bounds: SubscriptionBounds,
+}
+
+impl Subscriber {
+    /// The subscriber of `plan`, whose client opens through the services of `host`.
+    ///
+    /// Everything its subscriptions trust is read here, so a subscription that comes back after a
+    /// disconnect waits for no file of the node.
+    async fn open(
+        plan: &RedisPubSubIngestorPlan,
+        host: &IngestorHost,
+    ) -> RedisPubSubIngestorResult<Self> {
+        let server = RedisServer::open(
+            &plan.config,
+            HostTrustReading::AtOpen,
+            &host.tls_policy(),
+            &host.executor(),
+        )
+        .await
+        .change_context(RedisPubSubIngestorError::Client)?;
+        let bounds = SubscriptionBounds::read(&plan.config)?;
+        Ok(Self {
+            server,
+            subscription: plan.subscription.clone(),
+            bounds,
+        })
     }
 
-    /// Why the subscription was not established: `step` ran out of the client's
-    /// `connect_timeout_ms`.
-    fn not_established(&self, step: &'static str) -> Report<RedisPubSubIngestorError> {
-        Report::new(self.connect_timeout.elapsed(step))
-            .change_context(RedisPubSubIngestorError::NotEstablished)
-    }
-
-    /// Establishes the subscription, dialling a named server through `dns`, the node's resolver.
+    /// Establishes the subscription on a connection of its own, dialling a named server through
+    /// `dns`, the node's resolver.
     async fn subscribe(&self, dns: &DnsResolver) -> RedisPubSubIngestorResult<RedisSubscription> {
-        let budget = self.budget();
-        let stream = self.connect_with_budget(dns, &budget).await?;
+        // Nothing can start before the lookup answers, so it may take all of the deadline.
+        let budget = self.server.budget(LookupShare::Whole);
+        let stream = self
+            .server
+            .connect(dns, Dialling::InTurn, &budget)
+            .await
+            .change_context(RedisPubSubIngestorError::Connect)?;
         let subscribed = timeout(
             budget.remaining(),
             RedisSubscription::open(
                 stream,
-                self.client.get_connection_info().redis_settings(),
+                self.server.settings(),
                 &self.subscription,
-                self.buffer_messages,
-                self.idle_timeout,
+                self.bounds.buffer_messages,
+                self.bounds.idle_timeout,
             ),
         )
         .await;
-        let subscribe_failed = || RedisPubSubIngestorError::Subscribe {
-            subscription: self.subscription.clone(),
-        };
         match subscribed {
             Ok(Ok(subscription)) => Ok(subscription),
-            Ok(Err(error)) => Err(error.change_context(subscribe_failed())),
-            Err(_) => Err(self.not_established("Redis's setup of the subscription")),
+            Ok(Err(error)) => Err(error.change_context(RedisPubSubIngestorError::Subscribe {
+                subscription: self.subscription.clone(),
+            })),
+            Err(_) => Err(self
+                .server
+                .not_established("Redis's setup of the subscription")
+                .change_context(RedisPubSubIngestorError::Connect)),
         }
-    }
-
-    /// Open a fresh stream for every resume. Redis's Pub/Sub convenience method uses its default
-    /// system resolver, so the connector owns the transport used by the subscription reader.
-    #[cfg(test)]
-    async fn connect(&self, dns: &DnsResolver) -> RedisPubSubIngestorResult<ConnectedStream> {
-        let budget = self.budget();
-        self.connect_with_budget(dns, &budget).await
-    }
-
-    async fn connect_with_budget(
-        &self,
-        dns: &DnsResolver,
-        budget: &OperationBudget,
-    ) -> RedisPubSubIngestorResult<ConnectedStream> {
-        match self.client.get_connection_info().addr() {
-            ConnectionAddr::Tcp(host, port) => {
-                self.connect_tcp(dns, host, *port, None, budget).await
-            }
-            ConnectionAddr::TcpTls {
-                host,
-                port,
-                insecure,
-                ..
-            } => {
-                if *insecure {
-                    return Err(Report::new(RedisPubSubIngestorError::BuildClient)
-                        .attach_printable("insecure Redis TLS is not supported"));
-                }
-                self.connect_tcp(dns, host, *port, self.tls.as_ref(), budget)
-                    .await
-            }
-            #[cfg(unix)]
-            ConnectionAddr::Unix(path) => {
-                let connected = timeout(
-                    budget.remaining(),
-                    nervix_primitives::net::UnixStream::connect(path),
-                )
-                .await;
-                match connected {
-                    Ok(Ok(stream)) => Ok(Box::new(stream)),
-                    Ok(Err(source)) => Err(Report::new(RedisPubSubIngestorError::Connect {
-                        reason: source.to_string(),
-                    })),
-                    Err(_) => Err(self.not_established("connecting to the Redis socket")),
-                }
-            }
-            _ => Err(Report::new(RedisPubSubIngestorError::UnsupportedAddress)),
-        }
-    }
-
-    async fn connect_tcp(
-        &self,
-        dns: &DnsResolver,
-        host: &str,
-        port: u16,
-        tls: Option<&StdArc<rustls::ClientConfig>>,
-        budget: &OperationBudget,
-    ) -> RedisPubSubIngestorResult<ConnectedStream> {
-        let addresses = {
-            let mapping_input = dns.resolve(host, port, budget.lookup()).await;
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    let lookup = error.current_context();
-                    let host = lookup.name().to_string();
-                    let failure = lookup.failure();
-                    error.change_context(RedisPubSubIngestorError::Resolve { host, failure })
-                }),
-            }
-        }?;
-        let mut last_failure = None;
-        for attempt in budget.attempts(&addresses) {
-            nervix_primitives::task::consume_budget().await;
-            let connected = timeout(attempt.budget, async {
-                let stream = TcpStream::connect(attempt.address).await?;
-                let Some(config) = tls else {
-                    return Ok::<ConnectedStream, io::Error>(Box::new(stream));
-                };
-                let server_name =
-                    ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
-                let connector = TlsConnector::from(config.clone());
-                let stream = connector.connect(server_name, stream).await?;
-                Ok(Box::new(stream))
-            })
-            .await;
-            match connected {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(error)) => last_failure = Some(error.to_string()),
-                Err(error) => last_failure = Some(error.to_string()),
-            }
-        }
-        if budget.remaining().is_zero() {
-            let mut report = self.not_established("connecting to the Redis server");
-            if let Some(failure) = last_failure {
-                report = report.attach_printable(failure);
-            }
-            return Err(report);
-        }
-        let failure =
-            last_failure.unwrap_or_else(|| "no Redis address accepted a connection".to_string());
-        Err(Report::new(RedisPubSubIngestorError::Connect {
-            reason: failure,
-        }))
     }
 }
 
@@ -398,7 +294,7 @@ impl IngestMessageMetadata for RedisPubSubIngestorMessage {
 
 /// One Redis Pub/Sub ingestor instance: its subscription stream, absent while reconnecting.
 pub struct RedisPubSubIngestor {
-    plan: RedisPubSubIngestorPlan,
+    subscriber: Subscriber,
     stream: Option<RedisSubscription>,
 }
 
@@ -411,11 +307,14 @@ impl IngestorConnector for RedisPubSubIngestor {
 
     async fn open(
         plan: &Self::Plan,
-        _host: &IngestorHost,
+        host: &IngestorHost,
         _instance_index: u64,
     ) -> IngestorResult<Self> {
+        let subscriber = Subscriber::open(plan, host)
+            .await
+            .change_context(IngestorError::Open { connector: REDIS })?;
         Ok(Self {
-            plan: plan.clone(),
+            subscriber,
             stream: None,
         })
     }
@@ -442,7 +341,7 @@ impl IngestorConnector for RedisPubSubIngestor {
                 .dns()
                 .change_context(IngestorError::Resume { connector: REDIS })?;
             let stream = self
-                .plan
+                .subscriber
                 .subscribe(&dns)
                 .await
                 .change_context(IngestorError::Resume { connector: REDIS })?;
@@ -510,21 +409,22 @@ impl BrokerIngestorConnector for RedisPubSubIngestor {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::{
-        net::{IpAddr, Ipv4Addr},
-        time::Duration,
-    };
+    use std::{net::Ipv4Addr, time::Duration};
 
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_connector::DeadlineElapsed;
+    use nervix_connector::{DeadlineElapsed, TlsClientConfigError};
     use nervix_dns::{DnsLookupError, DnsLookupFailure};
+    use nervix_execution::Executor;
     use nervix_models::DeadlineKey;
     use nervix_primitives::net::TcpListener;
     use nervix_test_environment::dns_authority::DnsAnswer;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
-    use crate::pubsub::test_fixture::Fixture;
+    use crate::{
+        connection::{RedisAttemptError, RedisClientError, tests::entry},
+        pubsub::test_fixture::{Fixture, HeldFileWorkers},
+    };
 
     #[test]
     fn subscription_capacity_is_positive_and_fits_the_bounded_channel() {
@@ -578,22 +478,28 @@ mod tests {
                 entry("idle_timeout_ms", "30000"),
             ],
             subscription,
-            &composing_host(),
         )
-        .expect("the Redis address is valid")
     }
 
-    /// The handle of a host that composes an ingestor's plan on a node whose outward TLS policy is
-    /// the default one. Building a plan takes nothing else from its node.
-    fn composing_host() -> IngestorHost {
-        nervix_connector_fake::FakeIngestorHost::default().host()
+    /// The subscriber an instance of `plan` opens.
+    async fn subscriber(plan: &RedisPubSubIngestorPlan, fixture: &Fixture) -> Subscriber {
+        Subscriber::open(plan, &fixture.ingestor_host())
+            .await
+            .assured("the fixture's plan is valid")
     }
 
-    fn entry(key: &str, value: &str) -> ClientConfigEntry {
-        ClientConfigEntry {
-            key: key.to_string(),
-            value: value.to_string(),
-        }
+    /// Why an instance of `plan` does not open.
+    async fn refusal(plan: &RedisPubSubIngestorPlan) -> Report<IngestorError> {
+        let host = nervix_connector_fake::FakeIngestorHost::on(Executor::default()).host();
+        let error = match RedisPubSubIngestor::open(plan, &host, 0).await {
+            Ok(_) => panic!("the fixture's plan opens no instance"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            *error.current_context(),
+            IngestorError::Open { connector: REDIS }
+        );
+        error
     }
 
     /// The channel subscription the fixtures plan.
@@ -729,10 +635,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_invalid_connect_timeout_refuses_the_plan() {
+    #[nervix_primitives::test]
+    async fn an_instance_refuses_a_client_it_cannot_open_and_names_the_cause() {
+        let missing = refusal(&RedisPubSubIngestorPlan::new(Vec::new(), events())).await;
+        assert!(matches!(
+            missing.downcast_ref::<RedisClientError>(),
+            Some(RedisClientError::MissingConfig { key: "addr" })
+        ));
         for value in ["0", "1.5", "soon"] {
-            let error = RedisPubSubIngestorPlan::new(
+            let plan = RedisPubSubIngestorPlan::new(
                 vec![
                     entry("addr", "redis://127.0.0.1:6379"),
                     entry("connect_timeout_ms", value),
@@ -740,15 +651,87 @@ mod tests {
                     entry("idle_timeout_ms", "30000"),
                 ],
                 events(),
-                &composing_host(),
-            )
-            .expect_err("an invalid deadline cannot plan a subscription");
+            );
+            let invalid = refusal(&plan).await;
             assert!(
                 matches!(
-                    error.current_context(),
-                    RedisPubSubIngestorError::InvalidConnectTimeout
+                    invalid.downcast_ref::<RedisClientError>(),
+                    Some(RedisClientError::InvalidConnectTimeout)
                 ),
-                "{value}: {error:?}"
+                "{value}: {invalid:?}"
+            );
+        }
+        for key in ["idle_timeout_ms", "subscription_buffer_messages"] {
+            let mut entries = vec![
+                entry("addr", "redis://127.0.0.1:6379"),
+                entry("subscription_buffer_messages", "1024"),
+                entry("idle_timeout_ms", "30000"),
+            ];
+            entries.retain(|entry| entry.key != key);
+            let omitted = refusal(&RedisPubSubIngestorPlan::new(entries, events())).await;
+            assert!(
+                matches!(
+                    omitted.downcast_ref::<RedisPubSubIngestorError>(),
+                    Some(RedisPubSubIngestorError::MissingConfiguration { key: named })
+                        if *named == key
+                ),
+                "{key}: {omitted:?}"
+            );
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn an_instance_reads_the_tls_files_of_a_secure_client_when_it_opens() {
+        let directory = tempfile::tempdir().assured("a temporary directory can be created");
+        let missing = directory.path().join("missing.pem");
+        let plan = |addr: &str| {
+            RedisPubSubIngestorPlan::new(
+                vec![
+                    entry("addr", addr),
+                    entry("tls_ca_file", &missing.to_string_lossy()),
+                    entry("subscription_buffer_messages", "1024"),
+                    entry("idle_timeout_ms", "30000"),
+                ],
+                events(),
+            )
+        };
+        let refused = refusal(&plan("rediss://redis.nervix.test:6380")).await;
+        assert!(matches!(
+            refused.downcast_ref::<TlsClientConfigError>(),
+            Some(TlsClientConfigError::ReadCaCertificate { path }) if *path == missing
+        ));
+        let host = nervix_connector_fake::FakeIngestorHost::on(Executor::default()).host();
+        RedisPubSubIngestor::open(&plan("redis://redis.nervix.test:6379"), &host, 0)
+            .await
+            .map(|_| ())
+            .assured("a plaintext address reads no TLS file");
+    }
+
+    #[nervix_primitives::test]
+    async fn a_subscription_that_trusts_its_host_waits_for_no_file_worker() {
+        let fixture = Fixture::start().await;
+        let executor = Executor::default();
+        let host = fixture.ingestor_host_on(executor.clone());
+        // The store is read when the instance opens. Nothing listens at the address, so each
+        // subscription is refused by the address it dials.
+        let subscriber = Subscriber::open(&plan("rediss://127.0.0.1:1"), &host)
+            .await
+            .assured("a client without TLS files trusts its host");
+        let _held = HeldFileWorkers::take(&executor).await;
+        for _ in 0..2 {
+            let refused = timeout(Duration::from_secs(10), subscriber.subscribe(&fixture.dns))
+                .await
+                .assured("a subscription waits for no file worker");
+            let Err(error) = refused else {
+                panic!("nothing listens at the fixture's address");
+            };
+            assert!(
+                matches!(
+                    error.downcast_ref(),
+                    Some(RedisAttemptError::Address { failure, .. })
+                        if failure.kind() == std::io::ErrorKind::ConnectionRefused
+                ),
+                "{error:?}"
             );
         }
     }
@@ -777,10 +760,9 @@ mod tests {
                 entry("idle_timeout_ms", "30000"),
             ],
             events(),
-            &composing_host(),
-        )
-        .expect("the Redis address and deadline are valid");
-        let subscribing = plan.subscribe(&fixture.dns);
+        );
+        let subscriber = subscriber(&plan, &fixture).await;
+        let subscribing = subscriber.subscribe(&fixture.dns);
         let error = nervix_primitives::time::timeout(Duration::from_secs(10), subscribing)
             .await
             .expect("connect_timeout_ms bounds the subscription")
@@ -796,48 +778,6 @@ mod tests {
             "{error:#}"
         );
         silent.abort();
-    }
-
-    #[test]
-    fn the_plan_requires_the_address_before_it_subscribes() {
-        let error = RedisPubSubIngestorPlan::new(Vec::new(), events(), &composing_host())
-            .expect_err("a missing Redis address must fail");
-        assert!(matches!(
-            error.current_context(),
-            RedisPubSubIngestorError::ClientConfig
-        ));
-    }
-
-    #[nervix_primitives::test]
-    async fn a_subscription_dials_the_next_answer_when_the_first_refuses() {
-        let fixture = Fixture::start().await;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("a loopback listener can bind");
-        let port = listener
-            .local_addr()
-            .expect("listener has an address")
-            .port();
-        let name = "redis.nervix.test";
-        fixture.answer(
-            name,
-            vec![
-                IpAddr::V4(Ipv4Addr::new(127, 0, 7, 1)),
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-            ],
-        );
-        let plan = plan(&format!("redis://{name}:{port}"));
-        let stream = plan
-            .connect(&fixture.dns)
-            .await
-            .expect("the second address accepts the subscription stream");
-        let (_accepted, _) =
-            nervix_primitives::time::timeout(Duration::from_secs(2), listener.accept())
-                .await
-                .expect("the accepted connection arrives")
-                .expect("the listener accepts it");
-        drop(stream);
-        assert!(fixture.authority.questions_for(name) > 0);
     }
 
     #[nervix_primitives::test]
@@ -874,7 +814,8 @@ mod tests {
                 .assured("a glob pattern is within the bound"),
         );
         let plan = plan_subscribing(&format!("redis://127.0.0.1:{port}"), subscription.clone());
-        let error = match plan.subscribe(&fixture.dns).await {
+        let subscriber = subscriber(&plan, &fixture).await;
+        let error = match subscriber.subscribe(&fixture.dns).await {
             Ok(_) => panic!("the server refused the pattern subscription"),
             Err(error) => error,
         };
@@ -893,178 +834,12 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_subscription_keeps_a_missing_name_as_its_typed_cause() {
-        let fixture = Fixture::start().await;
-        let name = "missing.nervix.test";
-        fixture.authority.set(
-            name,
-            DnsAnswer::NameNotFound {
-                negative_ttl: Duration::from_secs(1),
-            },
-        );
-        let plan = plan(&format!("redis://{name}:6379"));
-        let error = match plan.connect(&fixture.dns).await {
-            Ok(_) => panic!("the missing name cannot open a subscription stream"),
-            Err(error) => error,
-        };
-        assert!(matches!(
-            error.downcast_ref::<DnsLookupError>(),
-            Some(lookup) if lookup.name() == name
-                && lookup.failure() == DnsLookupFailure::NameNotFound
-        ));
-    }
-
-    #[nervix_primitives::test]
-    async fn a_subscription_keeps_an_empty_answer_as_its_typed_cause() {
-        let fixture = Fixture::start().await;
-        let name = "empty.nervix.test";
-        fixture.authority.set(
-            name,
-            DnsAnswer::NoAddresses {
-                negative_ttl: Duration::from_secs(1),
-            },
-        );
-        let plan = plan(&format!("redis://{name}:6379"));
-        let error = match plan.connect(&fixture.dns).await {
-            Ok(_) => panic!("an empty answer cannot open a subscription stream"),
-            Err(error) => error,
-        };
-        assert!(matches!(
-            error.current_context(),
-            RedisPubSubIngestorError::Resolve {
-                failure: DnsLookupFailure::NoAddresses,
-                ..
-            }
-        ));
-    }
-
-    #[nervix_primitives::test]
-    async fn a_silent_lookup_ends_with_a_typed_timeout() {
-        let fixture = Fixture::start().await;
-        let name = "silent.nervix.test";
-        fixture.authority.set(name, DnsAnswer::Silent);
-        let plan = plan(&format!("redis://{name}:6379"));
-        let connecting = plan.connect(&fixture.dns);
-        let error = nervix_primitives::time::timeout(Duration::from_secs(5), connecting)
-            .await
-            .expect("the resolver bounds a silent authority")
-            .err()
-            .expect("a silent name cannot connect");
-        assert!(
-            matches!(
-                error.current_context(),
-                RedisPubSubIngestorError::Resolve {
-                    failure: DnsLookupFailure::Timeout,
-                    ..
-                }
-            ),
-            "{error:#}"
-        );
-    }
-
-    #[nervix_primitives::test]
-    async fn cancelling_a_lookup_leaves_the_ingestor_ready_for_a_new_answer() {
-        let fixture = Fixture::start().await;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("a loopback listener can bind");
-        let port = listener
-            .local_addr()
-            .expect("listener has an address")
-            .port();
-        let name = "changing.nervix.test";
-        fixture.authority.set(name, DnsAnswer::Silent);
-        let plan = plan(&format!("redis://{name}:{port}"));
-        let attempting = nervix_primitives::task::spawn({
-            let plan = plan.clone();
-            let dns = fixture.dns.clone();
-            async move { plan.connect(&dns).await }
-        });
-        nervix_primitives::time::timeout(Duration::from_secs(2), async {
-            while fixture.authority.questions_for(name) == 0 {
-                nervix_primitives::task::consume_budget().await;
-                nervix_primitives::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the first lookup asks the authority");
-        attempting.abort();
-        let stopped = match attempting.await {
-            Err(stopped) => stopped,
-            Ok(_) => panic!("the cancelled lookup stops"),
-        };
-        assert!(stopped.is_cancelled());
-        fixture.answer(name, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
-        let connecting = plan.connect(&fixture.dns);
-        let stream = nervix_primitives::time::timeout(Duration::from_secs(3), connecting)
-            .await
-            .expect("a new connection is not held by the cancelled lookup")
-            .expect("the new answer accepts a connection");
-        let (_accepted, _) = listener.accept().await.expect("the listener accepts it");
-        drop(stream);
-    }
-
-    #[nervix_primitives::test]
-    async fn a_literal_ipv6_subscription_skips_dns() {
-        let fixture = Fixture::start().await;
-        let listener = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0))
-            .await
-            .expect("the IPv6 loopback listener can bind");
-        let port = listener
-            .local_addr()
-            .expect("listener has an address")
-            .port();
-        let plan = plan(&format!("redis://[::1]:{port}"));
-        let stream = plan
-            .connect(&fixture.dns)
-            .await
-            .expect("the literal IPv6 address connects");
-        let (_accepted, _) = listener
-            .accept()
-            .await
-            .expect("the IPv6 listener accepts it");
-        drop(stream);
-        assert_eq!(fixture.authority.total_questions(), 0);
-    }
-
-    #[cfg(unix)]
-    #[nervix_primitives::test]
-    async fn a_unix_subscription_skips_dns() {
-        let fixture = Fixture::start().await;
-        let directory = tempfile::tempdir().expect("a temporary socket directory can be created");
-        let path = directory.path().join("redis.sock");
-        let listener = nervix_primitives::net::UnixListener::bind(&path)
-            .expect("the Unix socket listener can bind");
-        let plan = plan(&format!("redis+unix://{}", path.display()));
-        let stream = plan
-            .connect(&fixture.dns)
-            .await
-            .expect("the Unix socket connects");
-        let (_accepted, _) = listener
-            .accept()
-            .await
-            .expect("the Unix listener accepts it");
-        drop(stream);
-        assert_eq!(fixture.authority.total_questions(), 0);
-    }
-
-    #[test]
-    fn a_subscription_keeps_the_clients_auth_database_and_protocol_settings() {
-        let plan = plan("redis://alice:secret@redis.nervix.test:6379/4?protocol=3");
-        let settings = plan.client.get_connection_info().redis_settings();
-        assert_eq!(settings.username(), Some("alice"));
-        assert_eq!(settings.password(), Some("secret"));
-        assert_eq!(settings.db(), 4);
-        assert_eq!(settings.protocol(), redis::ProtocolVersion::RESP3);
-    }
-
-    #[nervix_primitives::test]
     async fn an_ingestor_on_a_node_without_its_resolver_fails_to_resume_and_names_the_resolver() {
-        let host = nervix_connector_fake::FakeIngestorHost::default().host();
+        let host = nervix_connector_fake::FakeIngestorHost::on(Executor::default()).host();
         let plan = plan("redis://redis.nervix.test:6379");
         let mut ingestor = RedisPubSubIngestor::open(&plan, &host, 0)
             .await
-            .expect("opening the ingestor takes nothing from its node");
+            .expect("opening the ingestor dials nothing");
         assert!(ingestor.needs_resume());
 
         let error = ingestor
@@ -1096,13 +871,11 @@ mod tests {
                 negative_ttl: Duration::from_secs(1),
             },
         );
-        let host = nervix_connector_fake::FakeIngestorHost::default()
-            .with_dns(fixture.dns.clone())
-            .host();
+        let host = fixture.ingestor_host();
         let plan = plan(&format!("redis://{name}:6379"));
         let mut ingestor = RedisPubSubIngestor::open(&plan, &host, 0)
             .await
-            .expect("opening the ingestor takes nothing from its node");
+            .expect("opening the ingestor dials nothing");
 
         let error = ingestor
             .resume(&host)
@@ -1119,16 +892,5 @@ mod tests {
                 && lookup.failure() == DnsLookupFailure::NameNotFound
         ));
         assert!(fixture.authority.questions_for(name) > 0);
-    }
-
-    #[test]
-    fn a_plan_builds_the_tls_configuration_of_a_secure_client_when_it_is_built() {
-        let secure = plan("rediss://redis.nervix.test:6380");
-        assert!(
-            secure.tls.is_some(),
-            "a rediss:// plan carries the configuration built under its node's outward TLS policy"
-        );
-        let plaintext = plan("redis://redis.nervix.test:6379");
-        assert!(plaintext.tls.is_none());
     }
 }

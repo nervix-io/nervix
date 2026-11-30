@@ -51,7 +51,6 @@ Feature: Statistics over one list
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION describe_series
         FROM series_in
@@ -82,8 +81,7 @@ Feature: Statistics over one list
               label_highest_at = list_argmax(input.labels),
               flag_lowest_at = list_argmin(input.flags),
               flag_highest_at = list_argmax(input.flags)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION summaries_subscription TO summaries;
       START;
       """
@@ -129,7 +127,6 @@ Feature: Statistics over one list
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION probe_statistics
         FROM probes
@@ -139,7 +136,7 @@ Feature: Statistics over one list
               spread = list_stddev_samp(vec(input.spread_reading AS F64, 1.0)),
               middle = list_median(vec(1.0, input.middle_reading AS F64))
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO probe_errors
+          ON ANY ERROR SEND TO probe_errors
             SET input_id = input.id,
                 error_message = error.message;
       CREATE SUBSCRIPTION probe_results_subscription TO probe_results;
@@ -195,8 +192,7 @@ Feature: Statistics over one list
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING history_codec
         TO history_readings INHERIT ALL PARAMETRIZED BY history_branch
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR history_window FROM history_readings WIDTH 2 MESSAGES STEP 2 MESSAGES
         PARAMETRIZED BY history_branch TO history_summaries
         SET tenant = FIRST(input.tenant),
@@ -207,8 +203,7 @@ Feature: Statistics over one list
             collected_median = list_median(COLLECT_VEC(input.level)),
             lowest_at = list_argmin(COLLECT_VEC(input.level)),
             mean_history_spread = AVG(list_stddev_pop(input.history)),
-            peak_history_median = MAX(list_median(input.history))
-        ON MESSAGE ERROR LOG;
+            peak_history_median = MAX(list_median(input.history));
       CREATE SUBSCRIPTION history_subscription TO history_summaries;
       START;
       """
@@ -251,31 +246,31 @@ Feature: Statistics over one list
       """
       CREATE JUNCTION describe_nested FROM series_in UNPARAMETRIZED TO summaries
         SET id = input.id, value = list_var_pop(input.windows)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'list_median' requires numeric input, found Utf8"
       """
       CREATE JUNCTION describe_labels FROM series_in UNPARAMETRIZED TO summaries
         SET id = input.id, value = list_median(input.labels)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'list_quantile' requires a percentile from 0 to 100, found 101"
       """
       CREATE JUNCTION describe_tail FROM series_in UNPARAMETRIZED TO summaries
         SET id = input.id, value = list_quantile(input.readings, 101)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'list_quantile' requires its percentile to be a numeric literal"
       """
       CREATE JUNCTION describe_chosen FROM series_in UNPARAMETRIZED TO summaries
         SET id = input.id, value = list_quantile(input.readings, input.percentile)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'list_argmax' requires ordered scalar elements, found Binary"
       """
       CREATE JUNCTION locate_digest FROM series_in UNPARAMETRIZED TO summaries
         SET id = input.id, position = list_argmax(input.digests)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:

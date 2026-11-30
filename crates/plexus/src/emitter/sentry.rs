@@ -70,7 +70,7 @@ mod tests {
         format!(
             "CREATE SENTRY EVENT EMITTER outgoing FROM errors TO client {option} MODE ACK RETRY \
              POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON \
-             MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             GENERAL ERROR LOG;"
         )
     }
 

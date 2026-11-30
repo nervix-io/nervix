@@ -60,9 +60,8 @@
 
 mod confirmation_window;
 
-use std::{cmp::Ordering, collections::VecDeque, time::Duration};
+use std::{cmp::Ordering, collections::VecDeque};
 
-use confirmation_window::RabbitMqConfirmationWindow;
 use error_stack::{Report, ResultExt as _};
 use lapin::{
     Confirmation, ErrorKind, ExchangeKind, PublisherConfirm,
@@ -76,16 +75,16 @@ use lapin::{
 };
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    AckConfirmation, BrokerPublishingMode, ClientConfigError, ConfiguredDeadline, DeadlineElapsed,
-    EmitterFinish, EmitterFinishResult, EmitterOpenError, EmitterRecord, EmitterRecordId,
-    EmitterStartResult, EmitterWriteError, EmitterWriteResult, PerRecordOutcome,
-    RejectedEmitterMember,
+    AckConfirmation, BrokerPublishingMode, ClientConfigError, ConfiguredDeadline,
+    ConfirmationReply, ConfirmationWindow, ConfirmationWindowError, DeadlineElapsed, EmitterFinish,
+    EmitterFinishResult, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult,
+    EmitterWriteError, EmitterWriteResult, PerRecordOutcome, RejectedEmitterMember,
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
     ClientConfigEntry, ExternalErrorCode, RabbitMqExchangeName, RabbitMqQueueName,
 };
-use nervix_primitives::time::{Instant, timeout};
+use nervix_primitives::time::timeout;
 use thiserror::Error;
 
 use crate::{
@@ -337,10 +336,7 @@ enum Unaddressed {
 
 /// A message a confirmed write had on its channel when the channel was lost, with the broker's
 /// answer for it when the broker answered first.
-struct AnsweredMessage {
-    message: RabbitMqMessage,
-    answer: Option<Confirmation>,
-}
+type AnsweredMessage = ConfirmationReply<RabbitMqMessage, Option<Confirmation>>;
 
 /// Why a `NO ACK` write stopped before the broker answered its round trip.
 enum UnconfirmedStop {
@@ -797,29 +793,32 @@ impl RabbitMqChannel {
         settings: AckConfirmation,
         outcome: &mut PerRecordOutcome<EmitterRecordId>,
     ) -> Result<(), ConfirmedStop> {
-        let mut window = RabbitMqConfirmationWindow::new(settings);
+        let mut window = ConfirmationWindow::grouped(settings);
         while let Some(message) = unsent.pop_front() {
             nervix_primitives::task::consume_budget().await;
             let confirmation = match self.publish_message(&message).await {
                 Ok(confirmation) => confirmation,
                 Err(observed) => {
                     unsent.push_front(message);
-                    return Err(window.channel_lost(observed));
+                    return Err(ConfirmedStop::ChannelLost {
+                        observed,
+                        answered: window.take_given_group(),
+                    });
                 }
             };
-            let Some(deadline) = Instant::now().checked_add(settings.timeout) else {
-                return Err(ConfirmedStop::Failed(Self::publish_error(
-                    "rabbitmq ACK TIMEOUT exceeds the monotonic clock range",
+            if let Err(error) = window.track(message, confirmation) {
+                return Err(ConfirmedStop::Failed(Self::confirmation_window_error(
+                    error,
                 )));
-            };
-            window.push(message, deadline, confirmation);
+            }
             if window.is_full() {
-                window.settle(self.destination.exchange(), outcome).await?;
-                window = RabbitMqConfirmationWindow::new(settings);
+                Self::settle_confirmation_group(&mut window, self.destination.exchange(), outcome)
+                    .await?;
             }
         }
         if !window.is_empty() {
-            window.settle(self.destination.exchange(), outcome).await?;
+            Self::settle_confirmation_group(&mut window, self.destination.exchange(), outcome)
+                .await?;
         }
         Ok(())
     }
@@ -846,7 +845,7 @@ impl RabbitMqChannel {
         // This is the current bounded window in publication order, not a shared lookup.
         let Some(refused) = answered
             .iter()
-            .position(|entry| entry.answer.is_none() && entry.message.record.payload.len() > limit)
+            .position(|entry| entry.answer.is_none() && entry.record.record.payload.len() > limit)
         else {
             settlement?;
             return Err(Self::closed_channel_error(reason));
@@ -856,7 +855,14 @@ impl RabbitMqChannel {
             Err(error) => Some(error),
         };
         let mut discarded = Vec::new();
-        for (index, AnsweredMessage { message, answer }) in answered.into_iter().enumerate() {
+        for (
+            index,
+            AnsweredMessage {
+                record: message,
+                answer,
+            },
+        ) in answered.into_iter().enumerate()
+        {
             if answer.is_some() {
                 continue;
             }
@@ -917,11 +923,24 @@ impl RabbitMqChannel {
         )
     }
 
-    fn confirm_timeout_error(timeout: Duration) -> Report<EmitterWriteError> {
-        Self::publish_error(format!(
-            "rabbitmq publisher confirm exceeded ACK TIMEOUT {}",
-            humantime::format_duration(timeout)
-        ))
+    fn confirmation_window_error(
+        error: Report<ConfirmationWindowError>,
+    ) -> Report<EmitterWriteError> {
+        let message = match error.current_context() {
+            ConfirmationWindowError::AnswerTimedOut { timeout } => format!(
+                "rabbitmq publisher confirm exceeded ACK TIMEOUT {}",
+                humantime::format_duration(*timeout)
+            ),
+            ConfirmationWindowError::DeadlineOutOfRange { .. } => {
+                "rabbitmq ACK TIMEOUT exceeds the monotonic clock range".to_owned()
+            }
+            ConfirmationWindowError::AtCapacity { .. } => error.current_context().to_string(),
+        };
+        error
+            .change_context(EmitterWriteError::Publish {
+                connector: RABBITMQ,
+            })
+            .attach_printable(message)
     }
 
     /// A round trip that ran out of the client's `timeout_ms` as the write's failure, which the
@@ -1022,6 +1041,8 @@ impl RabbitMqChannel {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use std::time::Duration;
+
     use lapin::{
         ChannelState,
         message::Delivery,
@@ -1094,7 +1115,7 @@ mod tests {
 
     fn answered(index: usize, body_bytes: usize, answer: Option<Confirmation>) -> AnsweredMessage {
         AnsweredMessage {
-            message: message(index, body_bytes),
+            record: message(index, body_bytes),
             answer,
         }
     }
@@ -1147,11 +1168,11 @@ mod tests {
         let returned = returned("events", &unrouted);
         let answered = vec![
             AnsweredMessage {
-                message: routed,
+                record: routed,
                 answer: Some(Confirmation::Ack(Some(returned))),
             },
             AnsweredMessage {
-                message: unrouted,
+                record: unrouted,
                 answer: Some(Confirmation::Ack(None)),
             },
         ];
@@ -1170,11 +1191,11 @@ mod tests {
         let returned = returned("events", &unrouted);
         let answered = vec![
             AnsweredMessage {
-                message: unrouted,
+                record: unrouted,
                 answer: Some(Confirmation::Ack(None)),
             },
             AnsweredMessage {
-                message: routed,
+                record: routed,
                 answer: Some(Confirmation::Ack(Some(returned))),
             },
         ];
@@ -1191,11 +1212,11 @@ mod tests {
         let returned = returned("events", &second);
         let answered = vec![
             AnsweredMessage {
-                message: first,
+                record: first,
                 answer: Some(Confirmation::Ack(None)),
             },
             AnsweredMessage {
-                message: second,
+                record: second,
                 answer: Some(Confirmation::Ack(Some(returned))),
             },
         ];
@@ -1216,11 +1237,11 @@ mod tests {
         let returned = returned("events", &second);
         let answered = vec![
             AnsweredMessage {
-                message: first,
+                record: first,
                 answer: Some(Confirmation::Ack(Some(returned))),
             },
             AnsweredMessage {
-                message: second,
+                record: second,
                 answer: Some(Confirmation::Ack(None)),
             },
         ];
@@ -1312,7 +1333,7 @@ mod tests {
         let answered = vec![
             answered(0, 10, Some(Confirmation::Ack(None))),
             AnsweredMessage {
-                message: rejected,
+                record: rejected,
                 answer: Some(Confirmation::Ack(Some(returned))),
             },
             answered(2, 2000, None),
@@ -1384,7 +1405,7 @@ mod tests {
         first.record.envelope.mandatory = true;
         let answered = vec![
             AnsweredMessage {
-                message: first,
+                record: first,
                 answer: Some(Confirmation::Ack(None)),
             },
             answered(1, 2000, None),
@@ -1496,11 +1517,11 @@ mod tests {
             "events",
             &[
                 AnsweredMessage {
-                    message: first,
+                    record: first,
                     answer: Some(Confirmation::Ack(Some(returned))),
                 },
                 AnsweredMessage {
-                    message: second,
+                    record: second,
                     answer: Some(Confirmation::Ack(None)),
                 },
             ],

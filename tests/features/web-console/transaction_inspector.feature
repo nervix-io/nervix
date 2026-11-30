@@ -258,8 +258,7 @@ Feature: Web console transaction inspector
         USING MATERIALIZED STATE readings REQUIRED SKIP
         TO enriched_readings
           INHERIT ALL
-          FLUSH EACH 250ms MAX BATCH SIZE 512kb
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -451,8 +450,8 @@ Feature: Web console transaction inspector
       CREATE RELAY intake SCHEMA gated_event UNPARAMETRIZED;
       CREATE RELAY output_a SCHEMA gated_event UNPARAMETRIZED;
       CREATE RELAY output_b SCHEMA gated_event UNPARAMETRIZED;
-      CREATE JUNCTION route_a FROM intake UNPARAMETRIZED TO output_a INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION route_b FROM intake UNPARAMETRIZED TO output_b INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE JUNCTION route_a FROM intake UNPARAMETRIZED TO output_a INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION route_b FROM intake UNPARAMETRIZED TO output_b INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And the web console is opened on the leader node

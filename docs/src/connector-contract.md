@@ -239,8 +239,8 @@ Every public method of a handle hands over one service:
 | `domain_offsets` | `domain_offsets` | Ingestor | The offsets an ingestor's domain keeps for it: a Kafka ingestor in `DOMAIN` offset mode reads, replaces and commits them through `DomainOffsets`, which the contract defines. |
 | `signaling` | `signaling_protocol::<P>` | Ingestor | The signaling protocol the host compiled for an ingestor that names one, as the shared value its connector reads. |
 
-`PooledClientHost` hands over `dns` and `executor`, and `PartitionInspectorHost` `executor` and
-`tls_policy`, through methods of the same names and with the same meaning.
+`PooledClientHost` hands over `dns`, `executor` and `tls_policy`, and `PartitionInspectorHost`
+`executor` and `tls_policy`, through methods of the same names and with the same meaning.
 
 The instance's end is not its stop. A stop still ends an ingestor through `close` and an emitter
 through `finish` and `close`, and the token of `cancellation` is cancelled only afterwards: when the
@@ -295,8 +295,8 @@ over, and the fake connectors stand in for any real one, so neither declares ser
 A connector whose client pools its connections says how the client opens by implementing
 `PooledClient` for its pool type: the connector kind whose `CLIENT` statement the pool serves, the
 typed failure of its open, and `open`, which takes the client's resolved entries, its declared
-`POOL SIZE` bounds and a `PooledClientHost` that hands it the node's resolver and executor. MySQL,
-Postgres, MongoDB and Redis implement it.
+`POOL SIZE` bounds and a `PooledClientHost` that hands it the node's resolver, executor and outward
+TLS policy. MySQL, Postgres, MongoDB and Redis implement it.
 
 The host opens a pool once for one named client in one domain on one node, however many local
 emitters of that client start together, from the first user's resolved configuration, and keeps the
@@ -745,16 +745,28 @@ address-attempt expiry.
 
 ### DNS for Redis
 
-The shared Redis command pool takes the node resolver from the `PooledClientHost` it opens
-through, and each Pub/Sub ingestor takes it from its host handle. Redis 1.8.0 exposes `AsyncConnectionConfig::set_dns_resolver` for command connections. The
-connector's `bb8` manager installs that hook whenever it opens a physical pooled connection;
-pool bounds, health checks and lease ownership remain with the existing pool and host. `bb8` tests
+Every connection of one Redis client opens through one owner, the connector's `RedisServer`, whether
+a Pub/Sub ingestor subscribes on it or the command pool keeps it. The owner reads the client's `addr`,
+its TLS files and its `connect_timeout_ms`, and for each connection resolves the configured hostname
+through the node resolver, dials the answers, completes TLS for a `rediss://` or `valkeys://` address
+and hands over the stream, all inside that deadline, 30 seconds by default, which Redis's own setup of
+the stream shares. An ingestor builds that owner in `open`, with the bounded executor and outward TLS
+policy of its host handle, and takes the resolver from the handle at each resume; the pool builds it
+with the resolver, bounded executor and outward TLS policy of the `PooledClientHost` it opens through.
+Each direction keeps its own way of dialling: a subscription
+dials the answers in order, each within an equal share of what is left; the pool dials every answer at
+once, TLS included, and keeps the first that completes, and its lookup also keeps within the node's
+hook budget. A Unix socket remains a direct Unix connection with no DNS query.
+
+The pool hands each stream to the driver's `MultiplexedConnection::new_with_config`, which sets up
+authentication, the database and the protocol, and drives the connection from a task that ends with
+it. Pool bounds, health checks and lease ownership remain with the existing pool and host. `bb8` tests
 every connection it hands to a checkout with the manager's `PING`, its `test_on_check_out` default,
-inside the checkout's `connect_timeout_ms`, and closes one that fails it. The manager sets only the
-connection timeout, so every command on a command connection, that `PING` and each `PUBLISH`, keeps
-the driver's default 500 ms response timeout; a late `PUBLISH` answer fails the publish as
-transient, and its retry can deliver a message Redis already published a second time. A pooled
-socket may remain open past an answer's TTL until the pool retires it. The pool reads the client's
+inside the checkout's `connect_timeout_ms`, and closes one that fails it. The manager sets up each
+connection with the driver's defaults, so every command on a command connection, that `PING` and each
+`PUBLISH`, keeps the driver's default 500 ms response timeout; a late `PUBLISH` answer fails the
+publish as transient, and its retry can deliver a message Redis already published a second time. A
+pooled socket may remain open past an answer's TTL until the pool retires it. The pool reads the client's
 `pool_idle_timeout_ms` and `pool_max_lifetime_ms` from the vocabulary's client schema, whose
 defaults are 10 and 30 minutes: it closes a connection idle that long, the ones it keeps for
 `POOL SIZE MIN` included, and a connection that old when a publish returns it or while it is idle,
@@ -774,34 +786,33 @@ idle ones are taken once and `bb8` opens the rest, within the maximum it account
 client's `connect_timeout_ms`. A failed restoration is retried as soon as it ends. The keeper stops
 with the pool's last handle.
 
-The driver's Pub/Sub convenience connection does not accept that DNS hook. An ingestor instead
-resolves the configured `redis://` or `rediss://` hostname through the node resolver on every
-initial subscribe and resume, and opens a dedicated TCP or TLS stream. It tries the returned
-addresses in order inside the client's `connect_timeout_ms`, 30 seconds by default, shared by DNS,
-TCP, TLS, Redis setup, and subscribe.
-The ingestor uses Redis's command encoder and asynchronous RESP parser for authentication,
-database selection, protocol negotiation and the subscription on that stream: `SUBSCRIBE` for a
-`CHANNEL` and `PSUBSCRIBE` for a `PATTERN`, each confirmed by Redis before the reader starts. A
-Unix socket remains a direct Unix connection with no DNS query. The dedicated subscription never
-occupies a pooled command connection.
+An ingestor opens a dedicated stream on every initial subscribe and resume. It uses Redis's command
+encoder and asynchronous RESP parser for authentication, database selection, protocol negotiation and
+the subscription on that stream: `SUBSCRIBE` for a `CHANNEL` and `PSUBSCRIBE` for a `PATTERN`, each
+confirmed by Redis before the reader starts. The dedicated subscription never occupies a pooled
+command connection.
 
-For `rediss://`, the configured hostname remains the TLS server name after an address is chosen.
-The ingestor's TLS configuration keeps the same optional client certificate and key as the command
-client. Without a CA file both paths use native roots; a configured `tls_ca_file` replaces those
-roots in both paths. The shared TLS configuration helper exposes that replacement policy
-explicitly because other connectors add a configured CA to their default roots. The two paths
-differ when part of the native store cannot be read: the ingestor's helper logs each failure and
-keeps the certificates it read, while the driver fails every command connection it opens, with or
-without a CA file. Neither path connects with the driver's `#insecure` address fragment, which the
-network-free address check accepts: the ingestor refuses it before dialling, and the driver, built
-without its `tls-rustls-insecure` feature, refuses it when it connects. A plaintext `redis://`
-address reads no TLS file on either path.
+For a secure address, the configured hostname remains the TLS server name after an address is chosen.
+Every connection negotiates under the node's committed outward TLS policy as it is when the connection
+opens, and presents the client's optional certificate and key. The contract's `ReplacementCaTls` owns
+what it trusts. A configured `tls_ca_file` replaces the native roots; other connectors add a
+configured CA to their default roots. The CA and identity files are read once, when the client opens,
+and one that cannot be read or used fails that open. A client without a CA file trusts the native
+store, which each direction reads at its own moment. An ingestor reads it once, in `open`, so a
+subscription that comes back after a disconnect trusts what was read then and waits for no file. The
+pool reads it again for each connection, so an authority added to it or withdrawn from it counts from
+the next command connection on, without the pool being reopened; a connection that finds the store
+unchanged shares the configuration of the one before it, which lets a server resume its session. A
+part of the store that cannot be read, or a certificate in it that is no trust anchor, is logged as a
+warning when it is first found and leaves the rest trusted. The files and the store are read on the
+filesystem storage workers of the node's bounded executor, never on an asynchronous worker. While
+every one of them is busy, an ingestor's `open` waits for one, and a command connection waits for one
+within its `connect_timeout_ms`. No connection is opened with the driver's `#insecure` address
+fragment, which the network-free address check accepts: the owner refuses it when a connection is
+asked for. A plaintext `redis://` or `valkey://` address reads no TLS file.
 
-The Redis hook gives a lookup at most 30 seconds, inside the connection timeout the pool sets on
-the driver for the whole connection, which is the client's `connect_timeout_ms`, 30 seconds by
-default. The pool waits no longer than that for a connection to check out. Pub/Sub connection
-attempts share one budget of the same key.
-Missing names, empty answers, silence and transport failures are connection outcomes. They do not
+The pool waits no longer than `connect_timeout_ms` for a connection to check out. Missing names, empty
+answers, silence and transport failures are connection outcomes. They do not
 reject a record or confirm a publish; the host resumes the ingestor and retries failed emitter work
 according to its existing policy. A Pub/Sub connection broken by the broker or network is dropped
 and reopened with a new lookup, while an established connection is not interrupted solely because
@@ -1469,7 +1480,7 @@ count. The delivered reply is the `$JS.ACK` subject used for settlement. Deliver
 decoded only for fields a program requests. The ingestor retains its opaque acknowledgement
 independently of metadata decoding. A malformed metadata field, a nonpositive sequence or delivery
 count, or an out-of-range publication timestamp carries a typed field failure through retention
-and replay. A requested invalid field refuses its row through `ON MESSAGE ERROR`, after
+and replay. A requested invalid field refuses its row through every route's error arms, after
 `FILTER WHERE` and before event-time selection. An unread field refuses nothing. One synchronous
 visit borrows and parses the acknowledgement once, only if a requested stream field needs it;
 no metadata is persisted.
@@ -1763,8 +1774,8 @@ text preserves omitted optional Model fields, while inspection includes their ef
 `DESCRIBE INGESTOR` and `DESCRIBE EMITTER` begin their configuration block with `from:` or `to:`,
 then `options:`, `mode:`, `quiesce:`, `envelope:`, `batch:`, `flush:` and `errors:`. Empty options,
 unavailable quiesce, an absent envelope and absent batching print `none`. An emitter's `envelope:`
-is the envelope section it writes, as one line of canonical Plexus. An ingestor's flush and message
-error policies name their output relays; its general error policy belongs to the node. Runtime
+is the envelope section it writes, as one line of canonical Plexus. An ingestor's flush policies and
+error arms name their output relays; its general error policy belongs to the node. Runtime
 health and counters follow configuration, including Kafka's observed partition assignments.
 
 `SHOW INGESTORS`, `SHOW EMITTERS` and graph transport labels use the same declared entity phrase.
@@ -1893,7 +1904,7 @@ declared fields its arrival filter, route programs and `TIMESTAMP AT metadata.<f
 group of the ingestor builds Arrow columns for those fields and no others. A group of an ingestor
 that reads none visits no metadata value at all. A message whose value for a read field is
 unrepresentable or invalid is refused once its ingestor's `FILTER WHERE` has kept it and before
-its event time is selected: each output route's `ON MESSAGE ERROR` policy receives a message error
+its event time is selected: each output route's error arms receive a message error
 with class `validation` and operation `admit` that names `metadata.<field>` and describes the value
 or typed failure. The message's ACK resolves through that policy as any other refused message's
 does. An unrepresentable or invalid value in a field no program reads refuses nothing, so the lazy
@@ -2866,7 +2877,7 @@ carries the result beside the batch as a string column from the declared express
 rows keep the reason they have no group. The expression can read the source's exact branch fields
 with their declared types and sensitivity. It selects that column
 through the rows the emitter's route keeps, so each record keeps the group of its own input row. A
-record without a group is rejected by the host under the emitter's message error policy and never
+record without a group is rejected by the host through the emitter's error arms and never
 reaches the connector, which receives each remaining record's group already evaluated. An emitter
 whose plan declares no group carries nothing beside its batches.
 
@@ -2890,7 +2901,7 @@ the fixed clauses with the row's own values, or the reason the row has none. Whe
 computes no value and selects no source partition, every row of every batch shares the one envelope
 its fixed clauses form. A source partition is resolved once per admitted branch batch and
 retained with its rows' envelopes. A record
-without an envelope is rejected by the host under the emitter's message error policy, as an
+without an envelope is rejected by the host through the emitter's error arms, as an
 `evaluation` error of the `publish` operation, and never reaches the connector. Packing seals a
 batch payload where two members' envelopes differ. A payload shares its members' envelope with the
 batch they came from rather than copying it, and a retained payload keeps it with its bytes. An
@@ -2961,9 +2972,9 @@ members of the requests before it in source order, so the retained requests are 
 the connector prepared them. A preparation that breaks any of these fails the attempt without a
 retry and retains nothing, because the same connector would prepare the same rows the same way
 again. The host
-applies the answers to the corresponding ACK roots and error policy. The emitter task owns its buffer, maximum batch size, flush cadence,
-the commit cadence of the rows a staging emitter holds, retry schedule, fault injection, stop deadline,
-and metrics. The connector owns the external
+applies the answers to the corresponding ACK roots and error arms. The emitter task owns its buffer,
+maximum batch size, flush cadence, the commit cadence of the rows a staging emitter holds, retry
+schedule, fault injection, stop deadline, and metrics. The connector owns the external
 operation and its completion point. A receiver's back-off hint, which a connector attaches to a
 transient failure as described in [Back-off hints](#back-off-hints), can extend, but cannot
 shorten, the host's retry backoff, and extends it only up to the retry policy's `MAX`; the backoff
@@ -3105,8 +3116,10 @@ when the finish begins sends what it holds as soon as the broker answers its `CO
 out its reconnect backoff sends it on its next connection.
 
 A brokered record emitter in `MODE ACK` awaits its broker's answers through the contract crate's
-`ConfirmationWindow`. The emitter hands each record to its driver and gives the window the record's
-identity, its execution time and the future through which the broker answers for it: a
+`ConfirmationWindow`. It tracks at most `MAX` records, starts each record's `ACK TIMEOUT` at its
+hand-over, and collects replies already given when a wait ends. In the independent-reply mode the
+emitter hands each record to its driver and gives the window the record's identity, its execution
+time and the future through which the broker answers for it: a
 confirmation, a refusal for good with the message its message error reports and the code the broker
 refused it with, if it gave one, or a failure that leaves the record's outcome unknown. The connector maps its driver's answer to one of those three;
 the window decides nothing else about the driver. A record's deadline is `ACK TIMEOUT` after its own
@@ -3131,6 +3144,13 @@ channels, which read as empty once a task has spent its budget even though their
 arrived, so a failure that found more given answers than one budget allows would otherwise leave
 the rest unresolved. A record without an answer, or whose answer failed, stays unresolved and is
 sent again, which is the at-least-once delivery `MODE ACK` promises.
+
+RabbitMQ uses the grouped-reply mode because one reply can include the return for another record.
+The window collects the full group before admitting more records. If a reply fails or misses its
+deadline, it returns the records in publication order with any replies already given. The RabbitMQ
+publisher matches those replies against the original messages and decides which records are
+delivered, rejected, or still unresolved. The host counts a missed RabbitMQ confirmation
+deadline through the shared typed timeout in the publish report.
 
 A driver can keep trying to deliver a record after the window stopped waiting for it, and so deliver
 its own copy beside the one the host's retry sends. A connector whose driver does ends a failed
@@ -3222,10 +3242,9 @@ one mutable owner. Force flushes, cadence or retry wakes, and input-triggered pu
 outcome transition: success clears retry state and records in the sent metrics the rows the emitter
 delivered, each once however many attempts that took and never a rejected one, a retryable failure
 defers the owned work and decides whether to reconnect, and a terminal failure records the rows
-delivered before it and routes every other still-owned source row through the emitter's message
-error policy. Stop requests retain their separate
-deadline-bounded final flush and transport finish, and a stopped interaction performs its final
-drain before the loop exits.
+delivered before it and offers every other still-owned source row to the emitter's error arms. Stop
+requests retain their separate deadline-bounded final flush and transport finish, and a stopped
+interaction performs its final drain before the loop exits.
 
 An ownership handoff closes ingestor admission and boundary dispatch while installed routes and
 emitters finish their admitted work and requested flush. Engagement confirms the closed admission
@@ -3245,10 +3264,10 @@ Generated ingestor loops flush pending work when paused and release their in-fli
 before waiting for resume. They acquire a new guard before executing again. This lets the host
 finish quiescence and capture fresh materialized state while the installed generator task waits.
 
-When that policy sends a failed emitter record to a DLQ, the host executes the message-error SET
-program bound during domain installation or replacement. The prepared route retains the input and
-optional attempted codec-record schemas, the source branch, relay target and flush cadence. The
-connector receives no error-record Model or VM program and makes no DLQ routing decision.
+When an error arm reads a failed emitter record, the host executes the condition and the SET
+programs bound during domain installation or replacement. The prepared arms retain the input and
+optional attempted codec-record schemas, the source branch, and each relay target and flush cadence.
+The connector receives no error-record Model or VM program and makes no error-arm decision.
 
 Terminal node or domain teardown is a different boundary from a successful stop request. After
 its drain budget ends, it cancels an emitter task even when the connector is waiting for an
@@ -3284,7 +3303,7 @@ The connector owns the destination's own limit on each record, whether the recor
 or a whole batch payload, because only the connector knows what it writes around the payload.
 Where it can learn that limit it measures the complete message and rejects a record that cannot
 fit before writing it, with a reason naming the size and the limit, so the rejection follows the
-message error policy instead of failing the transport: the MQTT emitter measures the `PUBLISH` packet
+error arms instead of failing the transport: the MQTT emitter measures the `PUBLISH` packet
 against the Maximum Packet Size of the broker's latest `CONNACK` and the largest packet MQTT can
 express, the SQS emitter counts attributes and the FIFO group against 1 MiB, and the Kafka producer,
 the NATS client and the Pulsar client check `message.max.bytes`, `max_payload` and the
@@ -3324,16 +3343,16 @@ their transport and service failures retain their existing retry boundaries.
 The host owns that membership. It keeps every payload it offers the emitter, with its exact bytes,
 key, headers, ordering group, envelope and member positions, in the buffer beside the batches the
 members came from, and marks the members prepared so that no later attempt packs them again. A
-confirmation delivers every member at the completion point `MODE` selects. A rejection routes every
-member through `ON MESSAGE ERROR` with the emitter's one error reference, each member keeping its own
-execution time, branch and acknowledgement. A payload the attempt left unanswered, because the emitter
-failed or its outcome is unknown, stays retained unchanged. The next attempt, whether a retry, a
-force flush or a drain, writes it again byte for byte with the same members, ahead of any payload
-packed after it, and never writes a payload the emitter already confirmed or rejected. The retry
-schedule keeps the members' acknowledgements alive while they wait, and the buffer counts them as
-work the node still holds until they resolve. The retained payloads live with the buffer rather
-than the connector, and transport resumption keeps them; only a failure that ends
-the attempt for good releases them, and their members then follow the error policy with every other
+confirmation delivers every member at the completion point `MODE` selects. A rejection offers every
+member to the emitter's error arms with the emitter's one error reference, each member keeping its
+own execution time, branch and acknowledgement. A payload the attempt left unanswered, because the
+emitter failed or its outcome is unknown, stays retained unchanged. The next attempt, whether a
+retry, a force flush or a drain, writes it again byte for byte with the same members, ahead of any
+payload packed after it, and never writes a payload the emitter already confirmed or rejected. The
+retry schedule keeps the members' acknowledgements alive while they wait, and the buffer counts them
+as work the node still holds until they resolve. The retained payloads live with the buffer rather
+than the connector, and transport resumption keeps them; only a failure that ends the attempt for
+good releases them, and their members are then offered to the error arms with every other
 unresolved row. A row emitter names every member itself, so its retry writes only the rows it left
 unresolved; MongoDB's per-document results shrink a retried bulk write this way. That includes a
 MongoDB write whose write concern failed: the server applied every document it did not refuse and
@@ -3443,8 +3462,8 @@ With `BATCH`, the typed
 start plan hands the row and byte limits to the connector. It projects selected rows onto the
 loaded table schema, counts the complete Parquet encoding on the bounded bulk CPU workers, and
 uses the shared fallible row division to make staged Arrow IPC segments. A row whose own file is
-too large is refused alone through `ON MESSAGE ERROR`; each accepted segment is one staged batch,
-which becomes one data file in the catalog commit. The connector retains a carrier's one
+too large is refused alone through the emitter's error arms; each accepted segment is one staged
+batch, which becomes one data file in the catalog commit. The connector retains a carrier's one
 acknowledgement handle on its final staged batch, so splitting it into segments neither
 acknowledges at staging nor repeats a commit acknowledgement. A carrier is staged whole or not at
 all: an append that fails cuts the staging file back to where the carrier's first batch began and
@@ -3892,8 +3911,9 @@ answer:
   declaration when it opens, and a missing exchange is `EmitterOpenError::MissingExternalEntity`.
   A record whose envelope carries `MANDATORY` is published mandatory, and a message the broker
   returns unrouted rejects its record in either mode. Under `ACK`, the driver can attach a return
-  to another message's confirm, so `publisher::confirmation_window` retains at most `MAX` messages,
-  collects their answers, and attributes all returns before refilling the window. It indexes borrowed
+  to another message's confirm. The shared `ConfirmationWindow` retains at most `MAX` messages
+  and collects their answers as a group. The RabbitMQ publisher attributes all returns before
+  refilling the window. It indexes borrowed
   routing keys and bodies, then compares the actual AMQP properties through the message owner;
   payloads are not cloned for attribution. Each return rejects the first matching mandatory message
   in publication order, including when identical messages cannot be distinguished. A positive
@@ -4163,7 +4183,7 @@ A connector keeps the typed cause of an external answer and classifies what it m
 affected work.
 
 - A record rejection identifies the record that cannot be accepted. The host resolves that
-  record through its error policy and keeps the outcomes of the other records independent.
+  record through its error arms and keeps the outcomes of the other records independent.
 - A transient failure leaves the affected work pending and uses the ordinary retry schedule.
 - A misconfiguration means the external setup prevents the operation, for example because the
   service refused the credentials or a required external entity is missing. The host retains
@@ -4274,8 +4294,8 @@ The emitter host observes one publish or due staged-commit attempt through retai
 children. Its existing typed result selects `succeeded`, `transient`, `misconfigured` or
 `violation`; cancellation before a definitive answer is transient. A settled record rejection
 does not itself fail the attempt. Unknown or repeated record answers remain contract violations.
-The observation keeps the original report, retry decision, pending acknowledgements and error
-policy intact. The owner reports the attempt and its duration under `destination:`.
+The observation keeps the original report, retry decision, pending acknowledgements, error arms and
+general error policy intact. The owner reports the attempt and its duration under `destination:`.
 
 Each entity's vocabulary declaration names its native payload format; codec formats and their
 batch container selection remain with the codec Model. Inspection projects the emitter and codec
@@ -4327,21 +4347,20 @@ records that failure held. The connector takes the code from the typed answer it
 status, a reason code or an error code its driver hands it, never from message text, and gives none
 for a refusal its own client made before the outside system answered; the entity's declaration
 states what the code holds. The host reports transient and misconfigured status and events,
-retries unresolved work, and preserves the configured message and
-general error policies. The general error policy receives the host's typed report of a failure
-that ended a batch's work and renders its whole chain once: the event and every negative
-acknowledgement carry it after the emitter's name and domain, and the log records it beside them.
-A general error the connector reports itself, through `EmitterHost::handle_general_error`, reaches
-the same policy with the connector's description and the error class the connector names, because
-only the connector knows what failed; the policy's event carries that class and the emitter as the
-producing node. An emitter that does not start on a node reports an `EmitterStartError` naming the
-emitter, its domain and the step that failed, such as a client configuration that does not
-resolve, a codec that cannot hold a batch, or a program that does not compile. A swap whose old
-task does not stop keeps that task installed and running, and fails with the task's own
-description of its drain failure, or with the stop failure when the task did not answer. A commit
-failure keeps staged ACKs pending and visible until retry or drain failure; it never turns staging
-into success. A forced ending loses in-memory batches and ACK state, leaving external redelivery to
-each ingestor's contract.
+retries unresolved work, and preserves the configured error arms and general error policy. The
+general error policy receives the host's typed report of a failure that ended a batch's work and
+renders its whole chain once: the event and every negative acknowledgement carry it after the
+emitter's name and domain, and the log records it beside them. A general error the connector reports
+itself, through `EmitterHost::handle_general_error`, reaches the same policy with the connector's
+description and the error class the connector names, because only the connector knows what failed;
+the policy's event carries that class and the emitter as the producing node. An emitter that does
+not start on a node reports an `EmitterStartError` naming the emitter, its domain and the step that
+failed, such as a client configuration that does not resolve, a codec that cannot hold a batch, or a
+program that does not compile. A swap whose old task does not stop keeps that task installed and
+running, and fails with the task's own description of its drain failure, or with the stop failure
+when the task did not answer. A commit failure keeps staged ACKs pending and visible until retry or
+drain failure; it never turns staging into success. A forced ending loses in-memory batches and ACK
+state, leaving external redelivery to each ingestor's contract.
 
 Connector-owned fallible helpers return contextual reports. Syslog TLS material and frame
 decoding create a report at the failed read or framing check; the ingestor adds its connection
@@ -4393,9 +4412,9 @@ locked-insert/retry and shared-pool-contention scenarios own the public deadline
 the mounted-certificate scenario uses an account that requires a client certificate.
 
 The host's ingestor start keeps every connector report it composes an ingestor from. A client
-configuration that does not resolve, a connector plan that fails, such as a Syslog, Redis,
-WebSocket, Pulsar or SQS plan, an instance whose `open` fails, and a domain cadence that does not
-bind all stay beneath the ingestor's initialize failure, which names the ingestor and its domain.
+configuration that does not resolve, a connector plan that fails, such as a Syslog, WebSocket,
+Pulsar or SQS plan, an instance whose `open` fails, and a domain cadence that does not bind all stay
+beneath the ingestor's initialize failure, which names the ingestor and its domain.
 Host-owned refusals, such as a missing node resolver, signaling protocol or endpoint, Kafka
 `DOMAIN` offsets this node does not own, or a delivery-mode duration that does not parse, are typed
 causes in the same place. Host decoding returns the codec's report through the ingest group

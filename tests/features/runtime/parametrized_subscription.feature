@@ -52,7 +52,6 @@ Feature: Parametrized session subscriptions
           PARAMETRIZED BY by_sensitive_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE SUBSCRIPTION public_notifications_subscription TO public_notifications;
@@ -114,7 +113,6 @@ Feature: Parametrized session subscriptions
           SET user_id = message.user_id,
               tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -188,7 +186,6 @@ Feature: Parametrized session subscriptions
           SET user_id = message.user_id,
               tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "targets namespace 'branch'"

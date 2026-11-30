@@ -47,18 +47,18 @@ Feature: Composed sequence values
       CREATE HTTP ENDPOINT INGESTOR read_samples FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec TIMESTAMP NOW
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE GENERATOR sample_readings USING MATERIALIZED STATE readings EACH 100ms
         PARAMETRIZED BY by_tenant TO samples
           SET tenant = relay_state.readings.tenant,
               sample_id = relay_state.readings.sample_id,
               value = relay_state.readings.value
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR sample_once FROM samples
         DEDUPLICATE ON input.sample_id MAX TIME 5m
         PARAMETRIZED BY by_tenant TO unique_samples INHERIT ALL
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR collect_samples FROM unique_samples
         WIDTH 2 MESSAGES STEP 2 MESSAGES PARAMETRIZED BY by_tenant
         TO histories
@@ -67,21 +67,20 @@ Feature: Composed sequence values
               sample_count = COUNT(input.value),
               total = SUM(input.value),
               average = AVG(input.value),
-              deviation = STDDEV_POP(input.value)
-          ON MESSAGE ERROR LOG;
+              deviation = STDDEV_POP(input.value);
       CREATE JUNCTION normalize_samples FROM histories PARAMETRIZED BY by_tenant
         TO matrices INHERIT ALL
           SET list_deviation = list_stddev_pop(input.values),
               normalized = list_div_scalar(list_sub_scalar(list_flatten(input.neighborhoods), input.average),
                                            coalesce(output.list_deviation, 1.0)),
               matrix = list_reshape(output.normalized AS <cast_type>, 2, 3)
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE INFERENCER read_matrix FROM matrices
         USING RESOURCE inference VERSION 1 FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED
         INPUTS { 'matrix' <tensor_type>[2, 3] = input.matrix }
         OUTPUT SCHEMA { 'transformed' <tensor_type>[2, 3] }
         PARAMETRIZED BY by_tenant TO scores SET transformed = transformed
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION accepted TO unique_samples;
       CREATE SUBSCRIPTION normalized TO matrices;
       CREATE SUBSCRIPTION inferred_scores TO scores;

@@ -20,14 +20,13 @@ Feature: Fixed arrays of retained window values
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR history_window FROM readings
         COLLECT FOR 100ms MAX BATCH SIZE 1MiB
         WIDTH 3 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
         TO histories SET tenant = FIRST(input.tenant), values = COLLECT_ARRAY(input.value),
           first_value = FIRST(input.value), last_value = LAST(input.value),
-          head = nth(COLLECT_ARRAY(input.value), 0), mean_value = mean(COLLECT_ARRAY(input.value))
-        ON MESSAGE ERROR LOG;
+          head = nth(COLLECT_ARRAY(input.value), 0), mean_value = mean(COLLECT_ARRAY(input.value));
       CREATE SUBSCRIPTION history_subscription TO histories;
       START;
       """
@@ -72,13 +71,12 @@ Feature: Fixed arrays of retained window values
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec TIMESTAMP AT occurred_at
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR history_window FROM readings
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO histories SET tenant = FIRST(input.tenant), pairs = COLLECT_ARRAY([input.value, input.value + 1]),
           secrets = COLLECT_ARRAY(input.secret), visible = leak_sensitive(COLLECT_ARRAY(input.secret)),
-          first_value = FIRST(input.value), last_value = LAST(input.value)
-        ON MESSAGE ERROR LOG;
+          first_value = FIRST(input.value), last_value = LAST(input.value);
       CREATE SUBSCRIPTION history_subscription TO histories;
       START AT '2000-01-01T00:01:00Z' TIME RATE 1e-300;
       """
@@ -116,7 +114,7 @@ Feature: Fixed arrays of retained window values
       """
       CREATE WINDOW PROCESSOR invalid_collection FROM readings
         WIDTH <width> STEP <step> UNPARAMETRIZED
-        TO histories SET values = COLLECT_ARRAY(input.value) ON MESSAGE ERROR LOG;
+        TO histories SET values = COLLECT_ARRAY(input.value);
       """
 
     Examples:
@@ -173,15 +171,13 @@ Feature: Fixed arrays of retained window values
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE WINDOW PROCESSOR restart_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency), collected = COLLECT_ARRAY(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency), collected = COLLECT_ARRAY(input.latency);
         START;
       """
     Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/metrics"
@@ -259,22 +255,22 @@ Feature: Fixed arrays of retained window values
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE GENERATOR sampler USING MATERIALIZED STATE readings EACH 100ms
         PARAMETRIZED BY by_tenant TO samples
         SET tenant = relay_state.readings.tenant, value = relay_state.readings.value,
           sampled_at = now()
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR sequence_window FROM samples
         WIDTH 2 MESSAGES STEP 2 MESSAGES PARAMETRIZED BY by_tenant
         TO histories SET series = COLLECT_ARRAY(input.value),
-          sampled_at = COLLECT_ARRAY(input.sampled_at) ON MESSAGE ERROR LOG;
+          sampled_at = COLLECT_ARRAY(input.sampled_at);
       CREATE INFERENCER score_model FROM histories
         USING RESOURCE inference VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.series }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant TO scores SET score = score
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION history_subscription TO histories;
       START;
       """
@@ -328,14 +324,13 @@ Feature: Fixed arrays of retained window values
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
         TO window_inputs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR moving_window FROM window_inputs
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO window_outputs
           SET tenant = FIRST(input.tenant),
               first_value = FIRST(input.value),
-              samples = COUNT(input.value), collected = COLLECT_ARRAY(input.value)
-          ON MESSAGE ERROR LOG;
+              samples = COUNT(input.value), collected = COLLECT_ARRAY(input.value);
       CREATE SUBSCRIPTION window_subscription TO window_outputs;
       START;
       SHOW CLUSTER STATUS;

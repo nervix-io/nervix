@@ -3620,7 +3620,16 @@ The HTTP transport scenarios can also start one or three real node processes wit
 `SSL_CERT_FILE` pointing to an empty file and `SSL_CERT_DIR` to an empty directory. The cluster
 owns those paths until its processes end; only those children's environments change. This
 exercises client construction without native trust anchors alongside the ordinary suite,
-without changing the runner's trust store or serializing scenarios.
+without changing the runner's trust store or serializing scenarios. The Redis host-trust scenario
+starts the same processes with a certificate file that holds the development authority and a
+directory that holds a file no certificate can be read from, so the store is trusted in part.
+
+A scenario about the TLS algorithms a Redis client negotiates stands a TLS endpoint in front of the
+plain Redis listener. The endpoint presents a certificate of its own authority, whose file a step
+installs on a node, offers only ChaCha20-Poly1305 and X25519, and carries every connection whose
+handshake completes to Redis. It counts the handshakes it refused for lack of a common algorithm from
+its own typed failure and the ones it completed, never from what a client reports. Its listener and
+its connections end when the scenario's cleanup drops it.
 
 ## HTTP Proxies
 

@@ -165,7 +165,7 @@ impl ClientConsumerConnector {
     }
 
     /// Packs each carrier without crossing its source relay or branch boundary. A candidate that
-    /// exceeds the IPC byte bound is halved; one oversized row follows the message-error policy.
+    /// exceeds the IPC byte bound is halved; one oversized row follows the error arms.
     fn prepare(
         &self,
         context: &EmitterConnectorContext,

@@ -20,7 +20,7 @@ Feature: Web console visual window processor and correlator creation
       CREATE HTTP ENDPOINT INGESTOR visual_window_ingestor FROM visual_window_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_window_codec
         TO visual_window_input INHERIT ALL PARAMETRIZED BY visual_window_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -75,7 +75,6 @@ Feature: Web console visual window processor and correlator creation
     And selector ".create-window-aggregate" is filled with "MIN"
     Then selector ".create-window-input-fields [data-value='latency']" exists
     When selector ".create-window-input-fields [data-value='latency']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE WINDOW PROCESSOR visual_window_stage"
     And selector ".create-preview" contains "WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY visual_window_tenant"
     And selector ".create-preview" contains "SET tenant = first(input.tenant), samples = count(input.latency), total = sum(input.latency), spread = max(input.latency) - min(input.latency)"
@@ -136,12 +135,12 @@ Feature: Web console visual window processor and correlator creation
       CREATE HTTP ENDPOINT INGESTOR visual_orders_ingestor FROM visual_orders_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_order_codec
         TO visual_orders INHERIT ALL PARAMETRIZED BY visual_correlate_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR visual_payments_ingestor FROM visual_payments_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_payment_codec
         TO visual_payments INHERIT ALL PARAMETRIZED BY visual_correlate_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -209,7 +208,6 @@ Feature: Web console visual window processor and correlator creation
     Then selector ".create-route-right-fields [data-value='amount']" exists
     When selector ".create-route-right-fields [data-value='amount']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE CORRELATOR visual_correlate_stage"
     And selector ".create-preview" contains "LEFT FROM visual_orders RIGHT FROM visual_payments ATTACHED CORRELATE WHERE left.order_id = right.order_id MATCH EARLIEST MAX TIME 10s ON CORRELATION TIMEOUT SEND TO visual_unpaid_orders, DROP PARAMETRIZED BY visual_correlate_tenant"
     And selector ".create-preview" contains "SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount FLUSH IMMEDIATE"
@@ -275,7 +273,6 @@ Feature: Web console visual window processor and correlator creation
     And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_bounds_output"
     Then selector ".create-processor-route-relay [data-value='visual_bounds_output']" exists
     When selector ".create-processor-route-relay [data-value='visual_bounds_output']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "WIDTH"
     When selector ".create-window-width-duration" is filled with "10s"
@@ -352,7 +349,6 @@ Feature: Web console visual window processor and correlator creation
     And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_check_paid_orders"
     Then selector ".create-processor-route-relay [data-value='visual_check_paid_orders']" exists
     When selector ".create-processor-route-relay [data-value='visual_check_paid_orders']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "RIGHT FROM input 1"
     # The first right relay may use another schema than the left side; later right relays share it.
@@ -459,7 +455,6 @@ Feature: Web console visual window processor and correlator creation
     And selector ".create-window-input-fields .create-choice-search" is filled with "latency"
     Then selector ".create-window-input-fields [data-value='latency']" exists
     When selector ".create-window-input-fields [data-value='latency']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "WIDTH 10 MESSAGES 1m DURATION STEP 5 MESSAGES UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
@@ -534,7 +529,6 @@ Feature: Web console visual window processor and correlator creation
     When selector ".create-processor-output-fields [data-value='amount']" is clicked
     And selector ".create-processor-output-assignments .create-processor-assignment-row:last-of-type .create-processor-assignment-expression" is filled with "right.amount"
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE CORRELATOR visual_stale_correlator"
     When selector ".create-close" is clicked
     And selector ".domain-select" is clicked
@@ -616,7 +610,6 @@ Feature: Web console visual window processor and correlator creation
     When selector ".create-processor-output-fields [data-value='amount']" is clicked
     And selector ".create-processor-output-assignments .create-processor-assignment-row:last-of-type .create-processor-assignment-expression" is filled with "right.amount"
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     Then node "{{old_leader}}" eventually reports leader "{{new_leader}}"
     And selector ".topbar-status .pill.ok" contains "CONNECTED"

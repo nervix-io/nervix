@@ -142,7 +142,7 @@ use crate::common::{
         create_redis_user_without_channels, delete_rabbitmq_queue, delete_sqs_queue,
         dev_tls_ca_path, ensure_rabbitmq_exchange, ensure_rabbitmq_queue, ensure_sqs_queue,
         observe_kafka_through, observe_sqs, observe_sqs_fifo_without_content_deduplication,
-        publish_kafka_record_through, publish_sqs,
+        publish_kafka_record_through, publish_sqs, wait_for_redis_channel_subscribers,
     },
     cluster_teardown::CLUSTER_TEARDOWN_BUDGET,
     command_probe::{CommandPause, CommandProbe, CommandProbes, ProbeReply},
@@ -184,6 +184,7 @@ use crate::common::{
         PreparedCommand, TestSubscriptionEvent, TestUpload, TestUploadPart, WireOutcome as _,
         command_output, fresh_execution_reference,
     },
+    restricted_tls_endpoint::RestrictedTlsEndpoint,
     runner_lag::{RunnerLagObserver, purge_freed_memory_in_the_background},
     runner_observation::ArrivalObservation,
     scenario_phase::{
@@ -282,6 +283,7 @@ mod pulsar_subscription_types;
 mod pulsar_subscriptions;
 mod rabbitmq_envelope;
 mod rabbitmq_properties;
+mod redis_tls;
 mod relay_partitions;
 mod restarted_voter;
 mod runtime_settings;
@@ -518,6 +520,7 @@ struct ScenarioWorld {
     mqtt_publication_endpoint: Option<mqtt_publish_properties::Endpoint>,
     rabbitmq_envelope_broker:
         Option<nervix_test_environment::restartable_rabbitmq::RestartableRabbitMq>,
+    rabbitmq_publisher_connection: Option<String>,
     mqtt_fixture_publication: Option<mqtt_fixtures::Publication>,
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
     postgres_fixture_observations: Option<postgres_fixtures::Observations>,
@@ -794,6 +797,9 @@ struct ScenarioWorld {
     /// The forwarder a scenario stood in front of the SQS service to hold the answer that carries a
     /// chosen message.
     sqs_answer_hold: Option<SqsAnswerHold>,
+    /// The TLS endpoint a scenario stood in front of a plaintext dependency to offer only algorithms
+    /// the default outward TLS policy excludes.
+    restricted_tls_endpoint: Option<RestrictedTlsEndpoint>,
     /// The gate a scenario stood in front of the Iceberg REST catalog to hold, refuse or pass the
     /// commits to one table.
     iceberg_catalog_gate: Option<IcebergCatalogGate>,
@@ -953,6 +959,7 @@ impl fmt::Debug for ScenarioWorld {
             .field("kafka_mock_broker", &self.kafka_mock_broker)
             .field("mqtt_publish_filter", &self.mqtt_publish_filter)
             .field("sqs_answer_hold", &self.sqs_answer_hold)
+            .field("restricted_tls_endpoint", &self.restricted_tls_endpoint)
             .field("iceberg_catalog_gate", &self.iceberg_catalog_gate)
             .field("nats_endpoint", &self.nats_endpoint)
             .field("tcp_forwarders", &self.tcp_forwarders)
@@ -7698,7 +7705,6 @@ fn build_ingestor_logic_commands(
         PARAMETRIZED BY by_logic_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       {}
 "#,
@@ -9820,7 +9826,6 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           TO counted_secondary_events
           SET tenant = {tenant_expression},
               note = coalesce(note, "{output_note}")
-          ON MESSAGE ERROR LOG
           ON GLOBAL ERROR LOG;
         "#
         )
@@ -9845,7 +9850,6 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           INHERIT ALL
           {ingestor_parametrization}
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
           ON GENERAL ERROR LOG;
         CREATE WASM PROCESSOR counting_guest FROM counted_input_events
           USING RESOURCE wasm_reset_guest VERSION 1
@@ -9857,7 +9861,6 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           TO {output_relay}
           SET tenant = {tenant_expression},
               note = coalesce(note, "{output_note}")
-          ON MESSAGE ERROR LOG
           ON GLOBAL ERROR LOG;
         {second_usage_commands}
         CREATE SUBSCRIPTION {subscription} TO {output_relay};
@@ -18213,9 +18216,7 @@ async fn then_redis_channel_eventually_has_subscribers(
     expected: usize,
 ) {
     let channel = expand_placeholders(world, &channel);
-    world
-        .cluster()
-        .wait_for_redis_channel_subscribers(&channel, expected)
+    wait_for_redis_channel_subscribers(world.dependencies.endpoints(), &channel, expected)
         .await
         .expect("redis channel did not reach expected subscriber count");
 }
@@ -23877,7 +23878,7 @@ impl UnacknowledgedSourceFixture {
         {source}
         DECODE USING unacknowledged_codec
         TO unacknowledged_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION unacknowledged_subscription TO unacknowledged_events;
 "#,
             client = self.client_fragment(),
@@ -41038,6 +41039,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.mqtt_publication_endpoint = None;
                 world.rabbitmq_confirm_order = None;
                 world.sqs_answer_hold = None;
+                world.restricted_tls_endpoint = None;
                 world.iceberg_catalog_gate = None;
                 world.nats_endpoint = None;
                 world.tcp_forwarders = None;

@@ -58,7 +58,6 @@ Feature: HTTP codec ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION json_values_subscription TO json_values;
       START;
@@ -206,7 +205,6 @@ Feature: HTTP codec ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION exact_values_subscription TO exact_values;
       START;
@@ -257,7 +255,6 @@ Feature: HTTP codec ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION single_values_subscription TO single_values;
       START;
@@ -311,7 +308,6 @@ Feature: HTTP codec ingestion
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -375,7 +371,6 @@ Feature: HTTP codec ingestion
         PARAMETRIZED BY by_metrics_ingestor
         SET device = message.device
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION metrics_stream_subscription TO metrics_stream;
         START;
@@ -431,7 +426,6 @@ Feature: HTTP codec ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION shaped_metrics_stream_subscription TO shaped_metrics_stream;
       START;
@@ -502,7 +496,6 @@ Feature: HTTP codec ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR loose_notifications_ingestor
@@ -512,7 +505,6 @@ Feature: HTTP codec ingestion
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE SUBSCRIPTION strict_notifications_subscription TO strict_notifications;
@@ -573,7 +565,6 @@ Feature: HTTP codec ingestion
         PARAMETRIZED BY by_metrics_ingestor
         SET device = message.device
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION metrics_stream_subscription TO metrics_stream;
         START;
@@ -624,7 +615,6 @@ Feature: HTTP codec ingestion
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;

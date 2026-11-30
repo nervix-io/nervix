@@ -33,16 +33,15 @@ Feature: NATS client authentication
       CREATE NATS SUBJECT INGESTOR intake
         FROM authenticated SUBJECT 'auth_in_{{test_id}}' QUEUE GROUP 'input' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE NATS SUBJECT EMITTER forward FROM notifications
         TO authenticated SUBJECT 'auth_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE NATS SUBJECT INGESTOR returning
         FROM authenticated SUBJECT 'auth_out_{{test_id}}' QUEUE GROUP 'output' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO delivered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO delivered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received TO delivered;
       START;
@@ -86,12 +85,11 @@ Feature: NATS client authentication
       CREATE NATS SUBJECT INGESTOR refused
         FROM unauthenticated SUBJECT 'auth_{{test_id}}' QUEUE GROUP 'refused' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE NATS SUBJECT EMITTER refused_out FROM notifications
         TO unauthenticated SUBJECT 'auth_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed
       """

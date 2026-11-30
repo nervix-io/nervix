@@ -23,7 +23,7 @@ Feature: Pulsar topic declarations
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL
         SET tenant = coalesce(read_header('tenant'), 'absent')
-        UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR intake;
       """
     Then the last command output contains
@@ -37,7 +37,7 @@ Feature: Pulsar topic declarations
         MODE <emit_mode>
         ENCODE USING event_codec INHERIT ALL
         INVOKE write_header('tenant', input.tenant)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -78,7 +78,7 @@ Feature: Pulsar topic declarations
       CREATE PULSAR TOPIC INGESTOR refused
         FROM pulsar_main TOPIC 'orders' <subscription> MODE NO ACK
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -117,7 +117,7 @@ Feature: Pulsar topic declarations
       CREATE PULSAR TOPIC INGESTOR refused_intake
         FROM pulsar_main TOPIC '<topic>' SUBSCRIPTION 'readers' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     Then the last command error contains
@@ -129,7 +129,7 @@ Feature: Pulsar topic declarations
       CREATE PULSAR TOPIC EMITTER refused_publishing FROM events
         TO pulsar_main TOPIC '<topic>' MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """

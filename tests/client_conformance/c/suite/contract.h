@@ -1358,11 +1358,11 @@ static nx_producer *suite_rows_resting_in_a_window(nx_session *session, const ch
         "CREATE CLIENT PRODUCER INGESTOR c_readings_in FROM SCHEMA c_reading "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO c_readings INHERIT ALL UNPARAMETRIZED "
-        "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
+        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
     suite_completed(session,
         "CREATE WINDOW PROCESSOR c_resting FROM c_readings "
         "WIDTH 100 MESSAGES STEP 100 MESSAGES UNPARAMETRIZED "
-        "TO c_summaries SET samples = COUNT(input.id) ON MESSAGE ERROR LOG;");
+        "TO c_summaries SET samples = COUNT(input.id);");
     nx_fields *fields = nx_fields_new();
     HOLD(nx_fields, fields);
     suite_check(nx_fields_add(fields, suite_bytes("id"), 2, NX_TYPE_U32, 0, false, false));
@@ -1501,7 +1501,7 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
         "CREATE CLIENT PRODUCER INGESTOR c_state_in FROM SCHEMA suite_row "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO c_state INHERIT ALL UNPARAMETRIZED "
-        "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
+        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
     nx_producer *producer = suite_producer(session, "c_state_in");
     uint64_t submission = suite_submit(producer, suite_build(producer, 1901));
     REQUIRE(nx_submission_outcome_result(suite_rejoin(producer, submission)) == NX_SUBMISSION_COMPLETED);
@@ -1996,7 +1996,7 @@ static void test_b11_read_the_attached_clock_before_ticks_and_project_it(void) {
 
 /* Creates `<prefix>_in`, whose rows reach junction `<prefix>_scorer`, which fails every row it
  * reads: its division always divides by zero, an error of class evaluation that its route's
- * ON MESSAGE ERROR LOG reports as a runtime notice to every session of every node. */
+ * reports as a runtime notice to every session of every node. */
 static void suite_failing_junction(nx_session *session, const char *prefix) {
     char query[640];
     int length = snprintf(query, sizeof query,
@@ -2011,13 +2011,13 @@ static void suite_failing_junction(nx_session *session, const char *prefix) {
         "CREATE CLIENT PRODUCER INGESTOR %s_in FROM SCHEMA suite_row "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO %s_readings INHERIT ALL UNPARAMETRIZED "
-        "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;", prefix, prefix);
+        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;", prefix, prefix);
     REQUIRE(length > 0 && (size_t)length < sizeof query);
     suite_completed(session, query);
     length = snprintf(query, sizeof query,
         "CREATE JUNCTION %s_scorer FROM %s_readings UNPARAMETRIZED TO %s_ratios "
         "INHERIT ALL SET amount = input.amount / (input.amount - input.amount) "
-        "FLUSH IMMEDIATE ON MESSAGE ERROR LOG;", prefix, prefix, prefix);
+        "FLUSH IMMEDIATE;", prefix, prefix, prefix);
     REQUIRE(length > 0 && (size_t)length < sizeof query);
     suite_completed(session, query);
 }
@@ -2364,7 +2364,7 @@ static void test_b16_consumer_gaps_and_contract_changes_require_checked_reopens(
         "CREATE CLIENT PRODUCER INGESTOR c_changing FROM SCHEMA suite_row "
         "MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
-        "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
+        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
     nx_producer *changing = suite_producer(publishing, "c_changing");
     suite_completed(publishing,
         "ALTER CLIENT PRODUCER INGESTOR c_changing SET FROM SCHEMA suite_row "
@@ -2442,7 +2442,7 @@ static void test_b1_cancel_an_admitted_commit_and_recover_its_recorded_outcome(v
         "CREATE CLIENT PRODUCER INGESTOR c_commit_input FROM SCHEMA suite_row "
         "MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO typed_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
-        "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
+        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
     nx_producer *producer = suite_producer(session, "c_commit_input");
     nx_consumer *consumer = suite_consumer(session);
     uint64_t submission = suite_submit(producer, suite_build(producer, 1801));
@@ -2451,7 +2451,7 @@ static void test_b1_cancel_an_admitted_commit_and_recover_its_recorded_outcome(v
     suite_completed(administration,
         "ALTER CLIENT PRODUCER INGESTOR c_commit_input REPLACE ROUTE TO typed_rows "
         "INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
-        "FLUSH EACH 10ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;");
+        "FLUSH EACH 10ms MAX BATCH SIZE 1MiB;");
     nx_execution *execution = suite_prepare(administration, "COMMIT;");
     nx_cancel *cancel = suite_deadline(120000);
     struct suite_execution_job *job = (struct suite_execution_job *)calloc(1, sizeof *job);

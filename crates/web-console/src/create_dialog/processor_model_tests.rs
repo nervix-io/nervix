@@ -17,11 +17,11 @@ use std::collections::BTreeMap;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, CorrelationTimeoutAction, CreateCorrelator, CreateGenerator, CreateInferencer,
-    CreateStatement, CreateWasmProcessor, CreateWindowProcessor, Expression, FlushPolicy,
-    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
-    InferencerTensorDimension, InferencerTensorMapping, InferencerTensorSchema, Inheritance,
-    MaterializedStateDependency, MaterializedStatePolicy, MessageErrorPolicy, Model,
-    NodeParametrization, ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayName,
+    CreateStatement, CreateWasmProcessor, CreateWindowProcessor, ErrorArmAction, ErrorArms,
+    Expression, FlushPolicy, InferencerStateBinding, InferencerStateInitial,
+    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorMapping,
+    InferencerTensorSchema, Inheritance, MaterializedStateDependency, MaterializedStatePolicy,
+    Model, NodeParametrization, ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayName,
     RequestedResourceVersion, ResourceName, RouteParametrization, Statement, WindowBound,
     WindowStateLimit, expression_to_plexus,
 };
@@ -29,9 +29,10 @@ use nervix_plexus::client_statement::{ClientStatement, parse_client_statement};
 
 use super::{
     SelectedReference,
+    error_arms_draft::{ErrorActionDraft, ErrorArmDraft, ErrorArmsDraft, ErrorRecordDraft},
     ingestor_route_draft::{
         AssignmentDraft, FlushDraft, IngestRouteDraft, InheritDraft, InheritedFieldDraft,
-        InvocationDraft, MessageErrorDraft, RouteParametrizationDraft,
+        InvocationDraft, RouteParametrizationDraft,
     },
     processor_binding_draft::ProcessorBindingDraft,
     processor_correlator_draft::TimeoutDraft,
@@ -179,17 +180,35 @@ fn flush(value: Option<&FlushPolicy>) -> FlushDraft {
     }
 }
 
-fn message_error(value: &MessageErrorPolicy) -> MessageErrorDraft {
-    match value {
-        MessageErrorPolicy::Ignore => MessageErrorDraft::Ignore,
-        MessageErrorPolicy::Log => MessageErrorDraft::Log,
-        MessageErrorPolicy::Dlq {
-            relay,
-            assignments: values,
-        } => MessageErrorDraft::SendTo {
-            relay: Some(SelectedReference::chosen(relay.clone())),
-            assignments: assignments(values),
-        },
+/// The arms a form holds for `value`, each as its controls show it.
+pub(super) fn error_arms(value: &ErrorArms) -> ErrorArmsDraft {
+    let mut arms = Vec::with_capacity(value.len());
+    for arm in value.iter() {
+        let mut actions = Vec::new();
+        for action in arm.actions() {
+            actions.push(match action {
+                ErrorArmAction::SendTo {
+                    relay,
+                    assignments: values,
+                } => ErrorActionDraft::SendTo(ErrorRecordDraft {
+                    relay: Some(SelectedReference::chosen(relay.clone())),
+                    assignments: assignments(values),
+                }),
+                ErrorArmAction::Log => ErrorActionDraft::Log,
+                ErrorArmAction::Drop => ErrorActionDraft::Drop,
+            });
+        }
+        arms.push(ErrorArmDraft {
+            class: Some(arm.class),
+            where_clause: optional_expression(&arm.where_clause),
+            actions,
+            active_action: 0,
+            rethrow: arm.body.rethrows(),
+        });
+    }
+    ErrorArmsDraft {
+        arms,
+        active_arm: 0,
     }
 }
 
@@ -211,7 +230,7 @@ fn route(value: &ProcessorOutput) -> IngestRouteDraft {
         invocations,
         parametrization: route_branch(value.parametrization.as_ref()),
         flush: flush(value.flush_policy.as_ref()),
-        message_error: message_error(&value.message_error_policy),
+        error_arms: error_arms(&value.error_arms),
     }
 }
 
