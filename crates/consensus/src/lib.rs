@@ -2864,6 +2864,14 @@ impl ConsensusTestProbe {
             .await;
     }
 
+    /// Simulate a lease lapse before the licensing refusal a scenario observes.
+    pub async fn refuse_licensing_write_after_unobserved_lapse(&self, write: LicensingWrite) {
+        self.inner
+            .lease_refusal
+            .arm_after_unobserved_lapse(NamedWrite::Licensing(write))
+            .await;
+    }
+
     /// Whether this node refused its licensing `write` as the refusal armed for it.
     pub async fn licensing_write_refused_as_lapsed_lease(&self, write: LicensingWrite) -> bool {
         self.inner

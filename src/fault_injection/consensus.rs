@@ -48,6 +48,21 @@ impl FaultInjection {
         probe.licensing_write_refused_as_lapsed_lease(write).await
     }
 
+    /// Refuse the same proposal once before the refusal visible to the scenario's witness.
+    pub async fn refuse_licensing_write_after_unobserved_lapse(
+        &self,
+        node: &ClusterNodeName,
+        write: LicensingWrite,
+    ) {
+        let probe = {
+            let state = self.inner.consensus_probes.entry(node.clone()).or_default();
+            state.test_probe.clone()
+        };
+        probe
+            .refuse_licensing_write_after_unobserved_lapse(write)
+            .await;
+    }
+
     /// Hold back `node`'s application of the next committed licensing `write`, and with it of
     /// everything the log holds after it, before leadership moves to the node.
     pub fn hold_next_licensing_application(&self, node: &ClusterNodeName, write: LicensingWrite) {

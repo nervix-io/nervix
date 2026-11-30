@@ -158,14 +158,32 @@ Feature: Signed license activation
     And a 3 node nervix cluster is started
     Then the current leader node is saved as placeholder "activation_leader"
     And a node other than placeholder "activation_leader" is saved as placeholder "activation_successor"
-    Given node "{{activation_successor}}" refuses its next "license activation" proposal because it cannot confirm its lease
-    Given leadership moves from node "{{activation_leader}}" to node "{{activation_successor}}" under its next durably admitted command
-    When these Plexus commands are executed on the leader node
+    Given command reconciliation of execution reference "admitted-activation-{{test_id}}" pauses on node "node-1"
+    And command reconciliation of execution reference "admitted-activation-{{test_id}}" pauses on node "node-2"
+    And command reconciliation of execution reference "admitted-activation-{{test_id}}" pauses on node "node-3"
+    And command execution on node "{{activation_leader}}" pauses after durable admission
+    When this Plexus command request with execution reference "admitted-activation-{{test_id}}" begins executing in the background on the leader node
       """
       ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
       """
-    Then the leadership move under the durably admitted command completed
+    Then the durable command admission pause on node "{{activation_leader}}" is reached
+    When leadership is transferred from node "{{activation_leader}}" to node "{{activation_successor}}"
+    And the durable command admission pause on node "{{activation_leader}}" is released
+    Then the background command request reports an unknown outcome because leadership moved
+    Given node "{{activation_successor}}" refuses its next "license activation" proposal because it cannot confirm its lease
+    And on three nodes, node "{{activation_successor}}" has a lease lapse before its armed "license activation" refusal
+    And the next background command observes node "{{activation_successor}}" refuse its "license activation" proposal
+    When this Plexus command request with execution reference "admitted-activation-{{test_id}}" begins executing in the background on the leader node
+      """
+      ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      """
+    Then the background command request reports an unknown outcome because the leader could not confirm its lease
     And node "{{activation_successor}}" refused its "license activation" proposal because it could not confirm its lease
+    When this Plexus command request with execution reference "admitted-activation-{{test_id}}" is executed on the leader node
+      """
+      ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      """
+    Then the last command request succeeded
     And node "{{activation_successor}}" eventually describes this license without a selected domain
       """
       mode: activated

@@ -11,6 +11,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
     CommandDisposition, CommandOutcome, LeaderRedirect, OutcomeOrigin, UnknownOutcomeCause,
 };
+use nervix_consensus::LicensingWrite;
 use nervix_models::{ClusterNodeName, CommandExecutionReference, DomainName};
 use nervix_primitives::sync::oneshot;
 use nervix_server::{DomainResumeBoundary, FaultInjection, StandaloneTransactionBoundary};
@@ -448,6 +449,41 @@ async fn a_matching_lease_message_without_fault_consumption_does_not_satisfy_a_p
             .assured("the other fixture reference is UUIDv7");
         assert!(probes.for_command(&other, faults.clone()).is_none());
     }
+}
+
+#[nervix_primitives::test]
+async fn an_unconfirmed_lease_without_the_licensing_witness_keeps_the_probe_open() {
+    let faults = FaultInjection::default();
+    let node = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
+    let write = LicensingWrite::Trust;
+    faults
+        .refuse_next_licensing_write_as_lapsed_lease(&node, write)
+        .await;
+    let mut expected = outcome();
+    expected.disposition = CommandDisposition::OutcomeUnknown(UnknownOutcomeCause::LeadershipLost);
+    expected.message = "the leader could not confirm its lease in term 1".to_owned();
+    let mut probes = CommandProbes::default();
+    probes.observe_next_licensing_refusal(node.clone(), write);
+    let mut probe = probes
+        .for_command(&expected.execution_reference, faults.clone())
+        .verified("the next background request carries the licensing witness");
+    let reply = probe
+        .observe(
+            Some(node.as_str()),
+            std::future::ready(Ok(expected.clone())),
+        )
+        .await
+        .assured("the fixture reply completes");
+    let ProbeReply::BeforeBoundary(actual) = reply else {
+        panic!("an unrelated lapse cannot satisfy the licensing refusal probe");
+    };
+    assert_eq!(actual, expected);
+    assert!(!probe.reached().await);
+    assert!(
+        probes
+            .for_command(&expected.execution_reference, faults)
+            .is_none()
+    );
 }
 
 #[nervix_primitives::test]
