@@ -560,7 +560,8 @@ impl InterconnectionCollector {
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &history);
-        waiting_operation_families(&mut families, &waiting, Timestamp::now());
+        let observed_at = super::current_wall_unix_nanos().map(Timestamp::from_unix_nanos);
+        waiting_operation_families(&mut families, &waiting, observed_at);
         cluster_families(&mut families, drifting_nodes);
         families.finish()
     }
@@ -1051,7 +1052,7 @@ fn command_execution_families(families: &mut Families, history: &CommandExecutio
 fn waiting_operation_families(
     families: &mut Families,
     waiting: &[WaitingOperation],
-    now: Timestamp,
+    observed_at: Option<Timestamp>,
 ) {
     let mut oldest = BTreeMap::new();
     for operation in waiting {
@@ -1072,9 +1073,13 @@ fn waiting_operation_families(
         );
     }
     let mut ages = families.open("nervix_waiting_operations_oldest_seconds");
+    // A wall clock with no reading gives no age, and the count above still stands.
+    let Some(observed_at) = observed_at else {
+        return;
+    };
     for ((domain, kind), (_, since)) in &oldest {
         // A request made on another node's clock can lie ahead of this node's: it has not waited.
-        let age = now.duration_since(*since).unwrap_or_default();
+        let age = observed_at.duration_since(*since).unwrap_or_default();
         ages.sample(&[("domain", domain), ("kind", kind)], age.as_secs_f64());
     }
 }
@@ -1164,7 +1169,7 @@ mod tests {
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &CommandExecutionHistory::default());
-        waiting_operation_families(&mut families, &[], Timestamp::from_unix_nanos(0));
+        waiting_operation_families(&mut families, &[], Some(Timestamp::from_unix_nanos(0)));
         cluster_families(&mut families, None);
         families.finish()
     }
@@ -1265,7 +1270,7 @@ mod tests {
         waiting_operation_families(
             &mut families,
             &operations,
-            Timestamp::from_unix_nanos(10_000_000_000),
+            Some(Timestamp::from_unix_nanos(10_000_000_000)),
         );
         let families = families.finish();
         let values = |family: &MetricFamily| {

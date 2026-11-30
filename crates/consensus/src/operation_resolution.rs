@@ -163,8 +163,10 @@ pub(super) fn apply_operation_resolution(
     let operation = operation.clone();
     let resolution = *resolution;
     let decided = state.resolve_operation(reference, &operation, resolution);
-    let mut changes = StateMachineChanges::default();
-    changes.domains_changed = decided != OperationResolutionOutcome::NotWaiting;
+    let changes = StateMachineChanges {
+        domains_changed: decided != OperationResolutionOutcome::NotWaiting,
+        ..StateMachineChanges::default()
+    };
     let Some(mut execution) = state.command_executions.get(reference).cloned() else {
         return AppliedConsensusCommand::applied(changes);
     };
