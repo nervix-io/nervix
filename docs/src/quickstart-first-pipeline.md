@@ -125,7 +125,6 @@ CREATE KAFKA TOPIC INGESTOR kafka_orders
     INHERIT ALL
     UNPARAMETRIZED
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -142,8 +141,9 @@ Reading top to bottom:
   [The Working Message](working-message.md).
 - Every route needs an explicit flush policy — `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or
   `FLUSH IMMEDIATE`. There are no hidden defaults.
-- `ON MESSAGE ERROR LOG` is the route's per-record error policy;
-  `ON GENERAL ERROR LOG` is the node-wide policy
+- The route writes no error arm, so a record that fails on it is reported and not acknowledged; a
+  later step handles such records instead. `ON GENERAL ERROR LOG` is the node-wide policy for
+  failures that belong to no record
   ([Runtime Node Error Policies](plexus-overview.md#runtime-node-error-policies)).
 
 ## Emit To Redis
@@ -160,7 +160,6 @@ CREATE REDIS PUBSUB EMITTER redis_orders
     ENCODE USING order_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -232,7 +231,6 @@ CREATE KAFKA TOPIC INGESTOR kafka_orders
     INHERIT ALL
     UNPARAMETRIZED
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE REDIS PUBSUB EMITTER redis_orders
@@ -242,7 +240,6 @@ CREATE REDIS PUBSUB EMITTER redis_orders
     ENCODE USING order_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

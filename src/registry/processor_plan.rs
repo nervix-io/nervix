@@ -18,9 +18,9 @@ use ahash::{HashMap, HashSet};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
-    CreateParametrizer, ErrorPolicies, FlushPolicy, GeneralErrorPolicy, InferencerExecutionMode,
-    InferencerTensorDeclaration, InferencerTensorMapping, MessageErrorPolicy, Model, ModelKind,
-    ModelName, NodeRef, ParametrizerName, ProcessorInputWhere, ProcessorInputs,
+    CreateParametrizer, FlushPolicy, GeneralErrorPolicy, InferencerExecutionMode,
+    InferencerTensorDeclaration, InferencerTensorMapping, Model, ModelKind, ModelName, NodeRef,
+    ParametrizerName, ProcessorInputWhere, ProcessorInputs,
     ProcessorOutput as ModelProcessorOutput, ProcessorOutputs as ModelProcessorOutputs, RelayName,
     ResolvedParametrization, ResourceName, ScheduledNodes, SchemaFingerprint, WindowBound,
 };
@@ -77,7 +77,7 @@ pub(crate) struct ParametrizedProcessorSpec {
     pub(crate) input_relays: Vec<RelayName>,
     pub(crate) input_collect_policies: HashMap<RelayName, nervix_models::InputCollectPolicy>,
     pub(crate) mode: AckMode,
-    pub(crate) error_policies: ErrorPolicies,
+    pub(crate) general_error_policy: GeneralErrorPolicy,
     pub(crate) from_where: HashMap<RelayName, nervix_models::Expression>,
     pub(crate) filter_where: Option<nervix_models::Expression>,
     pub(crate) materialized_state: Vec<nervix_models::MaterializedStateDependency>,
@@ -238,7 +238,6 @@ pub(crate) struct ParametrizedProcessorOutputSpec {
     pub(crate) relay: RelayName,
     pub(crate) construction: nervix_models::RouteConstruction,
     pub(crate) flush_policy: Option<FlushPolicy>,
-    pub(crate) message_error_policy: MessageErrorPolicy,
 }
 
 impl ParametrizedProcessorSpec {
@@ -290,19 +289,11 @@ fn branch_declarations<'a>(
     parametrizers
 }
 
-fn internal_processor_error_policies(general: GeneralErrorPolicy) -> ErrorPolicies {
-    ErrorPolicies {
-        message: MessageErrorPolicy::Log,
-        general,
-    }
-}
-
 fn parametrized_output(output: &ModelProcessorOutput) -> ParametrizedProcessorOutputSpec {
     ParametrizedProcessorOutputSpec {
         relay: output.relay.clone(),
         construction: output.construction.clone(),
         flush_policy: output.flush_policy.clone(),
-        message_error_policy: output.message_error_policy.clone(),
     }
 }
 
@@ -444,7 +435,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                     input_relays: deduplicator.from.relays().to_vec(),
                     input_collect_policies: processor_input_collect_policies(&deduplicator.from),
                     mode: deduplicator.mode,
-                    error_policies: internal_processor_error_policies(GeneralErrorPolicy::Log),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     from_where: processor_input_where_by_inputs(&deduplicator.from),
                     filter_where: deduplicator.filter_where.clone(),
                     materialized_state: deduplicator.materialized_state.clone(),
@@ -470,7 +461,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                     input_relays: reorderer.from.relays().to_vec(),
                     input_collect_policies: processor_input_collect_policies(&reorderer.from),
                     mode: reorderer.mode,
-                    error_policies: internal_processor_error_policies(GeneralErrorPolicy::Log),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     from_where: processor_input_where_by_inputs(&reorderer.from),
                     filter_where: reorderer.filter_where.clone(),
                     materialized_state: reorderer.materialized_state.clone(),
@@ -502,7 +493,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                     input_relays,
                     input_collect_policies,
                     mode: correlator.mode,
-                    error_policies: internal_processor_error_policies(GeneralErrorPolicy::Log),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     from_where,
                     filter_where: correlator.filter_where.clone(),
                     materialized_state: correlator.materialized_state.clone(),
@@ -534,7 +525,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                         &window_processor.from,
                     ),
                     mode: window_processor.mode,
-                    error_policies: internal_processor_error_policies(GeneralErrorPolicy::Log),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     from_where: processor_input_where_by_inputs(&window_processor.from),
                     filter_where: window_processor.filter_where.clone(),
                     materialized_state: window_processor.materialized_state.clone(),
@@ -561,7 +552,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                     input_relays: junction.from.relays().to_vec(),
                     input_collect_policies: processor_input_collect_policies(&junction.from),
                     mode: junction.mode,
-                    error_policies: internal_processor_error_policies(GeneralErrorPolicy::Log),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     from_where: processor_input_where_by_inputs(&junction.from),
                     filter_where: junction.filter_where.clone(),
                     materialized_state: junction.materialized_state.clone(),
@@ -585,7 +576,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                     input_relays: inferencer.from.relays().to_vec(),
                     input_collect_policies: processor_input_collect_policies(&inferencer.from),
                     mode: inferencer.mode,
-                    error_policies: internal_processor_error_policies(GeneralErrorPolicy::Log),
+                    general_error_policy: GeneralErrorPolicy::Log,
                     from_where: processor_input_where_by_inputs(&inferencer.from),
                     filter_where: inferencer.filter_where.clone(),
                     materialized_state: inferencer.materialized_state.clone(),
@@ -620,9 +611,7 @@ pub(crate) fn parametrized_node_specs_from_models(
                     input_relays: processor.from.relays().to_vec(),
                     input_collect_policies: processor_input_collect_policies(&processor.from),
                     mode: processor.mode,
-                    error_policies: internal_processor_error_policies(
-                        processor.global_error_policy.clone(),
-                    ),
+                    general_error_policy: processor.global_error_policy.clone(),
                     from_where: processor_input_where_by_inputs(&processor.from),
                     filter_where: processor.filter_where.clone(),
                     materialized_state: processor.materialized_state.clone(),

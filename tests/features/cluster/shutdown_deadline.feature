@@ -45,7 +45,6 @@ Feature: Process shutdown and its timeout
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT unreachable_sink CONFIG {
         'protocol' = 'tcp',
@@ -56,7 +55,6 @@ Feature: Process shutdown and its timeout
         ENCODE USING held_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       <start>
       """

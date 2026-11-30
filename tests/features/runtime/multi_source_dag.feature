@@ -53,7 +53,6 @@ Feature: Multi-source DAG routing
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'dag_rabbit_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
@@ -63,7 +62,6 @@ Feature: Multi-source DAG routing
         PARAMETRIZED BY by_rabbit_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR kafka_branch FROM kafka_ingress
         DEDUPLICATE ON input.user_id
@@ -71,45 +69,38 @@ Feature: Multi-source DAG routing
         PARAMETRIZED BY by_kafka_notifications
         TO kafka_projected
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REINGESTOR rabbit_branch FROM rabbit_ingress
         TO rabbit_projected
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR kafka_shared FROM kafka_projected
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
         PARAMETRIZED BY by_kafka_notifications
         TO shared_dispatch
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR rabbit_shared FROM rabbit_projected
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
         PARAMETRIZED BY by_kafka_notifications
         TO shared_dispatch
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REDIS PUBSUB EMITTER kafka_out FROM kafka_projected TO redis_main CHANNEL 'dag_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REDIS PUBSUB EMITTER rabbit_out FROM rabbit_projected TO redis_main CHANNEL 'dag_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REDIS PUBSUB EMITTER shared_out FROM shared_dispatch TO redis_main CHANNEL 'dag_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION kafka_projected_subscription TO kafka_projected;
         CREATE SUBSCRIPTION rabbit_projected_subscription TO rabbit_projected;

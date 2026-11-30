@@ -359,7 +359,7 @@ mod tests {
         );
         assert_relay_question(
             "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO more INHERIT ALL FLUSH \
-             IMMEDIATE ON MESSAGE ERROR SEND TO ",
+             IMMEDIATE ON ANY ERROR SEND TO ",
             branch(),
         );
         assert_relay_question(
@@ -370,7 +370,7 @@ mod tests {
         );
         assert_relay_question(
             "CREATE REINGESTOR again FROM readings TO more INHERIT ALL UNPARAMETRIZED FLUSH \
-             IMMEDIATE ON MESSAGE ERROR SEND TO ",
+             IMMEDIATE ON ANY ERROR SEND TO ",
             branch(),
         );
     }
@@ -381,8 +381,8 @@ mod tests {
         assert_expects("CREATE REINGESTOR again FROM readings TO ", any.clone());
         assert_expects("ALTER GENERATOR synth SET MATERIALIZED STATE ", any.clone());
         assert_expects(
-            "ALTER JUNCTION copy ADD ROUTE TO more INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR \
-             SEND TO ",
+            "ALTER JUNCTION copy ADD ROUTE TO more INHERIT ALL FLUSH IMMEDIATE ON ANY ERROR SEND \
+             TO ",
             any,
         );
     }
@@ -459,7 +459,7 @@ mod tests {
         assert_relay_question(
             &format!(
                 "CREATE KAFKA TOPIC EMITTER sink FROM readings, more {EMITTER_DELIVERY} ENCODE \
-                 USING codec INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR SEND TO "
+                 USING codec INHERIT ALL FLUSH IMMEDIATE ON ANY ERROR SEND TO "
             ),
             RelayQuestion::EmitterError {
                 inputs: vec![relay("readings"), relay("more")],
@@ -495,13 +495,13 @@ mod tests {
         assert_relay_question(
             &format!(
                 "{INGESTOR} DECODE USING codec TO readings INHERIT ALL UNPARAMETRIZED FLUSH \
-                 IMMEDIATE ON MESSAGE ERROR SEND TO "
+                 IMMEDIATE ON ANY ERROR SEND TO "
             ),
             unparametrized.clone(),
         );
         assert_relay_question(
             "ALTER HTTP ENDPOINT INGESTOR source ADD ROUTE TO readings INHERIT ALL UNPARAMETRIZED \
-             FLUSH IMMEDIATE ON MESSAGE ERROR SEND TO ",
+             FLUSH IMMEDIATE ON ANY ERROR SEND TO ",
             unparametrized,
         );
     }

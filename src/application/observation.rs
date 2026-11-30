@@ -75,7 +75,7 @@ use super::{
         placement_rule_coverage_status, placement_rule_endpoint_nodes,
         placement_rule_runtime_nodes, placement_rule_scope, runtime_ingestor_describe_to_envelope,
     },
-    model_mutation::{command_error, command_failure, command_ok},
+    model_mutation::{command_described, command_error, command_failure, command_ok},
     placement_groups::PlacementGroupIndex,
     session_service::SessionServiceImpl,
     subscription::{
@@ -1366,10 +1366,10 @@ impl SessionServiceImpl {
             Ok(metrics) => metrics,
             Err(message) => return command_error(format!("{message:#}")),
         };
-        command_ok(append_metrics_lines(
+        command_described(
             format_junction_describe_output(&describe.name, &junction, scheduled_node.as_ref()),
             metrics,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_reingestor(
@@ -1413,10 +1413,10 @@ impl SessionServiceImpl {
             Ok(metrics) => metrics,
             Err(message) => return command_error(format!("{message:#}")),
         };
-        command_ok(append_metrics_lines(
+        command_described(
             format_reingestor_describe_output(&describe.name, &reingestor, scheduled_node.as_ref()),
             metrics,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_correlator(
@@ -1469,10 +1469,10 @@ impl SessionServiceImpl {
             None => Vec::new(),
         };
         lines.extend(metrics);
-        command_ok(append_metrics_lines(
+        command_described(
             format_correlator_describe_output(&describe.name, &correlator, scheduled_node.as_ref()),
             lines,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_reorderer(
@@ -1525,10 +1525,10 @@ impl SessionServiceImpl {
             None => Vec::new(),
         };
         lines.extend(metrics);
-        command_ok(append_metrics_lines(
+        command_described(
             format_reorderer_describe_output(&describe.name, &reorderer, scheduled_node.as_ref()),
             lines,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_emitter(
@@ -1604,18 +1604,17 @@ impl SessionServiceImpl {
             }
             _ => Vec::new(),
         };
-        let description = match format_emitter_describe_output(
-            &describe.name,
-            &emitter,
-            &payload,
-            scheduled_node.as_ref(),
-            Some(&status),
-            &instances,
-        ) {
-            Ok(description) => description,
-            Err(error) => return command_error(error.to_string()),
-        };
-        command_ok(append_metrics_lines(description, metrics))
+        command_described(
+            format_emitter_describe_output(
+                &describe.name,
+                &emitter,
+                &payload,
+                scheduled_node.as_ref(),
+                Some(&status),
+                &instances,
+            ),
+            metrics,
+        )
     }
 
     pub(in crate::application) async fn describe_wasm_processor(
@@ -1712,7 +1711,7 @@ impl SessionServiceImpl {
             }
             None => Vec::new(),
         };
-        command_ok(append_metrics_lines(
+        command_described(
             format_wasm_processor_describe_output(
                 &describe.name,
                 &processor,
@@ -1720,7 +1719,7 @@ impl SessionServiceImpl {
                 &summaries,
             ),
             runtime_details.metrics,
-        ))
+        )
     }
 
     /// The `M` named `identifier` in `domain`, with the schedule entry that places it.
@@ -2705,12 +2704,12 @@ mod tests {
                             placement_middle SCHEMA placement_event UNPARAMETRIZED; CREATE RELAY \
                             placement_output SCHEMA placement_event UNPARAMETRIZED; CREATE \
                             JUNCTION corridor_source FROM placement_input UNPARAMETRIZED TO \
-                            placement_middle INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG; \
-                            CREATE JUNCTION corridor_emitter FROM placement_middle UNPARAMETRIZED \
-                            TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG; \
-                            CREATE PLACEMENT weak_glue FROM corridor_source TO corridor_emitter \
-                            REQUIRE COLOCATION RANK 2; CREATE PLACEMENT strong_cut FROM \
-                            corridor_source TO corridor_emitter NEUTRAL RANK 1; COMMIT;"
+                            placement_middle INHERIT ALL FLUSH IMMEDIATE; CREATE JUNCTION \
+                            corridor_emitter FROM placement_middle UNPARAMETRIZED TO \
+                            placement_output INHERIT ALL FLUSH IMMEDIATE; CREATE PLACEMENT \
+                            weak_glue FROM corridor_source TO corridor_emitter REQUIRE COLOCATION \
+                            RANK 2; CREATE PLACEMENT strong_cut FROM corridor_source TO \
+                            corridor_emitter NEUTRAL RANK 1; COMMIT;"
                         .to_string(),
                     domain: Some(named("default")),
                     execution_reference: test_execution_reference(),

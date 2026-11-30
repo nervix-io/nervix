@@ -390,7 +390,7 @@ until it confirms or the schedule replaces it.
 
 A callback's output is validated as a whole and dispatched before its checkpoint; only the
 acknowledgements wait. For every input the callback decided successfully — carried into an output
-row, listed as `acked`, routed through `ON MESSAGE ERROR`, or accepted by `ON GLOBAL ERROR IGNORE`
+row, listed as `acked`, handled by an error arm, or accepted by `ON GLOBAL ERROR IGNORE`
 after a failed callback — the branch task attaches one more share to the input's acknowledgement and
 owns it for the length of the checkpoint. The input succeeds once every delivery the callback made
 for it succeeded and that share is released. `nacked` inputs are negatively acknowledged at once.

@@ -25,11 +25,11 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, ClusterNodeName, CreateInferencer, CreateSchema,
     DomainConfig, DomainName, DomainNodeRef, DomainPace, DomainStartPoint, DomainState,
-    DomainStatus, FieldName, FlushPolicy, InferencerModelFingerprint, InferencerStateBinding,
-    InferencerStateInitial, InferencerTensorDeclaration, InferencerTensorDimension,
-    InferencerTensorElementType, InferencerTensorMapping, InferencerTensorRepresentation,
-    InferencerTensorSchema, InferencerWorkingMemory, MessageErrorPolicy, Model, ModelKind,
-    ModelName, NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutput,
+    DomainStatus, ErrorArms, FieldName, FlushPolicy, InferencerModelFingerprint,
+    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
+    InferencerTensorRepresentation, InferencerTensorSchema, InferencerWorkingMemory, Model,
+    ModelKind, ModelName, NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutput,
     ProcessorOutputs, RelayName, ResourceId, ResourceName, RouteConstruction, SchemaField,
     SchemaFingerprint, Timestamp, Unit,
 };
@@ -258,7 +258,7 @@ impl InferencerBranchFixture {
                     ..RouteConstruction::default()
                 },
                 flush_policy: Some(flush.clone()),
-                message_error_policy: MessageErrorPolicy::Log,
+                error_arms: ErrorArms::NONE,
                 parametrization: None,
             });
         }

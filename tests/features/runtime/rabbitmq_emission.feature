@@ -36,7 +36,6 @@ Feature: RabbitMQ emission
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
@@ -45,7 +44,6 @@ Feature: RabbitMQ emission
         CREATE RABBITMQ QUEUE EMITTER rabbit_notifications FROM notifications TO rabbit_main QUEUE 'notifications_out_{{test_id}}' MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -111,7 +109,6 @@ Feature: RabbitMQ emission
           PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT rabbitmq_sink CONFIG {
         'addr' = '{{rabbitmq_stallable_addr}}'
@@ -125,7 +122,6 @@ Feature: RabbitMQ emission
         INHERIT ALL
         <batch>
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -186,13 +182,13 @@ Feature: RabbitMQ emission
       CREATE HTTP ENDPOINT INGESTOR incoming FROM incoming MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{envelope_broker_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER outgoing FROM events
         TO broker QUEUE 'publisher_recovery_{{test_id}}'
         MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec PERSISTENT INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "publisher-recovery-{{test_id}}.example.com" path "/events"
@@ -272,7 +268,6 @@ Feature: RabbitMQ emission
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT rabbit_main
       CONFIG {
@@ -285,7 +280,6 @@ Feature: RabbitMQ emission
         MANDATORY
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

@@ -1949,7 +1949,7 @@ static int run_endpoints(nx_session *session, const char *domain) {
     nx_batch_release(retained_batch);
     print_outcome(producer, first);
 
-    /* An application rejection finishes the batch through the emitter's message error policy. */
+    /* An application rejection finishes the batch through the emitter's error arms. */
     row second_row = plain_row(10, "beta");
     nx_batch *second_batch = build_batch(input_schema, &second_row, 1);
     uint64_t second = submit(producer, second_batch);

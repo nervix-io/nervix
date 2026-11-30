@@ -26,8 +26,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       <client>
       CREATE <emitter_kind> EMITTER batched FROM events
         TO <target> 'batched_{{test_id}}'
@@ -41,8 +40,7 @@ Feature: Database emitter batches
           "raw" = hex_decode(input.raw)
         }
         BATCH MAX MESSAGES 3 MAX SIZE 1MiB
-        FLUSH EACH 20s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 20s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
     # Four requests are four Arrow carriers of one relay; the flush that releases them packs rows
@@ -108,8 +106,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       <client>
       CREATE <emitter_kind> EMITTER at_limit FROM events
         TO <target> 'limit_a_{{test_id}}'
@@ -117,16 +114,14 @@ Feature: Database emitter batches
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "seq" = input.seq, "note" = input.note }
         BATCH MAX MESSAGES 3 MAX SIZE <three_rows>
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE <emitter_kind> EMITTER below_limit FROM events
         TO <target> 'limit_b_{{test_id}}'
 
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "seq" = input.seq, "note" = input.note }
         BATCH MAX MESSAGES 3 MAX SIZE <one_byte_less>
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     # Every row measures the same, so a write of three rows measures exactly <three_rows>. It fits
@@ -188,7 +183,7 @@ Feature: Database emitter batches
       | 3            | MongoDB        | 147B       | 146B          | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | BSON bulk write      |
 
   @emitter_batch_databases @database_batch_rejections @emitter_outcomes
-  Scenario Outline: Rows <connector_body> or MAX SIZE rejects follow ON MESSAGE ERROR and the rest of their batch is written
+  Scenario Outline: Rows <connector_body> or MAX SIZE rejects reach the error arms and the rest of their batch is written
     Given <connector_body> is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -213,8 +208,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       <client>
       CREATE <emitter_kind> EMITTER batched FROM events
         TO <target> 'rejecting_{{test_id}}'
@@ -226,7 +220,7 @@ Feature: Database emitter batches
         }
         BATCH MAX MESSAGES 10 MAX SIZE 600B
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               error_operation = error.operation,
@@ -310,8 +304,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       <client>
       CREATE <emitter_kind> EMITTER updating FROM events
         TO <target> 'updated_{{test_id}}'
@@ -320,8 +313,7 @@ Feature: Database emitter batches
         VALUES { "seq" = input.seq, "note" = input.note }
         <update_policy>
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE <emitter_kind> EMITTER keeping FROM events
         TO <target> 'kept_{{test_id}}'
 
@@ -329,8 +321,7 @@ Feature: Database emitter batches
         VALUES { "seq" = input.seq, "note" = input.note }
         <keep_policy>
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     # One batch carries both rows for key 1: DO UPDATE leaves the later one, DO NOTHING the first.
@@ -379,8 +370,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       <client>
       CREATE <emitter_kind> EMITTER batched FROM events
         TO <target> 'retried_{{test_id}}'
@@ -388,8 +378,7 @@ Feature: Database emitter batches
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "seq" = input.seq, "note" = input.note }
         BATCH MAX MESSAGES 3 MAX SIZE 64KiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     # The destination takes all three writes, but the emitter learns only that the first carried
@@ -447,8 +436,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER batched FROM events
         TO db TABLE 'placeholders_{{test_id}}'
@@ -459,8 +447,7 @@ Feature: Database emitter batches
           "pair" = array(input.seq, input.seq),
           "raw" = hex_decode('00')
         } BATCH MAX MESSAGES 20000 MAX SIZE 16MiB
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     # Five mapped columns bind five placeholders a row, and one statement binds at most 65,535, so
@@ -502,8 +489,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = '{{mongodb_addr}}', 'database' = 'nervix'
       };
@@ -514,7 +500,7 @@ Feature: Database emitter batches
           "note" = CASE WHEN input.note = 'huge' THEN repeat('x', 17000000) ELSE input.note END
         } BATCH MAX MESSAGES 10 MAX SIZE 64MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               error_operation = error.operation,

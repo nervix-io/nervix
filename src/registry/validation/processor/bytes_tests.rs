@@ -63,7 +63,7 @@ fn generator_rejects_binary_materialized_source_fields() {
         CREATE RELAY generated_events SCHEMA binary_event UNPARAMETRIZED;
         CREATE GENERATOR synth USING MATERIALIZED STATE source_events EACH 100ms UNPARAMETRIZED
           TO generated_events SET payload = hex_decode('00')
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -90,7 +90,7 @@ fn materialized_dependency_rejects_binary_snapshot_fields() {
         CREATE RELAY projected_events SCHEMA binary_event UNPARAMETRIZED;
         CREATE JUNCTION project_binary FROM source_events UNPARAMETRIZED
           USING MATERIALIZED STATE source_events REQUIRED SKIP
-          TO projected_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          TO projected_events INHERIT ALL FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -116,8 +116,7 @@ fn window_rejects_binary_aggregate_arguments() {
         CREATE RELAY window_events SCHEMA binary_event UNPARAMETRIZED;
         CREATE WINDOW PROCESSOR first_payload FROM source_events
           WIDTH 10s DURATION STEP 5s DURATION UNPARAMETRIZED
-          TO window_events SET payload = FIRST(input.payload)
-          ON MESSAGE ERROR LOG;
+          TO window_events SET payload = FIRST(input.payload);
         "#,
     );
     let path = temp_db_path();

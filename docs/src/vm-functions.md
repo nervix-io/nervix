@@ -388,7 +388,7 @@ revision and its publication.
 | Window aggregate argument and output programs, inferencer `INPUTS`, and inferencer output routes | Once when the installed typed processor revision is bound, then shared by every branch |
 | Generator routes | Lowered into typed ordered route plans from the committed schedule, then compiled once when the domain's execution is built or the generator is swapped; each branch task retains those compiled programs and the exact materialized source branch. |
 | Materialized-state `DEFAULT` | Compiled and executed in one step when the default binds |
-| `ON MESSAGE ERROR SEND TO ... SET` | The registry lowers the ordered assignments before installation. The domain execution or its replacement binds the lowered program once. It reads the original eligible input, the exact captured state, the optional partial output and structured error fields for each failed record. A route update installs a new prepared program; delivery never compiles one. |
+| The `WHERE` and the `SEND TO ... SET` of an `ON ... ERROR` arm | The registry lowers the condition and the ordered assignments before installation. The domain execution or its replacement binds each lowered program once. It reads the original eligible input, the exact captured state, the optional partial output and structured error fields for each failed record. A change of the arms installs new prepared programs; handling an error never compiles one. |
 | Subscription `WHERE` | When the subscription is created |
 
 Emitter `KEY` programs and branch-dependent SQS `FIFO GROUP` programs bind separately for each
@@ -496,7 +496,7 @@ All paths are relative to the repository root.
 | `crates/nervix-roto/src/lib.rs` | The UDF injector and its watchdog |
 | `src/registry/validation/` | Apply-time compilation, including `window_route.rs` and the sketch budget in `processor/sketch.rs` |
 | `src/registry/entrypoint_plan.rs` | Lowering ingestor and reingestor filters, routes, and branch constructions before a node binds them |
-| `src/registry/message_error_plan.rs` | Resolving the schemas, branch contracts and flush policies of DLQ routes and lowering their ordered assignments from scheduled Models |
+| `src/registry/message_error_plan.rs` | Resolving the scopes error arms read and the schemas, branch contracts and flush policies of what they send, and lowering their conditions and ordered assignments from scheduled Models |
 | `src/runtime/entrypoint_routes.rs` | Binding lowered ingestor and reingestor programs to a node's schemas, state, lookups, and UDFs |
 | `src/runtime/message_error_plan.rs` | Binding each error-route VM program once to installed relay services and node-local capabilities |
 | `src/runtime/vm_compile.rs` | Runtime compilation and message-error sites |
@@ -575,7 +575,7 @@ field.
    - **Errors.** It returns bitmaps of the rows whose bounds are invalid. The runtime builds a
      `SideError` with `InvalidClampBounds` only for the set bits of those bitmaps, so a clean batch
      allocates no error at all.
-7. **Report.** A failed row reaches the route's `ON MESSAGE ERROR` policy. Its error has the code
+7. **Report.** A failed row is offered to the route's error arms. Its error has the code
    `evaluation`, the kind `invalid_argument`, the operation `set`, and the operation index `0`. The
    runtime built its field set when it compiled the route: the assigned field and every field the
    expression reads, sorted as `input.budget_ms`, `input.latency_ms`, and `output.bounded`.
@@ -1451,8 +1451,8 @@ At run time, `check_admission` charges a branch before any state changes. The ch
 - the branch key
 - every sketch in every active pane, plus the merged sketch
 
-A run that does not fit is retried one row at a time. A single row that still does not fit is
-refused through the node's message-error policy, which logs it and leaves it unacknowledged. More
+A run that does not fit is retried one row at a time. A single row that still does not fit belongs
+to no route: it is reported as `LOG` reports an error and left unacknowledged. More
 active panes than the maximum is refused the same way. Restoring a snapshot passes the same check.
 Only a window that declares `MAX STATE SIZE` is charged, and every sketch window must declare it.
 Histogram buckets are not charged, as the reference
@@ -1709,8 +1709,8 @@ The complete user-facing limits are in [Limits](./filter-map-functions.md#limits
   selected by the typed revision against local schemas and capabilities.
 - Parametrized processor routes compile before publication and share their prepared patterns and
   sets across branch tasks of the same installed node revision.
-- A message-error route binds once per installed revision; each failed record executes that bound
-  program with its captured inputs.
+- The programs of an error arm bind once per installed revision; each failed record executes the
+  bound programs its error reaches with its captured inputs.
 - The text functions listed under [Allocation And Result Bounds](#allocation-and-result-bounds)
   build their columns without the size check.
 - A statement that makes a batch's program slow is bounded only by the input and the limits above.

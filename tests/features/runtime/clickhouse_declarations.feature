@@ -128,7 +128,7 @@ Feature: ClickHouse declarations
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -177,7 +177,7 @@ Feature: ClickHouse declarations
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -204,7 +204,7 @@ Feature: ClickHouse declarations
         MODE <mode>
         <body>
         <batch>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:

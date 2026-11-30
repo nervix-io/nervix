@@ -21,8 +21,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::RecordEnvelope;
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, CodecName, CreateEmitter, EmitterInstances, EmitterName,
-    EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType, ErrorPolicies, Expression,
-    FieldName, FlushPolicy, HeaderValues, InputCollectPolicy, MaterializedStateDependency, Model,
+    EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FlushPolicy,
+    GeneralErrorPolicy, HeaderValues, InputCollectPolicy, MaterializedStateDependency, Model,
     ModelKind, ModelName, NodeRef, PropertyDeclaration, RelayName, ResolvedParametrization,
     ResolvedParametrizerPartitions, RouteConstruction, ScheduledNodes, SchemaDefinition,
     SchemaField, SchemaName, Unit, UnitKind, parse_duration_text,
@@ -273,7 +273,9 @@ pub(crate) struct EmitterExecutionPlan {
     /// The envelope every record carries, absent where the emitter writes none.
     pub(crate) envelope: Option<EmitterEnvelopePlan>,
     pub(crate) flush_policy: FlushPolicy,
-    pub(crate) error_policies: ErrorPolicies,
+    /// Whether handling an error with the emitter's arms can read the row it names.
+    pub(crate) error_arms_read_rows: bool,
+    pub(crate) general_error_policy: GeneralErrorPolicy,
     pub(crate) materialized_state: Vec<MaterializedStateDependency>,
 }
 
@@ -496,7 +498,8 @@ impl EmitterExecutionPlan {
             ordering_group,
             envelope,
             flush_policy: emitter.flush_policy.clone(),
-            error_policies: emitter.error_policies.clone(),
+            error_arms_read_rows: emitter.error_arms.read_rows(),
+            general_error_policy: emitter.general_error_policy.clone(),
             materialized_state: emitter.materialized_state.clone(),
         })
     }
@@ -899,8 +902,8 @@ impl EmitterExecutionPlans {
 )]
 mod tests {
     use nervix_models::{
-        AckMode, ClientName, EmitterBody, EmitterEntity, ErrorPolicies, FlushPolicy, HttpEmitter,
-        HttpRequestEmitter, ProcessorInputs, RetryPolicy, SqsEmitter, SqsQueueEmitter,
+        AckMode, ClientName, EmitterBody, EmitterEntity, FlushPolicy, GeneralErrorPolicy,
+        HttpEmitter, HttpRequestEmitter, ProcessorInputs, RetryPolicy, SqsEmitter, SqsQueueEmitter,
         ZeroMqEmitter, ZeroMqPushEmitter,
     };
     use nonzero_ext::nonzero;
@@ -930,7 +933,8 @@ mod tests {
             connector: Box::new(connector),
             batch: None,
             flush_policy: FlushPolicy::Immediate,
-            error_policies: ErrorPolicies::handled_by_log(),
+            error_arms: nervix_models::ErrorArms::NONE,
+            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),

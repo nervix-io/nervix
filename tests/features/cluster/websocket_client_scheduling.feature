@@ -24,7 +24,6 @@ Feature: WebSocket client ingestor scheduling
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -50,8 +49,7 @@ Feature: WebSocket client ingestor scheduling
         UNPARAMETRIZED
         TO copied_notifications
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then within "5s" node "node-1" eventually reports scheduled "ingestor" "ws_notifications" owner equals placeholder "original_ws_owner"
     When the websocket client test server sends a payload
@@ -88,7 +86,6 @@ Feature: WebSocket client ingestor scheduling
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -134,7 +131,6 @@ Feature: WebSocket client ingestor scheduling
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -184,7 +180,6 @@ Feature: WebSocket client ingestor scheduling
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;

@@ -7699,7 +7699,6 @@ fn build_ingestor_logic_commands(
         PARAMETRIZED BY by_logic_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       {}
 "#,
@@ -9821,7 +9820,6 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           TO counted_secondary_events
           SET tenant = {tenant_expression},
               note = coalesce(note, "{output_note}")
-          ON MESSAGE ERROR LOG
           ON GLOBAL ERROR LOG;
         "#
         )
@@ -9846,7 +9844,6 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           INHERIT ALL
           {ingestor_parametrization}
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
           ON GENERAL ERROR LOG;
         CREATE WASM PROCESSOR counting_guest FROM counted_input_events
           USING RESOURCE wasm_reset_guest VERSION 1
@@ -9858,7 +9855,6 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           TO {output_relay}
           SET tenant = {tenant_expression},
               note = coalesce(note, "{output_note}")
-          ON MESSAGE ERROR LOG
           ON GLOBAL ERROR LOG;
         {second_usage_commands}
         CREATE SUBSCRIPTION {subscription} TO {output_relay};
@@ -23878,7 +23874,7 @@ impl UnacknowledgedSourceFixture {
         {source}
         DECODE USING unacknowledged_codec
         TO unacknowledged_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION unacknowledged_subscription TO unacknowledged_events;
 "#,
             client = self.client_fragment(),

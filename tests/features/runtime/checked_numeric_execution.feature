@@ -40,7 +40,6 @@ Feature: Checked numeric execution
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION compute
         FROM operands
@@ -52,7 +51,7 @@ Feature: Checked numeric execution
               constant_quotient = input.left / 7,
               constant_remainder = input.left % -7
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO numeric_errors
+          ON ANY ERROR SEND TO numeric_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION computed_results_subscription TO computed_results;
@@ -143,7 +142,6 @@ Feature: Checked numeric execution
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION compute_narrow
         FROM narrow_operands
@@ -172,7 +170,7 @@ Feature: Checked numeric execution
               uint_difference = input.uint_left - input.uint_right,
               uint_product = input.uint_left * input.uint_right
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO numeric_errors
+          ON ANY ERROR SEND TO numeric_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION narrow_results_subscription TO narrow_results;
@@ -243,7 +241,6 @@ Feature: Checked numeric execution
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION derive
         FROM measurements
@@ -255,7 +252,7 @@ Feature: Checked numeric execution
               magnitude = abs(input.value),
               rounded = round(input.value)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO numeric_errors
+          ON ANY ERROR SEND TO numeric_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION derived_results_subscription TO derived_results;
@@ -325,7 +322,6 @@ Feature: Checked numeric execution
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE REINGESTOR partition_operands
         FROM operands
@@ -335,7 +331,7 @@ Feature: Checked numeric execution
           PARAMETRIZED BY by_operand_id
           SET id = message.id
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR SEND TO numeric_errors
+          ON ANY ERROR SEND TO numeric_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE ZEROMQ CLIENT zeromq_main
@@ -349,7 +345,7 @@ Feature: Checked numeric execution
         INHERIT ALL
         SET left = input.left % input.divisor
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR SEND TO numeric_errors
+        ON ANY ERROR SEND TO numeric_errors
         SET input_id = input.id,
             error_message = error.message
         ON GENERAL ERROR LOG;

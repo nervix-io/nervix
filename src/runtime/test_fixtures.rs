@@ -27,11 +27,10 @@ use arrow_schema::Schema as ArrowSchema;
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIncarnation, ClusterNodeName,
     CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace, DomainState,
-    DomainStatus, ErrorPolicies, Expression, FieldName, FieldReference, FieldScope,
-    IngestQuiesceMode, IngestorName, MessageErrorPolicy, ModelKind, ModelName, NodeParametrization,
-    ParametrizerName, ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName,
-    ResolvedParametrization, RouteParametrization, ScheduledNode, SchemaField, SchemaFingerprint,
-    SchemaName, Timestamp,
+    DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, GeneralErrorPolicy,
+    IngestQuiesceMode, IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName,
+    ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization,
+    RouteParametrization, ScheduledNode, SchemaField, SchemaFingerprint, SchemaName, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -199,7 +198,7 @@ pub(super) fn window_outputs(relay: &str, set: &str) -> ProcessorOutputs {
         relay: named(relay),
         construction: construction(set),
         flush_policy: None,
-        message_error_policy: MessageErrorPolicy::Log,
+        error_arms: ErrorArms::NONE,
         parametrization: None,
     }])
 }
@@ -885,7 +884,6 @@ pub(super) fn validate_wasm_test_output_groups(
                 relay: relay.clone(),
                 construction: nervix_models::RouteConstruction::default(),
                 flush_policy: None,
-                message_error_policy: MessageErrorPolicy::Log,
                 pending: Vec::new(),
                 flush_timer: BranchBufferTimer::default(),
                 compiled_program: None,
@@ -1354,7 +1352,7 @@ pub(super) fn junction_branch_template(
         parametrizer: None,
         branch_ttl: None,
         branch_max_branches: None,
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         relays: HashMap::default(),
         processors: [(
             processor.clone(),
@@ -1363,7 +1361,7 @@ pub(super) fn junction_branch_template(
                 processor,
                 input_relays: vec![input_relay],
                 input_collect_policies: HashMap::default(),
-                error_policies: ErrorPolicies::handled_by_log(),
+                general_error_policy: GeneralErrorPolicy::Log,
                 from_where: HashMap::default(),
                 compiled_from_where: HashMap::default(),
                 filter_where: None,
@@ -1492,7 +1490,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         domain,
         emitter,
         unit: Unit::SINGLE,
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         udfs: None,
     }
 }

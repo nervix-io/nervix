@@ -43,7 +43,6 @@ Feature: Domain execution time
               ingested_at = now()
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION process_events
         FROM ingested_events WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME)
@@ -53,8 +52,7 @@ Feature: Domain execution time
           INHERIT ALL
           SET processed_at = now()
           WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION processed_events_subscription TO processed_events
         WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME);
       """
@@ -126,7 +124,6 @@ Feature: Domain execution time
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION apply_clock_probe
         FROM clock_probes
@@ -134,8 +131,7 @@ Feature: Domain execution time
         TO accepted_clock_probes
           INHERIT ALL
           WHERE udf::domain_time_precedes(input.boundary)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION accepted_clock_probes_subscription TO accepted_clock_probes;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -201,7 +197,6 @@ Feature: Domain execution time
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION calculate
         FROM calculations
@@ -210,7 +205,7 @@ Feature: Domain execution time
           SET id = input.id,
               result = input.numerator / input.denominator
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO calculation_errors
+          ON ANY ERROR SEND TO calculation_errors
             SET id = input.id,
                 operation = error.operation,
                 occurred_at = error.occurred_at,
@@ -287,7 +282,6 @@ Feature: Domain execution time
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR historical_time_output FROM trigger_events
         USING RESOURCE historical_time_guest VERSION 1
@@ -298,15 +292,13 @@ Feature: Domain execution time
         UNPARAMETRIZED
         TO generated_events
           SET value = value
-          ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE WINDOW PROCESSOR summarize_generated FROM generated_events
         WIDTH 1s DURATION
         STEP 1s DURATION
         UNPARAMETRIZED
         TO generated_summaries
-          SET total = SUM(input.value), observed_at = now()
-          ON MESSAGE ERROR LOG;
+          SET total = SUM(input.value), observed_at = now();
       CREATE SUBSCRIPTION generated_summaries_subscription TO generated_summaries;
       """
     And http payload is posted to host "wasm-execution-time-{{test_id}}.example.com" path "/trigger"

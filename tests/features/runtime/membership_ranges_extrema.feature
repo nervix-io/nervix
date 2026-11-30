@@ -54,7 +54,6 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION classify_shipments
         FROM shipments
@@ -85,8 +84,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
                 '2026-01-01T00:00:00Z' AS DATETIME,
                 '2026-01-02T00:00:00Z' AS DATETIME
               )
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION shipment_facts_subscription TO shipment_facts;
       START;
       """
@@ -139,7 +137,6 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_parcels
         FROM parcels WHERE input.status NOT IN ('void', 'test')
@@ -147,8 +144,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         TO routed_parcels
           INHERIT ALL
           WHERE input.weight BETWEEN 1.0 AND 50.0
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION routed_parcels_subscription TO routed_parcels
         WHERE input.carrier IS DISTINCT FROM input.preferred
           AND input.status IN (
@@ -233,7 +229,6 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION summarize_meters
         FROM meters
@@ -253,7 +248,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
               any_active = greatest(input.active, FALSE),
               capped = clamp(input.salary, 0.0, 100000.0)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO meter_errors
+          ON ANY ERROR SEND TO meter_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION meter_summaries_subscription TO meter_summaries;
@@ -349,7 +344,6 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION price_order_lines
         FROM order_lines
@@ -365,8 +359,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
                 END,
                 'discount'
               )
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION priced_lines_subscription TO priced_lines;
       START;
       """
@@ -424,7 +417,6 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER select_values FROM banded_values
         USING RESOURCE inference VERSION 1
@@ -440,8 +432,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         UNPARAMETRIZED
         TO inference_results
           SET result = result
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION inference_results_subscription TO inference_results;
       START;
       """
@@ -498,8 +489,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = input.priority IN (1, 2),
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "IN set element 2 is NULL"
       """
@@ -510,8 +500,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = input.status IN ('open', NULL),
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "IN set element 2 is not a constant"
       """
@@ -522,8 +511,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = input.status IN ('open', input.id),
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "IN set element 2 cannot be evaluated: cannot cast value to UInt8"
       """
@@ -534,8 +522,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = input.small IN (255 AS U8, 300 AS U8),
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "BETWEEN is not valid for Boolean"
       """
@@ -546,8 +533,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = input.active BETWEEN FALSE AND TRUE,
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "BETWEEN requires the operand and both bounds to have one exact type, found Float64, Int64 and Int64"
       """
@@ -558,8 +544,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = input.weight BETWEEN 1 AND 2,
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "binary operator IsDistinctFrom requires matching operand types, found Utf8 and Int64"
       """
@@ -570,8 +555,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = input.region IS DISTINCT FROM 1,
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'greatest' requires matching operand types, found Float64 and Int32"
       """
@@ -582,8 +566,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = input.active,
               amount = greatest(input.weight, input.priority)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'clamp' requires numeric, STRING, DATETIME or DURATION input, found Boolean"
       """
@@ -594,8 +577,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = clamp(input.active, FALSE, TRUE),
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "SET field 'amount' would store sensitive data in a non-sensitive output field"
       """
@@ -606,8 +588,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = input.active,
               amount = clamp(input.salary, 0.0, 1.0)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "SET field 'flag' would store sensitive data in a non-sensitive output field"
       """
@@ -618,8 +599,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = input.salary IN (1.0, 2.0),
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "materialized-state DEFAULT for 'latest_verdicts' must use deterministic side-effect-free expressions"
       """
@@ -635,8 +615,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = relay_state.latest_verdicts.flag,
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "materialized-state DEFAULT for 'latest_verdicts' must use deterministic side-effect-free expressions"
       """
@@ -653,8 +632,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
           SET id = input.id,
               flag = relay_state.latest_verdicts.flag,
               amount = input.weight
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

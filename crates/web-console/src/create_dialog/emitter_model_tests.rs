@@ -22,10 +22,10 @@ use super::{
     emitter_publication_draft::PublicationDraft,
     ingestor_route_draft::{
         AssignmentDraft, FlushDraft, InheritDraft, InheritedFieldDraft, InvocationDraft,
-        MessageErrorDraft,
     },
     processor_draft::{StateDependencyDraft, StatePolicyDraft},
     processor_input_draft::InputDraft,
+    processor_model_tests::error_arms,
 };
 
 fn expression(value: &Expression) -> String {
@@ -226,7 +226,7 @@ fn filled(value: &CreateEmitter) -> EmitterDraft {
             Some(value) => expression(value),
             None => String::new(),
         },
-        general_error: Some(value.error_policies.general.clone()),
+        general_error: Some(value.general_error_policy.clone()),
         assignments: assignments(&value.construction.assignments),
         ..EmitterDraft::default()
     };
@@ -307,17 +307,7 @@ fn filled(value: &CreateEmitter) -> EmitterDraft {
             max_batch_size: max_batch_size.clone(),
         },
     };
-    draft.message_error = match &value.error_policies.message {
-        MessageErrorPolicy::Ignore => MessageErrorDraft::Ignore,
-        MessageErrorPolicy::Log => MessageErrorDraft::Log,
-        MessageErrorPolicy::Dlq {
-            relay,
-            assignments: values,
-        } => MessageErrorDraft::SendTo {
-            relay: Some(SelectedReference::chosen(relay.clone())),
-            assignments: assignments(values),
-        },
-    };
+    draft.error_arms = error_arms(&value.error_arms);
     if let Some(batch) = &value.batch {
         draft.batch.enabled = true;
         draft.batch.messages = batch.max_messages.to_string();

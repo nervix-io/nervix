@@ -25,7 +25,7 @@ Feature: Syslog listener transport metadata
               transport = metadata.transport,
               tls_peer = coalesce(metadata.tls_peer, 'unverified')
           WHERE metadata.transport = 'udp'
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observed TO events;
       START;
@@ -76,7 +76,7 @@ Feature: Syslog listener transport metadata
               transport = metadata.transport,
               tls_peer = coalesce(metadata.tls_peer, 'unverified')
           WHERE metadata.transport = 'tcp'
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observed TO events;
       START;
@@ -152,7 +152,7 @@ Feature: Syslog listener transport metadata
               transport = metadata.transport,
               tls_peer = coalesce(metadata.tls_peer, 'unverified')
           WHERE metadata.transport = 'tls'
-          UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observed TO events;
       START;

@@ -20,12 +20,11 @@ Feature: Window statistics
       CREATE HTTP ENDPOINT INGESTOR overflow_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING overflow_codec
         TO overflow_readings INHERIT ALL PARAMETRIZED BY overflow_branch SET tenant = message.tenant
-        FLUSH EACH 1s MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 1s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR overflow_window FROM overflow_readings WIDTH 17 MESSAGES STEP 17 MESSAGES
         PARAMETRIZED BY overflow_branch TO overflow_summaries
         SET tenant = FIRST(input.tenant), mean = AVG(input.value), variance = VAR_POP(input.value),
-            covariance = COVAR_POP(input.value, input.companion), companion_mean = AVG(input.companion)
-        ON MESSAGE ERROR LOG;
+            covariance = COVAR_POP(input.value, input.companion), companion_mean = AVG(input.companion);
       CREATE SUBSCRIPTION overflow_subscription TO overflow_summaries;
       START;
       """
@@ -99,8 +98,7 @@ Feature: Window statistics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING run_codec
         TO run_readings INHERIT ALL PARAMETRIZED BY run_branch
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR run_window FROM run_readings WIDTH 4 MESSAGES STEP 4 MESSAGES
         PARAMETRIZED BY run_branch TO run_summaries
         SET tenant = FIRST(input.tenant), total = SUM(input.amount),
@@ -108,8 +106,7 @@ Feature: Window statistics
             lowest = MIN(input.amount), highest = MAX(input.amount),
             mean_reading = AVG(input.reading), variance = VAR_POP(input.reading),
             median_bucket = PERCENTILE_LINEAR_HISTOGRAM(input.amount, 50, 4, 0, 4, '2s'),
-            nan_probe = SUM(input.unsafe_text AS F64)
-        ON MESSAGE ERROR LOG;
+            nan_probe = SUM(input.unsafe_text AS F64);
       CREATE SUBSCRIPTION run_subscription TO run_summaries;
       START;
       """
@@ -194,7 +191,6 @@ Feature: Window statistics
         PARAMETRIZED BY by_reading_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sliding_statistics FROM readings
         WIDTH 3 MESSAGES
@@ -215,8 +211,7 @@ Feature: Window statistics
               load_corr = CORR(input.value, input.load),
               defined_corr = COALESCE(CORR(input.value, input.load), -2.0),
               lowest_sensor = ARG_MIN(input.sensor, input.value),
-              highest_sensor = ARG_MAX(input.sensor, input.value)
-          ON MESSAGE ERROR LOG;
+              highest_sensor = ARG_MAX(input.sensor, input.value);
       CREATE SUBSCRIPTION reading_statistics_subscription TO reading_statistics;
       START;
       """
@@ -321,7 +316,6 @@ Feature: Window statistics
         PARAMETRIZED BY by_sparse_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sparse_window FROM sparse_readings
         WIDTH 3 MESSAGES
@@ -337,8 +331,7 @@ Feature: Window statistics
               value_var_samp = VAR_SAMP(input.value),
               healthy_samples = COUNT_IF(input.healthy),
               all_healthy = BOOL_AND(input.healthy),
-              lowest_label = ARG_MIN(input.label, input.value)
-          ON MESSAGE ERROR LOG;
+              lowest_label = ARG_MIN(input.label, input.value);
       CREATE SUBSCRIPTION sparse_summaries_subscription TO sparse_summaries;
       START;
       """
@@ -446,7 +439,6 @@ Feature: Window statistics
         PARAMETRIZED BY by_measurement_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR outlier_window FROM measurements
         WIDTH 2 MESSAGES
@@ -457,8 +449,7 @@ Feature: Window statistics
               total = SUM(input.reading),
               mean_reading = AVG(input.reading),
               reading_var_pop = VAR_POP(input.reading),
-              highest = MAX(input.reading)
-          ON MESSAGE ERROR LOG;
+              highest = MAX(input.reading);
       CREATE SUBSCRIPTION measurement_summaries_subscription TO measurement_summaries;
       START;
       """
@@ -529,8 +520,7 @@ Feature: Window statistics
         STEP 3 MESSAGES
         PARAMETRIZED BY by_contract_tenant
         TO contract_summaries
-          SET <assignment>
-          ON MESSAGE ERROR LOG;
+          SET <assignment>;
       """
 
     Examples:
@@ -591,7 +581,6 @@ Feature: Window statistics
         PARAMETRIZED BY by_restart_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR restart_statistics FROM readings
         WIDTH 3 MESSAGES
@@ -603,8 +592,7 @@ Feature: Window statistics
               mean_value = AVG(input.value),
               value_stddev_samp = STDDEV_SAMP(input.value),
               highest_value = MAX(input.value),
-              all_healthy = BOOL_AND(input.healthy)
-          ON MESSAGE ERROR LOG;
+              all_healthy = BOOL_AND(input.healthy);
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "restart-statistics-{{test_id}}.example.com" path "/readings"
@@ -701,8 +689,7 @@ Feature: Window statistics
               any_healthy = BOOL_OR(input.healthy),
               lowest_sensor = ARG_MIN(input.sensor, input.value),
               highest_sensor = ARG_MAX(input.sensor, input.value),
-              lowest_value = MIN(input.value)
-          ON MESSAGE ERROR LOG;
+              lowest_value = MIN(input.value);
       DESCRIBE WINDOW PROCESSOR described_statistics;
       """
     Then the last command output contains

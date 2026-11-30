@@ -26,18 +26,17 @@ Feature: List shape functions
       CREATE HTTP ENDPOINT INGESTOR ingest FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING samples_codec
         TO samples INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR retain_sequence FROM samples
         WIDTH 1 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
-        TO retained SET tenant = FIRST(input.tenant), sequence = FIRST(input.sequence)
-          ON MESSAGE ERROR LOG;
+        TO retained SET tenant = FIRST(input.tenant), sequence = FIRST(input.sequence);
       CREATE INFERENCER shaped_input FROM retained
         USING RESOURCE inference VERSION 1 FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED
         INPUTS { 'matrix' <tensor_type>[2, 3] = list_reshape(input.sequence, 2, 3) }
         OUTPUT SCHEMA { 'transformed' <tensor_type>[2, 3] }
         PARAMETRIZED BY by_tenant TO scored SET transformed = transformed
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION scored_subscription TO scored;
       START;
       """
@@ -100,7 +99,7 @@ Feature: List shape functions
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TO sources INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE JUNCTION shapes FROM sources UNPARAMETRIZED
         TO results
@@ -114,7 +113,7 @@ Feature: List shape functions
               flat_ragged = list_flatten(input.ragged),
               first_ragged = first(input.ragged),
               absent = is_null(list_transpose(input.matrix))
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION results_subscription TO results;
       START;
       """
@@ -147,47 +146,47 @@ Feature: List shape functions
     When these Plexus commands fail with "list_reshape"
       """
       CREATE JUNCTION invalid_product FROM sources UNPARAMETRIZED TO results
-        SET items = list_reshape(input.matrix, 5) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        SET items = list_reshape(input.matrix, 5) FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "list_reshape"
       """
       CREATE JUNCTION dynamic_dimension FROM sources UNPARAMETRIZED TO results
-        SET items = list_reshape(input.matrix, input.width) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        SET items = list_reshape(input.matrix, input.width) FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "list_reshape"
       """
       CREATE JUNCTION zero_dimension FROM sources UNPARAMETRIZED TO results
-        SET items = list_reshape(input.matrix, 0) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        SET items = list_reshape(input.matrix, 0) FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "list_reshape"
       """
       CREATE JUNCTION negative_dimension FROM sources UNPARAMETRIZED TO results
-        SET items = list_reshape(input.matrix, -1) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        SET items = list_reshape(input.matrix, -1) FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "list_reshape"
       """
       CREATE JUNCTION variable_reshape FROM sources UNPARAMETRIZED TO results
-        SET items = list_reshape(input.ragged, 6) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        SET items = list_reshape(input.ragged, 6) FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "list_transpose"
       """
       CREATE JUNCTION variable_transpose FROM sources UNPARAMETRIZED TO results
-        SET items = list_transpose(input.ragged) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        SET items = list_transpose(input.ragged) FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "list_transpose"
       """
       CREATE JUNCTION rank_one FROM sources UNPARAMETRIZED TO results
-        SET items = list_transpose(input.flat) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        SET items = list_transpose(input.flat) FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "list_flatten"
       """
       CREATE JUNCTION scalar_elements FROM sources UNPARAMETRIZED TO results
-        SET items = list_flatten(input.flat) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        SET items = list_flatten(input.flat) FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "would store sensitive data in a non-sensitive output field"
       """
       CREATE JUNCTION sensitive_shape FROM sources UNPARAMETRIZED TO results
-        SET items = list_reshape(input.secret, 6) FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        SET items = list_reshape(input.secret, 6) FLUSH IMMEDIATE;
       """
 
     Examples:

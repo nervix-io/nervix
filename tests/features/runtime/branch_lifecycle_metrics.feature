@@ -48,7 +48,6 @@ Feature: Branch lifecycle metrics
         PARAMETRIZED BY by_metric_users
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
@@ -145,7 +144,6 @@ Feature: Branch lifecycle metrics
         PARAMETRIZED BY by_metric_users
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;

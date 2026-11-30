@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
     ClusterNodeName, CodecName, CreateUdf, CreateWasmProcessor, DomainClockPeriod, DomainName,
-    FieldName, FlushPolicy, GeneratorName, LookupName, MessageErrorPolicy, Model, ModelKind,
-    ModelName, RelayName, ResolvedParametrization, ResourceId, ScheduledNode, ScheduledNodes, Unit,
+    FieldName, FlushPolicy, GeneratorName, LookupName, Model, ModelKind, ModelName, RelayName,
+    ResolvedParametrization, ResourceId, ScheduledNode, ScheduledNodes, Unit,
 };
 use nervix_primitives::sync::Arc;
 use nervix_roto::UdfProgram;
@@ -164,7 +164,6 @@ pub(crate) struct GeneratorRoutePlan {
     pub(crate) relay: RelayName,
     pub(crate) program: SpannedNode<Program>,
     pub(crate) flush_policy: FlushPolicy,
-    pub(crate) message_error_policy: MessageErrorPolicy,
     pub(crate) output_schema: Arc<CompiledSchema>,
 }
 
@@ -334,7 +333,6 @@ impl ResourceExecutionPlans {
                             relay: relay.name.clone(),
                             program,
                             flush_policy,
-                            message_error_policy: output.message_error_policy.clone(),
                             output_schema: relay.schema.clone(),
                         });
                     }
@@ -447,7 +445,7 @@ mod tests {
                     )
                     .assured("the route is valid Plexus"),
                     flush_policy: Some(FlushPolicy::Immediate),
-                    message_error_policy: MessageErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
                     parametrization: None,
                 }]),
             }),

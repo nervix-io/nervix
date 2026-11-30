@@ -3254,8 +3254,7 @@ button {
 .create-ingestor-general-error,
 .create-ingestor-parametrization,
 .create-ingestor-inherit,
-.create-ingestor-flush,
-.create-ingestor-message-error {
+.create-ingestor-flush {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -3277,8 +3276,7 @@ button {
 .create-ingestor-general-error legend,
 .create-ingestor-parametrization legend,
 .create-ingestor-inherit legend,
-.create-ingestor-flush legend,
-.create-ingestor-message-error legend {
+.create-ingestor-flush legend {
   color: var(--text-d);
   font-size: 10px;
   font-weight: 700;
@@ -3298,7 +3296,6 @@ button {
 .create-ingestor-parametrization button,
 .create-ingestor-inherit button,
 .create-ingestor-flush button,
-.create-ingestor-message-error button,
 .create-ingestor-assignment button,
 .create-ingestor-inherited-field button,
 .create-ingestor-invocations button {
@@ -3324,8 +3321,7 @@ button {
 .create-ingestor-route-list button.active,
 .create-ingestor-parametrization button.active,
 .create-ingestor-inherit button.active,
-.create-ingestor-flush button.active,
-.create-ingestor-message-error button.active {
+.create-ingestor-flush button.active {
   border-color: var(--cyan);
   color: var(--cyan);
   background: color-mix(in srgb, var(--cyan) 13%, var(--surface));
@@ -3335,8 +3331,7 @@ button {
 .create-ingestor-route,
 .create-ingestor-invocations,
 .create-ingestor-branch-assignments,
-.create-ingestor-output-assignments,
-.create-ingestor-error-assignments {
+.create-ingestor-output-assignments {
   display: grid;
   gap: 10px;
 }
@@ -3383,13 +3378,78 @@ button {
   font-size: 12px;
 }
 
+.create-error-arms,
+.create-error-arm,
+.create-error-record {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.create-error-arms,
+.create-error-arm {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+
+.create-error-arms h3 {
+  margin: 0;
+  color: var(--text-c);
+  font-size: 11px;
+}
+
+.create-error-arms-note {
+  margin: 0;
+  color: var(--text-d);
+  font-size: 10px;
+}
+
+.create-error-arm-list,
+.create-error-action-list,
+.create-error-assignment-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.create-error-arms button {
+  min-height: 29px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-hi);
+  color: var(--text-c);
+  font: inherit;
+  font-size: 10px;
+}
+
+.create-error-arms button.active {
+  border-color: var(--cyan);
+  color: var(--cyan);
+  background: color-mix(in srgb, var(--cyan) 13%, var(--surface));
+}
+
+.create-error-assignment-expression {
+  flex: 1 1 150px;
+  min-width: 0;
+  height: 35px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
 .create-processor-mode,
 .create-processor-parametrization,
 .create-processor-route-parametrization,
 .create-processor-state-policy,
 .create-processor-inherit,
 .create-processor-flush,
-.create-processor-message-error,
 .create-window-bound,
 .create-correlator-match,
 .create-correlator-left-timeout,
@@ -3414,7 +3474,6 @@ button {
 .create-processor-state-policy legend,
 .create-processor-inherit legend,
 .create-processor-flush legend,
-.create-processor-message-error legend,
 .create-window-bound legend,
 .create-correlator-match legend,
 .create-correlator-left-timeout legend,
@@ -3454,8 +3513,7 @@ button {
 .create-processor-invocations,
 .create-processor-state-default,
 .create-processor-output-assignments,
-.create-processor-branch-assignments,
-.create-processor-error-assignments {
+.create-processor-branch-assignments {
   display: grid;
   gap: 10px;
   min-width: 0;

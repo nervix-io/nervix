@@ -2,7 +2,7 @@ Feature: An emitter's error route reads the source row its route built the recor
   An emitter whose route builds its records in another schema than the rows it reads, a codec
   record or a client consumer emitter's TO SCHEMA record, hands every row error it raises after its
   route ran the original source row as `input`, the record the route built as the all-optional
-  `partial_output`, and the materialized state the row was admitted with. An ON MESSAGE ERROR SEND
+  `partial_output`, and the materialized state the row was admitted with. An ON ANY ERROR SEND
   TO route written against the emitter's input therefore builds its error record, which reaches its
   relay in the branch of its source row, and the source learns the row was handled.
 
@@ -52,14 +52,14 @@ Feature: An emitter's error route reads the source row its route built the recor
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING orders_codec
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR settings_in
         FROM settings_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING settings_codec
         TIMESTAMP NOW
         TO settings INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT push_out CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
@@ -74,7 +74,7 @@ Feature: An emitter's error route reads the source row its route built the recor
           ENCODE USING invoice_codec
         SET reference = concat('inv-', input.order_id), cents = input.amount * 100
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_orders
+        ON ANY ERROR SEND TO failed_orders
           SET node = error.node,
               order_id = input.order_id,
               amount = input.amount,
@@ -93,7 +93,7 @@ Feature: An emitter's error route reads the source row its route built the recor
           ENCODE USING invoice_codec
         SET reference = concat('inv-', input.order_id), cents = input.amount * 100
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_orders
+        ON ANY ERROR SEND TO failed_orders
           SET node = error.node,
               order_id = input.order_id,
               amount = input.amount,
@@ -168,7 +168,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING orders_codec
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_down CONFIG {
         'protocol' = 'tcp', 'addr' = '127.0.0.1:1', 'connect_timeout_ms' = '1000'
@@ -181,7 +181,7 @@ Feature: An emitter's error route reads the source row its route built the recor
             severity = 3 AS U8,
             message = concat(input.tenant, ':', input.order_id)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_orders
+        ON ANY ERROR SEND TO failed_orders
           SET order_id = input.order_id,
               amount = input.amount,
               message = partial_output.message,
@@ -248,7 +248,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING orders_codec
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_out CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -263,7 +263,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         SET reference = concat('inv-', input.order_id), cents = input.amount * 100
         INVOKE write_header('region', input.region)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_orders
+        ON ANY ERROR SEND TO failed_orders
           SET order_id = input.order_id,
               amount = input.amount,
               region = input.region,
@@ -324,7 +324,7 @@ Feature: An emitter's error route reads the source row its route built the recor
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
@@ -333,7 +333,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         SET cents = input.amount * 100
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_orders
+        ON ANY ERROR SEND TO failed_orders
           SET id = input.id,
               amount = input.amount,
               tenant = input.tenant,

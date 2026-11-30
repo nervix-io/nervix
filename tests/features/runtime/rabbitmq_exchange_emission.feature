@@ -3,7 +3,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
   the key its ROUTING KEY expression computes for it, and a RABBITMQ QUEUE emitter publishes through
   the default exchange with its queue's name as the key. An exchange that does not exist leaves the
   emitter unopened until it is declared. Written MANDATORY, a message the broker cannot route comes
-  back to the emitter, which rejects its record through ON MESSAGE ERROR in every mode; without it
+  back to the emitter, which rejects its record through its error arms in every mode; without it
   the broker drops the message and the emitter reports it delivered.
 
   Scenario Outline: A RabbitMQ exchange emitter routes every record by the key it computes
@@ -34,7 +34,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
@@ -43,7 +42,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -102,7 +100,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
@@ -112,7 +109,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         BATCH MAX MESSAGES 3 MAX SIZE 64KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -158,7 +154,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
@@ -167,7 +162,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -228,7 +222,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
@@ -239,7 +232,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         <batch>
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -310,7 +303,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_confirm_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
@@ -320,7 +312,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
           MANDATORY
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -384,7 +376,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
@@ -394,7 +385,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
           MANDATORY
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -455,7 +446,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
@@ -464,7 +454,6 @@ Feature: RabbitMQ exchange emission and unroutable messages
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

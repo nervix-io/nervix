@@ -62,7 +62,6 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
@@ -71,8 +70,7 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_tenant
         TO deduped
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -85,8 +83,7 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_tenant
         TO spare_output
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -237,7 +234,6 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_gauge_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
@@ -246,8 +242,7 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_gauge_tenant
         TO deduped
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -260,8 +255,7 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_gauge_tenant
         TO spare_output
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -383,7 +377,6 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_wait_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -394,7 +387,6 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_wait_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE JUNCTION enrich_events FROM incoming
@@ -403,8 +395,7 @@ Feature: Narrow schedule activation on ownership change
         TO enriched
         INHERIT ALL
         SET source = relay_state.tenant_state.source
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -417,8 +408,7 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_wait_tenant
         TO spare_output
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -557,7 +547,6 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_window_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE WINDOW PROCESSOR latency_window FROM metrics
@@ -565,8 +554,7 @@ Feature: Narrow schedule activation on ownership change
         STEP 4 MESSAGES
         PARAMETRIZED BY by_window_tenant
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency);
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -579,8 +567,7 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_window_tenant
         TO spare_output
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -695,7 +682,6 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_group_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
@@ -704,8 +690,7 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_group_tenant
         TO deduped
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -719,8 +704,7 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_group_tenant
         TO corridor_stage
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -733,8 +717,7 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_group_tenant
         TO corridor_output
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE PLACEMENT keep_corridor_local
         FROM corridor_source TO corridor_emitter PREFER COLOCATION RANK 1;
@@ -892,7 +875,6 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_move_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -903,7 +885,6 @@ Feature: Narrow schedule activation on ownership change
         PARAMETRIZED BY by_move_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -920,8 +901,7 @@ Feature: Narrow schedule activation on ownership change
         TO enriched
         INHERIT ALL
         SET source = relay_state.tenant_state.source
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -1019,7 +999,6 @@ Feature: Narrow schedule activation on ownership change
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

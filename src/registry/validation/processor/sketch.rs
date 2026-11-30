@@ -212,8 +212,7 @@ mod tests {
                 CREATE RELAY sketch_out SCHEMA sketch_output UNPARAMETRIZED;
                 CREATE WINDOW PROCESSOR sketch_window FROM sketch_in
                   {width} {step} {limit} UNPARAMETRIZED
-                  TO sketch_out SET distinct_values = APPROX_COUNT_DISTINCT(input.value, 10)
-                    ON MESSAGE ERROR LOG;
+                  TO sketch_out SET distinct_values = APPROX_COUNT_DISTINCT(input.value, 10);
             "#
             );
             let (domain, models) = example_graph_models("sketch window state budget", &plexus);
@@ -246,8 +245,7 @@ mod tests {
               WIDTH 2s DURATION STEP 1s DURATION MAX STATE SIZE 1MiB
               PARAMETRIZED BY sketch_branch
               TO sketch_out SET tenant = FIRST(input.tenant),
-                distinct_values = APPROX_COUNT_DISTINCT(input.value, 10)
-                ON MESSAGE ERROR LOG;
+                distinct_values = APPROX_COUNT_DISTINCT(input.value, 10);
         "#,
         );
         let path = temp_db_path();

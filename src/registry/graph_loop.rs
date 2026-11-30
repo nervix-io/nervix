@@ -37,7 +37,7 @@ pub(crate) enum DataHop {
     /// Rows along a route: from a relay to the node that reads it, or from a node to the relay it
     /// writes.
     Route,
-    /// Failed rows along an `ON MESSAGE ERROR SEND TO` route.
+    /// Failed rows along an `ON ANY ERROR SEND TO` route.
     ErrorRoute,
     /// Unmatched rows along an `ON CORRELATION TIMEOUT SEND TO` action.
     CorrelationTimeout,

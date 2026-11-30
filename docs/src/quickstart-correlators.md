@@ -41,7 +41,6 @@ CREATE HTTP ENDPOINT INGESTOR payment_source
     INHERIT ALL
     UNPARAMETRIZED
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -76,8 +75,7 @@ CREATE CORRELATOR correlate_payments
         customer = left.customer,
         amount = left.amount,
         payment_id = right.payment_id
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 COMMIT;
 ```
@@ -96,9 +94,9 @@ Reading the clauses:
   schema must be compatible with that side's schema — `unpaid_orders` reuses `order_record`.
 - Routes are set-only: `INHERIT` is rejected, and every required field of `paid_order` must be
   assigned from `left.`, `right.`, or `output.` values
-  ([Filters And Construction](processors.md#filters-and-construction)). In an
-  `ON MESSAGE ERROR SEND TO` handler, a correlator exposes `left` and `right` instead of `input`
-  ([Message Errors](processors.md#message-errors)).
+  ([Filters And Construction](processors.md#filters-and-construction)). In its error arms, a
+  correlator exposes `left` and `right` instead of `input` ([Message
+  Errors](processors.md#message-errors)).
 
 ## Pay An Order
 

@@ -87,7 +87,6 @@ Feature: LOOKUP_HASH_MAP filter-map function
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR enrich_titles
@@ -102,8 +101,7 @@ Feature: LOOKUP_HASH_MAP filter-map function
               city = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "city_name"),
               region = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "region_name")
           WHERE NOT is_null(LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "city_name"))
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION enriched_logs_subscription TO enriched_logs;
 
@@ -227,8 +225,7 @@ Feature: LOOKUP_HASH_MAP filter-map function
           INHERIT ALL EXCEPT title
           SET title_key = lower(input.title),
               city = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "missing_city")
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -268,8 +265,7 @@ Feature: LOOKUP_HASH_MAP filter-map function
           INHERIT ALL EXCEPT title
           SET title_key = lower(input.title),
               city = <lookup>
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -365,7 +361,6 @@ Feature: LOOKUP_HASH_MAP filter-map function
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE JUNCTION fan_out_lookups
@@ -376,19 +371,16 @@ Feature: LOOKUP_HASH_MAP filter-map function
           SET city = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "city_name"),
               region = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "region_name")
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO mirrored_logs
           INHERIT ALL EXCEPT title, alternate
           SET city = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "city_name"),
               region = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "region_name")
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO alternate_logs
           INHERIT ALL EXCEPT title, alternate
           SET city = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.alternate), "city_name"),
               region = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.alternate), "region_name")
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION primary_subscription TO primary_logs;
       CREATE SUBSCRIPTION mirrored_subscription TO mirrored_logs;
@@ -505,7 +497,6 @@ Feature: LOOKUP_HASH_MAP filter-map function
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE JUNCTION enrich_titles
@@ -514,8 +505,7 @@ Feature: LOOKUP_HASH_MAP filter-map function
         TO enriched_logs
           INHERIT ALL EXCEPT title, width
           SET city = LOOKUP_HASH_MAP("titles_by_normalized", lower(left(input.title, 8 / input.width)), "city_name")
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION enriched_logs_subscription TO enriched_logs;
 

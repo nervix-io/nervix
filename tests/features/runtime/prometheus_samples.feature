@@ -33,7 +33,7 @@ Feature: Prometheus samples
         QUERY 'label_replace(label_replace(vector(42.5), "value", "label-value", "", ""), "timestamp", "label-time", "", "")'
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION samples_subscription TO samples;
       START;
       """
@@ -73,12 +73,12 @@ Feature: Prometheus samples
         FROM prom_main QUERY '<query>' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING text_sample_codec
         TO text_samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE PROMETHEUS QUERY INGESTOR as_number
         FROM prom_main QUERY '<query>' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING number_sample_codec
         TO number_samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION text_subscription TO text_samples;
       START;
       """
@@ -127,7 +127,7 @@ Feature: Prometheus samples
         QUERY 'vector(0/0) or label_replace(vector(2.5), "series", "finite", "", "")'
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION samples_subscription TO samples;
       START;
       """
@@ -167,7 +167,7 @@ Feature: Prometheus samples
         FROM prom_main QUERY 'samples' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION samples_subscription TO samples;
       START;
       """
@@ -215,7 +215,7 @@ Feature: Prometheus samples
         FROM prom_main QUERY '<query>' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
@@ -254,7 +254,7 @@ Feature: Prometheus samples
         FROM prom_main QUERY 'histograms' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
@@ -289,7 +289,7 @@ Feature: Prometheus samples
         FROM prom_main QUERY 'sum(' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
@@ -324,7 +324,7 @@ Feature: Prometheus samples
         FROM prom_main QUERY 'up' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
@@ -358,7 +358,7 @@ Feature: Prometheus samples
         FROM prom_main QUERY 'up' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
@@ -408,7 +408,7 @@ Feature: Prometheus samples
         TIMESTAMP NOW
         TO samples INHERIT ALL
         SET query = metadata.query, evaluated_at = metadata.evaluated_at
-        UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION samples_subscription TO samples;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -454,11 +454,10 @@ Feature: Prometheus samples
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TIMESTAMP AT metadata.evaluated_at
         TO samples INHERIT ALL SET evaluated_at = metadata.evaluated_at
-        UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR per_second FROM samples
         WIDTH 1s DURATION STEP 1s DURATION UNPARAMETRIZED
-        TO summaries SET samples = COUNT(input.value), evaluated_at = FIRST(input.evaluated_at)
-        ON MESSAGE ERROR LOG;
+        TO summaries SET samples = COUNT(input.value), evaluated_at = FIRST(input.evaluated_at);
       CREATE SUBSCRIPTION summaries_subscription TO summaries;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """

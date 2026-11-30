@@ -35,7 +35,6 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
@@ -43,8 +42,7 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         TO ss2
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss2_subscription TO ss2;
         START;
       """
@@ -105,7 +103,6 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 1h MAX BATCH SIZE 32B
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
@@ -113,8 +110,7 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         TO ss2
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss2_subscription TO ss2;
         START;
       """
@@ -190,7 +186,6 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON lower(trim(input.transaction_id)), abs(input.amount)
@@ -198,8 +193,7 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         TO ss2
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss2_subscription TO ss2 WHERE tenant = 'acme';
         START;
       """
@@ -268,7 +262,6 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
@@ -276,8 +269,7 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         TO ss2
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         DESCRIBE DEDUPLICATOR dedup_txns;
       """
     Then the last command output contains
@@ -359,7 +351,6 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
@@ -369,7 +360,6 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
@@ -379,8 +369,7 @@ Feature: Relay deduplication
         TO ss2
         INHERIT ALL
         SET source = relay_state.state_txns.source
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss2_subscription TO ss2;
         START;
       """
@@ -430,8 +419,7 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_dedup_txns
         TO ss2
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
 
     Examples:
@@ -488,7 +476,6 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_dedup_default
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_defaults FROM ss1
         DEDUPLICATE ON input.transaction_id
@@ -499,8 +486,7 @@ Feature: Relay deduplication
         INHERIT ALL
         SET source = relay_state.default_preferences.theme,
             note = relay_state.default_preferences.hint
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss2_subscription TO ss2;
         START;
       """

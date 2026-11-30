@@ -63,7 +63,6 @@ CREATE KAFKA TOPIC INGESTOR kafka_notifications
     INHERIT ALL
     PARAMETRIZED BY by_user SET user_id = message.user_id
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -84,7 +83,7 @@ CREATE DEDUPLICATOR project_notifications
         normalized = lower(trim(input.raw))
     WHERE output.amount > 0
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR SEND TO processing_errors
+    ON ANY ERROR SEND TO processing_errors
       SET error_reference = error.reference,
           error_class = error.class,
           source_id = input.event_id,
@@ -115,8 +114,7 @@ CREATE INFERENCER score_message
   TO scored_output
     SET tenant = branch.tenant,
         scores = scores
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 The `INPUTS` mapping may read the original row. Route construction sees immutable generated model
@@ -141,8 +139,7 @@ CREATE WINDOW PROCESSOR device_summary
         minimum = MIN(input.value),
         maximum = MAX(input.value),
         average = AVG(input.value)
-    WHERE output.samples > 0
-    ON MESSAGE ERROR LOG;
+    WHERE output.samples > 0;
 ```
 
 Windows have no `AGGREGATE` or `FLUSH` clause. `input` is legal only inside aggregate arguments,
@@ -159,8 +156,7 @@ CREATE GENERATOR synth_notifications
     SET tenant = branch.tenant,
         user_id = relay_state.notification_templates.user_id,
         amount = relay_state.notification_templates.amount
-    FLUSH EACH 1s MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 1s MAX BATCH SIZE 1MiB;
 ```
 
 A generator declares exactly one materialized relay. Every concrete materialized branch starts an
@@ -181,7 +177,6 @@ CREATE KAFKA TOPIC EMITTER kafka_notifications
   INVOKE write_header('tenant', input.tenant),
          write_header('trace-id', input.trace_id)
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 

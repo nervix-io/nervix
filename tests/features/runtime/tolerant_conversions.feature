@@ -49,7 +49,6 @@ Feature: Tolerant conversions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION convert_readings
         FROM raw_readings
@@ -68,13 +67,12 @@ Feature: Tolerant conversions
               observed_at = TRY_CAST(input.observed AS DATETIME),
               observed_converted = NOT is_null(TRY_CAST(input.observed AS DATETIME))
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO strict_readings
           SET id = input.id,
               route = 'strict',
               strict_amount = input.amount AS I64
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO reading_errors
+          ON ANY ERROR SEND TO reading_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION tolerant_readings_subscription TO tolerant_readings;
@@ -154,7 +152,6 @@ Feature: Tolerant conversions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION convert
         FROM conversion_inputs
@@ -166,7 +163,7 @@ Feature: Tolerant conversions
               narrowed = TRY_CAST(input.raw AS I64) AS U8,
               incremented = TRY_CAST(udf::add_one(input.value) AS STRING)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO conversion_errors
+          ON ANY ERROR SEND TO conversion_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION conversion_outputs_subscription TO conversion_outputs;
@@ -230,7 +227,6 @@ Feature: Tolerant conversions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_values
         FROM routed_values
@@ -244,7 +240,7 @@ Feature: Tolerant conversions
               END,
               converted = NOT is_null(output.number)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO routed_errors
+          ON ANY ERROR SEND TO routed_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION routed_numbers_subscription TO routed_numbers;
@@ -291,8 +287,7 @@ Feature: Tolerant conversions
         TO parsed_amounts
           SET id = input.id,
               amount = TRY_CAST(input.raw AS I64)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -340,7 +335,6 @@ Feature: Tolerant conversions
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER convert_measurements FROM raw_measurements
         USING RESOURCE inference VERSION 1
@@ -352,8 +346,7 @@ Feature: Tolerant conversions
         UNPARAMETRIZED
         TO inferred_measurements
           SET result = result
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION inferred_measurements_subscription TO inferred_measurements;
       START;
       """
@@ -398,8 +391,7 @@ Feature: Tolerant conversions
         TO enriched_readings
           SET id = input.id,
               amount = relay_state.latest_readings.amount
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "materialized-state DEFAULT for 'latest_readings' must use deterministic side-effect-free expressions"
       """
@@ -413,8 +405,7 @@ Feature: Tolerant conversions
         TO enriched_readings
           SET id = input.id,
               amount = relay_state.latest_readings.amount
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

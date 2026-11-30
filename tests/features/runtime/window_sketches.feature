@@ -34,7 +34,6 @@ Feature: Bounded window sketches
         PARAMETRIZED BY sketch_branch
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sketch_window FROM sketch_inputs
         WIDTH 10s DURATION
@@ -45,8 +44,7 @@ Feature: Bounded window sketches
           SET tenant = FIRST(input.tenant),
               distinct_values = APPROX_COUNT_DISTINCT(input.value, 10),
               median_value = APPROX_QUANTILE(input.value, 50, 128),
-              frequent_values = APPROX_TOP_K(input.value, 2, 16)
-          ON MESSAGE ERROR LOG;
+              frequent_values = APPROX_TOP_K(input.value, 2, 16);
       CREATE SUBSCRIPTION sketch_subscription TO sketch_outputs;
       START;
       """
@@ -101,15 +99,14 @@ Feature: Bounded window sketches
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sketch_codec
         TO sketch_inputs INHERIT ALL PARAMETRIZED BY sketch_branch
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sketch_window FROM sketch_inputs
         WIDTH 2s DURATION STEP 2s DURATION MAX STATE SIZE 1MiB
         PARAMETRIZED BY sketch_branch
         TO sketch_outputs
           SET tenant = FIRST(input.tenant),
               first_value = FIRST(input.value),
-              distinct_values = APPROX_COUNT_DISTINCT(input.value, 10)
-          ON MESSAGE ERROR LOG;
+              distinct_values = APPROX_COUNT_DISTINCT(input.value, 10);
       CREATE SUBSCRIPTION sketch_subscription TO sketch_outputs;
       START;
       """
@@ -178,15 +175,14 @@ Feature: Bounded window sketches
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sketch_codec
         TO sketch_inputs INHERIT ALL PARAMETRIZED BY sketch_branch
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sketch_window FROM sketch_inputs
         WIDTH 2s DURATION STEP 2s DURATION MAX STATE SIZE 1MiB
         PARAMETRIZED BY sketch_branch
         TO sketch_outputs
           SET tenant = FIRST(input.tenant),
               first_value = FIRST(input.value),
-              distinct_values = APPROX_COUNT_DISTINCT(input.value, 10)
-          ON MESSAGE ERROR LOG;
+              distinct_values = APPROX_COUNT_DISTINCT(input.value, 10);
       START;
       SHOW CLUSTER STATUS;
       """

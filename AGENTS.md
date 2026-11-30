@@ -664,7 +664,7 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 ### Graphs without loops
 
 - A domain's graph has no loops: data never comes back to a relay it already passed, whether it
-  travels along a route, an `ON MESSAGE ERROR SEND TO` route or an `ON CORRELATION TIMEOUT SEND
+  travels along a route, the `SEND TO` of an error arm or an `ON CORRELATION TIMEOUT SEND
   TO` action, or reaches a node as a relay's materialized state. The registry refuses a change that
   would close one before any of it applies, and names the loop.
 - Every order that follows the data may rely on it, such as the order in which a change stops the
@@ -842,7 +842,7 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
 
 ### Flush and route errors
 
-- `FLUSH` and `ON MESSAGE ERROR` are route-local contracts; a general or global error policy is
+- `FLUSH` and error arms are route-local contracts; a general or global error policy is
   node-wide.
 - Every flush-based route requires either `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or
   `FLUSH IMMEDIATE`; hidden defaults and optional fallback cadences are forbidden. Emitters always
@@ -856,10 +856,18 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   anywhere in the domain, an entity gate, a drain, a stop or a backup. On an overloaded machine it
   may leave slightly after the bound. Early delivery is perfectly fine and correct behavior, never
   a defect to repair or report, and sending early or late never by itself loses or repeats a row.
-- Message errors are structured and carry a stable reference, code, operation, affected fields,
-  timestamp and non-sensitive message. Error handlers may inspect the original eligible input, the
-  exact captured materialized-state snapshot and an all-optional `partial_output` view.
-- Error handling never recursively invokes the same policy when constructing the error record fails.
+- Message errors are structured and carry a stable reference, class, operation, affected fields,
+  timestamp and non-sensitive message. Error arms may inspect the original eligible input, the exact
+  captured materialized-state snapshot and an all-optional `partial_output` view.
+- A route, or an emitter, which has none, handles the errors of its rows with the ordered `ON
+  <class> ERROR [WHERE …]` arms it writes, and nothing else handles one: the first arm whose class
+  covers the error and whose condition holds runs, an arm no error can reach is refused before the
+  commit, and a row no arm handles is reported and not acknowledged. `LOG`, an unhandled error and a
+  failed arm report; `RETHROW` writes no event and no warning, since rethrowing can be the ordinary
+  way to handle data on the hot path. [Message errors](docs/src/processors.md#message-errors) owns
+  the outcomes.
+- Error handling never recurses: an arm that fails is reported, its row is not acknowledged, and no
+  arm is offered that failure.
 
 ### Connector envelopes and subscriptions
 

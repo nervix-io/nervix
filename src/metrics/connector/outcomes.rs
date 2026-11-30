@@ -131,7 +131,7 @@ impl OutcomeFamilies {
             failed: Self::counter(
                 registry,
                 FAILED,
-                "Source records sent to message-error policy after a terminal publish failure.",
+                "Source records offered to error arms after a terminal publish failure.",
                 None,
             ),
             retried: Self::counter(

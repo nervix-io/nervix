@@ -121,8 +121,8 @@ mod tests {
     fn statement(subject: &str, mode: &str) -> String {
         format!(
             "CREATE NATS SUBJECT EMITTER publishing FROM events TO nats_main SUBJECT '{subject}' \
-             MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR \
-             LOG ON GENERAL ERROR LOG;"
+             MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR \
+             LOG;"
         )
     }
 
@@ -143,7 +143,7 @@ mod tests {
         let statement = format!(
             "CREATE NATS STREAM EMITTER publishing FROM events TO nats_main STREAM 'orders' \
              SUBJECT '{subject}' MODE {STREAM_ACK} ENCODE USING event_codec MESSAGE ID input.id \
-             INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
         );
         let Some(Model::Emitter(emitter)) = created_model(&statement) else {
             panic!("the NATS STREAM destination parses: {statement}");

@@ -41,7 +41,6 @@ Feature: Emitter batch payloads through acknowledgements and retries
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER retried FROM events
         ATTACHED
@@ -51,7 +50,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
         INHERIT ALL
         BATCH MAX MESSAGES 4 MAX SIZE 100B
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class
         ON GENERAL ERROR LOG;
@@ -123,7 +122,6 @@ Feature: Emitter batch payloads through acknowledgements and retries
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER detached_retried FROM events
         DETACHED
@@ -133,7 +131,6 @@ Feature: Emitter batch payloads through acknowledgements and retries
         INHERIT ALL
         BATCH MAX MESSAGES 4 MAX SIZE 1KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -197,7 +194,6 @@ Feature: Emitter batch payloads through acknowledgements and retries
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT kafka_small_messages CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
@@ -210,7 +206,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
         INHERIT ALL
         BATCH MAX MESSAGES 2 MAX SIZE 2KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_reference = error.reference,
               error_code = error.class,
@@ -268,7 +264,6 @@ Feature: Emitter batch payloads through acknowledgements and retries
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MONGODB CLIENT mongodb_client POOL SIZE MIN 2 MAX 8 CONFIG {
         'addr' = '{{mongodb_addr}}',
@@ -281,7 +276,7 @@ Feature: Emitter batch payloads through acknowledgements and retries
           "mongodb_action" = LOWER(input.action)
         } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO emitter_errors
+        ON ANY ERROR SEND TO emitter_errors
           SET error_code = error.class,
               source_user_id = input.user_id
         ON GENERAL ERROR LOG;

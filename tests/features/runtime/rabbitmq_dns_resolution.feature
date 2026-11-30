@@ -43,7 +43,6 @@ Feature: RabbitMQ name resolution
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE RABBITMQ QUEUE EMITTER rabbit_out FROM notifications
       ATTACHED
@@ -51,7 +50,6 @@ Feature: RabbitMQ name resolution
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -111,7 +109,6 @@ Feature: RabbitMQ name resolution
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -154,7 +151,6 @@ Feature: RabbitMQ name resolution
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE RABBITMQ QUEUE EMITTER rabbit_out FROM notifications
       ATTACHED
@@ -162,7 +158,6 @@ Feature: RabbitMQ name resolution
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -227,7 +222,6 @@ Feature: RabbitMQ name resolution
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT rabbitmq_sink CONFIG {
         'addr' = '{{rabbitmq_forwarded_addr}}'
@@ -240,7 +234,6 @@ Feature: RabbitMQ name resolution
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -297,7 +290,6 @@ Feature: RabbitMQ name resolution
       INHERIT ALL
       UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE RABBITMQ QUEUE EMITTER rabbit_out FROM notifications
       ATTACHED
@@ -305,7 +297,6 @@ Feature: RabbitMQ name resolution
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """

@@ -47,7 +47,7 @@ fn apply_batch_says_why_a_retention_max_time_names_no_duration() {
           DEDUPLICATE ON input.value
           MAX TIME 10m
           UNPARAMETRIZED
-          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
         "#;
     let reorderer = r#"
         CREATE SCHEMA metric (value I64);
@@ -58,7 +58,7 @@ fn apply_batch_says_why_a_retention_max_time_names_no_duration() {
           BY input.value
           MAX TIME 10s
           UNPARAMETRIZED
-          TO ordered_metrics INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          TO ordered_metrics INHERIT ALL FLUSH IMMEDIATE;
         "#;
     for (value, why) in [
         ("oops", "expected number at 0"),
