@@ -102,6 +102,27 @@ and topology records. An applied command therefore reserves 16 MiB from the Comm
 and moving batch descriptors. The reservation is released after synchronization. This keeps a
 multi-mebibyte report atomic without making storage memory proportional to retained history.
 
+### A Leader's Catch-Up
+
+A node leads from the moment it is elected, and it may not have applied yet what its predecessors
+wrote. It commits their last entries together with the first entry of its own tenure and applies
+them after that. A leader that decides a proposal from its applied state in that moment may
+contradict a change its log already holds, and the state machine refuses the proposal. Such a leader
+first waits for its caught-up tenure, the `Proposer` operation the licensing operations use.
+
+A leader has caught up once the newest entry it applied is one its own tenure wrote. A new leader's
+first entry follows everything its predecessors left in its log, and entries apply in log order. The
+leader's node is part of an entry's leader identity, so two leaders of one term are told apart. A
+process that restarts before anyone replaced it resumes the tenure it led and writes no first entry
+again; it has caught up once it also applied the end of the log it found when it opened its store.
+
+A leader that caught up is answered at once, from what its node knows about itself: it asks no other
+node, and a cluster that cannot reach a quorum changes nothing for it. The wait has no limit of its
+own. It ends once the node caught up, when its caller gives up, and, as a loss of leadership, with
+the tenure and with the node's consensus. A leader cut off before its first entry commits therefore
+waits until it reaches a quorum or its tenure ends. Reads through an `Observer` keep their contract:
+they return what their node applied, and wait for nothing.
+
 ### Storage Working Sets
 
 Every storage operation charged to the Commands class reserves the same 16 MiB working set: an

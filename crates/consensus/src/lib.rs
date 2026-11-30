@@ -95,6 +95,7 @@ use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
 mod append_submission_fault;
+mod application_hold;
 #[cfg(test)]
 mod archive_count_tests;
 mod cluster_identity;
@@ -115,6 +116,8 @@ pub use append_submission_fault::AppendSubmissionFailure;
 use append_submission_fault::AppendSubmissionFault;
 #[cfg(feature = "testing")]
 use append_submission_fault::AppendSubmissionFaults;
+#[cfg(feature = "testing")]
+use application_hold::ApplicationHold;
 pub use cluster_identity::{
     ClusterIdentity, ClusterIdentityError, ClusterIdentityRecord, ClusterKeyRotation,
     ClusterSigner, PendingClusterKey,
@@ -128,6 +131,7 @@ mod domain_start;
 #[cfg(all(test, feature = "shuttle"))]
 mod domain_stop_shuttle_tests;
 mod durable_batch;
+mod leader_catch_up;
 mod leadership;
 mod lease_refusal;
 mod membership_admission;
@@ -159,10 +163,11 @@ pub use domain_mutation::{
 };
 pub use domain_pause_recovery::OrphanedPauseRecovery;
 pub use domain_start::{DomainStart, DomainStartClock, DomainStartControl, DomainStartRefusal};
+use leader_catch_up::OpenedLog;
 pub use leadership::LeadershipObservation;
 use lease_refusal::LeaseRefusal;
 #[cfg(feature = "testing")]
-use lease_refusal::RefusalTarget;
+use lease_refusal::NamedWrite;
 #[cfg(any(test, feature = "testing"))]
 pub use lease_refusal::{CommandWrite, LicensingWrite};
 pub use restore::{
@@ -2620,6 +2625,9 @@ impl RaftTopologyWatcher {
 /// because this node cannot write as the leader returns [`ConsensusError::LeadershipLost`] with
 /// what this node observed: the leader Raft names, no leader, or its own unconfirmed lease.
 ///
+/// A leader that decides a proposal from the state its node applied waits for
+/// [`Proposer::caught_up_tenure`] before it reads that state.
+///
 /// A proposer cannot change Raft membership:
 /// ```compile_fail
 /// use nervix_consensus::Proposer;
@@ -2689,6 +2697,7 @@ struct ConsensusState {
     raft: NervixRaft,
     // The Raft runtime independently owns the store as both log storage and state machine.
     store: FjallStore,
+    opened_log: OpenedLog,
     local_node_id: ClusterNodeName,
     interconnect_advertise_addr: NodeEndpoint,
     interconnect: Transport,
@@ -2724,6 +2733,8 @@ struct ConsensusTestProbeState {
     /// `FjallStore` retains a clone after construction so live delay and failure controls continue
     /// to reach the storage worker without borrowing this probe.
     storage_fault: StorageFault,
+    /// `FjallStore` retains a clone after construction, as it does of the storage fault.
+    application_hold: ApplicationHold,
     append_stream_counts: Mutex<BTreeMap<ClusterNodeName, AppendStreamCounts>>,
     connectivity: ConnectivityFault,
     lease_refusal: LeaseRefusal,
@@ -2826,7 +2837,7 @@ impl ConsensusTestProbe {
     ) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::Command { reference, write })
+            .arm(NamedWrite::Command { reference, write })
             .await;
     }
 
@@ -2836,7 +2847,7 @@ impl ConsensusTestProbe {
         reference: &nervix_models::CommandExecutionReference,
         write: CommandWrite,
     ) -> bool {
-        let target = RefusalTarget::Command {
+        let target = NamedWrite::Command {
             reference: reference.clone(),
             write,
         };
@@ -2848,7 +2859,7 @@ impl ConsensusTestProbe {
     pub async fn refuse_next_licensing_write_as_lapsed_lease(&self, write: LicensingWrite) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::Licensing(write))
+            .arm(NamedWrite::Licensing(write))
             .await;
     }
 
@@ -2856,8 +2867,52 @@ impl ConsensusTestProbe {
     pub async fn licensing_write_refused_as_lapsed_lease(&self, write: LicensingWrite) -> bool {
         self.inner
             .lease_refusal
-            .delivered(&RefusalTarget::Licensing(write))
+            .delivered(&NamedWrite::Licensing(write))
             .await
+    }
+
+    /// Holds back this node's application of the next committed licensing `write`, and with it of
+    /// everything the log holds after it, until the hold is released. The node keeps replicating,
+    /// so it can become the leader with those entries still unapplied.
+    pub fn hold_next_licensing_application(&self, write: LicensingWrite) {
+        self.inner
+            .application_hold
+            .arm(NamedWrite::Licensing(write));
+    }
+
+    /// Whether this node holds back its application of a committed licensing `write`.
+    pub fn holds_licensing_application(&self, write: LicensingWrite) -> bool {
+        self.inner
+            .application_hold
+            .holds(&NamedWrite::Licensing(write))
+    }
+
+    /// Holds back this node's application of `reference`'s committed `write` the same way.
+    pub fn hold_command_application(
+        &self,
+        reference: nervix_models::CommandExecutionReference,
+        write: CommandWrite,
+    ) {
+        self.inner
+            .application_hold
+            .arm(NamedWrite::Command { reference, write });
+    }
+
+    /// Whether this node holds back its application of `reference`'s committed `write`.
+    pub fn holds_command_application(
+        &self,
+        reference: &nervix_models::CommandExecutionReference,
+        write: CommandWrite,
+    ) -> bool {
+        self.inner.application_hold.holds(&NamedWrite::Command {
+            reference: reference.clone(),
+            write,
+        })
+    }
+
+    /// Lets this node apply the entry it holds back and everything after it.
+    pub fn release_held_application(&self) {
+        self.inner.application_hold.release();
     }
 
     /// Refuse this node's next proposal that ends `domain`'s stop the way a leader whose lease
@@ -2865,7 +2920,7 @@ impl ConsensusTestProbe {
     pub async fn refuse_next_domain_stop_ending_as_lapsed_lease(&self, domain: DomainName) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::DomainStopEnding { domain })
+            .arm(NamedWrite::DomainStopEnding { domain })
             .await;
     }
 
@@ -2873,7 +2928,7 @@ impl ConsensusTestProbe {
     pub async fn domain_stop_ending_refused_as_lapsed_lease(&self, domain: &DomainName) -> bool {
         self.inner
             .lease_refusal
-            .delivered(&RefusalTarget::DomainStopEnding {
+            .delivered(&NamedWrite::DomainStopEnding {
                 domain: domain.clone(),
             })
             .await
@@ -3069,10 +3124,11 @@ impl Consensus {
         )
         .await
         .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
-        let store = FjallStore::from_database_with_storage_fault(
+        let store = FjallStore::from_database_with_test_hooks(
             db,
             settings.executor.clone(),
             test_probe.storage_fault(),
+            test_probe.inner.application_hold.clone(),
             settings.operations,
             settings.licensing.clone(),
         )
@@ -3237,6 +3293,9 @@ impl Consensus {
             append_stream_open_recorder,
             snapshot_transfer_ids: Arc::new(SnapshotTransferIds::new()),
         };
+        let opened_log = OpenedLog::of(&store)
+            .await
+            .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
         let raft = Raft::new(
             settings.node_id.clone(),
             config,
@@ -3292,6 +3351,7 @@ impl Consensus {
             inner: Arc::new(ConsensusState {
                 raft,
                 store,
+                opened_log,
                 local_node_id: settings.node_id,
                 interconnect_advertise_addr: settings.interconnect_advertise_addr,
                 interconnect: settings.interconnect,
@@ -3976,6 +4036,13 @@ impl Observer {
     /// command on this node.
     pub fn current_leader_tenure(&self) -> Option<LeaderTenure> {
         self.inner.leader_tenure()
+    }
+
+    /// What this node observes about the end of `tenure`, which it led, or nothing while it still
+    /// leads it.
+    pub fn observed_end_of(&self, tenure: &LeaderTenure) -> Option<LeadershipObservation> {
+        let current = self.inner.leader_tenure();
+        LeadershipObservation::of_end(&self.inner.local_node_id, tenure, current.as_ref())
     }
 
     /// The refusal a write would meet if this node's lease lapsed now: Raft forwards it to no one,
@@ -5540,11 +5607,7 @@ impl ConsensusState {
     fn leader_tenure(&self) -> Option<LeaderTenure> {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
-        let leader_id = metrics.current_leader.clone()?;
-        Some(LeaderTenure {
-            leader_id,
-            term: metrics.current_term,
-        })
+        LeaderTenure::observed(&metrics)
     }
 
     /// The report of a write Raft did not accept, given the tenure this node observed when it
