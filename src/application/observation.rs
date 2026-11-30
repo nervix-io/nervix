@@ -188,20 +188,6 @@ pub(in crate::application) fn dataflow_metric_target(id: &str) -> Option<(String
 }
 
 impl SessionServiceImpl {
-    /// The runs gossip lists live, which a read of runtime state is bound to.
-    pub(in crate::application) async fn live_node_incarnations(
-        &self,
-    ) -> std::collections::BTreeMap<ClusterNodeName, nervix_models::ClusterNodeIncarnation> {
-        self.inner
-            .cluster
-            .gossip_state()
-            .await
-            .latest_nodes_by_id()
-            .into_iter()
-            .map(|(node_id, node)| (node_id, node.incarnation))
-            .collect()
-    }
-
     pub(in crate::application) async fn describe_stream(
         &self,
         domain: &DomainName,

@@ -478,25 +478,7 @@ impl StateMachineData {
         state.resources.check_recovered()?;
         state.check_recovered_entity_labels()?;
         state.check_recovered_node_losses()?;
-        if let Some(parameters) = state.parameters {
-            let required =
-                nervix_models::PasswordCost::try_from(parameters.values.password_iterations())
-                    .map_err(|error| io::Error::other(error.into_error()))?;
-            if state
-                .password_work
-                .is_none_or(|work| work.get() < required.get())
-            {
-                return Err(io::Error::other(StorageFailure::InvalidState));
-            }
-        }
-        for (_, user) in state.users.iter() {
-            if state
-                .password_work
-                .is_none_or(|work| work.get() < user.password_credential.cost().get())
-            {
-                return Err(io::Error::other(StorageFailure::InvalidState));
-            }
-        }
+        state.check_recovered_password_work()?;
         // Every family above read only the keys under its own tag, so a record under any other
         // key would otherwise be left in place unread. The metadata record is the one other key.
         let stored = sm.len().map_err(io::Error::other)?;
@@ -536,6 +518,31 @@ impl StateMachineData {
                 .get(node)
                 .map(|committed| committed.record.identity().incarnation());
             if recorded != Some(loss.incarnation) {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that the recovered password work covers what the recovered cluster parameters require
+    /// and what every recovered user's credential took.
+    fn check_recovered_password_work(&self) -> io::Result<()> {
+        if let Some(parameters) = self.parameters {
+            let required =
+                nervix_models::PasswordCost::try_from(parameters.values.password_iterations())
+                    .map_err(|error| io::Error::other(error.into_error()))?;
+            if self
+                .password_work
+                .is_none_or(|work| work.get() < required.get())
+            {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+        }
+        for (_, user) in self.users.iter() {
+            if self
+                .password_work
+                .is_none_or(|work| work.get() < user.password_credential.cost().get())
+            {
                 return Err(io::Error::other(StorageFailure::InvalidState));
             }
         }

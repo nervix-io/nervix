@@ -447,10 +447,7 @@ mod tests {
 
         let failing = evidence(
             &planned_topology,
-            &[
-                answered("node-3", 1),
-                ("node-3", HealthProbeAnswer::Failed),
-            ],
+            &[answered("node-3", 1), ("node-3", HealthProbeAnswer::Failed)],
         );
         assert!(
             MemberRuns::of(&planned_topology, &failing).has_the_eligibility_of(&planned),

@@ -2,11 +2,12 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Projecting an observed failure to its fixed refusal, growing an inspection's charge
-//!   without waiting while it holds part of its class, the unit owner an inspection asks, the
-//!   resume position of a continuation within one unit, complete count accumulation, the distinct
-//!   names of the columns a section appends to its payload, and the command result that carries a
-//!   read's envelope beside its requested projection.
-//! - **Depends on.** Committed schedules, typed inspection identities and bounded execution.
+//!   without waiting while it holds part of its class, the node runs a read is bound to, the unit
+//!   owner an inspection asks, the resume position of a continuation within one unit, complete
+//!   count accumulation, the distinct names of the columns a section appends to its payload, and
+//!   the command result that carries a read's envelope beside its requested projection.
+//! - **Depends on.** Committed schedules, gossip's live runs, typed inspection identities and
+//!   bounded execution.
 //! - **Must not know.** How any kind of state is held, captured, carried or encoded.
 
 #![cfg_attr(
@@ -14,19 +15,39 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
+use std::collections::BTreeMap;
+
 use nervix_client_wire::{StateInspection, StateInspectionResult};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeName, FieldName, InspectionFormat, ParseAsType, ScheduledNode,
-    SchemaField, StateInspectionCounts, StateInspectionPosition, StateInspectionRejection, Unit,
+    BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, FieldName, InspectionFormat,
+    ParseAsType, ScheduledNode, SchemaField, StateInspectionCounts, StateInspectionPosition,
+    StateInspectionRejection, Unit,
 };
 
 use crate::{
     application::{
         command_result::{CommandResult, RenderedStateInspection},
         model_mutation::{command_error, command_ok},
+        session_service::SessionServiceImpl,
     },
     state_inspection_cursor::StateInspectionCursor,
 };
+
+impl SessionServiceImpl {
+    /// The runs gossip lists live, which a read of runtime state is bound to.
+    pub(super) async fn live_node_incarnations(
+        &self,
+    ) -> BTreeMap<ClusterNodeName, ClusterNodeIncarnation> {
+        self.inner
+            .cluster
+            .gossip_state()
+            .await
+            .latest_nodes_by_id()
+            .into_iter()
+            .map(|(node_id, node)| (node_id, node.incarnation))
+            .collect()
+    }
+}
 
 /// The command result of one state read: its requested projection as the message, a refusal as
 /// a failed command, and the typed envelope beside either.
