@@ -1,7 +1,8 @@
 //! Exploration of the production keeper of a command pool's minimum against connections closing
 //! while it reads its pool.
 //!
-//! Layer: test harness.
+//! Outside the layer order: a test harness.
+//!
 //! - **Owns.** A scripted pool whose connections the checks close and the keeper restores, and the
 //!   invariant that no closure leaves the pool below its minimum.
 //! - **Depends on.** The production keeper, modeled tasks and channels, and the canonical Shuttle

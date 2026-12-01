@@ -752,18 +752,21 @@ through the node resolver, dials the answers, completes TLS for a `rediss://` or
 and hands over the stream, all inside that deadline, 30 seconds by default, which Redis's own setup of
 the stream shares. An ingestor builds that owner in `open`, with the bounded executor and outward TLS
 policy of its host handle, and takes the resolver from the handle at each resume; the pool builds it
-with the resolver, bounded executor and outward TLS policy of the `PooledClientHost` it opens through.
-Each direction keeps its own way of dialling: a subscription
-dials the answers in order, each within an equal share of what is left; the pool dials every answer at
-once, TLS included, and keeps the first that completes, and its lookup also keeps within the node's
-hook budget. A Unix socket remains a direct Unix connection with no DNS query.
+as the host opens the pool, with the bounded executor and outward TLS policy of its
+`PooledClientHost`, and keeps that handle's resolver for every connection it opens. Each direction
+keeps its own way of dialling: a subscription dials the answers in order, each within an equal share
+of what is left; the pool dials every answer at once, TLS included, and keeps the first that
+completes, and its lookup also keeps within the node's hook budget. A Unix socket remains a direct
+Unix connection with no DNS query.
 
 The pool hands each stream to the driver's `MultiplexedConnection::new_with_config`, which sets up
 authentication, the database and the protocol, and drives the connection from a task that ends with
-it. Pool bounds, health checks and lease ownership remain with the existing pool and host. `bb8` tests
-every connection it hands to a checkout with the manager's `PING`, its `test_on_check_out` default,
-inside the checkout's `connect_timeout_ms`, and closes one that fails it. The manager sets up each
-connection with the driver's defaults, so every command on a command connection, that `PING` and each
+it. `bb8` holds the connections within `POOL SIZE MAX`, and the host owns the node's one instance of
+the pool and the lease each emitter borrows through, as the
+[pooled-client service](#the-pooled-client-service) describes. `bb8` tests every connection it hands
+to a checkout with the manager's `PING`, its `test_on_check_out` default, inside the checkout's
+`connect_timeout_ms`, and closes one that fails it. The manager sets up each connection with the
+driver's defaults, so every command on a command connection, that `PING` and each
 `PUBLISH`, keeps the driver's default 500 ms response timeout; a late `PUBLISH` answer fails the
 publish as transient, and its retry can deliver a message Redis already published a second time. A
 pooled socket may remain open past an answer's TTL until the pool retires it. The pool reads the client's
@@ -1176,7 +1179,9 @@ caller declares how much of it the name lookup may take: whatever is left for an
 only a connection, or at most a fixed share for one that sends a request after connecting, as the
 HTTP request emitter gives its lookup at most half of `timeout_ms`. Each answer is then tried in
 resolution order within an equal share of what is left when its attempt starts, and what remains
-bounds the handshake and the request that follow.
+bounds the handshake and the request that follow. A connection the Redis command pool opens differs
+in both: its lookup takes at most the node's hook budget, and its answers are all tried at once
+within everything that is left, as [DNS for Redis](#dns-for-redis) describes.
 
 #### Stalled peers
 
@@ -1298,8 +1303,9 @@ class or a closed executor still fails inspection, and no uncharged config copy 
 Rendered values also pass the WebSockets configuration owner, which holds a schema-valid
 WebSockets client to an endpoint without a fragment or user information, counts within their ranges
 and a derivable idle deadline, and the Prometheus API-root owner;
-an optional Redis subscription capacity passes the same range parser its ingestor plan uses.
-Ingestor-only presence requirements stay with that plan.
+an optional Redis subscription capacity passes the same range rule a Redis ingestor reads it by. The
+two keys only that ingestor requires, `subscription_buffer_messages` and `idle_timeout_ms`, are
+required when it opens, because a client used only by emitters needs neither.
 MQTT's representative first instance uses the same instance-template renderer as execution.
 Connector-owned offline parsers check librdkafka property names and values, sqlx and mysql_async
 options, Redis connection information, lapin AMQP URIs, NATS server addresses, ZeroMQ endpoints,
@@ -3972,6 +3978,43 @@ answer:
   available, and hands the lease to the emitter through its handle, as the
   [pooled-client service](#the-pooled-client-service) describes.
   [Database client pools](./database-client-pools.md) defines the bounds.
+- **Redis Pub/Sub.** `REDIS PUBSUB` is an ingestor and an emitter in one crate. They share the owner
+  that opens every connection of a client, which [DNS for Redis](#dns-for-redis) describes, and no
+  connection. Each plan carries configuration only: the ingestor's is its client's resolved entries
+  and its channel or pattern, and the emitter's is its channel. Each side declares the services it
+  reaches: the ingestor its node's executor and outward TLS policy, taken in `open`, and the
+  resolver, taken in each `resume`; the emitter the lease of its client's pool and its event
+  counter, and for that pool the resolver, the executor and the outward TLS policy its
+  `PooledClientHost` hands over.
+
+  The ingestor implements `BrokerIngestorConnector`. `open` reads the client: its address, its
+  deadlines, its read-ahead capacity and, for a secure address, the files and trust its connections
+  use, which it reads on the node's bounded executor. It makes no lookup and no connection. A client
+  it cannot read fails the ingestor's start, and a later resume reads no file. `resume` opens the
+  instance's one dedicated connection and returns ready once Redis confirmed the subscription; a
+  connection that is lost afterwards fails the read, and the host resumes the same instance. The
+  instance hands over one message at a time. Acknowledging or rejecting a message does nothing,
+  because Redis keeps none for a subscriber: the entity declares `none` as its position class and as
+  its acknowledgement confirmation. Its host policy declares that a unit runs on the node it is
+  scheduled on, that an intake leaves with its ingest group and that the node's resolver is
+  required. Its quiesce modes, `BUFFER` and `DROP`, keep the host reading while the ingestor is
+  paused.
+
+  The emitter implements `RecordEmitter` and opens no connection of its own. `RedisCommandPool`
+  implements `PooledClient`: the host opens the pool once for the named client on the node and leases
+  it before the emitter opens. The emitter's `open` takes that lease and the counter of its declared
+  event from its handle and performs no I/O. Opening the pool establishes its `POOL SIZE MIN`
+  connections; one that cannot be established fails the emitter's initialization, and the host opens
+  the pool again on the emitter's `RETRY POLICY`. Each record borrows one command connection for its
+  `PUBLISH` through `PooledClientLease::checkout` and returns it with Redis's answer. The emitter
+  therefore holds no connection between publishes, its `suspend` and `resume` have none to end or
+  acquire, and its `finish` has nothing to send. A connection that broke fails the `PING` of a later
+  checkout, and the pool replaces it. That test makes every checkout wait for Redis, so each
+  `PUBLISH` follows one published wait, however short.
+
+  The manual sections of [Redis ingestion](./ingestors.md#redis-pubsub) and
+  [emission](./emitters.md#redis-pubsub) define the public behavior, and
+  [Database client pools](./database-client-pools.md) the bounds.
 - **Listening entities.** A configured server-side listening port is bound on every live Nervix
   node, independent of leadership and placement. This includes Syslog and server endpoint
   listeners. The host owns their lifecycle across joins, restarts, elections, and shutdown;
