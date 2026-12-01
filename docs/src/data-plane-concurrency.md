@@ -109,10 +109,16 @@ tracked lock and remain outside Deloxide's detector.
 
 Pulsar input retirement uses the same cold lifecycle boundary: it snapshots typed plans, releases
 the registry guard and stops the exact ingestor tasks before comparing resolved subscription
-identities and removing an unused owned subscription. Matching replacements retain their backlog.
-The public drop and replacement outlines cover running and passive installation in active,
-order and stressed diagnostics. No new synchronization protocol or hot-path map access is added;
-broker I/O, asynchronous waits and concurrent-map internals remain outside the detector's scope.
+identities and removing an unused owned subscription. Matching replacements retain their backlog. A
+rebuild removes the subscriptions of every ingestor it replaces at once, one connection each. The
+removals of one subscription that the broker refuses because another of them is connected try once
+more when the others have ended, one after another, and each removal ends at its own ten-second
+budget, that wait included. Entity swaps and drops remove one subscription at a time. The public drop
+and replacement outlines cover running and passive installation in active, order and stressed
+diagnostics, and the two rebuild outlines cover concurrent and shared removals in the ordinary ones.
+No new lock, synchronization protocol or hot-path map access is added; the removals are futures of one
+cold retirement, and broker I/O, asynchronous waits and concurrent-map internals remain outside the
+detector's scope.
 
 Transaction pause release is a cold control-plane lifecycle path. Application completion uses the
 step's tracked impact recorder to recover an engaged domain pause before retaining its terminal
@@ -1713,10 +1719,9 @@ ordinary primitive and window tests deliver more answers than one budget permits
 every given answer is settled. [Execution Primitives](execution-primitives.md) owns the adapter's
 behavior in each mode, and [Connector Contract](connector-contract.md) owns the publish outcomes.
 
-RabbitMQ's confirmation owner in
-`crates/connectors/rabbitmq/src/publisher/confirmation_window.rs` holds one bounded set of driver
-futures and messages exclusively. A driver confirm can carry another message's return, so the
-owner collects the set before attributing returns and refilling it. An interrupted mandatory
+The shared `ConfirmationWindow` holds one bounded group of RabbitMQ driver futures and messages
+exclusively. A driver confirm can carry another message's return, so the window collects the group
+and the RabbitMQ publisher attributes returns before refilling it. An interrupted mandatory
 window retains positive answers whose return attribution remains unknown, rather than reporting
 delivery; known returns and safe nonmandatory answers are settled once. The lookup borrows payload
 contents and compares each message's complete prepared AMQP properties, including persistence and

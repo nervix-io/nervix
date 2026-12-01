@@ -2,7 +2,8 @@
 //!
 //! Layer: decisions.
 //! - **Owns.** Resolving schemas, wire formats, relay branch retention, VHOSTs, endpoints and
-//!   signaling references into one typed domain activation decision.
+//!   signaling references into one typed domain activation decision, and deciding each signaling
+//!   protocol's handshake with its time limit read.
 //! - **Depends on.** Validated schedule Models, names and the pure schema compiler.
 //! - **Must not know.** Runtime tasks, listeners, resource stores or cluster placement.
 
@@ -18,9 +19,10 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
     CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecName, CodecProtobufConfig,
-    DomainName, EndpointName, Model, RelayName, ResolvedCodecWireFormat, ResolvedParametrization,
-    ResourceId, ScheduledNodes, SchemaName, SignalingProtocolName, SignalingProtocolOnConnect,
-    SignalingWireFormat, VhostName, WireSchemaLookup, WireSchemaName, parse_duration_text,
+    CreateSignalingProtocol, DomainName, EndpointName, Model, RelayName, ResolvedCodecWireFormat,
+    ResolvedParametrization, ResourceId, ScheduledNodes, SchemaName, SignalingProtocolName,
+    SignalingStep, SignalingWireFormat, VhostName, WireSchemaLookup, WireSchemaName,
+    parse_duration_text,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -65,6 +67,11 @@ pub(crate) enum DomainActivationPlanError {
     MissingEndpointSignalingProtocol {
         endpoint: EndpointName,
         protocol: SignalingProtocolName,
+    },
+    #[error("signaling protocol '{protocol}' declares invalid TIMEOUT '{timeout}'")]
+    InvalidSignalingTimeout {
+        protocol: SignalingProtocolName,
+        timeout: String,
     },
 }
 
@@ -143,11 +150,44 @@ pub(crate) struct PlannedCodec {
     pub(crate) encoding_rules: Vec<CodecEncodingRule>,
 }
 
-#[derive(Debug, Clone)]
+/// One signaling protocol as its domain activates it: the handshake its statement declares, with
+/// the time it may take already read.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlannedSignalingProtocol {
     pub(crate) name: SignalingProtocolName,
     pub(crate) format: SignalingWireFormat,
-    pub(crate) on_connect: SignalingProtocolOnConnect,
+    /// Whether received data is payload from the moment a connection opens.
+    pub(crate) accept_data: bool,
+    /// The handshake's steps, in the order they run.
+    pub(crate) steps: Vec<SignalingStep>,
+    /// The matchers that end the handshake during any step.
+    pub(crate) fail_matchers: Vec<String>,
+    /// How long the whole handshake may take.
+    pub(crate) timeout: Duration,
+}
+
+impl PlannedSignalingProtocol {
+    /// Decides the handshake `protocol` declares. Validation admitted only a `TIMEOUT` that reads
+    /// as a duration, so one that does not read here is a model the registry did not validate.
+    pub(crate) fn decide(
+        protocol: &CreateSignalingProtocol,
+    ) -> error_stack::Result<Self, DomainActivationPlanError> {
+        let declared = &protocol.on_connect;
+        let timeout = parse_duration_text(&declared.timeout).change_context_lazy(|| {
+            DomainActivationPlanError::InvalidSignalingTimeout {
+                protocol: protocol.name.clone(),
+                timeout: declared.timeout.clone(),
+            }
+        })?;
+        Ok(Self {
+            name: protocol.name.clone(),
+            format: protocol.format.clone(),
+            accept_data: declared.accept_data,
+            steps: declared.steps.clone(),
+            fail_matchers: declared.fail_matchers.clone(),
+            timeout,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -174,7 +214,8 @@ pub(crate) struct DomainActivationPlan {
     pub(crate) relays: BTreeMap<RelayName, PlannedRelay>,
     pub(crate) vhosts: BTreeMap<VhostName, PlannedVhost>,
     pub(crate) endpoints: BTreeMap<EndpointName, PlannedEndpoint>,
-    pub(crate) signaling_protocols: BTreeMap<SignalingProtocolName, PlannedSignalingProtocol>,
+    /// Each protocol is shared with the start plan of every connection whose client names it.
+    pub(crate) signaling_protocols: BTreeMap<SignalingProtocolName, Arc<PlannedSignalingProtocol>>,
 }
 
 impl DomainActivationPlan {
@@ -218,14 +259,9 @@ impl DomainActivationPlan {
                     );
                 }
                 Model::SignalingProtocol(protocol) => {
-                    plan.signaling_protocols.insert(
-                        protocol.name.clone(),
-                        PlannedSignalingProtocol {
-                            name: protocol.name.clone(),
-                            format: protocol.format.clone(),
-                            on_connect: protocol.on_connect.clone(),
-                        },
-                    );
+                    let planned = PlannedSignalingProtocol::decide(protocol)?;
+                    plan.signaling_protocols
+                        .insert(protocol.name.clone(), Arc::new(planned));
                 }
                 _ => {}
             }
@@ -420,7 +456,8 @@ mod tests {
         CodecWireFormat, CreateCodec, CreateEndpoint, CreateParametrizer, CreateVhost,
         CreateWireSchema, FieldName, Model, ModelKind, ModelName, NodeRef, ParametrizerEviction,
         ParametrizerName, RelayParametrization, ResolvedParametrization, ScheduledNode,
-        ScheduledNodes, SchemaFingerprint, SignalingWireFormat, VhostTlsResource, WireSchemaField,
+        ScheduledNodes, SchemaFingerprint, SignalingWaitStep, SignalingWireFormat,
+        VhostTlsResource, WireSchemaField,
     };
     use nonzero_ext::nonzero;
 
@@ -641,6 +678,20 @@ mod tests {
             }
         );
         assert_eq!(
+            *plan.signaling_protocols["handshake"],
+            PlannedSignalingProtocol {
+                name: named("handshake"),
+                format: SignalingWireFormat::Json,
+                accept_data: false,
+                steps: vec![
+                    SignalingStep::Send(vec!["{id: 1}".to_string()]),
+                    SignalingStep::Wait(SignalingWaitStep::new(vec![".id == 1".to_string()])),
+                ],
+                fail_matchers: Vec::new(),
+                timeout: Duration::from_secs(5),
+            }
+        );
+        assert_eq!(
             plan.vhosts["edge"].tls,
             Some(ResourceId::new(domain, named("tls_bundle"), 7))
         );
@@ -786,5 +837,55 @@ mod tests {
             error.current_context(),
             DomainActivationPlanError::MissingEndpointSignalingProtocol { .. }
         ));
+    }
+
+    #[test]
+    fn a_signaling_timeout_is_read_at_the_plan_boundary() {
+        let mut protocol = signaling_protocol(
+            SignalingWireFormat::Cbor,
+            &["{id: 1}"],
+            &[".id == 1"],
+            &[".error"],
+        );
+        protocol.on_connect.timeout = "1m 30s".to_string();
+        let planned = PlannedSignalingProtocol::decide(&protocol)
+            .expect("the declared handshake is a decision");
+        assert_eq!(planned.timeout, Duration::from_secs(90));
+        assert_eq!(planned.fail_matchers, vec![".error".to_string()]);
+
+        // The same handshake spelled another way is the same plan.
+        let mut respelled = protocol.clone();
+        respelled.on_connect.timeout = "90s".to_string();
+        assert_eq!(
+            PlannedSignalingProtocol::decide(&respelled)
+                .expect("the declared handshake is a decision"),
+            planned
+        );
+
+        for (timeout, why) in [
+            ("not-a-duration", "expected number at 0"),
+            (
+                TOO_LONG_DURATION_TEXT,
+                "it is longer than a duration can be",
+            ),
+        ] {
+            protocol.on_connect.timeout = timeout.to_string();
+            let error = DomainActivationPlan::from_scheduled_nodes(
+                &named("orders"),
+                &nodes(vec![Model::SignalingProtocol(protocol.clone())]),
+            )
+            .expect_err("a handshake's TIMEOUT must be a duration");
+            assert_eq!(
+                format!("{error:#}"),
+                format!(
+                    "signaling protocol 'handshake' declares invalid TIMEOUT '{timeout}': {why}"
+                )
+            );
+            assert!(matches!(
+                error.current_context(),
+                DomainActivationPlanError::InvalidSignalingTimeout { .. }
+            ));
+            assert!(error.contains::<nervix_models::DurationTextError>());
+        }
     }
 }

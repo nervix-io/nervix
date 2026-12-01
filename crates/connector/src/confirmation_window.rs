@@ -2,11 +2,10 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The records a confirmed publish handed its broker and still awaits answers for,
-//!   oldest first and at most the declared `MAX` at once; each record's deadline, `ACK TIMEOUT`
-//!   after its own hand-over; the wait for the oldest answer until that deadline; the wait, until
-//!   `ACK TIMEOUT` after a give-up, for the answers a driver gives the records it gave up; and the
-//!   publish outcome the answers settle, including every answer a failure finds already given.
+//! - **Owns.** The bounded queue of records handed to a broker, the deadline for each answer,
+//!   and collection of answers already given when a failure ends a wait. It settles independent
+//!   answers into the publish outcome and supplies grouped answers to the connector that must
+//!   interpret them together.
 //! - **Depends on.** The emitter contract's outcome, record identity and failure types, the
 //!   boundary's monotonic clock and deadline-bounded wait, and the futures through which a
 //!   connector's driver answers.
@@ -24,6 +23,7 @@
 use std::{
     collections::VecDeque,
     future::Future,
+    num::NonZeroUsize,
     pin::Pin,
     task::{Context, Poll, Waker},
     time::Duration,
@@ -78,6 +78,9 @@ pub type BrokerAnswer = Result<BrokerVerdict, Report<EmitterWriteError>>;
 /// Why a confirmed publish stopped waiting for its broker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ConfirmationWindowError {
+    /// The caller tried to track another record before reading the full group.
+    #[error("the confirmation window already holds its maximum of {maximum} records")]
+    AtCapacity { maximum: NonZeroUsize },
     /// The oldest record's answer did not arrive within `ACK TIMEOUT` of its hand-over. The broker
     /// may still have taken the record, so its outcome is unknown.
     #[error(
@@ -94,8 +97,7 @@ pub enum ConfirmationWindowError {
     DeadlineOutOfRange { timeout: Duration },
 }
 
-/// The records a confirmed publish handed its broker and awaits answers for, and the outcome
-/// their answers settle.
+/// The records a confirmed publish handed its broker and awaits answers for.
 ///
 /// A brokered emitter in `MODE ACK` hands its records to the driver one after another and receives,
 /// for each, a future that resolves to the broker's [`BrokerAnswer`] for it. The window takes each
@@ -127,29 +129,28 @@ pub enum ConfirmationWindowError {
 /// refused one rejected, so the host's retry never sends either again. A record whose answer has
 /// not arrived, or whose answer itself failed, stays unresolved: its outcome is unknown, and the
 /// host's retry sends it again, which is the at-least-once delivery `MODE ACK` promises.
-#[must_use = "a confirmed publish reports its outcome only through `finish`, `fail` or \
-              `fail_once_given_up`"]
-pub struct ConfirmationWindow<A> {
-    /// The emitter a failure of the window is reported for.
-    connector: &'static str,
+///
+/// Drivers that can carry one record's reply in a different record's answer use
+/// [`ConfirmationWindow::grouped`] and interpret the collected replies together.
+#[must_use = "read a confirmation window's replies before reporting the outcome"]
+pub struct ConfirmationWindow<A, R = EmitterConfirmation, S = EmitterConfirmationSettlement> {
     settings: AckConfirmation,
     /// The records awaiting their answers, oldest first.
-    in_flight: VecDeque<InFlightRecord<A>>,
-    outcome: PerRecordOutcome<EmitterRecordId>,
+    in_flight: VecDeque<InFlightRecord<A, R>>,
+    settlement: S,
 }
 
 /// One record the broker was handed, and the future its answer arrives through.
-struct InFlightRecord<A> {
-    record: EmitterRecordId,
-    occurred_at: Timestamp,
+struct InFlightRecord<A, R> {
+    record: R,
     /// `ACK TIMEOUT` after the record's hand-over.
     deadline: Instant,
     answer: A,
 }
 
-impl<A> InFlightRecord<A>
+impl<A, R> InFlightRecord<A, R>
 where
-    A: Future<Output = BrokerAnswer> + Unpin,
+    A: Future + Unpin,
 {
     /// The answer the broker already gave for this record, read without waiting for one.
     ///
@@ -166,15 +167,52 @@ where
                       this record; its implementation is the driver's"
         )
     )]
-    fn given_answer(&mut self) -> Option<BrokerAnswer> {
+    fn into_given(mut self) -> ConfirmationReply<R, Option<A::Output>> {
         let mut context = Context::from_waker(Waker::noop());
         let mut read = unconstrained(&mut self.answer);
-        match Pin::new(&mut read).poll(&mut context) {
+        let answer = match Pin::new(&mut read).poll(&mut context) {
             Poll::Ready(answer) => Some(answer),
             Poll::Pending => None,
+        };
+        ConfirmationReply {
+            record: self.record,
+            answer,
         }
     }
+}
 
+/// A record awaiting an independent broker verdict.
+pub struct EmitterConfirmation {
+    record: EmitterRecordId,
+    occurred_at: Timestamp,
+}
+
+/// The outcome that independent broker verdicts settle.
+pub struct EmitterConfirmationSettlement {
+    connector: &'static str,
+    outcome: PerRecordOutcome<EmitterRecordId>,
+}
+
+/// One broker reply with its original record.
+pub struct ConfirmationReply<R, A> {
+    pub record: R,
+    pub answer: A,
+}
+
+/// The replies from a group in publication order, including records left without a reply.
+pub struct ConfirmationGroup<R, A, E> {
+    pub replies: Vec<ConfirmationReply<R, Option<A>>>,
+    pub end: ConfirmationGroupEnd<E>,
+}
+
+/// The reason the window finished collecting a group's replies.
+pub enum ConfirmationGroupEnd<E> {
+    Answered,
+    TimedOut(Report<ConfirmationWindowError>),
+    AnswerFailed(E),
+}
+
+impl EmitterConfirmation {
     /// Records the broker's verdict on this record in `outcome`.
     fn settle(self, verdict: BrokerVerdict, outcome: &mut PerRecordOutcome<EmitterRecordId>) {
         match verdict {
@@ -211,17 +249,19 @@ where
     pub fn new(connector: &'static str, settings: AckConfirmation, records: usize) -> Self {
         let in_flight = settings.max_in_flight.get().min(records);
         Self {
-            connector,
             settings,
             in_flight: VecDeque::with_capacity(in_flight),
-            outcome: PerRecordOutcome::with_capacity(records),
+            settlement: EmitterConfirmationSettlement {
+                connector,
+                outcome: PerRecordOutcome::with_capacity(records),
+            },
         }
     }
 
     /// Records a record the driver refused for good as it was handed over, so it never awaited an
     /// answer.
     pub fn reject(&mut self, rejected: RejectedEmitterMember<EmitterRecordId>) {
-        self.outcome.reject(rejected);
+        self.settlement.outcome.reject(rejected);
     }
 
     /// Takes `record`, which the broker was just handed, with the future its answer arrives
@@ -240,16 +280,13 @@ where
         occurred_at: Timestamp,
         answer: A,
     ) -> EmitterWriteResult<()> {
-        let timeout = self.settings.timeout;
-        let Some(deadline) = Instant::now().checked_add(timeout) else {
-            return Err(self.stopped(ConfirmationWindowError::DeadlineOutOfRange { timeout }));
-        };
-        self.in_flight.push_back(InFlightRecord {
+        let confirmation = EmitterConfirmation {
             record,
             occurred_at,
-            deadline,
-            answer,
-        });
+        };
+        if let Err(error) = self.track_record(confirmation, answer) {
+            return Err(self.stopped(error));
+        }
         if self.in_flight.len() < self.settings.max_in_flight.get() {
             return Ok(());
         }
@@ -265,7 +302,7 @@ where
         let Some(oldest) = self.in_flight.front() else {
             return Ok(None);
         };
-        let record = oldest.record;
+        let record = oldest.record.record;
         self.settle_oldest().await?;
         Ok(Some(record))
     }
@@ -279,7 +316,7 @@ where
         if let Err(failure) = self.settle_awaited().await {
             return self.fail(failure);
         }
-        self.outcome
+        self.settlement.outcome
     }
 
     /// Waits for each answer still awaited, oldest first and each until its own deadline, and
@@ -304,23 +341,19 @@ where
     /// a confirmed record is delivered and a refused one rejected, so the host's retry never sends
     /// either again. A record without an answer, or whose answer failed, stays unresolved for the
     /// retry.
-    pub fn fail(self, failure: Report<EmitterWriteError>) -> PerRecordOutcome<EmitterRecordId> {
-        let Self {
-            in_flight,
-            mut outcome,
-            ..
-        } = self;
-        for mut awaited in in_flight {
-            let Some(answer) = awaited.given_answer() else {
+    pub fn fail(mut self, failure: Report<EmitterWriteError>) -> PerRecordOutcome<EmitterRecordId> {
+        let outcome = &mut self.settlement.outcome;
+        for given in self.in_flight.drain(..).map(InFlightRecord::into_given) {
+            let Some(answer) = given.answer else {
                 continue;
             };
             match answer {
-                Ok(verdict) => awaited.settle(verdict, &mut outcome),
+                Ok(verdict) => given.record.settle(verdict, outcome),
                 failed @ Err(_) => failed.discarded(UNKNOWN_OUTCOME),
             }
         }
         outcome.fail(failure);
-        outcome
+        self.settlement.outcome
     }
 
     /// Ends the publish with `failure` once the driver gave up every record still in the window,
@@ -343,21 +376,16 @@ where
             // No deadline exists to wait until, so the window settles what is given now.
             return self.fail(failure);
         };
-        loop {
+        while !self.in_flight.is_empty() {
             nervix_primitives::task::consume_budget().await;
-            let Some(given_up) = self.in_flight.front_mut() else {
-                break;
-            };
-            let Ok(answer) = timeout_at(deadline, &mut given_up.answer).await else {
+            let Some(given_up) = self.wait_for_oldest_by(deadline).await else {
                 // The answers are overdue: `fail` reads those given by now without waiting.
                 break;
             };
-            let given_up = self
-                .in_flight
-                .pop_front()
-                .verified("the given-up record was read from the front of this window above");
-            match answer {
-                Ok(verdict) => given_up.settle(verdict, &mut self.outcome),
+            match given_up.answer {
+                Ok(verdict) => given_up
+                    .record
+                    .settle(verdict, &mut self.settlement.outcome),
                 failed @ Err(_) => failed.discarded(UNKNOWN_OUTCOME),
             }
         }
@@ -371,21 +399,12 @@ where
     /// the failure that ends the publish still settles an answer that arrives after the deadline
     /// and before the window is settled.
     async fn settle_oldest(&mut self) -> EmitterWriteResult<()> {
-        let oldest = self
-            .in_flight
-            .front_mut()
-            .verified("every caller checks that the window holds a record before waiting for it");
-        let deadline = oldest.deadline;
-        let Ok(answer) = timeout_at(deadline, &mut oldest.answer).await else {
-            let timeout = self.settings.timeout;
-            return Err(self.stopped(ConfirmationWindowError::AnswerTimedOut { timeout }));
+        let oldest = match self.read_oldest().await {
+            Ok(oldest) => oldest,
+            Err(error) => return Err(self.stopped(error)),
         };
-        let oldest = self
-            .in_flight
-            .pop_front()
-            .verified("the oldest record was read from the front of this window above");
-        let verdict = answer?;
-        oldest.settle(verdict, &mut self.outcome);
+        let verdict = oldest.answer?;
+        oldest.record.settle(verdict, &mut self.settlement.outcome);
         Ok(())
     }
 
@@ -393,12 +412,175 @@ where
     ///
     /// The window describes this failure of its own in a printable attachment, which an emitter
     /// shows as its transient error, as a connector describes the failures it reports itself.
-    fn stopped(&self, error: ConfirmationWindowError) -> Report<EmitterWriteError> {
-        Report::new(error)
+    fn stopped(&self, error: Report<ConfirmationWindowError>) -> Report<EmitterWriteError> {
+        let message = error.current_context().to_string();
+        error
             .change_context(EmitterWriteError::Publish {
-                connector: self.connector,
+                connector: self.settlement.connector,
             })
-            .attach_printable(error.to_string())
+            .attach_printable(message)
+    }
+}
+
+impl<A, R, S> ConfirmationWindow<A, R, S>
+where
+    A: Future + Unpin,
+{
+    fn track_record(
+        &mut self,
+        record: R,
+        answer: A,
+    ) -> error_stack::Result<(), ConfirmationWindowError> {
+        let timeout = self.settings.timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return Err(Report::new(ConfirmationWindowError::DeadlineOutOfRange {
+                timeout,
+            }));
+        };
+        self.in_flight.push_back(InFlightRecord {
+            record,
+            deadline,
+            answer,
+        });
+        Ok(())
+    }
+
+    async fn read_oldest(
+        &mut self,
+    ) -> error_stack::Result<ConfirmationReply<R, A::Output>, ConfirmationWindowError> {
+        let oldest = self
+            .in_flight
+            .front()
+            .verified("each caller checks the window is nonempty before waiting for the oldest");
+        let deadline = oldest.deadline;
+        let Some(reply) = self.wait_for_oldest_by(deadline).await else {
+            return Err(Report::new(ConfirmationWindowError::AnswerTimedOut {
+                timeout: self.settings.timeout,
+            }));
+        };
+        Ok(reply)
+    }
+
+    async fn wait_for_oldest_by(
+        &mut self,
+        deadline: Instant,
+    ) -> Option<ConfirmationReply<R, A::Output>> {
+        let oldest = self
+            .in_flight
+            .front_mut()
+            .verified("each caller checks the window is nonempty before waiting for the oldest");
+        let Ok(answer) = timeout_at(deadline, &mut oldest.answer).await else {
+            return None;
+        };
+        let oldest = self
+            .in_flight
+            .pop_front()
+            .verified("the same window held the oldest record throughout the wait");
+        Some(ConfirmationReply {
+            record: oldest.record,
+            answer,
+        })
+    }
+}
+
+impl<A, R, V, E> ConfirmationWindow<A, R, ()>
+where
+    A: Future<Output = Result<V, E>> + Unpin,
+{
+    /// Opens a window for a connector whose driver can carry one record's reply in another
+    /// record's answer. The connector interprets the collected replies as a group.
+    pub fn grouped(settings: AckConfirmation) -> Self {
+        Self {
+            settings,
+            in_flight: VecDeque::new(),
+            settlement: (),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.in_flight.len() == self.settings.max_in_flight.get()
+    }
+
+    /// Tracks a record just handed to the driver, starting its individual confirmation deadline.
+    /// A connector reads a full group before handing over another record.
+    pub fn track(
+        &mut self,
+        record: R,
+        answer: A,
+    ) -> error_stack::Result<(), ConfirmationWindowError> {
+        if self.is_full() {
+            return Err(Report::new(ConfirmationWindowError::AtCapacity {
+                maximum: self.settings.max_in_flight,
+            }));
+        }
+        self.track_record(record, answer)
+    }
+
+    /// Reads the group oldest first until it completes, a driver answer fails, or a deadline
+    /// expires. On interruption it includes every reply already available, including from
+    /// younger records. Missing and failed answers remain available as records without a reply.
+    pub async fn read_group(&mut self) -> ConfirmationGroup<R, V, E> {
+        let mut replies = Vec::with_capacity(self.in_flight.len());
+        let mut end = ConfirmationGroupEnd::Answered;
+        while !self.is_empty() {
+            nervix_primitives::task::consume_budget().await;
+            match self.read_oldest().await {
+                Ok(ConfirmationReply {
+                    record,
+                    answer: Ok(answer),
+                }) => {
+                    replies.push(ConfirmationReply {
+                        record,
+                        answer: Some(answer),
+                    });
+                }
+                Ok(ConfirmationReply {
+                    record,
+                    answer: Err(error),
+                }) => {
+                    replies.push(ConfirmationReply {
+                        record,
+                        answer: None,
+                    });
+                    end = ConfirmationGroupEnd::AnswerFailed(error);
+                    break;
+                }
+                Err(error) => {
+                    end = ConfirmationGroupEnd::TimedOut(error);
+                    break;
+                }
+            }
+        }
+        self.collect_given(&mut replies);
+        ConfirmationGroup { replies, end }
+    }
+
+    /// Collects replies already given when handing a record to the driver failed.
+    pub fn take_given_group(&mut self) -> Vec<ConfirmationReply<R, Option<V>>> {
+        let mut replies = Vec::with_capacity(self.in_flight.len());
+        self.collect_given(&mut replies);
+        replies
+    }
+
+    fn collect_given(&mut self, replies: &mut Vec<ConfirmationReply<R, Option<V>>>) {
+        for given in self.in_flight.drain(..).map(InFlightRecord::into_given) {
+            let answer = match given.answer {
+                Some(Ok(answer)) => Some(answer),
+                Some(failed @ Err(_)) => {
+                    failed.discarded(UNKNOWN_OUTCOME);
+                    None
+                }
+                None => None,
+            };
+            replies.push(ConfirmationReply {
+                record: given.record,
+                answer,
+            });
+        }
     }
 }
 

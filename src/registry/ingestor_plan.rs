@@ -35,15 +35,14 @@ use nervix_models::{
     NatsStreamIngestor, NatsSubjectIngestor, PrometheusIngestor, PulsarIngestMode, PulsarIngestor,
     PulsarTopicIngestor, RabbitMqIngestMode, RabbitMqIngestor, RabbitMqQueueIngestor,
     RedisIngestor, RedisPubSubIngestor, ResolvedParametrization, ScheduledNode, SchemaField,
-    SchemaName, SignalingProtocolName, SqsIngestMode, SqsIngestor, SqsQueueIngestor,
-    SyslogIngestor, SyslogListenerIngestor, Unit, WebsocketsConnectionIngestor,
-    WebsocketsEndpointIngestor, WebsocketsIngestor, ZeroMqIngestor, ZeroMqPullIngestor,
-    parse_duration_text,
+    SchemaName, SqsIngestMode, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
+    SyslogListenerIngestor, Unit, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor,
+    WebsocketsIngestor, ZeroMqIngestor, ZeroMqPullIngestor, parse_duration_text,
 };
 use nervix_primitives::sync::Arc;
 
 use super::{
-    domain_activation_plan::DomainActivationPlan,
+    domain_activation_plan::{DomainActivationPlan, PlannedSignalingProtocol},
     entrypoint_plan::{
         EntrypointOwner, EntrypointPlanError, EntrypointRouteContext, LoweredFilter,
         PlannedEntryRoute,
@@ -254,7 +253,7 @@ client_plan!(SqsQueueIngestorStartPlan {
 client_plan!(WebsocketsConnectionIngestorStartPlan {
     headers: nervix_models::WebsocketsUpgradeHeaders,
     mode: nervix_models::WebsocketsIngestMode,
-    signaling_protocol: Option<SignalingProtocolName>,
+    signaling_protocol: Option<Arc<PlannedSignalingProtocol>>,
 });
 client_plan!(SyslogListenerIngestorStartPlan {});
 
@@ -791,6 +790,7 @@ impl IngestorInputPlan {
                     source_model,
                     scheduled,
                     unit,
+                    activation,
                 )?;
                 let Some(codec) = activation.codecs.get(&transport.codec) else {
                     return Err(Report::new(EntrypointPlanError::MissingCodec {
@@ -1005,11 +1005,26 @@ impl NatsIngestorStartPlan {
 }
 
 impl WebsocketsConnectionIngestorStartPlan {
+    /// The declared connection's plan, which carries the signaling protocol its client names as the
+    /// domain's activation decided it.
     fn decide(
         name: &IngestorName,
         source: &WebsocketsConnectionIngestor,
         client: &CreateClientWebsockets,
+        activation: &DomainActivationPlan,
     ) -> Result<Self, Report<EntrypointPlanError>> {
+        let signaling_protocol = match &client.signaling_protocol {
+            None => None,
+            Some(protocol) => {
+                let Some(planned) = activation.signaling_protocols.get(protocol) else {
+                    return Err(Report::new(EntrypointPlanError::MissingSignalingProtocol {
+                        ingestor: name.clone(),
+                        protocol: protocol.clone(),
+                    }));
+                };
+                Some(planned.clone())
+            }
+        };
         Ok(Self {
             headers: nervix_models::WebsocketsUpgradeHeaders::parse(&source.headers)
                 .change_context(EntrypointPlanError::InvalidWebsocketsUpgradeHeaders {
@@ -1023,7 +1038,7 @@ impl WebsocketsConnectionIngestorStartPlan {
                 &client.config,
             )?,
             mode: source.mode.clone(),
-            signaling_protocol: client.signaling_protocol.clone(),
+            signaling_protocol,
         })
     }
 }
@@ -1035,6 +1050,7 @@ impl IngestorConnectorPlan {
         source_model: &Model,
         scheduled: &ScheduledNode,
         unit: Unit,
+        activation: &DomainActivationPlan,
     ) -> Result<Self, Report<EntrypointPlanError>> {
         let instance_count = NonZeroU64::new(scheduled.units.len().arch_into())
             .assured("a scheduled ingestor has at least one unit");
@@ -1289,7 +1305,7 @@ impl IngestorConnectorPlan {
                 IngestorEntity::Websockets(WebsocketsIngestor::Connection(source)),
                 Model::ClientWebsockets(resolved),
             ) => Ok(Self::Websockets(WebsocketsIngestorStartPlan::Connection(
-                WebsocketsConnectionIngestorStartPlan::decide(name, source, resolved)?,
+                WebsocketsConnectionIngestorStartPlan::decide(name, source, resolved, activation)?,
             ))),
             (
                 IngestorEntity::Syslog(SyslogIngestor::Listener(SyslogListenerIngestor {
@@ -1333,8 +1349,8 @@ mod tests {
     use crate::registry::{
         EntrypointPlans,
         test_fixtures::{
-            codec, named, planned_entrypoints, relay, schema, unlowerable_predicate,
-            unplaced_schedule, vhost, wire_schema, with_inherit_all,
+            codec, named, planned_entrypoints, relay, schema, signaling_protocol,
+            unlowerable_predicate, unplaced_schedule, vhost, wire_schema, with_inherit_all,
         },
     };
 
@@ -1862,6 +1878,56 @@ mod tests {
         assert!(!plan.keeps_domain_offsets());
     }
 
+    /// A WebSockets connection whose client names the signaling protocol `handshake`.
+    fn signaled_connection_models() -> Vec<Model> {
+        let case = websockets_case();
+        let client = Model::ClientWebsockets(CreateClientWebsockets {
+            labels: Default::default(),
+            name: named("upstream"),
+            mount: None,
+            signaling_protocol: Some(named("handshake")),
+            config: Vec::new(),
+        });
+        domain_models(case.source, client)
+    }
+
+    #[test]
+    fn a_websockets_connection_plans_the_handshake_its_client_names() {
+        let declared = signaling_protocol(
+            nervix_models::SignalingWireFormat::Json,
+            &["{op: \"subscribe\"}"],
+            &[".ready"],
+            &[".error"],
+        );
+        let mut models = signaled_connection_models();
+        models.push(Model::SignalingProtocol(declared.clone()));
+
+        let plans = planned_entrypoints(models).assured("the client names a declared protocol");
+
+        let IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Connection(plan)) =
+            &transport_plan(start_plan(&plans)).source
+        else {
+            panic!("a WebSockets connection plans its own entity");
+        };
+        let planned = PlannedSignalingProtocol::decide(&declared)
+            .assured("the declared handshake is a decision");
+        assert_eq!(plan.signaling_protocol, Some(Arc::new(planned)));
+    }
+
+    #[test]
+    fn a_websockets_connection_is_not_planned_without_the_protocol_its_client_names() {
+        let error = planned_entrypoints(signaled_connection_models())
+            .expect_err("the client's signaling protocol must be part of the domain");
+
+        assert_eq!(
+            error.current_context(),
+            &EntrypointPlanError::MissingSignalingProtocol {
+                ingestor: named("source"),
+                protocol: named("handshake"),
+            }
+        );
+    }
+
     #[test]
     fn endpoint_ack_plan_converts_its_declared_window_and_durations_once() {
         for max in [1, 8, u16::MAX] {
@@ -2181,6 +2247,7 @@ mod tests {
                 nervix_models::SchemaFingerprint::from_digest([1; 32]),
             ),
             Unit::SINGLE,
+            &DomainActivationPlan::default(),
         )
         .expect_err("a differently named source must not be planned");
 

@@ -930,6 +930,7 @@ tags = [
   "@redis_idle_subscription",
   "@rabbitmq_consumer_modes",
   "@rabbitmq_exchange_lifecycle",
+  "@rabbitmq_publisher_recovery",
   "@node_prerequisite_refusal",
   "@node_capability_roll",
   "@node_capability_unfit",
@@ -5833,6 +5834,26 @@ id = "stress.rabbitmq-exchange-provisioned"
 invariant = "An exchange emitter whose exchange is missing stays unopened with that exchange as its transient error, then opens and publishes once the exchange is declared, without losing a record admitted meanwhile."
 invocation = "stress-scenarios"
 scenario = "A RabbitMQ exchange emitter opens once its missing exchange is declared"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Queue emitter resume through the Nervix host after an isolated RabbitMQ application restart on one and three nodes. Connection reuse is observed through broker management. The shared window's async waits and Lapin's internal locks are outside the detector."
+examples = 2
+feature = "tests/features/runtime/rabbitmq_emission.feature"
+id = "scenario.rabbitmq-publisher-recovery"
+invariant = "The publisher delivers the record held during the outage and reuses its recovered connection for the next record."
+invocation = "scenarios"
+scenario = "A RabbitMQ publisher resumes after the broker restarts and reuses its connection"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: queue emitter resume after an isolated RabbitMQ application restart. Connection reuse is observed through broker management. The async confirmation and external driver are outside the detector."
+examples = 2
+feature = "tests/features/runtime/rabbitmq_emission.feature"
+id = "stress.rabbitmq-publisher-recovery"
+invariant = "The publisher delivers the record held during the outage and reuses its recovered connection for the next record."
+invocation = "stress-scenarios"
+scenario = "A RabbitMQ publisher resumes after the broker restarts and reuses its connection"
 selections = ["deloxide-stress"]
 
 [[workload]]

@@ -5,8 +5,8 @@
 //! - **Owns.** One loopback listener, how many connections it accepted and how many of them are
 //!   still open, and the answers it gives the commands a pooled command connection sends.
 //! - **Depends on.** Redis's asynchronous RESP parser, and the primitives boundary's sockets, watch
-//!   channel and tasks.
-//! - **Must not know.** The command pool, the host, Pub/Sub, or a real Redis server.
+//!   channel, tasks and timers.
+//! - **Must not know.** The command pool, the host, subscriptions, or a real Redis server.
 
 use std::{
     net::{Ipv4Addr, SocketAddr},

@@ -1,19 +1,23 @@
-//! Redis ingestor and emitter connector.
+//! Redis Pub/Sub entities: the emitter and the command pool it publishes through, here, and the
+//! ingestor in a module of its own.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The node's shared pool of command connections, Redis's setup of each of them, the
-//!   `connect_timeout_ms` that bounds opening one and checking one out, the `POOL SIZE MIN`
-//!   connections the pool keeps established, checked-out ones counted with idle ones, and the idle
-//!   and maximum lifetimes it retires them at, the dedicated subscription connection a Pub/Sub
-//!   ingestor reads a channel through, and publication of each record to a channel.
-//! - **Depends on.** The connector contract, the connections of the client both directions read,
-//!   the node's DNS resolver, vocabulary values, `error-stack`, Tokio, `redis`, `bb8` and
-//!   `futures-util`'s joins.
-//! - **Must not know.** How the server is resolved, dialled or secured, runtime batches, relays,
-//!   branches, schedules, registry state, or another connector implementation. The pool it borrows
-//!   from is leased by the host, which owns the interest that keeps it open and the wait it records
-//!   while a connection is handed over.
+//! - **Owns.** The pooled client of a Redis `CLIENT`: opening the node's one pool of command
+//!   connections, trying every address of a new connection at once, Redis's setup and check of each
+//!   of them, the `connect_timeout_ms` that bounds opening one and checking one out, keeping the
+//!   declared minimum established, checked-out connections counted with idle ones, and the idle and
+//!   maximum lifetimes it retires them at. The emitter: publishing each record to its channel on a
+//!   connection it borrows for that record alone, and what Redis's answer makes of the record.
+//! - **Depends on.** The connector contract's record emitter, its pooled client and the lease on
+//!   one, this crate's connections of a client and its keeper of a pool's minimum, the node's DNS
+//!   resolver, vocabulary values, `error-stack`, `redis`, `bb8`, `futures-util`'s joins, and the
+//!   primitives boundary's tasks and timers.
+//! - **Must not know.** How a name is looked up, an address dialled or a connection secured, how an
+//!   ingestor subscribes, runtime batches, relays, branches, schedules, registry state, or another
+//!   connector implementation. The host owns the node's one instance of the pool, every emitter's
+//!   interest in it and what becomes of a published wait; the emitter reaches the pool only through
+//!   the lease its handle carries.
 
 #![cfg_attr(
     nervix_lint,

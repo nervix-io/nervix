@@ -26,7 +26,7 @@ use nervix_models::{
     GeneralErrorPolicy, IngestorName, MessageErrorOperation, Model, ModelKind, ModelName, NodeRef,
     NodeUnitRef, ParametrizerName, ProcessorOutput, ReingestorName, RelayName,
     ResolvedParametrization, RouteConstruction, RouteParametrization, ScheduledNodes, SchemaName,
-    Unit,
+    SignalingProtocolName, Unit,
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
@@ -81,6 +81,11 @@ pub(crate) enum EntrypointPlanError {
     MissingClientSchema {
         ingestor: IngestorName,
         schema: SchemaName,
+    },
+    #[error("ingestor '{ingestor}' opens with missing signaling protocol '{protocol}'")]
+    MissingSignalingProtocol {
+        ingestor: IngestorName,
+        protocol: SignalingProtocolName,
     },
     #[error("ingestor '{ingestor}' declares {clause} '{value}', which is not a positive duration")]
     InvalidClientDuration {

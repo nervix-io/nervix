@@ -6,8 +6,8 @@
 //!   counting the ones publishers have checked out with the idle ones, the signal each pooled
 //!   connection gives that task when it closes, and what the task asks its pool for to restore the
 //!   minimum.
-//! - **Depends on.** `error-stack`, and the primitives boundary's notification and tasks. The pool
-//!   it keeps is behind [`KeptPool`].
+//! - **Depends on.** `error-stack`, the recovery classes, and the primitives boundary's
+//!   notification and tasks. The pool it keeps is behind [`KeptPool`].
 //! - **Must not know.** Emitters and their publishes, the host's lease, how a connection is opened,
 //!   or the driver's pool internals.
 

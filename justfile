@@ -811,6 +811,14 @@ test-emitter-destinations *args: build-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/emitter_destinations*.feature") }} {{ quote(args) }}
 
+# Exercise Pulsar emission and what an emitter's retained producer does when its broker drops it,
+# without unrelated client-tool preparation.
+test-pulsar-emission *args: build-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/pulsar_emission*.feature") }} {{ quote(args) }}
+
 # Qualify SYSLOG's existing batch outline and exact single-message and singleton-batch bytes.
 test-syslog-encoding *args: build-deps
     #!/usr/bin/env bash

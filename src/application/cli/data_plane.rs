@@ -24,8 +24,6 @@ pub struct DataPlaneArgs {
     pub ingest_group_idle_flush: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeUnacknowledgedPollBatch::NAME, long = nervix_models::RuntimeUnacknowledgedPollBatch::NAME, env = "NERVIX_RUNTIME_UNACKNOWLEDGED_POLL_BATCH", help = super::settings::capability_help::<nervix_models::RuntimeUnacknowledgedPollBatch>("Messages requested per unacknowledged broker poll", <nervix_models::RuntimeUnacknowledgedPollBatch as nervix_models::SettingDefinition>::default_value(&())))]
     pub unacknowledged_poll_batch: Option<u64>,
-    #[arg(id = nervix_models::RuntimeIngestorErrorRetry::NAME, long = nervix_models::RuntimeIngestorErrorRetry::NAME, env = "NERVIX_RUNTIME_INGESTOR_ERROR_RETRY", help = super::settings::capability_help::<nervix_models::RuntimeIngestorErrorRetry>("Delay after a transient ingestor error", HumanDuration(<nervix_models::RuntimeIngestorErrorRetry as nervix_models::SettingDefinition>::default_value(&()))))]
-    pub ingestor_error_retry: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeReconnectInitial::NAME, long = nervix_models::RuntimeReconnectInitial::NAME, env = "NERVIX_RUNTIME_RECONNECT_INITIAL", help = super::settings::capability_help::<nervix_models::RuntimeReconnectInitial>("Initial reconnect delay for host-owned retry", HumanDuration(<nervix_models::RuntimeReconnectInitial as nervix_models::SettingDefinition>::default_value(&()))))]
     pub reconnect_initial: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeReconnectMax::NAME, long = nervix_models::RuntimeReconnectMax::NAME, env = "NERVIX_RUNTIME_RECONNECT_MAX", help = super::settings::capability_help::<nervix_models::RuntimeReconnectMax>("Maximum reconnect delay for host-owned retry", HumanDuration(<nervix_models::RuntimeReconnectMax as nervix_models::SettingDefinition>::default_value(&()))))]
@@ -79,7 +77,6 @@ impl DataPlaneArgs {
             ingest_group_max_rows: self.ingest_group_max_rows,
             ingest_group_idle_flush: self.ingest_group_idle_flush.map(|value| value.0),
             unacknowledged_poll_batch: self.unacknowledged_poll_batch,
-            ingestor_error_retry: self.ingestor_error_retry.map(|value| value.0),
             reconnect_initial: self.reconnect_initial.map(|value| value.0),
             reconnect_max: self.reconnect_max.map(|value| value.0),
             branch_expiration_scan: self.branch_expiration_scan.map(|value| value.0),
@@ -111,7 +108,6 @@ impl DataPlaneArgs {
             ingest_group_max_rows: Some(settings.ingest_group_max_rows()),
             ingest_group_idle_flush: Some(HumanDuration(settings.ingest_group_idle_flush())),
             unacknowledged_poll_batch: Some(settings.unacknowledged_poll_batch()),
-            ingestor_error_retry: Some(HumanDuration(settings.ingestor_error_retry())),
             reconnect_initial: Some(HumanDuration(settings.reconnect_initial())),
             reconnect_max: Some(HumanDuration(settings.reconnect_max())),
             branch_expiration_scan: Some(HumanDuration(settings.branch_expiration_scan())),
@@ -170,10 +166,6 @@ impl DataPlaneArgs {
         command_line.optional(
             nervix_models::RuntimeUnacknowledgedPollBatch::NAME,
             self.unacknowledged_poll_batch,
-        );
-        command_line.optional(
-            nervix_models::RuntimeIngestorErrorRetry::NAME,
-            self.ingestor_error_retry,
         );
         command_line.optional(
             nervix_models::RuntimeReconnectInitial::NAME,

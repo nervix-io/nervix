@@ -13,6 +13,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+mod broker_publication;
 mod clickhouse;
 mod client;
 mod composition;

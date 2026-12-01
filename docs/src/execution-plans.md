@@ -110,12 +110,23 @@ runtime never repairs a missing decision with a Model lookup or an implicit defa
 committed schedule supplies the placement and state authority used for installed execution.
 
 The WebSockets connection plan carries a validated `WebsocketsUpgradeHeaders` collection beside
-its resolved client and signaling reference. Validation and planning both preserve a typed refusal
-if literal fields violate HTTP bounds or protocol-owned names. Runtime composition passes the
-validated collection directly to the connector; it does not read or reinterpret the ingestor Model.
-Registry admission and parameter transitions check the canonical collection against committed
+its resolved client and planned signaling protocol. Validation and planning both preserve a typed
+refusal if literal fields violate HTTP bounds or protocol-owned names. Runtime composition passes
+the validated collection directly to the connector; it does not read or reinterpret the ingestor
+Model. Registry admission and parameter transitions check the canonical collection against committed
 header caps. Plan conversion retains physical representation bounds without imposing fixed
 defaults on an already admitted model.
+
+Domain activation plans every declared signaling protocol: its wire format with the resource version
+it pins, its ordered steps, the matchers that end it, when received data becomes payload, and its
+parsed time limit. A connection's plan shares the one its client names, so no later stage looks a
+protocol up by name or reads its `TIMEOUT` again, and a client that names a protocol the revision
+does not hold fails planning. A full build compiles every planned protocol and the domain shares the
+result. A protocol declared since is compiled by the start whose plan carries it: creating or
+dropping a protocol in a running domain is a dynamic change, which installs nothing, and an entity
+swap starts the connection from its new revision alone. The leader's
+[content checks](./resource-versions.md#selection-and-validation) bind a protobuf protocol to its
+pinned version before the commit, so neither compiles content that was not proven.
 
 Process startup has an earlier registry path: `RuntimeChanges` carries each recovered active graph
 inside the registry and application boundary. Before runtime application, it projects that graph
@@ -129,8 +140,8 @@ both use the same schedule-to-revision planning boundary.
 
 | Revision part | Decision made before installation | Node-local binding or execution |
 | --- | --- | --- |
-| Domain activation | Compiled schemas; wire formats and codecs; relay schema, branch retention, capacity, and materialized-state presence; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
-| Entrypoints | Ingestor connector, client, codec, ACK and quiesce contracts; ordered routes, filters, branch construction, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
+| Domain activation | Compiled schemas; wire formats and codecs; relay schema, branch retention, capacity, and materialized-state presence; signaling protocols with their parsed time limits; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
+| Entrypoints | Ingestor connector, client, signaling protocol, codec, ACK and quiesce contracts; ordered routes, filters, branch construction, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
 | Processor specifications | Node topology, exact branch policy, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per branch |
 | Resources | Pinned lookup file and codec, UDF program, generator source and ordered routes, WASM module file and scheduled assignment | Load the named local version, build lookup indexes, prepare modules, and start branch-local generator or processor work |
 | Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, whether its error arms read rows, and general error policy | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
@@ -590,6 +601,15 @@ qualified topics and subscription names before deciding whether to remove the pr
 subscription. An unchanged subscription is retained even when the replacement declares it
 `PROVISIONED`; replacing its routes, codec, mode, type or instance count does not remove its
 backlog.
+
+A rebuild retires every input at once, before it removes the preceding execution, and waits for the
+brokers that do not answer no longer than one removal needs: the driver's ten-second connection
+timeout for Pulsar, and one connection's five-second budget for MQTT. The cluster's wait for a node
+to apply a revision is the node unavailability timeout plus the runtime readiness propagation bound,
+40 seconds by default, and it ends the domain's pause when it runs out, even on a node whose
+preceding execution is still installed. So the retirements of one rebuild must never add up. An
+entity swap retires its inputs one after another, once nothing else of it can fail, with its holds
+engaged.
 
 The emitter plan pairs its ordered relay inputs with one typed emitter and its applicable client,
 codec, expression, flush, batching, and error contracts. A native `TO CLIENT` emitter has no
