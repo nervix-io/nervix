@@ -4960,6 +4960,47 @@ fn notice_line(notice: ServerNotice) -> TermLine {
     }
 }
 
+/// The controls that end the wait of one operation: the command each sends names the operation by
+/// its id.
+fn resolution_controls(
+    id: CommandExecutionReference,
+    websocket_state: RwSignal<ConsoleConnectionState>,
+    run_command: impl Fn(Option<String>) + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    let resolve = move |resolution: OperationResolution,
+                        class: &'static str,
+                        label: &'static str,
+                        title: &'static str| {
+        let command = format!("{} '{id}';", resolution.keyword());
+        view! {
+            <button
+                class=class
+                type="button"
+                title=title
+                data-operation=id.as_str().to_string()
+                disabled=move || websocket_state.get() != ConsoleConnectionState::Connected
+                on:click=move |_| run_command(Some(command.clone()))
+            >
+                {label}
+            </button>
+        }
+    };
+    view! {
+        {resolve(
+            OperationResolution::Cancel,
+            "operation-cancel-button",
+            "Cancel",
+            "Call this operation off; nothing is cut",
+        )}
+        {resolve(
+            OperationResolution::Enforce,
+            "operation-enforce-button",
+            "Enforce",
+            "Force this operation through now; unfinished work is cut",
+        )}
+    }
+}
+
 /// The selected domain's waiting operations, each with the controls that end its wait. An operation
 /// no operator requested has no id, so nothing calls it off and it is only shown.
 #[component]
@@ -4975,37 +5016,9 @@ fn OperationControls(
             children=move |waiting| {
                 let since = waiting.since.as_datetime().to_rfc3339();
                 let statement = waiting.kind.statement();
-                let controls = waiting.id.map(|id| {
-                    let resolve = move |resolution: OperationResolution, class: &'static str, label: &'static str, title: &'static str| {
-                        let command = format!("{} '{id}';", resolution.keyword());
-                        view! {
-                            <button
-                                class=class
-                                type="button"
-                                title=title
-                                data-operation=id.as_str().to_string()
-                                disabled=move || websocket_state.get() != ConsoleConnectionState::Connected
-                                on:click=move |_| run_command(Some(command.clone()))
-                            >
-                                {label}
-                            </button>
-                        }
-                    };
-                    view! {
-                        {resolve(
-                            OperationResolution::Cancel,
-                            "operation-cancel-button",
-                            "Cancel",
-                            "Call this operation off; nothing is cut",
-                        )}
-                        {resolve(
-                            OperationResolution::Enforce,
-                            "operation-enforce-button",
-                            "Enforce",
-                            "Force this operation through now; unfinished work is cut",
-                        )}
-                    }
-                });
+                let controls = waiting
+                    .id
+                    .map(|id| resolution_controls(id, websocket_state, run_command));
                 view! {
                     <span class="operation-wait" title=format!("{statement} waits since {since}")>
                         <span class="operation-wait-label">{format!("{statement} waits")}</span>
