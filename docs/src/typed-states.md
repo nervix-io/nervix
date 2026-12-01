@@ -388,8 +388,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_c005a812851a880c_` keyspaces and `ClusterState`
-metadata encoding 70 identify its stored shapes, including the verdicts that a recorded run is lost, the publication revision and targets
+Consensus's `raft_f2544ac82725677d_` keyspaces and `ClusterState`
+metadata encoding 71 identify its stored shapes, including a domain's Models apart from the record of each of its units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
@@ -931,8 +931,10 @@ renew no lease. The preparation deadline separately bounds engagement, drain and
 A domain schedule's planning snapshot keeps its captured committed topology, its cordons and loss
 verdicts included, with two distinct identity sets: the current runs of the voters that are not lost,
 and eligible placement destinations. Termination of an already cordoned voter leaves both sets
-unchanged; losing or restarting that voter changes the first set and invalidates the plan. Schedule and transaction publication validate the composed
-destination set and retain the independent consensus topology fence.
+unchanged; losing or restarting a voter changes the first set and invalidates a plan whose change
+places a unit on that node or moves one from it, and no other plan. Schedule and transaction
+publication compare both sets for the nodes the change uses, and retain the independent consensus
+fence of [what the change depends on](./consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on).
 The snapshot also retains the terminating live voters independently for destination diagnostics.
 After membership and liveness, relocation reports that process state before a committed cordon.
 Its terminating set is a captured diagnostic fact, while publication continues to fence the

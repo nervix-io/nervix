@@ -16,9 +16,9 @@ use std::collections::BTreeMap;
 
 use nervix_models::{
     AckMode, ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateJunction, CreateRelay,
-    CreateSchema, DeduplicatorName, DomainConfig, DomainPace, DomainSchedule, DomainState,
-    DomainStatus, ModelKind, ModelName, NodeParametrization, NodeRef, ParseAsType, ProcessorInputs,
-    ProcessorOutputs, RelayName, RelayParametrization, ScheduledNode, SchemaField, SchemaName,
+    CreateSchema, DeduplicatorName, DomainConfig, DomainPace, DomainState, DomainStatus, ModelKind,
+    ModelName, NodeParametrization, NodeRef, NodeSchedule, ParseAsType, ProcessorInputs,
+    ProcessorOutputs, RelayName, RelayParametrization, ScheduledDomain, SchemaField, SchemaName,
 };
 use nonzero_ext::nonzero;
 
@@ -45,10 +45,10 @@ async fn scheduled_relay_placement_does_not_create_metric_replication_state() {
             stop: None,
         },
     )]));
-    let schedule = ClusterSchedule::from_iter([DomainSchedule::new(
+    let schedule = ClusterSchedule::from_iter([ScheduledDomain::new(
         domain.clone(),
         vec![
-            ScheduledNode::new(
+            NodeSchedule::new(
                 nervix_models::Model::Schema(CreateSchema {
                     labels: Default::default(),
                     name: schema.clone(),
@@ -110,7 +110,7 @@ async fn paused_schedule_keeps_full_execution_without_rebuilding_unchanged_graph
         stop: None,
     };
     runtime.sync_domains(&BTreeMap::from([(domain.clone(), running.clone())]));
-    let schedule = ClusterSchedule::from_iter([DomainSchedule::new(
+    let schedule = ClusterSchedule::from_iter([ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -201,12 +201,12 @@ async fn stale_cluster_state_cannot_replace_a_newer_runtime_schedule() {
             sensitive: false,
         }],
     }));
-    let stale_schedule = ClusterSchedule::from_iter([DomainSchedule::new(
+    let stale_schedule = ClusterSchedule::from_iter([ScheduledDomain::new(
         domain.clone(),
         vec![schema_node.clone()],
         Vec::new(),
     )]);
-    let current_schedule = ClusterSchedule::from_iter([DomainSchedule::new(
+    let current_schedule = ClusterSchedule::from_iter([ScheduledDomain::new(
         domain.clone(),
         vec![
             schema_node,
@@ -249,14 +249,15 @@ async fn stale_cluster_state_cannot_replace_a_newer_runtime_schedule() {
         .get(&domain)
         .expect("current execution should remain");
     assert_eq!(
-        execution.revision.ownership_handoff_fingerprint,
-        ExecutionRevision::ownership_fingerprint(
+        execution.revision.source_digest,
+        ExecutionRevision::from_scheduled(
             current_schedule
                 .domains
                 .get(&domain)
                 .assured("the current schedule has the domain")
         )
-        .assured("the current schedule has an ownership fingerprint")
+        .assured("the current schedule has a complete execution revision")
+        .source_digest
     );
     assert!(execution.relay_services.contains_key(&relay));
 }
@@ -313,12 +314,12 @@ async fn the_largest_revision_still_suppresses_a_later_stale_cluster_state() {
             sensitive: false,
         }],
     }));
-    let stale_schedule = ClusterSchedule::from_iter([DomainSchedule::new(
+    let stale_schedule = ClusterSchedule::from_iter([ScheduledDomain::new(
         domain.clone(),
         vec![schema_node.clone()],
         Vec::new(),
     )]);
-    let current_schedule = ClusterSchedule::from_iter([DomainSchedule::new(
+    let current_schedule = ClusterSchedule::from_iter([ScheduledDomain::new(
         domain.clone(),
         vec![
             schema_node,
@@ -361,14 +362,15 @@ async fn the_largest_revision_still_suppresses_a_later_stale_cluster_state() {
         .get(&domain)
         .expect("current execution should remain");
     assert_eq!(
-        execution.revision.ownership_handoff_fingerprint,
-        ExecutionRevision::ownership_fingerprint(
+        execution.revision.source_digest,
+        ExecutionRevision::from_scheduled(
             current_schedule
                 .domains
                 .get(&domain)
                 .assured("the current schedule has the domain")
         )
-        .assured("the current schedule has an ownership fingerprint")
+        .assured("the current schedule has a complete execution revision")
+        .source_digest
     );
     assert!(execution.relay_services.contains_key(&relay));
 }
@@ -388,12 +390,12 @@ async fn a_failed_application_leaves_its_revision_ready_to_apply_again() {
         parametrization: RelayParametrization::unparametrized(),
         materialized_state: None,
     }));
-    let unbuildable_schedule = ClusterSchedule::from_iter([DomainSchedule::new(
+    let unbuildable_schedule = ClusterSchedule::from_iter([ScheduledDomain::new(
         domain.clone(),
         vec![relay_node.clone()],
         Vec::new(),
     )]);
-    let buildable_schedule = ClusterSchedule::from_iter([DomainSchedule::new(
+    let buildable_schedule = ClusterSchedule::from_iter([ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -474,7 +476,7 @@ async fn branch_preserving_processors_build_standalone_schedule_nodes() {
             max_batch_size: "1MiB".to_string(),
         })
     };
-    let schedule = DomainSchedule::new(
+    let schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -556,7 +558,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
     )]));
     let event_schema = named::<SchemaName>("event");
     let processor = named::<DeduplicatorName>("deduplicate_events");
-    let schedule = DomainSchedule::new(
+    let schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -629,6 +631,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
 
     let mut desired = schedule;
     let nervix_models::Model::Deduplicator(config) = desired
+        .schedule
         .nodes
         .values_mut()
         .find(|node| node.kind() == ModelKind::Deduplicator)
@@ -640,7 +643,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
     };
     config.mode = AckMode::Detached;
 
-    let desired_revision = ExecutionRevision::from_schedule(&desired)
+    let desired_revision = ExecutionRevision::from_scheduled(&desired)
         .assured("the changed processor has a complete execution revision");
     runtime
         .swap_scheduled_nodes(
@@ -664,8 +667,8 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
         .get(&domain)
         .expect("domain execution must remain installed");
     assert_eq!(
-        execution.revision.ownership_handoff_fingerprint,
-        desired_revision.ownership_handoff_fingerprint
+        execution.revision.source_digest,
+        desired_revision.source_digest
     );
     assert!(execution.node_tasks.contains_key(&NodeUnitRef::new(
         NodeRef {
@@ -692,7 +695,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
     )]));
     let event_schema = named::<SchemaName>("event");
     let processor = named::<DeduplicatorName>("deduplicate_events");
-    let schedule = DomainSchedule::new(
+    let schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -753,6 +756,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
 
     let mut desired = schedule;
     let processor_node = desired
+        .schedule
         .nodes
         .values_mut()
         .find(|node| node.kind() == ModelKind::Deduplicator)
@@ -767,7 +771,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
         identifier: ModelName::from(&processor),
     };
 
-    let desired_revision = ExecutionRevision::from_schedule(&desired)
+    let desired_revision = ExecutionRevision::from_scheduled(&desired)
         .assured("the changed processor has a complete execution revision");
     runtime
         .swap_scheduled_nodes(

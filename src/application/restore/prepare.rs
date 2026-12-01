@@ -42,9 +42,10 @@ use nervix_execution::{
     StorageClass,
 };
 use nervix_models::{
-    CreateStatement, DomainName, Model, ModelKind, ModelName, RequestedResourceVersion,
+    CreateStatement, DomainName, Model, ModelKind, ModelName, PlacedNode, RequestedResourceVersion,
     ResourceUpload, ResourceUploadState, ResourceUploads, ResourceUploadsError, Restore,
-    RestoreArchive, RestoreStep, Statement, Timestamp, TransactionImpactReport, UserName,
+    RestoreArchive, RestoreStep, ScheduledDomain, Statement, Timestamp, TransactionImpactReport,
+    UserName,
 };
 use nervix_plexus::client_statement::{ClientStatement, parse_client_statement_sources};
 use nervix_primitives::sync::Arc;
@@ -556,7 +557,7 @@ impl SessionServiceImpl {
                 .change_context_lazy(refusal)?;
             let report = planned.report().change_context_lazy(refusal)?;
             if state != nervix_models::RestoreState::ConfigurationOnly {
-                let schedule = planned
+                let scheduled = planned
                     .steps()
                     .iter()
                     .rev()
@@ -566,15 +567,15 @@ impl SessionServiceImpl {
                         }
                         _ => None,
                     });
-                if let Some(schedule) = schedule {
+                if let Some(scheduled) = scheduled {
                     archive
-                        .validate_branch_keys(&self.inner.runtime, &domain.source, schedule)
+                        .validate_branch_keys(&self.inner.runtime, &domain.source, scheduled)
                         .await?;
                 }
-                self.validate_branch_states(domain, archive, schedule)
+                self.validate_branch_states(domain, archive, scheduled)
                     .await?;
-                if let Some(schedule) = schedule {
-                    self.validate_regrouped_materialized(domain, archive, schedule)
+                if let Some(scheduled) = scheduled {
+                    self.validate_regrouped_materialized(domain, archive, scheduled)
                         .await?;
                 }
                 for captured in archive.states_for(&domain.source) {
@@ -586,20 +587,20 @@ impl SessionServiceImpl {
                     else {
                         continue;
                     };
-                    let Some(schedule) = schedule else {
+                    let Some(scheduled) = scheduled else {
                         continue;
                     };
                     let reference = nervix_models::NodeRef::new(
                         nervix_models::ModelKind::Relay,
                         descriptor.entity.clone(),
                     );
-                    let Some(node) = schedule.nodes.get(&reference) else {
+                    let Some(PlacedNode { node, placement }) = scheduled.node(&reference) else {
                         continue;
                     };
                     // A relay a branch's partitions divide restores its rows regrouped by unit,
                     // which validation of the regrouped conversion covers.
                     if node.schema_fingerprint != descriptor.schema
-                        || !node.units.contains_key(&descriptor.unit)
+                        || placement.unit(descriptor.unit).is_none()
                         || node.partition_parametrizer().is_some()
                     {
                         continue;
@@ -611,8 +612,9 @@ impl SessionServiceImpl {
                         domain: domain.source.clone(),
                         entity: descriptor.entity.clone(),
                     };
-                    let declarations = RestoredParametrizations::of(schedule, &reference)
-                        .change_context_lazy(refusal)?;
+                    let declarations =
+                        RestoredParametrizations::of(&scheduled.schedule, &reference)
+                            .change_context_lazy(refusal)?;
                     // Validate the same bounded conversion used by installation before admission.
                     // Its temporary file drops here; no checkpoint namespace is published.
                     super::materialized::convert_materialized_checkpoint(
@@ -642,10 +644,10 @@ impl SessionServiceImpl {
         &self,
         domain: &PlannedDomain,
         archive: &VerifiedArchive,
-        schedule: &nervix_models::DomainSchedule,
+        scheduled: &ScheduledDomain,
     ) -> Result<(), Report<RestoreRefusal>> {
         let states = archive.states_for(&domain.source);
-        let partitions = super::partitions::RestoredPartitions::of(schedule, states)
+        let partitions = super::partitions::RestoredPartitions::of(scheduled, states)
             .change_context(RestoreRefusal::Plan)?;
         let relays =
             super::materialized::ArchivedMaterializedUnit::of_divided_relays(states, &partitions);
@@ -662,9 +664,10 @@ impl SessionServiceImpl {
                 continue;
             };
             let declarations = Arc::new(
-                RestoredParametrizations::of(schedule, &reference).change_context_lazy(refusal)?,
+                RestoredParametrizations::of(&scheduled.schedule, &reference)
+                    .change_context_lazy(refusal)?,
             );
-            for unit in node.units.keys() {
+            for unit in node.placement.units.keys() {
                 nervix_primitives::task::consume_budget().await;
                 archived.sort_by_key(|source| source.descriptor.unit != *unit);
                 super::materialized::regroup_materialized_checkpoint(
@@ -690,7 +693,7 @@ impl SessionServiceImpl {
         &self,
         domain: &PlannedDomain,
         archive: &VerifiedArchive,
-        schedule: Option<&nervix_models::DomainSchedule>,
+        scheduled: Option<&ScheduledDomain>,
     ) -> Result<(), Report<RestoreRefusal>> {
         let mut lifecycles = Vec::new();
         for archived in archive.states_for(&domain.source) {
@@ -713,7 +716,7 @@ impl SessionServiceImpl {
                         archive,
                         descriptor,
                         values,
-                        schedule,
+                        scheduled,
                         &lifecycles,
                     )
                     .await
@@ -726,14 +729,14 @@ impl SessionServiceImpl {
                         nervix_models::ModelKind::Deduplicator,
                         descriptor.entity.clone(),
                     );
-                    let Some(node) = schedule.and_then(|schedule| schedule.nodes.get(&reference))
-                    else {
+                    let placed = scheduled.and_then(|scheduled| scheduled.node(&reference));
+                    let Some(PlacedNode { node, placement }) = placed else {
                         continue;
                     };
                     // A branch's partitions place an archived key in the unit the restored count
                     // gives it, whichever unit archived it.
                     if node.schema_fingerprint != descriptor.schema
-                        || (!node.units.contains_key(&descriptor.unit)
+                        || (placement.unit(descriptor.unit).is_none()
                             && node.partition_parametrizer().is_none())
                     {
                         continue;
@@ -763,11 +766,11 @@ impl SessionServiceImpl {
                         nervix_models::ModelKind::WindowProcessor,
                         descriptor.entity.clone(),
                     );
-                    let Some(node) = schedule.and_then(|schedule| schedule.nodes.get(&reference))
-                    else {
+                    let placed = scheduled.and_then(|scheduled| scheduled.node(&reference));
+                    let Some(placed) = placed else {
                         continue;
                     };
-                    if node.schema_fingerprint != descriptor.schema {
+                    if placed.node.schema_fingerprint != descriptor.schema {
                         continue;
                     }
                     let Some(window) = domain.branch_state_schemas.window(&descriptor.entity)

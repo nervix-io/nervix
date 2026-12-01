@@ -126,7 +126,9 @@ fn an_emitter_without_instances_and_one_over_a_single_partition_run_as_their_sin
         )
         .assured("the fixture topology resolves");
     assert_eq!(
-        schedule.nodes[&emitter_ref()]
+        schedule
+            .placement
+            .of(&emitter_ref())
             .units
             .keys()
             .copied()
@@ -208,7 +210,9 @@ fn a_counted_emitter_over_an_unpartitioned_input_serves_it_from_its_first_instan
         )
         .assured("the fixture topology resolves");
     assert_eq!(
-        schedule.nodes[&emitter_ref()]
+        schedule
+            .placement
+            .of(&emitter_ref())
             .units
             .keys()
             .copied()
@@ -237,8 +241,8 @@ fn counted_instances_prefer_the_owner_of_a_partition_they_serve() {
             &crate::registry::uniform_records(&nodes),
         )
         .assured("the fixture topology resolves");
-    let relay = &schedule.nodes[&relay_ref("events")];
-    let emitter = &schedule.nodes[&emitter_ref()];
+    let relay = schedule.placement.of(&relay_ref("events"));
+    let emitter = schedule.placement.of(&emitter_ref());
     assert_eq!(emitter.units.len(), 2);
     for index in 0..2_u64 {
         let owner = emitter
@@ -328,13 +332,17 @@ fn per_partition_groups_bind_each_instance_to_its_partition_of_every_input() {
         )
         .assured("the fixture topology resolves");
     for index in 0..4 {
-        let owner = &schedule.nodes[&emitter_ref()]
+        let owner = &schedule
+            .placement
+            .of(&emitter_ref())
             .unit(instance(index))
             .expect("every instance is scheduled")
             .primary_node;
         for input in ["events", "more_events"] {
             assert_eq!(
-                &schedule.nodes[&relay_ref(input)]
+                &schedule
+                    .placement
+                    .of(&relay_ref(input))
                     .unit(partition(index))
                     .expect("every partition is scheduled")
                     .primary_node,

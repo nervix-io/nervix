@@ -86,6 +86,7 @@ mod resource;
 mod resource_binding;
 mod restore;
 mod schedule;
+mod scheduled_domain;
 mod schema;
 mod schema_definition;
 mod schema_fingerprint;
@@ -101,6 +102,7 @@ mod state_inspection_settings;
 mod statement;
 mod timestamp;
 mod udf;
+mod unit_placement;
 mod wasm_state_generation;
 mod wasm_state_inspection;
 mod window_model_digest;
@@ -445,9 +447,11 @@ pub use restore::{
 };
 pub use schedule::{
     ClusterSchedule, DomainNodeUnitRef, DomainSchedule, EntityGateTargets, NodeUnitRef,
-    OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, PlacementGroupSchedule, ScheduledModel,
-    ScheduledNode, ScheduledNodes, ScheduledUnit,
+    PlacementGroup, ScheduledModel, ScheduledNode, ScheduledNodes,
+};
+pub use scheduled_domain::{
+    ChangeDependencies, DomainWrites, ModelsWrite, NodeSchedule, PlacedModel, PlacedNode,
+    ScheduledDomain, UnitWrite,
 };
 pub use schema::{
     AlterSchema, AlterSchemaError, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaError,
@@ -504,6 +508,11 @@ pub use statement::{
 };
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};
+pub use unit_placement::{
+    DomainPlacement, NodePlacement, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
+    OwnershipStateReset, OwnershipStateResetCause, OwnershipTransition, RecordGeneration,
+    ScheduledUnit, UnitRecord,
+};
 pub use wasm_state_generation::{
     InvalidWasmStateGeneration, WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations,
     WasmStateRecoveries, WasmStateRecovery, WasmStateRecoveryAdmission, WasmStateRecoveryOutcome,

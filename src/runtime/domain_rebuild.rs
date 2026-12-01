@@ -64,12 +64,12 @@ impl Runtime {
         &self,
         local_node_id: &ClusterNodeName,
         domain: &DomainName,
-        schedule: Option<DomainSchedule>,
+        scheduled: Option<ScheduledDomain>,
         start_ingestors: bool,
     ) -> error_stack::Result<(), RuntimeError> {
-        let revision = schedule
+        let revision = scheduled
             .as_ref()
-            .map(ExecutionRevision::from_schedule)
+            .map(ExecutionRevision::from_scheduled)
             .transpose()
             .change_context(RuntimeError::PlanScheduleRevision)?;
         self.rebuild_domain_from_revision(local_node_id, domain, revision, start_ingestors)
@@ -80,9 +80,9 @@ impl Runtime {
     pub(in crate::runtime) async fn build_passive_execution_from_schedule(
         &self,
         domain: &DomainName,
-        schedule: &DomainSchedule,
+        scheduled: &ScheduledDomain,
     ) -> error_stack::Result<DomainExecution, RuntimeError> {
-        let revision = ExecutionRevision::from_schedule(schedule)
+        let revision = ExecutionRevision::from_scheduled(scheduled)
             .change_context(RuntimeError::PlanScheduleRevision)?;
         self.install_state_identities(&revision);
         self.build_passive_execution_from_revision(domain, revision)
@@ -363,13 +363,11 @@ impl Runtime {
             .domains
             .get(domain)
             .is_some_and(|state| matches!(state.status, nervix_models::DomainStatus::Stopped));
-        let schedule_fingerprint = revision.ownership_handoff_fingerprint;
         for node in revision.nodes.values() {
             self.activate_prepared_forced_ownership_recovery_state(
-                domain,
+                &revision,
                 node,
                 local_node_id,
-                schedule_fingerprint,
                 !stopped,
             )
             .change_context_lazy(|| ExecutionBuildError::ActivateForcedRecoveryState {
@@ -377,10 +375,9 @@ impl Runtime {
             })
             .change_context_lazy(build)?;
             self.activate_prepared_ownership_handoff_state(
-                domain,
+                &revision,
                 node,
                 local_node_id,
-                schedule_fingerprint,
                 !stopped,
             )
             .change_context_lazy(|| ExecutionBuildError::ActivateHandoffState {

@@ -1167,9 +1167,9 @@ impl PersistedForcedRecoveryPreparation {
     }
 }
 
-/// The durable identity of one forced ownership recovery. Process incarnation and complete-schedule
-/// fingerprint fence the preparation that may be activated, but neither identifies whether this
-/// ownership transition already completed.
+/// The durable identity of one forced ownership recovery. Process incarnation and the fingerprint of
+/// the unit's target ownership fence the preparation that may be activated, but neither identifies
+/// whether this ownership transition already completed.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub(in crate::runtime) struct ForcedRuntimeStateRecoveryIdentity {
     operation_id: String,

@@ -160,7 +160,7 @@ impl IngestorUnits {
         domain: &DomainName,
         ingestor: &nervix_models::IngestorName,
         topology: &nervix_models::PartitionTopology,
-        existing: Option<&nervix_models::ScheduledNode>,
+        existing: Option<nervix_models::PlacedNode<'_>>,
         restored: Option<NonZeroU16>,
     ) -> Result<(), Report<RegistryError>> {
         let Self::PerTransportPartition {
@@ -197,12 +197,13 @@ impl IngestorUnits {
             return Ok(());
         }
         if let Some(existing) = existing
-            && matches!(existing.config.as_ref(), nervix_models::Model::Ingestor(model)
+            && matches!(existing.node.config.as_ref(), nervix_models::Model::Ingestor(model)
                 if model.input.instances() == Some(IngestorInstances::PerTransportPartition))
         {
-            let installed = u16::try_from(existing.units.len())
+            let installed_units = existing.placement.units.len();
+            let installed = u16::try_from(installed_units)
                 .change_context(IngestorInstancingError::InstalledPartitionUnitCount {
-                    count: existing.units.len(),
+                    count: installed_units,
                 })
                 .change_context(RegistryError::IngestorInstancing {
                     domain: domain.clone(),

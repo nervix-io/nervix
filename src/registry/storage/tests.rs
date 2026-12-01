@@ -493,14 +493,13 @@ fn synchronized_domain_schedule_persists_models_for_restart() {
         )
         .assured("the fixture topology resolves");
     let scheduled_relay = schedule
-        .nodes
-        .get(&NodeRef::new(
+        .node(&NodeRef::new(
             ModelKind::Relay,
             named::<ModelName>("notifications"),
         ))
         .expect("fixture schedule must include its materialized relay");
     assert_eq!(
-        scheduled_relay.single_unit().assigned_nodes,
+        scheduled_relay.placement.single_unit().assigned_nodes,
         [named::<ClusterNodeName>("node-1")]
     );
 

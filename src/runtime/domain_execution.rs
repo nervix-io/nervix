@@ -1538,7 +1538,7 @@ mod tests {
             clock_domain.clone(),
             paced_domain_state("paced"),
         )]));
-        let schedule = DomainSchedule::new(clock_domain.clone(), Vec::new(), Vec::new());
+        let schedule = ScheduledDomain::new(clock_domain.clone(), Vec::new(), Vec::new());
 
         let result = runtime
             .build_passive_execution_from_schedule(&clock_domain, &schedule)
@@ -1580,7 +1580,7 @@ mod tests {
             &BTreeMap::from([(clock_domain.clone(), state)]),
             &BTreeMap::new(),
         );
-        let schedule = DomainSchedule::new(clock_domain.clone(), Vec::new(), Vec::new());
+        let schedule = ScheduledDomain::new(clock_domain.clone(), Vec::new(), Vec::new());
 
         let result = runtime
             .build_passive_execution_from_schedule(&clock_domain, &schedule)
@@ -1613,7 +1613,7 @@ mod tests {
         let mut stopped = unpaced_domain_state(clock_domain.as_str());
         stopped.status = DomainStatus::Stopped;
         runtime.sync_domains(&BTreeMap::from([(clock_domain.clone(), stopped)]));
-        let schedule = DomainSchedule::new(clock_domain.clone(), Vec::new(), Vec::new());
+        let schedule = ScheduledDomain::new(clock_domain.clone(), Vec::new(), Vec::new());
 
         let execution = runtime
             .build_passive_execution_from_schedule(&clock_domain, &schedule)
@@ -1639,7 +1639,7 @@ mod tests {
         let mut stopped = unpaced_domain_state(domain.as_str());
         stopped.status = DomainStatus::Stopped;
         runtime.sync_domains(&BTreeMap::from([(domain.clone(), stopped)]));
-        let schedule = DomainSchedule::new(
+        let schedule = ScheduledDomain::new(
             domain.clone(),
             vec![
                 scheduled_model(Model::Schema(CreateSchema {
@@ -1810,7 +1810,7 @@ mod tests {
             tenant_relay("outgoing", RelayParametrization::unparametrized()),
             repartitioning_reingestor(),
         ];
-        let graph = ActiveGraph::from_scheduled_models(&DomainSchedule::new(
+        let graph = ActiveGraph::from_scheduled_models(&ScheduledDomain::new(
             domain.clone(),
             models.into_iter().map(scheduled_model),
             Vec::new(),
@@ -1886,7 +1886,7 @@ mod tests {
                 parametrization: None,
             }]),
         });
-        let graph = ActiveGraph::from_scheduled_models(&DomainSchedule::new(
+        let graph = ActiveGraph::from_scheduled_models(&ScheduledDomain::new(
             domain.clone(),
             [
                 Model::Schema(tenant_schema("payload")),
@@ -1934,7 +1934,7 @@ mod tests {
             domain.clone(),
             unpaced_domain_state(domain.as_str()),
         )]));
-        let graph = ActiveGraph::from_scheduled_models(&DomainSchedule::new(
+        let graph = ActiveGraph::from_scheduled_models(&ScheduledDomain::new(
             domain.clone(),
             [
                 Model::Schema(tenant_schema("payload")),
@@ -2000,7 +2000,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_build_rejects_a_route_its_relay_is_not_parametrized_for() {
         let domain = domain("branch_mismatch");
-        let parametrized = ScheduledNode::new(
+        let parametrized = NodeSchedule::new(
             tenant_relay(
                 "outgoing",
                 RelayParametrization::parametrized_by(named("by_tenant")),
@@ -2012,7 +2012,7 @@ mod tests {
             tenant_schema("tenant_key"),
             nervix_models::ResolvedParametrizerPartitions::ONE,
         )));
-        let schedule = DomainSchedule::new(
+        let schedule = ScheduledDomain::new(
             domain.clone(),
             vec![
                 scheduled_model(Model::Schema(tenant_schema("payload"))),
@@ -2035,7 +2035,7 @@ mod tests {
             Vec::new(),
         );
 
-        let error = ExecutionRevision::from_schedule(&schedule)
+        let error = ExecutionRevision::from_scheduled(&schedule)
             .err()
             .assured("an unparametrized route to a parametrized relay does not plan");
 

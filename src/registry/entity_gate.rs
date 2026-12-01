@@ -17,7 +17,8 @@ use ahash::HashSet;
 use meticulous::OptionExt as _;
 use nervix_models::{
     ClusterNodeName, ConcreteBranchCoverage, DomainSchedule, EntityGateTargets, ImpactGateBoundary,
-    ImpactNodeCoverage, Model, ModelKind, NodeRef, NodeUnitRef, RelayName, ScheduledNode,
+    ImpactNodeCoverage, Model, ModelKind, NodeRef, NodeUnitRef, RelayName, ScheduledDomain,
+    ScheduledNode,
 };
 
 use super::{graph::is_schedulable_model, validation::parametrization::model_parametrization};
@@ -48,8 +49,8 @@ impl EntityGatePlan {
     }
 
     pub(crate) fn for_ownership_handoff(
-        current: Option<&DomainSchedule>,
-        desired: Option<&DomainSchedule>,
+        current: Option<&ScheduledDomain>,
+        desired: Option<&ScheduledDomain>,
         moved_units: impl IntoIterator<Item = NodeUnitRef>,
     ) -> Self {
         let mut affected = BTreeSet::from_iter(moved_units);
@@ -65,17 +66,23 @@ impl EntityGatePlan {
                     continue;
                 }
                 if let (Some(before), Some(after)) =
-                    (current.nodes.get(&identity), desired.nodes.get(&identity))
-                    && before.units.keys().ne(after.units.keys())
+                    (current.node(&identity), desired.node(&identity))
+                    && before
+                        .placement
+                        .units
+                        .keys()
+                        .ne(after.placement.units.keys())
                 {
                     affected.extend(
                         before
+                            .placement
                             .units
                             .keys()
                             .map(|unit| NodeUnitRef::new(identity.clone(), *unit)),
                     );
                     affected.extend(
                         after
+                            .placement
                             .units
                             .keys()
                             .map(|unit| NodeUnitRef::new(identity.clone(), *unit)),
@@ -85,8 +92,8 @@ impl EntityGatePlan {
         }
         loop {
             let prior_len = affected.len();
-            for schedule in [current, desired].into_iter().flatten() {
-                for group in &schedule.placement_groups {
+            for scheduled in [current, desired].into_iter().flatten() {
+                for group in &scheduled.schedule.placement_groups {
                     if group.members.iter().any(|member| affected.contains(member)) {
                         affected.extend(group.members.iter().cloned());
                     }
@@ -103,9 +110,10 @@ impl EntityGatePlan {
             .into_iter()
             .collect::<Vec<_>>();
         let relays = match current {
-            Some(schedule) => {
-                ownership_handoff_relays_for_schedule(schedule, affected_entities.as_slice())
-            }
+            Some(current) => ownership_handoff_relays_for_schedule(
+                &current.schedule,
+                affected_entities.as_slice(),
+            ),
             None => Vec::new(),
         };
         Self {
@@ -227,26 +235,26 @@ pub(crate) fn ownership_handoff_relays_for_schedule(
 /// those nodes can admit work into the moved scope, hold work it must drain, or run it once the
 /// handoff activates, so no other node has anything for the gate to hold.
 pub(crate) fn ownership_handoff_gate_participants(
-    base: &DomainSchedule,
-    target: &DomainSchedule,
+    base: &ScheduledDomain,
+    target: &ScheduledDomain,
     affected_entities: &[NodeRef],
     relays: &[RelayName],
 ) -> BTreeSet<ClusterNodeName> {
     let affected = affected_entities.iter().cloned().collect::<HashSet<_>>();
     let gated_relays = relays.iter().cloned().collect::<HashSet<_>>();
     let mut participants = BTreeSet::new();
-    for schedule in [base, target] {
-        for node in schedule.nodes.values() {
-            let identity = node.identity();
+    for scheduled in [base, target] {
+        for placed in scheduled.nodes() {
+            let identity = placed.identity();
             let is_affected = affected.contains(&identity);
             let is_gated_relay = identity.kind == ModelKind::Relay
                 && gated_relays.contains(&RelayName::from(&identity.identifier));
-            let writes_gated_relay = match node.config.output_routes() {
+            let writes_gated_relay = match placed.node.config.output_routes() {
                 Some(outputs) => outputs.relays().any(|output| gated_relays.contains(output)),
                 None => false,
             };
             if is_affected || is_gated_relay || writes_gated_relay {
-                participants.extend(node.execution_nodes());
+                participants.extend(placed.execution_nodes());
             }
         }
     }
@@ -327,20 +335,19 @@ pub(in crate::registry) fn entity_input_relays(model: &Model) -> Vec<RelayName> 
 mod tests {
     use nervix_models::{
         DomainName, EndpointIngestMode, HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode,
-        IngestorEntity, IngestorInput, ModelName, PlacementGroupSchedule, ScheduledNode,
-        SchemaFingerprint,
+        IngestorEntity, IngestorInput, ModelName, NodeSchedule, PlacementGroup, SchemaFingerprint,
     };
 
     use super::*;
     use crate::registry::test_fixtures::{ingestor, ingestor_statement, junction, named, relay};
 
-    fn placed_on(model: Model, nodes: &[&str]) -> ScheduledNode {
+    fn placed_on(model: Model, nodes: &[&str]) -> NodeSchedule {
         let nodes = nodes
             .iter()
             .map(|node| named::<ClusterNodeName>(node))
             .collect::<Vec<_>>();
         let primary = nodes.first().cloned();
-        ScheduledNode::new(model, SchemaFingerprint::from_digest([1; 32])).placed_on(primary, nodes)
+        NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32])).placed_on(primary, nodes)
     }
 
     /// An HTTP endpoint ingestor writing to `into`. It runs on every node it is assigned to.
@@ -363,7 +370,7 @@ mod tests {
     /// A handoff that moves the junction `moved` from node-3 to node-4. node-1 runs the relays it
     /// reads and writes, and node-2 runs a junction of its own between relays the handoff does not
     /// touch, beside the scheduled nodes in `extra`.
-    fn bystander_handoff(extra: Vec<ScheduledNode>) -> (DomainSchedule, DomainSchedule) {
+    fn bystander_handoff(extra: Vec<NodeSchedule>) -> (ScheduledDomain, ScheduledDomain) {
         let mut nodes = vec![
             placed_on(relay("input", "event_schema"), &["node-1"]),
             placed_on(relay("output", "event_schema"), &["node-1"]),
@@ -376,17 +383,16 @@ mod tests {
             ),
         ];
         nodes.extend(extra);
-        let base = DomainSchedule::new(named::<DomainName>("default"), nodes, Vec::new());
+        let base = ScheduledDomain::new(named::<DomainName>("default"), nodes, Vec::new());
         let mut target = base.clone();
-        let moved = target
-            .nodes
-            .get_mut(&NodeRef::new(
+        target
+            .placement
+            .of_mut(&NodeRef::new(
                 ModelKind::Junction,
                 named::<ModelName>("moved"),
             ))
-            .assured("the base schedule runs the moved junction");
-        moved.single_unit_mut().primary_node = Some(named("node-4"));
-        moved.single_unit_mut().assigned_nodes = vec![named("node-4")];
+            .assured("the base schedule runs the moved junction")
+            .place_every_unit(Some(named("node-4")), vec![named("node-4")]);
         (base, target)
     }
 
@@ -397,7 +403,7 @@ mod tests {
             ModelKind::Junction,
             named::<ModelName>("moved"),
         )];
-        let relays = ownership_handoff_relays_for_schedule(&base, &moved);
+        let relays = ownership_handoff_relays_for_schedule(&base.schedule, &moved);
         assert_eq!(relays, [named::<RelayName>("input")]);
 
         let participants = ownership_handoff_gate_participants(&base, &target, &moved, &relays);
@@ -421,7 +427,7 @@ mod tests {
             ModelKind::Junction,
             named::<ModelName>("moved"),
         )];
-        let relays = ownership_handoff_relays_for_schedule(&base, &moved);
+        let relays = ownership_handoff_relays_for_schedule(&base.schedule, &moved);
         assert_eq!(relays, [named::<RelayName>("input")]);
 
         let participants = ownership_handoff_gate_participants(&base, &target, &moved, &relays);
@@ -444,34 +450,34 @@ mod tests {
             ModelKind::Ingestor,
             named::<ModelName>("shared_output_source"),
         );
-        let schedule = DomainSchedule::new(
+        let schedule = ScheduledDomain::new(
             named::<DomainName>("default"),
             [
-                ScheduledNode::new(
+                NodeSchedule::new(
                     relay("input", "event_schema"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
-                ScheduledNode::new(
+                NodeSchedule::new(
                     relay("middle", "event_schema"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
-                ScheduledNode::new(
+                NodeSchedule::new(
                     relay("output", "event_schema"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
-                ScheduledNode::new(
+                NodeSchedule::new(
                     ingestor("source", "input", "codec", "client"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
-                ScheduledNode::new(
+                NodeSchedule::new(
                     ingestor("shared_output_source", "output", "codec", "client"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
-                ScheduledNode::new(
+                NodeSchedule::new(
                     junction("changed", &["input"], "middle"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
-                ScheduledNode::new(
+                NodeSchedule::new(
                     junction("downstream", &["middle"], "output"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
@@ -480,7 +486,7 @@ mod tests {
         );
 
         let plan = EntityGatePlan::for_model_change(
-            Some(&schedule),
+            Some(&schedule.schedule),
             [
                 changed.clone(),
                 middle.clone(),
@@ -507,56 +513,54 @@ mod tests {
         let first = NodeRef::new(ModelKind::Junction, named::<ModelName>("first"));
         let second = NodeRef::new(ModelKind::Junction, named::<ModelName>("second"));
         let third = NodeRef::new(ModelKind::Junction, named::<ModelName>("third"));
-        let schedule = DomainSchedule::new(
+        let schedule = ScheduledDomain::new(
             named::<DomainName>("default"),
             [
-                ScheduledNode::new(
+                NodeSchedule::new(
                     relay("input", "event_schema"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
-                ScheduledNode::new(
+                NodeSchedule::new(
                     relay("middle", "event_schema"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
-                ScheduledNode::new(
+                NodeSchedule::new(
                     relay("output", "event_schema"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
-                ScheduledNode::new(
+                NodeSchedule::new(
                     relay("terminal", "event_schema"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
-                ScheduledNode::new(
+                NodeSchedule::new(
                     junction("first", &["input"], "middle"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
-                ScheduledNode::new(
+                NodeSchedule::new(
                     junction("second", &["middle"], "output"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
-                ScheduledNode::new(
+                NodeSchedule::new(
                     junction("third", &["output"], "terminal"),
                     SchemaFingerprint::from_digest([1; 32]),
                 ),
             ],
             vec![
-                PlacementGroupSchedule {
+                PlacementGroup {
                     members: vec![first.clone(), second.clone()]
                         .into_iter()
                         .map(|node| {
                             nervix_models::NodeUnitRef::new(node, nervix_models::Unit::SINGLE)
                         })
                         .collect(),
-                    primary_node: None,
                 },
-                PlacementGroupSchedule {
+                PlacementGroup {
                     members: vec![second.clone(), third.clone()]
                         .into_iter()
                         .map(|node| {
                             nervix_models::NodeUnitRef::new(node, nervix_models::Unit::SINGLE)
                         })
                         .collect(),
-                    primary_node: None,
                 },
             ],
         );

@@ -24,13 +24,13 @@ impl Runtime {
     pub(super) async fn forced_recovery_node_until(
         &self,
         domain: &DomainName,
-        entity: &NodeRef,
+        unit: &NodeUnitRef,
         expected: [u8; 32],
         deadline: Instant,
     ) -> OwnershipHandoffResult<ExecutionNode> {
         let installation = nervix_primitives::time::timeout_at(
             deadline,
-            self.installed_forced_recovery_node(domain, entity, expected),
+            self.installed_forced_recovery_node(domain, unit, expected),
         )
         .await;
         match installation {
@@ -38,7 +38,7 @@ impl Runtime {
             Err(_) => Err(Report::new(
                 OwnershipHandoffError::ScheduleInstallationDeadline {
                     domain: domain.clone(),
-                    node: entity.clone(),
+                    node: unit.node.clone(),
                 },
             )),
         }
@@ -50,7 +50,7 @@ impl Runtime {
     pub(super) async fn installed_forced_recovery_node(
         &self,
         domain: &DomainName,
-        entity: &NodeRef,
+        unit: &NodeUnitRef,
         expected: [u8; 32],
     ) -> OwnershipHandoffResult<ExecutionNode> {
         let mut installations = self.subscribe_domain_state();
@@ -58,8 +58,8 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             let installation = self.inner.schedule_application.lock().await;
             if self.inner.executions.contains_key(domain) {
-                self.verify_local_handoff_schedule(domain, expected)?;
-                return self.ownership_handoff_scheduled_node(domain, entity);
+                self.verify_local_handoff_schedule(domain, unit, expected)?;
+                return self.ownership_handoff_scheduled_node(domain, &unit.node);
             }
             #[cfg(feature = "testing")]
             if let Some(dispatcher) = self.inner.remote_dispatcher.load_full() {

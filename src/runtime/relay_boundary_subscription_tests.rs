@@ -12,7 +12,7 @@
 
 use super::*;
 
-fn notification_schedule(domain: &DomainName, relay: Option<bool>) -> DomainSchedule {
+fn notification_schedule(domain: &DomainName, relay: Option<bool>) -> ScheduledDomain {
     let schema = named::<SchemaName>("notification");
     let mut nodes = Vec::new();
     if let Some(sensitive) = relay {
@@ -37,7 +37,7 @@ fn notification_schedule(domain: &DomainName, relay: Option<bool>) -> DomainSche
             materialized_state: None,
         })));
     }
-    DomainSchedule::new(domain.clone(), nodes, Vec::new())
+    ScheduledDomain::new(domain.clone(), nodes, Vec::new())
 }
 
 fn notification_definition(sensitive: bool) -> RelaySubscriptionDefinition {
@@ -64,7 +64,7 @@ async fn relay_rebuilds_end_subscribers_only_when_the_relay_rows_change() {
     )]));
     let node = ClusterNodeName::parse("node-1").expect("valid name");
     let relay = named::<RelayName>("notifications");
-    let rebuild = |schedule: DomainSchedule| {
+    let rebuild = |schedule: ScheduledDomain| {
         let runtime = runtime.clone();
         let domain = domain.clone();
         let node = node.clone();

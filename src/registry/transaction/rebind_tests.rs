@@ -335,6 +335,7 @@ fn a_tls_rebinding_refreshes_the_https_listener_without_pausing_a_running_domain
                         .assured("the fixture topology resolves")
                 }),
                 ownership_moves: CanonicalImpactSet::default(),
+                depends_on: ChangeDependencies::default(),
             })
         },
     )
@@ -420,6 +421,7 @@ fn a_wasm_rebinding_reports_a_guest_state_reset_over_every_branch() {
                         .assured("the fixture topology resolves")
                 }),
                 ownership_moves: CanonicalImpactSet::default(),
+                depends_on: ChangeDependencies::default(),
             })
         },
     )

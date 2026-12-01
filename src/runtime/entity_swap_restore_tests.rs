@@ -16,10 +16,10 @@
 use std::collections::BTreeMap;
 
 use nervix_models::{
-    CreateDeduplicator, CreateGenerator, CreateReingestor, CreateRelay, CreateSchema,
-    DomainSchedule, ErrorArms, MaterializedRelayState, NodeParametrization, ParseAsType,
-    ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayParametrization, RouteParametrization,
-    SchemaField, StatePurge,
+    CreateDeduplicator, CreateGenerator, CreateReingestor, CreateRelay, CreateSchema, ErrorArms,
+    MaterializedRelayState, NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutput,
+    ProcessorOutputs, RelayParametrization, RouteParametrization, ScheduledDomain, SchemaField,
+    StatePurge,
 };
 use nonzero_ext::nonzero;
 
@@ -29,7 +29,7 @@ fn local_node() -> ClusterNodeName {
     ClusterNodeName::parse("node-1").assured("the test node is an identifier-shaped literal")
 }
 
-fn relay(name: &str, materialized_state: Option<MaterializedRelayState>) -> ScheduledNode {
+fn relay(name: &str, materialized_state: Option<MaterializedRelayState>) -> NodeSchedule {
     scheduled_model(nervix_models::Model::Relay(CreateRelay {
         labels: Default::default(),
         name: named(name),
@@ -42,7 +42,7 @@ fn relay(name: &str, materialized_state: Option<MaterializedRelayState>) -> Sche
 
 /// A deduplicator, a reingestor behind it and a generator over a materialized relay, all on
 /// relays of one schema.
-fn mixed_schedule(domain: &DomainName) -> DomainSchedule {
+fn mixed_schedule(domain: &DomainName) -> ScheduledDomain {
     let nodes = vec![
         scheduled_model(nervix_models::Model::Schema(CreateSchema {
             labels: Default::default(),
@@ -104,7 +104,7 @@ fn mixed_schedule(domain: &DomainName) -> DomainSchedule {
             }]),
         })),
     ];
-    DomainSchedule::new(domain.clone(), nodes, Vec::new())
+    ScheduledDomain::new(domain.clone(), nodes, Vec::new())
 }
 
 fn entity(kind: ModelKind, name: &str) -> NodeRef {
@@ -127,7 +127,7 @@ fn mixed_swap(
     domain: &DomainName,
     state_purges: BTreeMap<NodeRef, Vec<StatePurge>>,
 ) -> EntitySwapExecution {
-    let schedule = mixed_schedule(domain);
+    let schedule = mixed_schedule(domain).schedule;
     let entities = mixed_entities();
     let held = crate::registry::entity_pause_relays_for_schedule(&schedule, &entities);
     EntitySwapExecution {
@@ -263,7 +263,7 @@ async fn a_swap_failing_at_any_entity_puts_back_every_entity_it_replaced() {
             .inner
             .fault_injection
             .fail_entity_swaps_while_replacing_on(&local_node(), &domain, failing.clone());
-        let desired = ExecutionRevision::from_schedule(&mixed_schedule(&domain))
+        let desired = ExecutionRevision::from_scheduled(&mixed_schedule(&domain))
             .assured("the mixed fixture schedules a complete revision");
         let error = runtime
             .swap_scheduled_nodes(&domain, desired, &mixed_swap(&domain, BTreeMap::new()))
@@ -309,7 +309,7 @@ async fn a_swap_failing_at_any_entity_puts_back_every_entity_it_replaced() {
         );
     }
 
-    let desired = ExecutionRevision::from_schedule(&mixed_schedule(&domain))
+    let desired = ExecutionRevision::from_scheduled(&mixed_schedule(&domain))
         .assured("the mixed fixture schedules a complete revision");
     runtime
         .swap_scheduled_nodes(
@@ -355,7 +355,7 @@ async fn a_failed_swap_keeps_the_state_its_previous_deduplicator_reads() {
             .inner
             .fault_injection
             .fail_entity_swaps_while_replacing_on(&local_node(), &domain, failing.clone());
-        let desired = ExecutionRevision::from_schedule(&mixed_schedule(&domain))
+        let desired = ExecutionRevision::from_scheduled(&mixed_schedule(&domain))
             .assured("the mixed fixture schedules a complete revision");
         let error = runtime
             .swap_scheduled_nodes(&domain, desired, &mixed_swap(&domain, purges.clone()))
@@ -378,7 +378,7 @@ async fn a_failed_swap_keeps_the_state_its_previous_deduplicator_reads() {
         );
     }
 
-    let desired = ExecutionRevision::from_schedule(&mixed_schedule(&domain))
+    let desired = ExecutionRevision::from_scheduled(&mixed_schedule(&domain))
         .assured("the mixed fixture schedules a complete revision");
     runtime
         .swap_scheduled_nodes(&domain, desired, &mixed_swap(&domain, purges))

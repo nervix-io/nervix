@@ -26,7 +26,7 @@ use std::collections::BTreeSet;
 use ahash::{HashMap, HashMapExt as _};
 use error_stack::Report;
 use meticulous::OptionExt as _;
-use nervix_models::{DomainSchedule, ModelKind, ModelName, NodeRef};
+use nervix_models::{ModelKind, ModelName, NodeRef, ScheduledDomain};
 use petgraph::{Direction, graph::NodeIndex, visit::EdgeRef as _};
 
 use crate::registry::{error::RegistryError, graph::ActiveGraph};
@@ -140,15 +140,15 @@ impl ActiveGraph {
     }
 }
 
-/// The order `schedule`'s Models can be created in, one statement at a time.
+/// The order `scheduled`'s Models can be created in, one statement at a time.
 pub(crate) fn creation_order(
-    schedule: &DomainSchedule,
+    scheduled: &ScheduledDomain,
 ) -> Result<Vec<NodeRef>, Report<RegistryError>> {
-    let graph = ActiveGraph::from_scheduled_models(schedule)?;
+    let graph = ActiveGraph::from_scheduled_models(scheduled)?;
     match graph.creation_order() {
         Some(order) => Ok(order),
         None => Err(Report::new(RegistryError::ConfigurationCycle {
-            domain: schedule.domain.as_str().to_string(),
+            domain: scheduled.domain().as_str().to_string(),
         })),
     }
 }
@@ -158,17 +158,17 @@ mod tests {
     use std::collections::BTreeMap;
 
     use meticulous::ResultExt as _;
-    use nervix_models::{DomainName, ScheduledNode, SchemaFingerprint};
+    use nervix_models::{DomainName, NodeSchedule, SchemaFingerprint};
 
     use super::*;
     use crate::registry::test_fixtures::{example_graph_models, full_graph_batch};
 
-    fn schedule_of(domain: &DomainName, models: Vec<nervix_models::Model>) -> DomainSchedule {
-        DomainSchedule::new(
+    fn schedule_of(domain: &DomainName, models: Vec<nervix_models::Model>) -> ScheduledDomain {
+        ScheduledDomain::new(
             domain.clone(),
             models
                 .into_iter()
-                .map(|model| ScheduledNode::new(model, SchemaFingerprint::from_digest([0; 32]))),
+                .map(|model| NodeSchedule::new(model, SchemaFingerprint::from_digest([0; 32]))),
             Vec::new(),
         )
     }

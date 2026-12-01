@@ -298,6 +298,8 @@ mod tests {
             ],
         );
         let state_relay = plans
+            .scheduled
+            .schedule
             .nodes
             .get_mut(&NodeRef::new(ModelKind::Relay, named::<ModelName>("state")))
             .assured("the fixture schedules its state relay");
@@ -306,12 +308,8 @@ mod tests {
         };
         state_relay.materialized_state =
             Some(nervix_models::MaterializedRelayState::LastByTimestamp);
-        let revision = ExecutionRevision::from_schedule(&DomainSchedule::new(
-            domain,
-            plans.nodes.into_values().collect::<Vec<_>>(),
-            Vec::new(),
-        ))
-        .assured("the fixture schedule produces a complete typed revision");
+        let revision = ExecutionRevision::from_scheduled(&plans.scheduled)
+            .assured("the fixture schedule produces a complete typed revision");
         let placed = |kind, name: &str| {
             revision
                 .nodes

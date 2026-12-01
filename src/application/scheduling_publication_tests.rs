@@ -15,7 +15,7 @@ use meticulous::ResultExt as _;
 use nervix_client_wire::CommandRequest;
 #[cfg(feature = "testing")]
 use nervix_consensus::{ConsensusTestProbe, StorageBoundary};
-use nervix_models::{DomainName, DomainSchedule};
+use nervix_models::{DomainName, ScheduledDomain};
 use nervix_recovery::Discarded as _;
 
 #[cfg(feature = "testing")]
@@ -73,9 +73,8 @@ async fn schedule_publication_keeps_the_basis_it_prepared() {
     service
         .inner
         .consensus
-        .replace_domain_schedule(
-            inputs,
-            Some(DomainSchedule::new(domain.clone(), [], Vec::new())),
+        .change_domain_schedule(
+            inputs.placement_change(Some(&ScheduledDomain::new(domain.clone(), [], Vec::new()))),
             None,
         )
         .await

@@ -20,12 +20,13 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::RecordEnvelope;
 use nervix_models::{
-    AckMode, Assignment, AssignmentTarget, CodecName, CreateEmitter, EmitterInstances, EmitterName,
-    EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FlushPolicy,
-    GeneralErrorPolicy, HeaderValues, InputCollectPolicy, MaterializedStateDependency, Model,
-    ModelKind, ModelName, NodeRef, PropertyDeclaration, RelayName, ResolvedParametrization,
-    ResolvedParametrizerPartitions, RouteConstruction, ScheduledNodes, SchemaDefinition,
-    SchemaField, SchemaName, Unit, UnitKind, parse_duration_text,
+    AckMode, Assignment, AssignmentTarget, CodecName, CreateEmitter, DomainPlacement,
+    EmitterInstances, EmitterName, EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType,
+    Expression, FieldName, FlushPolicy, GeneralErrorPolicy, HeaderValues, InputCollectPolicy,
+    MaterializedStateDependency, Model, ModelKind, ModelName, NodePlacement, NodeRef,
+    PropertyDeclaration, RelayName, ResolvedParametrization, ResolvedParametrizerPartitions,
+    RouteConstruction, ScheduledNodes, SchemaDefinition, SchemaField, SchemaName, Unit, UnitKind,
+    parse_duration_text,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_vm::{
@@ -389,6 +390,7 @@ impl EmitterExecutionPlan {
     fn decide(
         emitter: &CreateEmitter,
         nodes: &ScheduledNodes,
+        placement: &NodePlacement,
         activation: &DomainActivationPlan,
     ) -> error_stack::Result<Self, EmitterExecutionPlanError> {
         let client = match emitter.connector.client() {
@@ -419,14 +421,7 @@ impl EmitterExecutionPlan {
             schema: input_schema,
             parametrization,
         } = Self::decide_inputs(emitter, activation)?;
-        let scheduled = nodes
-            .get(&NodeRef::new(ModelKind::Emitter, &emitter.name))
-            .ok_or_else(|| {
-                Report::new(EmitterExecutionPlanError::Identity {
-                    emitter: emitter.name.clone(),
-                })
-            })?;
-        let units = Self::decide_units(emitter, scheduled.units.keys(), parametrization)?;
+        let units = Self::decide_units(emitter, placement.units.keys(), parametrization)?;
         let codec = emitter.body.codec().cloned();
         let output_schema = match emitter.connector.as_ref() {
             nervix_models::EmitterEntity::Client(nervix_models::ClientEmitter::Consumer(
@@ -868,10 +863,11 @@ pub(crate) struct EmitterExecutionPlans {
 impl EmitterExecutionPlans {
     pub(crate) fn from_scheduled_nodes(
         nodes: &ScheduledNodes,
+        placement: &DomainPlacement,
         activation: &DomainActivationPlan,
     ) -> error_stack::Result<Self, EmitterExecutionPlanError> {
         let mut plans = Self::default();
-        for node in nodes.values() {
+        for (identity, node) in nodes {
             let Model::Emitter(emitter) = node.config.as_ref() else {
                 continue;
             };
@@ -880,7 +876,8 @@ impl EmitterExecutionPlans {
                     emitter: emitter.name.clone(),
                 }));
             }
-            let plan = EmitterExecutionPlan::decide(emitter, nodes, activation)?;
+            let units = placement.of(identity);
+            let plan = EmitterExecutionPlan::decide(emitter, nodes, units, activation)?;
             plans.emitters.insert(emitter.name.clone(), Arc::new(plan));
         }
         Ok(plans)

@@ -694,10 +694,10 @@ mod tests {
     use nervix_models::{
         ClientConfigEntry, ClientName, ClusterNodeName, ClusterSchedule, CodecName,
         CodecWireFormat, CreateClientMqtt, CreateCodec, CreateIngestor, CreateJsonWireSchema,
-        CreateRelay, CreateSchema, DomainConfig, DomainPace, DomainSchedule, DomainState,
-        DomainStatus, GeneralErrorPolicy, IngestorEntity, IngestorName, JsonType, ModelKind,
-        MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, ParseAsType,
-        ProcessorOutputs, RelayName, RelayParametrization, RetryPolicy, RouteParametrization,
+        CreateRelay, CreateSchema, DomainConfig, DomainPace, DomainState, DomainStatus,
+        GeneralErrorPolicy, IngestorEntity, IngestorName, JsonType, ModelKind, MqttIngestMode,
+        MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, ParseAsType, ProcessorOutputs,
+        RelayName, RelayParametrization, RetryPolicy, RouteParametrization, ScheduledDomain,
         SchemaField, SchemaName, WireSchemaField, WireSchemaName,
     };
     use nonzero_ext::nonzero;
@@ -733,7 +733,7 @@ mod tests {
         let result = runtime
             .apply_cluster_schedule(
                 &ClusterNodeName::parse("node-1").expect("valid name"),
-                &ClusterSchedule::from_iter([DomainSchedule::new(
+                &ClusterSchedule::from_iter([ScheduledDomain::new(
                     domain.clone(),
                     vec![
                         scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -892,7 +892,7 @@ mod tests {
         let client = named::<ClientName>("mqtt_main");
         let ingestor = named::<IngestorName>("mqtt_notifications");
         let node = ClusterNodeName::parse("node-1").expect("valid name");
-        let schedule = ClusterSchedule::from_iter([DomainSchedule::new(
+        let schedule = ClusterSchedule::from_iter([ScheduledDomain::new(
             domain.clone(),
             vec![
                 scheduled_model(nervix_models::Model::Schema(CreateSchema {

@@ -679,6 +679,7 @@ mod tests {
                     let unit = Unit::try_instance(index)
                         .assured("the fixture index fits the execution-unit range");
                     let scheduled = node
+                        .placement
                         .units
                         .get_mut(&unit)
                         .expect("the fixture schedules both instances");

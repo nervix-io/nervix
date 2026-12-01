@@ -428,8 +428,8 @@ impl PlannedMutations {
         true
     }
 
-    /// `current` carrying the definitions this batch writes, with every unit where `current`
-    /// placed it, or `None` when `current` does not schedule a Model the batch writes.
+    /// The Models of `current` carrying the definitions this batch writes, which leave every unit
+    /// where it is, or `None` when `current` does not schedule a Model the batch writes.
     pub(crate) fn definitions_in_place(&self, current: &DomainSchedule) -> Option<DomainSchedule> {
         let mut schedule = current.clone();
         for node in self.models_to_persist.keys() {

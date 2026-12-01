@@ -26,10 +26,11 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CreateRelay, CreateSchema,
-    DomainName, DomainNodeRef, ModelKind, NodeRef, ParseAsType, RelayName, ResolvedParametrization,
-    ResolvedStateBranchSelection, ScheduledNode, ShowRelayMaterializedState, StateBranchSelection,
-    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
-    StateInspectionPageRequest, StateInspectionPosition, StateInspectionRejection, Unit, UnitKind,
+    DomainName, DomainNodeRef, ModelKind, NodeRef, NodeSchedule, ParseAsType, RelayName,
+    ResolvedParametrization, ResolvedStateBranchSelection, ShowRelayMaterializedState,
+    StateBranchSelection, StateInspectionBranchSelection, StateInspectionCounts,
+    StateInspectionOrigin, StateInspectionPageRequest, StateInspectionPosition,
+    StateInspectionRejection, Unit, UnitKind,
 };
 use nervix_primitives::{
     sync::Mutex,
@@ -71,7 +72,7 @@ fn resume_offset(after: Option<(Option<nervix_models::BranchKeyFingerprint>, u64
 struct InspectionPlan {
     domain: DomainName,
     relay: RelayName,
-    node: ScheduledNode,
+    scheduled: NodeSchedule,
     control_revision: u64,
     schema: RowSchema,
     selection: StateInspectionBranchSelection,
@@ -94,7 +95,7 @@ impl InspectionPlan {
             relay: self.relay.clone(),
             unit,
             control_revision: self.control_revision,
-            schema: self.node.schema_fingerprint,
+            schema: self.scheduled.node.schema_fingerprint,
             selection: self.selection,
             after: None,
             max_rows: 0,
@@ -209,9 +210,10 @@ impl SessionServiceImpl {
         let maximum =
             u64::try_from(plan.limits.transfer_bytes()).assured("session byte limits fit u64");
         let mut inspection = PartitionInspection::new(partitions, charge, maximum);
-        for unit in plan.node.units.keys() {
+        for unit in plan.scheduled.placement.units.keys() {
             nervix_primitives::task::consume_budget().await;
-            let owner = inspection_owner(&plan.node, *unit, self.inner.consensus.local_node_id())?;
+            let local = self.inner.consensus.local_node_id();
+            let owner = inspection_owner(&plan.scheduled, *unit, local)?;
             let incarnation = incarnations
                 .get(&owner)
                 .copied()
@@ -275,11 +277,13 @@ impl SessionServiceImpl {
         parametrization: &ResolvedParametrization,
     ) -> CommandResult {
         let state = self.inner.consensus.current_runtime_state().await;
-        let scheduled = state.schedule.domain(domain).and_then(|domain| {
-            domain
-                .nodes
-                .get(&NodeRef::new(ModelKind::Relay, relay.name.clone()))
-        });
+        let identity = NodeRef::new(ModelKind::Relay, relay.name.clone());
+        let placed = state
+            .schedule
+            .domain(domain)
+            .and_then(|scheduled| scheduled.node(&identity));
+        let scheduled = placed.map(|placed| placed.cloned());
+        let scheduled = scheduled.as_ref();
         let settings = self.inner.runtime.state_inspection_settings();
         let deadline = Instant::now()
             .checked_add(*settings.read_timeout.value())
@@ -324,11 +328,10 @@ impl SessionServiceImpl {
         state: &ConsensusRuntimeState,
         domain: &DomainName,
         relay: &RelayName,
-        node: &ScheduledNode,
+        node: &NodeSchedule,
         deadline: Instant,
     ) -> Vec<String> {
-        let mut units = node.units.keys().copied().collect::<Vec<_>>();
-        units.sort_unstable();
+        let units = node.placement.units.keys().copied().collect::<Vec<_>>();
         let answers = Mutex::new(unanswered(&units));
         let read = timeout_at(
             deadline,
@@ -411,7 +414,7 @@ impl SessionServiceImpl {
         census: Option<&PartitionInspection>,
         unit: Unit,
     ) -> Result<StateInspectionCounts, StateInspectionRejection> {
-        let owner = inspection_owner(&plan.node, unit, self.inner.consensus.local_node_id())?;
+        let owner = inspection_owner(&plan.scheduled, unit, self.inner.consensus.local_node_id())?;
         let Some(&incarnation) = incarnations.get(&owner) else {
             return Err(StateInspectionRejection::OwnerUnavailable);
         };
@@ -454,9 +457,11 @@ impl SessionServiceImpl {
             return Err(StateInspectionRejection::NotMaterialized);
         }
         let schema = domain_schedule
+            .schedule
             .configured::<CreateSchema>(&relay.config.schema)
             .ok_or(StateInspectionRejection::NotReady)?;
         let parametrization = relay
+            .placed
             .node
             .resolved_parametrization
             .as_ref()
@@ -518,22 +523,21 @@ impl SessionServiceImpl {
         if cursor.as_ref().is_some_and(|cursor| {
             cursor.domain != *domain
                 || cursor.entity != NodeRef::new(ModelKind::Relay, name.clone())
-                || cursor.schema != relay.node.schema_fingerprint
+                || cursor.schema != relay.placed.node.schema_fingerprint
                 || cursor.control_revision != state.revision
                 || cursor.selection != selection
         }) {
             return Err(StateInspectionRejection::StaleContinuation);
         }
         if cursor.as_ref().is_some_and(|cursor| {
-            !relay.node.units.contains_key(match &cursor.position {
-                StateInspectionPosition::AfterUnit(unit)
-                | StateInspectionPosition::Rows { unit, .. } => unit,
-            })
+            let (StateInspectionPosition::AfterUnit(unit)
+            | StateInspectionPosition::Rows { unit, .. }) = &cursor.position;
+            relay.placed.placement.unit(*unit).is_none()
         }) {
             return Err(StateInspectionRejection::StaleContinuation);
         }
-        let moving_partitions = if let Some(branch) = relay.node.partition_parametrizer()
-            && let Some(epoch) = domain_schedule.partition_epochs.get(branch)
+        let moving_partitions = if let Some(branch) = relay.placed.node.partition_parametrizer()
+            && let Some(epoch) = domain_schedule.schedule.partition_epochs.get(branch)
             && epoch.transition.is_some()
         {
             Some(epoch.partitions)
@@ -543,7 +547,7 @@ impl SessionServiceImpl {
         Ok(InspectionPlan {
             domain: domain.clone(),
             relay: name.clone(),
-            node: relay.node.clone(),
+            scheduled: relay.placed.cloned(),
             control_revision: state.revision,
             schema: RowSchema {
                 fields: schema.fields.clone(),
@@ -599,13 +603,12 @@ impl SessionServiceImpl {
             CensusCapture::Short { needed } => return Ok(ReadAttempt::CensusShort { needed }),
         };
         let local = self.inner.consensus.local_node_id();
-        let mut units = plan.node.units.iter().collect::<Vec<_>>();
-        units.sort_by_key(|(unit, _)| **unit);
+        let units = &plan.scheduled.placement.units;
         let mut output = Vec::new();
         let mut counts = StateInspectionCounts::default();
         let mut fingerprint = nervix_crypto::digest::Sha256::new();
         fingerprint.update(b"nervix/state-inspection/owners");
-        fingerprint.update(plan.node.schema_fingerprint.as_digest());
+        fingerprint.update(plan.scheduled.node.schema_fingerprint.as_digest());
         let mut budget = InspectionBudget {
             rows: plan.rows,
             sections: plan.sections,
@@ -614,20 +617,20 @@ impl SessionServiceImpl {
         let mut closed = false;
         let mut more = false;
         let mut position = plan.cursor.as_ref().map(|cursor| cursor.position.clone());
-        for (unit, placement) in &units {
-            let owner = inspection_owner(&plan.node, **unit, local)?;
+        for (&unit, placement) in units {
+            let owner = inspection_owner(&plan.scheduled, unit, local)?;
             let incarnation = incarnations
                 .get(&owner)
                 .copied()
                 .ok_or(StateInspectionRejection::OwnerUnavailable)?;
             let target = ClusterNodeIdentity::new(owner.clone(), incarnation);
-            let (skip, after) = resume_position(plan.cursor.as_ref(), **unit);
+            let (skip, after) = resume_position(plan.cursor.as_ref(), unit);
             let allowed = budget.allowed_rows(closed, skip);
             let request = ReadMaterializedStatePage {
                 domain: plan.domain.clone(),
                 relay: plan.relay.clone(),
-                unit: **unit,
-                schema: plan.node.schema_fingerprint,
+                unit,
+                schema: plan.scheduled.node.schema_fingerprint,
                 control_revision: plan.control_revision,
                 selection: plan.selection,
                 after,
@@ -637,12 +640,12 @@ impl SessionServiceImpl {
             };
             let filter = partition_inspection
                 .as_ref()
-                .map(|inspection| inspection.filter(**unit))
+                .map(|inspection| inspection.filter(unit))
                 .transpose()?;
             let (descriptor, records) = self
                 .inspection_unit_page(&pages, &request, plan, filter)
                 .await?;
-            let replicas = if plan.node.config.executes_on_every_cluster_node() {
+            let replicas = if plan.scheduled.node.executes_on_every_cluster_node() {
                 Vec::new()
             } else {
                 placement
@@ -653,7 +656,7 @@ impl SessionServiceImpl {
                     .collect::<Vec<_>>()
             };
             let identity = serde_json::to_vec(&(
-                **unit,
+                unit,
                 &owner,
                 &replicas,
                 &descriptor.origin,
@@ -669,7 +672,7 @@ impl SessionServiceImpl {
             add_counts(&mut counts, descriptor.counts)?;
             if closed || skip {
                 output.push(StateInspectionUnit {
-                    unit: **unit,
+                    unit,
                     owner,
                     replicas,
                     origin: descriptor.origin,
@@ -727,7 +730,7 @@ impl SessionServiceImpl {
                 .checked_sub(returned)
                 .ok_or(StateInspectionRejection::NotReady)?;
             output.push(StateInspectionUnit {
-                unit: **unit,
+                unit,
                 owner,
                 replicas,
                 origin: descriptor.origin,
@@ -742,7 +745,7 @@ impl SessionServiceImpl {
                     position
                 } else {
                     Some(StateInspectionPosition::Rows {
-                        unit: **unit,
+                        unit,
                         branch: last_branch,
                         offset: resume_offset(after)
                             .checked_add(
@@ -752,7 +755,7 @@ impl SessionServiceImpl {
                     })
                 };
             } else {
-                position = Some(StateInspectionPosition::AfterUnit(**unit));
+                position = Some(StateInspectionPosition::AfterUnit(unit));
             }
         }
         if more && budget.rows == plan.rows {
@@ -771,7 +774,7 @@ impl SessionServiceImpl {
                 StateInspectionCursor {
                     domain: plan.domain.clone(),
                     entity: NodeRef::new(ModelKind::Relay, plan.relay.clone()),
-                    schema: plan.node.schema_fingerprint,
+                    schema: plan.scheduled.node.schema_fingerprint,
                     control_revision: plan.control_revision,
                     generations,
                     selection: plan.selection,
@@ -943,10 +946,10 @@ impl SessionServiceImpl {
         if relay.config.materialized_state.is_none() {
             return Err(StateInspectionRejection::NotMaterialized);
         }
-        if relay.node.schema_fingerprint != request.schema {
+        if relay.placed.node.schema_fingerprint != request.schema {
             return Err(StateInspectionRejection::StaleContinuation);
         }
-        if !relay.node.unit_executes_on(request.unit, local.node_id()) {
+        if !relay.placed.unit_executes_on(request.unit, local.node_id()) {
             return Err(StateInspectionRejection::OwnerUnavailable);
         }
         let settings = self.inner.runtime.state_inspection_settings();

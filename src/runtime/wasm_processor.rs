@@ -1423,7 +1423,7 @@ mod tests {
             "a module the node already compiled must not be compiled again"
         );
 
-        let mut scheduled = ScheduledNode::new(
+        let scheduled = NodeSchedule::new(
             nervix_models::Model::WasmProcessor(nervix_models::CreateWasmProcessor {
                 labels: Default::default(),
                 name: nervix_models::WasmProcessorName::parse("sessionizer")
@@ -1450,9 +1450,8 @@ mod tests {
                 materialized_state: Vec::new(),
             }),
             SchemaFingerprint::from_digest([7; 32]),
-        );
-        scheduled.single_unit_mut().primary_node = Some(local_node.clone());
-        scheduled.single_unit_mut().assigned_nodes = vec![local_node.clone()];
+        )
+        .placed_on(Some(local_node.clone()), vec![local_node.clone()]);
         let schema = nervix_models::SchemaName::parse("session_event").expect("valid schema name");
         let schema_node =
             scheduled_model(nervix_models::Model::Schema(nervix_models::CreateSchema {
@@ -1478,7 +1477,7 @@ mod tests {
         let mut assigned = ClusterSchedule::default();
         assigned.domains.insert(
             domain.clone(),
-            DomainSchedule::new(
+            ScheduledDomain::new(
                 domain.clone(),
                 [
                     schema_node,
