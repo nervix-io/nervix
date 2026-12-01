@@ -4332,6 +4332,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/prometheus/src/query/__fuzz__/query__tests__bolero_prometheus_query_plan_preserves_the_rendered_configuration/corpus"
+domain_version = 1
+features = []
+id = "prometheus-query-plan"
+invariant = "The Prometheus query plan converts a rendered HTTP or HTTPS configuration to a typed API root and keeps its credentials, authority and path prefix, the exact PromQL, the response byte bound and the HTTP options. Decoding the instant-query URL recovers the API root and the original query."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector-prometheus"
+random_iterations = 256
+source = "crates/connectors/prometheus/src/query/mod.rs"
+test = "query::tests::bolero_prometheus_query_plan_preserves_the_rendered_configuration"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/postgres/src/table/__fuzz__/table__tests__bolero_measured_inserts_are_the_statement_and_arrays_the_driver_encodes/corpus"
 domain_version = 1
 features = []

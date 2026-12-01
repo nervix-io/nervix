@@ -1268,7 +1268,8 @@ Pulsar input retirement reports `RuntimeError::RetireIngestorEntity` above the c
 `PulsarTopicIngestorError::RemoveSubscription`, which names the subscription and its qualified topic.
 Beneath it is the step that failed: the client's connection failure, `JoinSubscription` or
 `Unsubscribe` above the driver's `pulsar::Error`, which keeps a refusal's server error and reason,
-or `RemovalDeadline` with the connection budget it exceeded. A client whose configuration does not
+or `RemovalDeadline` with the connection budget it exceeded, also when a removal the broker refused
+has no time left to try again. A client whose configuration does not
 resolve keeps `IngestorConnectorStartError::ClientConfiguration` beneath the retirement context instead. Each
 report is rendered once into runtime error events and never fails the drop or replacement.
 Comparing a replacement's subscription retains URL parse causes beneath `PulsarTopicIngestorError::ClientConfig`,
@@ -2309,6 +2310,18 @@ message after `FILTER WHERE` and before event-time selection, and the message na
 The host keeps the rejected row's source metadata and ACK attached while each output route's arms
 handle it. Accepted rows from the same decoded group continue through their normal
 routes.
+
+The registry validates every list of error arms before the commit of every change of its domain's
+Models, so a change of the arms, of their node, or of a relay or schema they read or send to is
+refused when it would leave an arm that cannot run. An arm no error reaches is
+`RegistryError::UnreachableErrorArm`. A `WHERE` that is no condition over the scopes of its arm, and
+a `SEND TO` whose `SET` constructs no record of its relay, are `RegistryError::InvalidErrorArm`,
+which names the node, the route (for an emitter, the input relay whose rows the arm reads), the
+arm's position, and the `WHERE` or the error relay, with the cause beneath it. A `SET` that leaves
+required fields of the relay's schema unset is refused with `UnsetErrorRecordFields`, which names
+the schema and every such field in the schema's order; the other causes are the VM's own refusals.
+A record starts empty, so a field read before its assignment may be null, and a required field that
+would take it is refused as any value that may be null is.
 
 Before a domain execution or replacement becomes active, the registry plans every list of error
 arms: it resolves the schemas each list's programs read, the destination, parametrization and flush

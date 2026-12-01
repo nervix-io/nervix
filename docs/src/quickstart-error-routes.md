@@ -13,7 +13,9 @@ record arrives with `quantity` of zero.
 ## The Dead-Letter Model
 
 An error arm constructs an ordinary record on an ordinary relay. Fields taken from
-`partial_output` must be `OPTIONAL` — the failed operation may not have produced them:
+`partial_output` must be `OPTIONAL` — the failed operation may not have produced them. The other
+fields here are required, so the arm has to set each of them: Nervix refuses a statement whose arm
+leaves a required field unset.
 
 ```plexus
 BEGIN;

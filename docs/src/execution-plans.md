@@ -603,6 +603,15 @@ subscription. An unchanged subscription is retained even when the replacement de
 `PROVISIONED`; replacing its routes, codec, mode, type or instance count does not remove its
 backlog.
 
+A rebuild retires every input at once, before it removes the preceding execution, and waits for the
+brokers that do not answer no longer than one removal needs: the driver's ten-second connection
+timeout for Pulsar, and one connection's five-second budget for MQTT. The cluster's wait for a node
+to apply a revision is the node unavailability timeout plus the runtime readiness propagation bound,
+40 seconds by default, and it ends the domain's pause when it runs out, even on a node whose
+preceding execution is still installed. So the retirements of one rebuild must never add up. An
+entity swap retires its inputs one after another, once nothing else of it can fail, with its holds
+engaged.
+
 The emitter plan pairs its ordered relay inputs with one typed emitter and its applicable client,
 codec, expression, flush, batching, and error contracts. A native `TO CLIENT` emitter has no
 external client or codec. Its plan carries the exact output schema, acknowledging sequential or

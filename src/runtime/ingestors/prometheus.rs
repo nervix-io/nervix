@@ -12,6 +12,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use error_stack::ResultExt as _;
 use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
 use nervix_connector_prometheus::{PrometheusQueryIngestor, PrometheusQueryIngestorPlan};
 use nervix_models::DomainClockPeriod;
@@ -40,15 +41,16 @@ impl IngestorComposition for PrometheusQueryIngestorStartPlan {
 
     async fn connector_plan(
         self,
-        _unit: &ComposedUnit<'_>,
+        unit: &ComposedUnit<'_>,
         client: ResolvedClientConfig,
         _host: &IngestorHost,
     ) -> error_stack::Result<PrometheusQueryIngestorPlan, IngestorStartError> {
-        Ok(PrometheusQueryIngestorPlan {
-            config: client.entries,
-            query: self.query,
-            max_body_size: self.max_body_size,
-        })
+        PrometheusQueryIngestorPlan::from_rendered_config(
+            client.entries,
+            self.query,
+            self.max_body_size,
+        )
+        .change_context_lazy(|| unit.ingestor.initialize_failure())
     }
 }
 

@@ -2043,6 +2043,12 @@ The host runs four ingestor loop families, with a listener using the broker loop
 | Request scoped | Bind endpoint routes to request intake, admit and dispatch each request there, replay retained quiesce work, then unbind on close. | The endpoint ingestor has no polling transport or broker position. |
 | Client batches | Keep the producers of one client ingestor, admit their batches one at a time through one admission worker per execution, give each admitted batch one ACK root, and answer each batch with its outcome. | There is no ingestor connector: producers submit Arrow IPC batches through the session protocol. |
 
+The host hands a plan prepared for one instance to `IngestorConnector::open_owned`. A connector
+can move the parts it needs for the instance's lifetime out of the plan. The host uses
+`IngestorConnector::open` when several instances share the plan. The Prometheus query plan carries the
+validated API root and the query into the paced ingestor. The HTTP client takes its resolver and
+outward TLS policy from `IngestorHost` when it opens.
+
 The broker, paced and request-scoped loops each drain what their instance's quiesce buffer
 retained once the ingestor resumes, oldest first. A retained payload stays in its buffer, counted
 with its bytes, until its messages enter their ingest group, and the buffer hands out nothing
@@ -2648,10 +2654,29 @@ ten-second connection timeout encloses the whole removal: connecting, joining an
 Every failure, whether of resolution, connection, join, unsubscribe or the deadline, is rendered
 once into runtime error events and never fails the drop or replacement. If resolving or comparing
 the replacement fails, removal is skipped and the uncertainty is reported; normal replacement
-startup still owns validation of its client. A node removes the subscriptions a
-revision retires one at a time, within its application of that revision, so the command that
-dropped them completes once every removal has ended, and an unreachable broker delays it by up to
-the timeout for each subscription.
+startup still owns validation of its client.
+
+A node applies a revision once every removal it retires has ended. A drop removes the subscriptions
+of the ingestors it drops one at a time, so an unreachable broker delays the drop by up to the
+timeout for each. A rebuild removes every subscription it retires at once. The preceding execution
+stays installed while it does, and the cluster waits only a limited time for a node to apply a
+revision, so the removals must not add up: however many ingestors a rebuild retires, it waits for
+brokers that do not answer no longer than one removal, the driver's ten-second connection timeout.
+An entity swap retires its inputs one after another.
+
+Several ingestors may own one subscription. Their removals run at once like every other, and the
+broker refuses to unsubscribe while another consumer is connected to the subscription. A removal the
+broker refuses for that tries once more, one after another, when every other removal of the
+subscription has ended. The broker itself says who else is connected, so this does not depend on the
+address each ingestor was given: one broker cluster answers at several addresses, and a node cannot
+tell which of them name the same one.
+
+Nothing waits for another removal before the broker has refused it. A broker that does not answer, or
+stops answering after the connection, therefore holds up only the removal it was asked for, also when
+another cluster has a subscription of the same topic and name. A removal the broker refused waits for
+the others, and that wait counts toward its own time: one whose time is over by then ends with
+`RemovalDeadline`. A lone removal the broker refuses, because someone else is connected, is reported
+at once.
 
 Opening an owned subscription joins it. A provisioned subscription is joined by the instance's
 first resume instead, because a failed open ends the domain's execution start while a failed resume
