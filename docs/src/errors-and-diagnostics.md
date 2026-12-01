@@ -1146,14 +1146,19 @@ refuses an address that asks for TLS without verification when a connection is o
 ingestor keeps these beneath `RedisPubSubIngestorError::Client` and `IngestorError::Open` while it
 opens, and beneath `RedisPubSubIngestorError::Connect` and `IngestorError::Resume` while it connects.
 The command pool takes its resolver from the node when its host opens it, and a node that runs without
-one fails the open with `RedisClientError::MissingNodeResolver` above the host handle's
-`HostServiceError::DnsNotInstalled`. A failure of the pool's open sits beneath the client the node
-could not open (`SharedClientError::Open`) and attaches its deepest cause, so `DESCRIBE EMITTER` shows
-the reason `DESCRIBE INGESTOR` shows for the same client. `bb8` hands a waiting checkout no failure of
-a connection it opens later, so a publish that ends without one keeps the checkout's `DeadlineElapsed`
-beneath `EmitterWriteError::Publish` for the emitter host to retry. No caller waits on the connections
-a pool opens to restore its `POOL SIZE MIN`, so the pool itself is the only witness of a restoration
-that fails: it reports `PoolMinimumError::NotRestored`, naming the minimum, above the checkout's
+one fails the open with `RedisCommandPoolError::MissingNodeResolver` above the host handle's
+`HostServiceError::DnsNotInstalled`. The same pool error type owns `CommandSetup` and `CommandCheck`,
+which retain the Redis driver's cause when it refuses setup or returns a failed checkout `PING`.
+The pool puts failures shared with the ingestor beneath `RedisCommandPoolError::Client` when it
+opens the client and `RedisCommandPoolError::Connection` when it dials. Both entities keep
+`RedisClientError::MissingConfig { key: "addr" }` for a missing address. The node wraps a pool open
+failure with the client it could not open (`SharedClientError::Open`) and attaches its deepest cause,
+so `DESCRIBE EMITTER` shows the reason `DESCRIBE INGESTOR` shows for the same client. A checkout waits
+within its own deadline while `bb8` opens connections in the background. A timeout can report a new
+authentication or permission refusal if the pool has no established connection. Other timeouts keep
+the checkout's `DeadlineElapsed` beneath `EmitterWriteError::Publish` for the emitter host to retry.
+The pool replenishes `POOL SIZE MIN` in the background. When restoration fails, the pool
+reports `PoolMinimumError::NotRestored`, naming the minimum, above the checkout's
 `DeadlineElapsed` for `connect_timeout_ms`, at `debug`, and tries again. A refused address, failed TLS
 name check or failed Redis protocol setup is a connection failure: none rejects an input message or
 changes Redis Pub/Sub's server-acceptance boundary for `PUBLISH`.
@@ -1167,9 +1172,14 @@ failures beneath `IngestorError::Open`, before a subscription is established, no
 A Redis client's command-pool lifetimes, `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, are
 refused at `CREATE CLIENT` unless they are positive, schedulable whole milliseconds. The pool reads
 them from the client's effective entries and checks them again: an invalid value fails opening the
-pool with `RedisClientError::InvalidPoolLifetime`, naming the key above the schema's
+pool with `RedisCommandPoolError::InvalidPoolLifetime`, naming the key above the schema's
 `ClientConfigSchemaError::InvalidValue`, which the node keeps, typed, beneath the client it could
 not open (`SharedClientError::Open`). It is a configuration failure, not a record rejection.
+
+When a `PUBLISH` reply leaves a record unresolved, the emitter keeps the typed `RedisError` beneath
+`EmitterWriteError::Publish` or `Misconfigured`. The report carries any code Redis gave the reply,
+such as `NOPERM`, and the message that `DESCRIBE EMITTER` displays. Ingestor and emitter diagnostic
+labels use the declared connector name `REDIS`.
 
 A Postgres client's pool keys are refused at `CREATE CLIENT` unless `pool_acquire_timeout_ms`,
 `pool_idle_timeout_ms` and `pool_max_lifetime_ms` are positive, schedulable whole milliseconds and
