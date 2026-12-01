@@ -2427,6 +2427,10 @@ asynchronous DNS resolver on initial subscribe and every resume after a disconne
 consume a pooled command connection. DNS and connection failures follow the ingestor's
 [retry cadence](#retry-cadence); Redis Pub/Sub does not replay messages missed while disconnected.
 
+When Redis refuses a login or subscription with `NOAUTH`, `WRONGPASS` or `NOPERM`,
+`DESCRIBE INGESTOR` shows the refusal under `misconfigured`. The ingestor waits its maximum
+reconnect interval before trying again.
+
 The subscription and an emitter's command connections of one client reach the server the same way.
 For `rediss://`, or `valkeys://`, TLS verifies the original hostname and negotiates only the
 algorithms the cluster's [outward TLS policy](cryptography.md#outward-tls-policy) allows when the

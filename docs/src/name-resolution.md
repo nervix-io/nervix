@@ -57,13 +57,14 @@ port and a time budget, and receives addresses or a typed failure.
 | The server, as composition root | Loading the node's resolver once, in its startup preflight, from the node's DNS options, and handing clones to the runtime, the interconnect, and the node's own trace exporter |
 | `nervix-interconnect` | When and where a peer endpoint is resolved, the TLS and HTTP/2 identity of the connection, and peer failure classification |
 | `nervix-connector` | The shared HTTP client configuration that installs the resolver on the Reqwest clients of HTTP polling, Prometheus, Sentry and OTEL HTTP |
-| Each connector crate | Installing the resolver its typed plan carries at its driver's hook, or resolving and dialling itself; its TLS, framing, protocol handshake, and the error it reports |
+| Each connector crate | Installing the resolver it takes from its host handle at its driver's hook, or resolving and dialling itself; its TLS, framing, protocol handshake, and the error it reports |
 | The host data plane | Retry, acknowledgement, intake, quiesce and shutdown decisions around a connection that could not be opened |
 | `nervix-client-core` | The native session client's resolver and the Tonic connector that dials through it |
 
-Connector crates receive the resolver as a value in their typed ingestor or emitter plan, so a connector
-never loads configuration or chooses a resolver itself, and the registry, which names no connector
-crate, never sees DNS at all. The interconnect receives it wrapped in its `PeerResolver`, the one
+Connector crates take the resolver from their
+[host handle](./connector-contract.md#host-handles-and-declared-services), so a connector never
+loads configuration or chooses a resolver itself, and the registry, which names no connector crate,
+never sees DNS at all. The interconnect receives it wrapped in its `PeerResolver`, the one
 seam where the Turmoil build substitutes simulated names, as
 [Build Modes](#build-modes-and-the-simulation-boundary) describes.
 
@@ -683,8 +684,8 @@ Nervix does not guarantee:
   cache or bounds.
 - Authenticated or encrypted DNS.
 - That HTTP polling, Prometheus, Sentry, OTEL and Iceberg name the lookup failure in their
-  diagnostics. HTTP polling names it today, among the transport causes it keeps beneath its
-  failure, but no scenario holds it to that.
+  diagnostics. HTTP polling and Prometheus name it today, among the transport causes they keep
+  beneath their failures, but no scenario holds them to that.
 - That an established connection follows a changed answer before its owner ends it.
 
 ## Operator Diagnostics
@@ -713,8 +714,8 @@ describes.
 | Where | What shows the failure |
 | --- | --- |
 | RabbitMQ, Redis, MQTT, Syslog, WebSocket, ClickHouse and SQS, and the HTTP request emitter | `DESCRIBE INGESTOR` or `DESCRIBE EMITTER` shows the lookup failure on its `transient error:` line, with the host and the reason, such as `resolving 'rabbitmq.example.internal' failed: the name does not exist`. An SQS ingestor looks its queue up when an instance resumes, and shows a lookup failure there on the same line |
-| HTTP polling | `DESCRIBE INGESTOR` shows the failed request on its `transient error:` line, with the transport's causes beneath it and the lookup failure among them, such as `failed to read from http ingestor: failed to send HTTP ingestor request: error sending request: client error (Connect): dns error: error resolving DNS: resolving 'api.example.internal' failed: the name does not exist` |
-| Prometheus, Sentry, OTEL and Iceberg | `DESCRIBE INGESTOR` or `DESCRIBE EMITTER` reports the failed request, export or catalog call, such as `OTEL gRPC export ended without an answer from the receiver`, without the lookup failure beneath it |
+| HTTP polling and Prometheus | `DESCRIBE INGESTOR` shows the failed request or query on its `transient error:` line, with the transport's causes beneath it and the lookup failure among them, such as `failed to read from http ingestor: failed to send HTTP ingestor request: error sending request: client error (Connect): dns error: error resolving DNS: resolving 'api.example.internal' failed: the name does not exist` |
+| Sentry, OTEL and Iceberg | `DESCRIBE EMITTER` reports the failed request, export or catalog call, such as `OTEL gRPC export ended without an answer from the receiver`, without the lookup failure beneath it |
 | The interconnect | `nervix_interconnect_connection_failures_total{reason="resolution"}` counts failed pool connection attempts by pool class, and each attempt is logged at `debug` as `interconnect pool connection failed` with the peer's node, endpoint, pool class and slot and an error reading `resolving <endpoint> failed: <reason>` |
 | Node startup | A recovered Raft member that does not resolve is logged at `warn` as `could not resolve a recovered Raft peer for gossip`; with recovered peer endpoints, an unresolved configured bootstrap host is logged at `warn` as `could not resolve the configured bootstrap host for gossip` and skipped. An own endpoint, or a bootstrap endpoint needed for first contact, fails startup as `failed to start cluster membership` |
 | The CLI | The command fails with `failed to connect to server` and prints its causes, the last of which is the lookup failure, such as `resolving 'nervix.example.internal' failed: the name does not exist` |
