@@ -421,3 +421,189 @@ async fn a_late_unit_adopts_the_canonical_cut_after_a_plain_resume() {
     assert_eq!(fixture.states[1].read().next_offset("events", 1), Some(41));
     fixture.runtime.shutdown().await;
 }
+
+/// How long a test waits for work that nothing it left held can keep from finishing.
+const PROGRESS: Duration = Duration::from_secs(20);
+
+/// Three instances whose explicit start instance one selected, so that instance two has yet to
+/// adopt the seed the first instance keeps for it.
+async fn fixture_with_a_pending_seed() -> Fixture {
+    let fixture = Fixture::new(3).await;
+    let starts = [4, 7, 9]
+        .into_iter()
+        .enumerate()
+        .map(|(partition, offset)| DomainOffsetPosition {
+            topic: "events".to_owned(),
+            partition: i32::try_from(partition).assured("the fixture has three partitions"),
+            offset,
+        })
+        .collect::<Vec<_>>();
+    fixture
+        .runtime
+        .propose_kafka_start(&fixture.states[1], 7, starts)
+        .await
+        .assured("a nonzero instance selects the first cut");
+    fixture
+}
+
+/// The node every instance of the fixture runs on.
+fn local_node() -> ClusterNodeName {
+    ClusterNodeName::parse("node-1").assured("the loopback node has a valid name")
+}
+
+/// A node that fetches a checkpoint it holds itself describes it within the share its caller holds.
+/// A class full but for that share never makes the fetch wait beside it, where what the fetch waits
+/// for can be what another such fetch holds.
+#[nervix_primitives::test]
+async fn a_checkpoint_this_node_holds_is_fetched_within_the_share_its_caller_holds() {
+    let fixture = fixture_with_a_pending_seed().await;
+    let placement = fixture.states[1].placement().clone();
+    let stored = fixture
+        .runtime
+        .stored_runtime_state_snapshot(&placement)
+        .assured("the native checkpoint reads")
+        .assured("the instance persisted its start");
+    let descriptor = fixture
+        .runtime
+        .describe_state_checkpoint(&placement, stored.clone())
+        .await
+        .assured("a small checkpoint is described");
+    let executor = fixture.runtime.inner.executor.clone();
+    let class = MemoryClass::RestoreMetadata;
+    let share = executor
+        .reserve_allowance(class, descriptor.length)
+        .await
+        .assured("an untouched class grants the fetch its share");
+    let held = executor
+        .try_reserve(class, executor.memory(class).available_bytes())
+        .assured("the test holds the class but the fetch's share");
+
+    let (fetched, charge) = nervix_primitives::time::timeout(
+        PROGRESS,
+        fixture.runtime.fetch_state_checkpoint_charged(
+            &share,
+            &local_node(),
+            &placement,
+            &descriptor,
+            StateCheckpointRead::HandoffCapture,
+        ),
+    )
+    .await
+    .expect("the fetch draws the checkpoint from its share instead of waiting beside it")
+    .assured("the stored checkpoint is fetched");
+
+    assert_eq!(fetched.lsm, stored.lsm);
+    assert_eq!(fetched.payload, stored.payload);
+    assert_eq!(charge.bytes(), descriptor.length);
+    drop((charge, share, held));
+    assert_eq!(executor.memory(class).reserved_bytes, 0);
+    fixture.runtime.shutdown().await;
+}
+
+/// A seed this node keeps for one of its own instances is captured, like the checkpoint it becomes,
+/// within the share the instance holds for it.
+#[nervix_primitives::test]
+async fn a_seed_this_node_keeps_is_captured_within_the_share_its_instance_holds() {
+    let fixture = fixture_with_a_pending_seed().await;
+    let root = fixture.states[0].placement().clone();
+    let selection = IngestorUnitSelection {
+        unit: fixture.states[2].placement().unit,
+        count: std::num::NonZeroU64::new(3).assured("the fixture has three instances"),
+    };
+    let seed = fixture
+        .runtime
+        .kafka_start_seed_checkpoint(&fixture.runtime.inner.executor, &root, 7, selection)
+        .await
+        .assured("the first instance keeps the seed");
+    let descriptor = fixture
+        .runtime
+        .describe_state_checkpoint(&root, seed)
+        .await
+        .assured("a small seed is described");
+    let executor = fixture.runtime.inner.executor.clone();
+    let class = MemoryClass::RestoreMetadata;
+    let share = executor
+        .reserve_allowance(class, 1024 * 1024)
+        .await
+        .assured("an untouched class grants the instance its share");
+    let held = executor
+        .try_reserve(class, executor.memory(class).available_bytes())
+        .assured("the test holds the class but the instance's share");
+
+    let (fetched, charge) = nervix_primitives::time::timeout(
+        PROGRESS,
+        fixture.runtime.fetch_state_checkpoint_charged(
+            &share,
+            &local_node(),
+            &root,
+            &descriptor,
+            StateCheckpointRead::KafkaStartSeed {
+                generation: 7,
+                selection,
+            },
+        ),
+    )
+    .await
+    .expect("the seed is captured from the share instead of waiting beside it")
+    .assured("the seed is fetched");
+
+    assert_eq!(
+        u64::try_from(fetched.payload.len()).ok(),
+        Some(descriptor.length)
+    );
+    drop((charge, share, held));
+    assert_eq!(executor.memory(class).reserved_bytes, 0);
+    fixture.runtime.shutdown().await;
+}
+
+/// An instance that adopts a seed its own node keeps takes the capture, the copy and the decoding
+/// from one share it waits for while it holds nothing. A class with room for the capture alone never
+/// makes it wait for the capture beside a share it already holds.
+#[nervix_primitives::test]
+async fn a_seed_this_node_keeps_is_adopted_with_room_for_its_capture_alone() {
+    let fixture = fixture_with_a_pending_seed().await;
+    let captured = fixture.states[0]
+        .read()
+        .capture_after(None)
+        .assured("an unfiltered capture always retains the table");
+    let (encoded, scratch) = captured
+        .bounds()
+        .assured("the small table's encoding is bounded");
+    let capture = encoded
+        .checked_mul(3)
+        .assured("the small table's encoding fits 64 bits")
+        .checked_add(scratch)
+        .assured("the small table's capture fits 64 bits");
+    drop(captured);
+    let executor = fixture.runtime.inner.executor.clone();
+    let class = MemoryClass::RestoreMetadata;
+    let available = executor.memory(class).available_bytes();
+    let held = executor
+        .try_reserve(
+            class,
+            available
+                .checked_sub(capture)
+                .assured("the default class holds more than one capture"),
+        )
+        .assured("the test leaves room for one capture");
+
+    nervix_primitives::time::timeout(
+        PROGRESS,
+        fixture
+            .runtime
+            .synchronize_kafka_start(&fixture.states[2], 7),
+    )
+    .await
+    .expect("the instance never waits beside the share it holds")
+    .assured("the instance adopts the seed its node keeps");
+
+    assert_eq!(
+        fixture.states[2].read().applied_start_generation(),
+        Some(7),
+        "the instance applied the selected start"
+    );
+    assert_eq!(fixture.states[2].read().next_offset("events", 2), Some(9));
+    drop(held);
+    assert_eq!(executor.memory(class).reserved_bytes, 0);
+    fixture.runtime.shutdown().await;
+}

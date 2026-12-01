@@ -35,6 +35,8 @@ mod materialized_sections;
 mod native_metadata_sections;
 pub(in crate::application) mod restore_storage;
 pub(in crate::application) mod retained;
+#[cfg(all(test, feature = "testing"))]
+mod staging_tests;
 mod state_sections;
 mod stored_materialized_sections;
 
@@ -1314,6 +1316,7 @@ impl SessionServiceImpl {
             .await
             .change_context_lazy(|| resource_unavailable_error(id))?;
         let mut digester = SectionDigester::new();
+        connector.flush().await?;
         loop {
             nervix_primitives::task::consume_budget().await;
             let chunk = reader
@@ -1346,6 +1349,7 @@ impl SessionServiceImpl {
             .await
             .change_context(BackupError::Staging)?;
         let mut digest = SectionDigester::new();
+        connector.flush().await?;
         while let Some(chunk) = reader
             .next_chunk(
                 self.inner
@@ -1632,7 +1636,9 @@ impl StagingEmitter {
         Ok(())
     }
 
-    /// Writes a chunk the caller already holds under a charge, after what is buffered.
+    /// Writes a chunk the caller already holds under a charge, after what is buffered. A caller
+    /// flushes what is buffered before it holds its first chunk, so this never waits for room for
+    /// buffered bytes while the chunk holds part of the class.
     async fn write_charged(&mut self, chunk: ChargedBytes) -> error_stack::Result<(), BackupError> {
         self.flush().await?;
         self.writer
@@ -1641,6 +1647,7 @@ impl StagingEmitter {
             .change_context(BackupError::Staging)
     }
 
+    /// Writes what is buffered, which waits for its room in the bulk class.
     async fn flush(&mut self) -> error_stack::Result<(), BackupError> {
         if self.buffer.is_empty() {
             return Ok(());
