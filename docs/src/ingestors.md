@@ -880,8 +880,8 @@ HTTP headers.
 Some ingestors receive transport metadata alongside the decoded payload body. They expose it through two functions:
 
 - `read_header(name)` returns the first value as an optional `STRING`, or `NULL` when the header is absent
-- `read_headers(name)` returns every value in transport order as required `LIST<STRING>`, or an
-  empty list when the header is absent
+- `read_headers(name)` returns a required `LIST<STRING>` in the order the connector's header model
+  keeps the values, or an empty list when the header is absent
 
 The `name` argument can be any expression that returns `STRING`. Both functions are available in top-level `FILTER WHERE` and in per-route `SET` / `WHERE` expressions for these ingestors:
 
@@ -2219,10 +2219,11 @@ its message wherever the ingestor's route programs or its `TIMESTAMP AT` read `m
 with class `validation` and operation `admit`, and refuses nothing in an ingestor that reads none.
 
 `read_header` and `read_headers` read the AMQP header table, separately from these basic properties.
-The declared model is `sorted_by_name` with exact names: one value per name, visited in ascending
-byte order, with case-sensitive lookup. It does not preserve publisher insertion order or repeated
-entries of the same name. Copy a header or metadata value into a schema field when downstream
-processing needs it; neither is carried through a relay automatically.
+`DESCRIBE INGESTOR` shows `sorted_by_name` with exact names. The table keeps one value per name and
+orders the names by their bytes. For example, `tenant` comes before `zone` even if the publisher
+wrote `zone` first. `read_headers("Tenant")` returns a one-element list if `Tenant` is present and
+an empty list if only `tenant` is present. Copy a header or metadata value into a schema field
+when downstream processing needs it.
 
 #### Consumption and settlement
 
@@ -2263,14 +2264,26 @@ cannot overtake downstream work from that connection.
 A payload its codec refuses is consumed and acknowledged, and its decode rejection follows
 `ON GENERAL ERROR`; see [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
+#### Queue verification and broker errors
+
+Nervix verifies the queue by starting a consumer on the configured name. The broker's answer to
+that request also tells Nervix whether the queue exists and the client may consume from it.
+Provision the queue outside Nervix. See [verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities).
+
+The queue ingestor treats reply codes `403 ACCESS_REFUSED` and `404 NOT_FOUND` as setup problems.
+For example, if the broker refuses the login or denies read access to the queue, `DESCRIBE INGESTOR`
+shows the refusal on its `misconfigured:` line. If the queue is missing, for example after it
+expired, it shows
+`RabbitMQ queue '<name>' does not exist` on that line. The instance waits the longest delay in its
+retry cadence before each new attempt, starting with the first failure. A failure such as a lost
+connection, an expired deadline or an unclassified reply is transient and uses the ordinary
+schedule. See [retry cadence](#retry-cadence).
+
 #### Suspension and reconnects
 
 Suspension cancels the consumer and RabbitMQ requeues unacknowledged in-flight deliveries. Other
 consumers on the same queue continue. Queue length, message TTL, overflow, and auto-expiry policies
-remain in force. Nervix never creates a queue. While the broker has none of the configured name,
-because it was never provisioned or auto-expiry deleted it, `DESCRIBE INGESTOR` shows
-`RabbitMQ queue '<name>' does not exist` on its `misconfigured:` line, and the instance tries again
-after the longest wait of its [retry cadence](#retry-cadence) until the operator provisions it.
+remain in force.
 
 A connection that closes while an acknowledged-mode delivery is still unacknowledged, because the broker restarted,
 closed it, or the network dropped it, also makes RabbitMQ requeue that delivery. The acknowledgement
@@ -2302,11 +2315,8 @@ connected to as written. Resolution, the TCP connection, for `amqps` the TLS han
 handshake, opening the channel, setting the prefetch window and starting the consumer share the
 client's `connect_timeout_ms`, 30 seconds when it is left out; the broker certificate must name the
 host `addr` names. A connection that fails or runs out of that deadline, including a name that does
-not resolve, is an ingestor error that `DESCRIBE INGESTOR` shows as the transient error, and the
-instance tries again on its [retry cadence](#retry-cadence), without acknowledging anything. A login
-the broker refuses and a queue the client's user may not read are setup problems: the broker answers
-both with `ACCESS_REFUSED`, `DESCRIBE INGESTOR` shows its answer on the `misconfigured:` line, and
-the instance tries again after the longest wait of that cadence.
+not resolve, cannot start a consumer or acknowledge any deliveries. For how Nervix reports and
+retries these failures, see [queue verification and broker errors](#queue-verification-and-broker-errors).
 
 The client's `addr` is an AMQP URI whose scheme is `amqp` or `amqps`, which names a host, and whose
 port, when it names one, is not 0. Lapin would take `localhost` for an address that names no host,

@@ -4038,9 +4038,13 @@ answer:
   none of them declares.
 
   Every close the broker sends is read once, by the crate's answer owner, against the
-  [outcomes](#failure-and-observation) the RabbitMQ vocabulary declares for the entity. For all
-  three, 403 and 404 are misconfigurations. For the emitters, the reply text of the size refusal is
-  a rejection of its message. Every other close is transient.
+  [outcomes](#failure-and-observation) the RabbitMQ vocabulary declares for the entity. It checks the
+  numeric reply code first, then looks for a declared fragment in the reply text. All three entities
+  treat `403` and `404` as misconfigurations. The emitters declare `311` and `312` as record rejections
+  for returned messages. For a `406` channel close, the emitter recognizes the declared
+  `PRECONDITION_FAILED - message size` text and reads the reported limit before attributing the
+  rejection to a message. Other closes, including a size reply that identifies no message, leave
+  unanswered work pending on the ordinary retry schedule.
 
   The ingestor implements `BrokerIngestorConnector`. `open` reads nothing and connects nothing, so a
   client it cannot read fails its resumes, not its start. `resume` reads the client, opens the
