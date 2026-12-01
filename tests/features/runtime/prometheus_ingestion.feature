@@ -458,3 +458,127 @@ Feature: Prometheus ingestion
       | cluster_size |
       | 1            |
       | 3            |
+
+  # A server that refuses the client's access answers 401 or 403, in a page of its own or in the API's
+  # words, and answers every later poll the same way. Only the operator repairs that, so the ingestor
+  # waits its node's longest reconnect wait between polls and reads again once the server lets it in.
+  @prometheus_outcomes
+  Scenario Outline: A Prometheus server that refuses an ingestor's access is shown as misconfigured until it lets the ingestor in
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers unscripted requests with 'respond <refusal>'
+    And node-1 starts with runtime-reconnect-max = 4s
+    And node-2 starts with runtime-reconnect-max = 4s
+    And node-3 starts with runtime-reconnect-max = 4s
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA sample ( value F64 );
+      CREATE WIRE JSON SCHEMA sample_wire MODE LOOSE ( value number );
+      CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
+      CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
+      CREATE PROMETHEUS CLIENT prom_main CONFIG {
+        'addr' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+      };
+      CREATE PROMETHEUS QUERY INGESTOR prom_samples
+        FROM prom_main QUERY 'up' EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
+        TO samples INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION samples_subscription TO samples;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "prom_samples" on every node contains
+      """
+      misconfigured: <failure>
+      """
+    And within "30s" DESCRIBE INGESTOR "prom_samples" on every node contains
+      """
+      reconnect backoff: 4s
+      """
+    And the last command output contains
+      """
+      transient error: -
+      """
+    And the last command output contains
+      """
+      server back-off: -
+      """
+    And HTTP receiver "api" eventually receives at least 2 requests
+    And HTTP receiver "api" request 2 arrived at least "4s" after request 1
+    When HTTP receiver "api" answers unscripted requests with 'respond 200; body {"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[0,"8.5"]}]}}'
+    Then within "60s" the relay subscription receives a payload
+      """
+      {"value":8.5}
+      """
+    And within "30s" DESCRIBE INGESTOR "prom_samples" on every node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size | refusal                                                                                                            | failure                                                                                                |
+      | 1            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                              |
+      | 3            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                              |
+      | 1            | 403; header Retry-After: 1; body {"status":"error","errorType":"unavailable","error":"the tenant may not read up"} | Prometheus rejected query 'up' with HTTP status 403 Forbidden: unavailable: the tenant may not read up |
+      | 3            | 403; header Retry-After: 1; body {"status":"error","errorType":"unavailable","error":"the tenant may not read up"} | Prometheus rejected query 'up' with HTTP status 403 Forbidden: unavailable: the tenant may not read up |
+
+  # Each of these answers says that the query was not answered now, and nothing about the setup: the
+  # words the API declares, a word only another server that answers the same API writes, and a page
+  # with the status of a server error. The next poll runs at its own beat, long before the node's
+  # longest reconnect wait, and the query that succeeds clears the failure.
+  @prometheus_outcomes
+  Scenario Outline: An answer that says nothing about the setup is followed by the next beat's query
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers unscripted requests with 'respond <refusal>'
+    And node-1 starts with runtime-reconnect-max = 10m
+    And node-2 starts with runtime-reconnect-max = 10m
+    And node-3 starts with runtime-reconnect-max = 10m
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA sample ( value F64 );
+      CREATE WIRE JSON SCHEMA sample_wire MODE LOOSE ( value number );
+      CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
+      CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
+      CREATE PROMETHEUS CLIENT prom_main CONFIG {
+        'addr' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+      };
+      CREATE PROMETHEUS QUERY INGESTOR prom_samples
+        FROM prom_main QUERY 'up' EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
+        TO samples INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION samples_subscription TO samples;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "prom_samples" on every node contains
+      """
+      transient error: failed to read from prometheus ingestor: <failure>
+      """
+    And the last command output contains
+      """
+      misconfigured: -
+      """
+    And HTTP receiver "api" eventually receives at least 4 requests
+    When HTTP receiver "api" answers unscripted requests with 'respond 200; body {"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[0,"8.5"]}]}}'
+    Then within "60s" the relay subscription receives a payload
+      """
+      {"value":8.5}
+      """
+    And within "30s" DESCRIBE INGESTOR "prom_samples" on every node contains
+      """
+      transient error: -
+      """
+
+    Examples:
+      | cluster_size | refusal                                                                                      | failure                                                                                                        |
+      | 1            | 422; body {"status":"error","errorType":"execution","error":"too many samples"}              | Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: too many samples           |
+      | 3            | 422; body {"status":"error","errorType":"execution","error":"too many samples"}              | Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: too many samples           |
+      | 1            | 503; body {"status":"error","errorType":"timeout","error":"the query timed out"}             | Prometheus rejected the query with HTTP status 503 Service Unavailable: timeout: the query timed out           |
+      | 3            | 499; body {"status":"error","errorType":"canceled","error":"the query was canceled"}         | Prometheus rejected the query with HTTP status 499 <unknown status code>: canceled: the query was canceled     |
+      | 1            | 503; body {"status":"error","errorType":"unavailable","error":"the server is starting"}      | Prometheus rejected the query with HTTP status 503 Service Unavailable: unavailable: the server is starting    |
+      | 3            | 500; body {"status":"error","errorType":"internal","error":"the storage failed"}             | Prometheus rejected the query with HTTP status 500 Internal Server Error: internal: the storage failed         |
+      | 1            | 429; body {"status":"error","errorType":"too_many_requests","error":"the tenant is limited"} | Prometheus rejected the query with HTTP status 429 Too Many Requests: too_many_requests: the tenant is limited |
+      | 3            | 502; body <html>bad gateway</html>                                                           | Prometheus query failed with HTTP status 502 Bad Gateway                                                       |

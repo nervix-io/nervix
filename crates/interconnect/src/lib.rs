@@ -337,7 +337,8 @@ pub enum RelayGrantRefusal {
     /// the request, the body, the largest decoded batch and the decode scratch a grant reserves, or a
     /// worker to decode the request. A grant larger than the whole budget is refused this way too.
     Memory,
-    /// The application queue has no item left for another delivery.
+    /// The application queue has no item left for another delivery, or the application that reads it
+    /// has ended, as a stopping node's does before its transport.
     QueueItem,
     /// The capacity kept for the terminal admission outcomes of granted deliveries is taken.
     TerminalOutcome,
@@ -362,7 +363,8 @@ pub enum RelayGrantRefusal {
 }
 
 impl RelayGrantRefusal {
-    /// Whether the refusal is temporary: the receiver has no room for the delivery at the moment.
+    /// Whether the refusal is temporary: the receiver has no room for the delivery at the moment, or
+    /// takes none until the run that replaces it.
     pub fn is_capacity(self) -> bool {
         matches!(
             self,

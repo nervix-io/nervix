@@ -140,6 +140,54 @@ fn an_emitter_names_the_client_it_could_not_lease_unless_a_cause_describes_itsel
     );
 }
 
+/// An emitter names the entity its destination is, with what refused or interrupted its lookup, ahead
+/// of any other description of the same failure.
+#[test]
+fn an_emitter_names_the_entity_its_lookup_failed_for_and_what_failed_it() {
+    use nervix_connector::{EntityVerificationError, HostServiceError, MissingExternalEntity};
+
+    let resuming = |verification: EntityVerificationError| {
+        Report::new(HostServiceError::DnsNotInstalled)
+            .change_context(verification)
+            .attach_printable("the connector's own description")
+            .change_context(nervix_connector::EmitterLifecycleError::Resume { connector: "kafka" })
+            .change_context(EmitterRuntimeError::ResumeConnector)
+    };
+    let missing = || MissingExternalEntity {
+        kind: "topic",
+        name: "orders".to_string(),
+    };
+    let MissingExternalEntity { kind, name } = missing();
+    for (verification, described) in [
+        (
+            EntityVerificationError::Missing(missing()),
+            "topic 'orders' does not exist",
+        ),
+        (
+            EntityVerificationError::Refused {
+                kind,
+                name: name.clone(),
+            },
+            "access to topic 'orders' was refused: the node DNS resolver is not installed",
+        ),
+        (
+            EntityVerificationError::Unavailable { kind, name },
+            "could not verify topic 'orders': the node DNS resolver is not installed",
+        ),
+    ] {
+        assert_eq!(emitter_error_message(&resuming(verification)), described);
+    }
+
+    let write = Report::new(missing())
+        .change_context(nervix_connector::EmitterWriteError::Misconfigured { connector: "kafka" })
+        .attach_printable("the connector's own description")
+        .change_context(EmitterRuntimeError::ResumeConnector);
+    assert_eq!(
+        emitter_error_message(&write),
+        "topic 'orders' does not exist"
+    );
+}
+
 #[test]
 fn emitter_error_classification_is_explicit_for_every_context() {
     for retryable in [

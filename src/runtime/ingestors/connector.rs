@@ -423,8 +423,8 @@ impl IngestorStatus {
 /// connector reports beneath it, such as a refused connection or a conflicting client identity, is
 /// what the ingestor's transient status shows.
 fn ingestor_failure_reason(error: &Report<IngestorError>) -> String {
-    if let Some(verification) = error.downcast_ref::<EntityVerificationError>() {
-        return verification.to_string();
+    if let Some(verification) = EntityVerificationError::description(error) {
+        return verification;
     }
     let mut cause = None;
     for frame in error.frames() {

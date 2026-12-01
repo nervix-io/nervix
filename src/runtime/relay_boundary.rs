@@ -333,7 +333,7 @@ impl RelayOutboundSequence {
 
 impl RelayOutboundSlot {
     #[cfg(test)]
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::with_cancellation(CancellationToken::new())
     }
 

@@ -3,8 +3,9 @@
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
 //! - **Owns.** One single-broker mock cluster, the librdkafka client whose instance hosts it for as
-//!   long as the scenario keeps it, the topics it serves, whether it refuses the writes produced
-//!   to it or the offsets its consumer groups commit, and an outage of its broker.
+//!   long as the scenario keeps it, the topics it serves, whether a topic has a leader, whether the
+//!   broker refuses the writes produced to it or the offsets its consumer groups commit, and an
+//!   outage of its broker.
 //! - **Depends on.** rust-rdkafka through the Kafka connector's testing re-export.
 //! - **Must not know.** Nervix, its emitters, or the shared Kafka test broker.
 //!
@@ -43,6 +44,9 @@ const MOCK_BROKER_COUNT: &str = "test.mock.num.brokers";
 
 /// The id of the mock cluster's one broker: librdkafka numbers a mock cluster's brokers from one.
 const BROKER_ID: i32 = 1;
+
+/// The one partition each topic has.
+const PARTITION: i32 = 0;
 
 pub(crate) struct KafkaMockBroker {
     /// The client whose librdkafka instance hosts the mock cluster, which lives as long as it.
@@ -98,6 +102,21 @@ impl KafkaMockBroker {
     pub(crate) fn create_topic(&self, topic: &str) -> io::Result<()> {
         self.cluster()?
             .create_topic(topic, 1, 1)
+            .map_err(io::Error::other)
+    }
+
+    /// Leaves `topic` without a leader until it regains one. A producer keeps what it holds for the
+    /// topic meanwhile, and the broker's other topics go on.
+    pub(crate) fn lose_leader(&self, topic: &str) -> io::Result<()> {
+        self.cluster()?
+            .partition_leader(topic, PARTITION, None)
+            .map_err(io::Error::other)
+    }
+
+    /// Makes the broker lead `topic` again.
+    pub(crate) fn regain_leader(&self, topic: &str) -> io::Result<()> {
+        self.cluster()?
+            .partition_leader(topic, PARTITION, Some(BROKER_ID))
             .map_err(io::Error::other)
     }
 

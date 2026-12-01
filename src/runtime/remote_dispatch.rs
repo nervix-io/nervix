@@ -643,8 +643,9 @@ impl RemoteDispatcher {
                     }),
                 );
             }
-            // No body was granted. Retain this payload and its ACKs under the held channel gate.
-            // A fresh channel starts at zero, so it can need no further reopening attempt.
+            // No run admitted the batch: none took its body without refusing it. Retain this
+            // payload and its ACKs under the held channel gate. A fresh channel starts at zero, so
+            // it can need no further reopening attempt.
             Err::<RelayAdmitted, _>(error).discarded(
                 "the unopened channel admitted no body; its one fresh-channel attempt supplies \
                  the outcome",
@@ -704,22 +705,24 @@ impl RemoteDispatcher {
         };
         if let Err(error) = dispatch_result {
             self.clear_pending_relay_admission(&registration);
-            if matches!(
-                error.current_context(),
+            match error.current_context() {
+                // The receiver holds nothing of the delivery to cancel or reconcile.
                 RemoteDispatchError::ReceiveBounds { .. }
-            ) {
-                cancellation_guard.disarm();
-                return Err(error);
-            }
-            if matches!(
-                error.current_context(),
-                RemoteDispatchError::GrantRefused {
+                | RemoteDispatchError::GrantRefused {
                     refusal: RelayGrantRefusal::ChannelUnopened,
                     ..
+                } => {
+                    cancellation_guard.disarm();
+                    return Err(error);
                 }
-            ) {
-                cancellation_guard.disarm();
-                return Err(error);
+                // The receiver's run never opened the channel, so it has nothing to cancel either,
+                // and no run that could decide the delivery answers for it any more.
+                RemoteDispatchError::AdmissionIndeterminate { .. } => {
+                    cancellation_guard.disarm();
+                    channel.slot.reopen_delivery_channel();
+                    return Err(error);
+                }
+                _ => {}
             }
             let Some(receiver_run) = progress.receiver_run() else {
                 // No send started an exchange, so the receiver holds no attempt of this delivery
@@ -803,9 +806,9 @@ impl RemoteDispatcher {
     /// receiver that has not decided yet, and a cancellation that failed in transport while the
     /// receiver stays live, are asked again at the delivery's retry cadence, and each ask keeps the
     /// receiver's record of the attempt. The outcome stays indeterminate only when the receiver
-    /// leaves the cluster, the run that held the attempt ended, or the transport refuses the
-    /// cancellation for good; the delivery's cancellation guard then keeps cancelling it in the
-    /// background.
+    /// leaves the cluster, the run that held the attempt ended, which the run that replaced it
+    /// answers for the channels it never opened, or the transport refuses the cancellation for good;
+    /// the delivery's cancellation guard then keeps cancelling it in the background.
     async fn resolve_failed_relay_admission(
         &self,
         node_id: &ClusterNodeName,
@@ -847,10 +850,17 @@ impl RemoteDispatcher {
                     | RelayAdmissionStatus::Indeterminate),
                 ) => break status,
                 Ok(
-                    RelayAdmissionStatus::Reserved
+                    status @ (RelayAdmissionStatus::Reserved
                     | RelayAdmissionStatus::BodyReceived
-                    | RelayAdmissionStatus::Unknown,
-                ) => {}
+                    | RelayAdmissionStatus::Unknown),
+                ) => {
+                    debug!(
+                        target_node = %node_id,
+                        sequence = delivery.sequence,
+                        ?status,
+                        "a relay cancellation its receiver has not decided is asked again"
+                    );
+                }
                 Err(error) => {
                     if !error.current_context().is_transient() {
                         let report = error
@@ -1114,7 +1124,9 @@ impl RemoteDispatcher {
     /// [`RelaySendAttempts`]: a capacity refusal or a failed send holds the delivery back and asks
     /// again, until a permanent refusal, the receiver leaving the cluster, or `deadline`, the
     /// delivery's admission bound. A definitive sizing refusal returns to the slice owner;
-    /// uncertain attempts still reconcile.
+    /// uncertain attempts still reconcile. A receiver that never opened the delivery's channel ends
+    /// it as indeterminate when an earlier run took the body without deciding it, and leaves it to
+    /// its channel's owner to open another one when no run can have admitted it.
     async fn dispatch_relay_payload(
         &self,
         node_id: &ClusterNodeName,
@@ -1163,12 +1175,16 @@ impl RemoteDispatcher {
                     }));
                 }
                 TransportError::RelayGrantRefused(RelayGrantRefusal::ChannelUnopened)
-                    if unresolved_attempt =>
+                    if progress.undecided_run().is_some() =>
                 {
-                    // A later refusal cannot prove what an earlier interrupted attempt did.
-                    return Err(error.change_context(RemoteDispatchError::Send {
-                        target: node_id.clone(),
-                    }));
+                    // The run that took the batch's body no longer answers for the channel, and this
+                    // one never opened it, so no receiver can tell whether the batch was admitted.
+                    return Err(error.change_context(
+                        RemoteDispatchError::AdmissionIndeterminate {
+                            target: node_id.clone(),
+                            sequence: payload.delivery.sequence,
+                        },
+                    ));
                 }
                 TransportError::RelayGrantRefused(refusal) => RelaySendFailure::Refused(*refusal),
                 transport => {
@@ -2237,6 +2253,10 @@ mod properties;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests;
+
+#[cfg(test)]
+#[path = "remote_dispatch_receiver_restart_tests.rs"]
+mod receiver_restart_tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "remote_dispatch_shuttle_tests.rs"]

@@ -488,7 +488,14 @@ impl Executor {
         bytes: u64,
     ) -> Result<Executor, Report<AdmissionError>> {
         let share = self.reserve(class, bytes).await?;
-        Ok(Self {
+        Ok(self.allowance_of(share))
+    }
+
+    /// An executor through which every charge of `share`'s class is drawn from `share`, as through
+    /// one [`Self::reserve_allowance`] returns, for an operation that took its share together with
+    /// another charge of the class and split the two.
+    pub fn allowance_of(&self, share: Reservation) -> Executor {
+        Self {
             inner: Arc::clone(&self.inner),
             scope: Some(StdArc::new(AllowanceScope {
                 budget: MemoryBudget::allowance(share),
@@ -496,7 +503,7 @@ impl Executor {
             })),
             // Work drawn from the allowance still tells this handle's owner while it waits.
             waits: self.waits.clone(),
-        })
+        }
     }
 
     /// The budget a charge of `class` taken through this executor comes from: the innermost
@@ -520,7 +527,11 @@ impl Executor {
 
     /// The largest share a required charge of `class` taken through this executor found missing,
     /// when this executor is within an allowance of that class and one did.
-    pub(crate) fn allowance_shortfall(&self, class: MemoryClass) -> Option<u64> {
+    ///
+    /// The operation the allowance belongs to runs again within a larger share, whatever it made of
+    /// the refusal. An operation of independent steps reads this to stop at the step that ran short,
+    /// rather than take steps whose outcome is dropped.
+    pub fn allowance_shortfall(&self, class: MemoryClass) -> Option<u64> {
         let budget = self.budget(class);
         budget.allowance_hold()?.shortfall()
     }

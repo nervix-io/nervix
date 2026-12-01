@@ -4980,6 +4980,24 @@ Nervix as the explanation for the surviving message. This broker is separate fro
 shared RabbitMQ service, so the restart cannot disrupt another scenario. The after hook removes it
 explicitly after node teardown, including when the scenario fails before its restart step.
 
+### Scenario-owned Kafka restarts
+
+The Kafka restart outline owns an ephemeral broker through the test environment, on the image the
+shared broker runs and with a small heap. Its container runs a shell that starts the broker process
+again each time it ended, unless a step holds it, so a stopped broker keeps the container, its data
+and its published ports: an emitter keeps the one address its client declares across the restart.
+Stopping sends the process `SIGTERM`, as an operator's restart does, and returns once the process
+ended; starting again returns once the broker answers a client, within the environment's 120-second
+startup budget. The client asks for an idempotent producer, so every record carries the id the
+broker gave the producer, and the broker keeps the producers it knows for a day, across its restarts
+too. The scenario reads them through the broker's own `kafka-transactions.sh describe-producers`,
+before the stop and after the last record: a producer opened anew would stand beside the first. The
+node's `nervix_emitter_opens_total` shows that the host resumed the emitter in between. The scenario
+posts records while the broker is down, reads the emitter's transient error first, and reads what
+the broker stored from the topic's beginning. Each record must be there and no other may; a record
+whose answer did not arrive in time may be there twice, as `ACK` allows. The outline takes two run
+slots for its broker, and the after hook removes the broker after node teardown.
+
 ### Scenario-owned Pulsar restarts
 
 The Pulsar restart outline owns an ephemeral standalone broker through the test environment, with the

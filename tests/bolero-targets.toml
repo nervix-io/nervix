@@ -1797,6 +1797,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/rabbitmq/src/answer/__fuzz__/answer__tests__bolero_broker_closes_keep_their_reply_and_the_outcome_declared_for_it/corpus"
+domain_version = 1
+features = []
+id = "rabbitmq-broker-answers"
+invariant = "Every channel or connection close the AMQP codec writes reads back with its reply code, its external code and its reply text, has exactly the outcome an emitter and an ingestor declare for it, by its code and otherwise by its text, and names a message-size limit if and only if it is a 406 whose text is the broker's size refusal."
+manifest = "Cargo.toml"
+max_input_bytes = 48
+package = "nervix-connector-rabbitmq"
+random_iterations = 256
+source = "crates/connectors/rabbitmq/src/answer/tests.rs"
+test = "answer::tests::bolero_broker_closes_keep_their_reply_and_the_outcome_declared_for_it"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime_schema/__fuzz__/runtime_schema__syslog__encoding_tests__properties__bolero_syslog_messages_preserve_complete_fields_and_wire_bytes/corpus"
 domain_version = 1
 features = []
@@ -3226,7 +3241,7 @@ corpus = "crates/interconnect/src/connection/__fuzz__/connection__relay_owner__t
 domain_version = 5
 features = []
 id = "relay-channel-watermark-turnover"
-invariant = "Channel openings and continuations whose deliveries capture a short or the default total admission budget, decided outcomes whose deliveries return at once or later, continuations asked for in the receiver's grant order, delayed repeats carrying the budget their delivery captured, sweeps past either retention and late outcome returns through a peer owner never admit one delivery identity twice, always admit a channel opened after every forgotten one, give a channel whose latest outcome is decided its next position before that outcome's delivery returns and answer one it forgot as retired or unopened, keep its watermarks and retired-channel floors charged exactly what they hold, and return all relay memory once the peer ends."
+invariant = "Channel openings and continuations whose deliveries capture a short or the default total admission budget, decided outcomes whose deliveries return at once or later, continuations asked for in the receiver's grant order, delayed repeats carrying the budget their delivery captured, sweeps past either retention and late outcome returns through a peer owner never admit one delivery identity twice, always admit a channel opened after every forgotten one, give a channel whose latest outcome is decided its next position before that outcome's delivery returns, answer one it forgot as retired or unopened and the query and cancellation of that continuation as retired or indeterminate without recording anything, keep its watermarks and retired-channel floors charged exactly what they hold, and return all relay memory once the peer ends."
 manifest = "Cargo.toml"
 max_input_bytes = 96
 package = "nervix-interconnect"
@@ -4032,6 +4047,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__kafka__properties__bolero_the_plan_a_kafka_connector_opens_with_reads_back_as_its_declaration/corpus"
+domain_version = 1
+features = []
+id = "kafka-emitter-plan"
+invariant = "The plan a Kafka emitter's connector opens with, read back, is what its statement declares: the client's entries in their order, the topic, PARTITION FROM BRANCH, and either NO ACK or the exact acknowledgement window and timeout, where ACK SEQUENTIAL and ACK PARALLEL MAX 1 declare the same window."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/kafka_properties.rs"
+test = "runtime::emitter_connectors::kafka::properties::bolero_the_plan_a_kafka_connector_opens_with_reads_back_as_its_declaration"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__pulsar__properties__bolero_the_plan_a_pulsar_connector_opens_with_reads_back_as_its_declaration/corpus"
 domain_version = 1
 features = []
@@ -4358,6 +4388,21 @@ package = "nervix-connector-prometheus"
 random_iterations = 256
 source = "crates/connectors/prometheus/src/query/mod.rs"
 test = "query::tests::bolero_prometheus_query_plan_preserves_the_rendered_configuration"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/prometheus/src/query/rejection/__fuzz__/query__rejection__tests__bolero_refusals_keep_their_words_and_the_outcome_declared_for_them/corpus"
+domain_version = 1
+features = []
+id = "prometheus-refused-queries"
+invariant = "Every answer that refuses a query, read through the production answer reader and the classification of a failed poll, keeps exactly the status, errorType and error it states, is a misconfiguration if and only if its status is 401 or 403 or its errorType is bad_data, names its query as the statement writes it if and only if it is a misconfiguration in the API's own words, and keeps the back-off hint it states if and only if it is transient."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-connector-prometheus"
+random_iterations = 256
+source = "crates/connectors/prometheus/src/query/rejection/tests.rs"
+test = "query::rejection::tests::bolero_refusals_keep_their_words_and_the_outcome_declared_for_them"
 test_target = "lib"
 
 [[target]]

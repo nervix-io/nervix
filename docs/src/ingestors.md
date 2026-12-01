@@ -2186,6 +2186,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | written |
+| External outcomes | `403`: misconfigured<br>`404`: misconfigured |
 | Buffers | Lapin's existing consumer delivery queue; broker prefetch bounds it in acknowledged modes, but automatic acknowledgements do not apply that bound: unbounded<br>deliveries gathered for one host read: set by 1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535; when full, holds back what fills it |
 | Network waits | gathering further deliveries after the first under ACK PARALLEL; cancellation hands over every delivery already gathered: `BATCH TIMEOUT`<br>connection: name resolution, address attempts, TLS, the AMQP handshake, channel open and consume: `connect_timeout_ms`; 30s when omitted<br>a silent connection: driver default, twice the negotiated heartbeat |
 | Driver limits | Consumer prefetch is 1 under ACK SEQUENTIAL and ACK PARALLEL MAX under ACK PARALLEL, at most 65,535; the broker holds back deliveries beyond that window.<br>NO ACK has no prefetch bound; auto-acknowledged deliveries can accumulate in Lapin's existing consumer queue while the host is not reading.<br>A frame above the negotiated frame_max ends the connection. |
@@ -2266,8 +2267,10 @@ A payload its codec refuses is consumed and acknowledged, and its decode rejecti
 
 Suspension cancels the consumer and RabbitMQ requeues unacknowledged in-flight deliveries. Other
 consumers on the same queue continue. Queue length, message TTL, overflow, and auto-expiry policies
-remain in force. If auto-expiry deletes the queue, resume reports an ingestor error until an operator
-re-provisions it; Nervix never creates it.
+remain in force. Nervix never creates a queue. While the broker has none of the configured name,
+because it was never provisioned or auto-expiry deleted it, `DESCRIBE INGESTOR` shows
+`RabbitMQ queue '<name>' does not exist` on its `misconfigured:` line, and the instance tries again
+after the longest wait of its [retry cadence](#retry-cadence) until the operator provisions it.
 
 A connection that closes while an acknowledged-mode delivery is still unacknowledged, because the broker restarted,
 closed it, or the network dropped it, also makes RabbitMQ requeue that delivery. The acknowledgement
@@ -2300,7 +2303,10 @@ handshake, opening the channel, setting the prefetch window and starting the con
 client's `connect_timeout_ms`, 30 seconds when it is left out; the broker certificate must name the
 host `addr` names. A connection that fails or runs out of that deadline, including a name that does
 not resolve, is an ingestor error that `DESCRIBE INGESTOR` shows as the transient error, and the
-instance tries again on its [retry cadence](#retry-cadence), without acknowledging anything.
+instance tries again on its [retry cadence](#retry-cadence), without acknowledging anything. A login
+the broker refuses and a queue the client's user may not read are setup problems: the broker answers
+both with `ACCESS_REFUSED`, `DESCRIBE INGESTOR` shows its answer on the `misconfigured:` line, and
+the instance tries again after the longest wait of that cadence.
 
 The client's `addr` is an AMQP URI whose scheme is `amqp` or `amqps`, which names a host, and whose
 port, when it names one, is not 0. Lapin would take `localhost` for an address that names no host,
@@ -3300,6 +3306,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | `401`: misconfigured<br>`403`: misconfigured<br>`bad_data`: misconfigured<br>`timeout`: transient<br>`canceled`: transient<br>`unavailable`: transient<br>`internal`: transient<br>`execution`: transient |
 | Buffers | the query response: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again<br>samples the host takes in as one intake batch: at most 1024 samples; when full, holds back what fills it |
 | Network waits | a query: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused. |
@@ -3398,31 +3405,45 @@ the newest due instant, and returned samples are evaluated with a fresh domain e
 
 #### When A Prometheus Poll Fails
 
-A poll that cannot read its answer fails as a whole, before any sample of the answer is delivered.
-`DESCRIBE INGESTOR` shows the failure as the ingestor's transient error, in the form
-`transient error: failed to read from prometheus ingestor: <failure>`, and every attached session
-receives it as a server error. The next query that succeeds clears it. A failed poll is not sent
-again: the next query runs at the next due instant, so the failed instant stays a gap in the series.
+A poll that cannot read its answer fails as a whole, before any sample of the answer is delivered,
+and every attached session receives the failure as a server error. A failed poll is not sent again,
+so its instant stays a gap in the series, and the next query that succeeds clears the failure. What
+the poll met decides how `DESCRIBE INGESTOR` shows it and when the next query runs:
 
-A `429 Too Many Requests` or `503 Service Unavailable` with one valid `Retry-After` defers the next
-query to the instant it names, by at most one `EVERY` interval, as for
+- A failure a later query can get past is the ingestor's transient error, in the form
+  `transient error: failed to read from prometheus ingestor: <failure>`. The next query runs at the
+  next due instant.
+- A failure only a change of the setup repairs is shown as `misconfigured: <failure>`. The server
+  answers every query the same way until then, so the next one first waits the longest wait of the
+  ingestor's [retry cadence](#retry-cadence), its node's `--runtime-reconnect-max`, which `DESCRIBE
+  INGESTOR` shows as `reconnect backoff:`, and coalesces the occurrences it missed meanwhile.
+
+A `429 Too Many Requests` or `503 Service Unavailable` with one valid `Retry-After` defers the query
+after a transient failure to the instant it names, by at most one `EVERY` interval, as for
 [an HTTP poll](#when-an-http-poll-fails): a deferred query keeps the instant it was due as its
 evaluation instant, so the series stays on its grid, and `DESCRIBE INGESTOR` shows the wait on its
 `server back-off:` line until a query succeeds.
 
-| What the poll met | `<failure>` |
-| --- | --- |
-| A `matrix`, `scalar` or `string` result, which a query ingestor does not read | `Prometheus query returned unsupported result type 'matrix'` |
-| A `vector` that holds a native histogram | `Prometheus query returned unsupported result type 'native histogram'` |
-| A query the API refuses, in the API's own words | `Prometheus rejected the query with HTTP status 400 Bad Request: bad_data: invalid parameter "query": 1:5: parse error: unclosed left parenthesis` |
-| Any other status whose body is not the API's error, such as a proxy's page or a redirect | `Prometheus query failed with HTTP status 503 Service Unavailable` |
-| A response above `MAX BODY SIZE` | `Prometheus query response exceeds MAX BODY SIZE 16MiB` |
-| A successful status whose body is not the API's answer | `failed to decode Prometheus query response` |
-| A request that could not be sent, or had no answer within `timeout_ms` | `failed to send Prometheus query`, then the transport's cause |
-| A response body that ended early or outlasted `timeout_ms` | `failed to read Prometheus query response`, then the transport's cause |
+| What the poll met | Shown as | `<failure>` |
+| --- | --- | --- |
+| A query the API finds invalid, which it names `bad_data` | misconfigured | `Prometheus rejected query 'sum(' with HTTP status 400 Bad Request: bad_data: invalid parameter "query": 1:5: parse error: unclosed left parenthesis` |
+| A `401` or `403` whose body is the API's error | misconfigured | `Prometheus rejected query 'up' with HTTP status 403 Forbidden: forbidden: this tenant may not read it` |
+| A `401` or `403` with any other body, or one the poll cannot read | misconfigured | `Prometheus query failed with HTTP status 401 Unauthorized` |
+| A query the API refuses for any other reason: `timeout`, `canceled`, `unavailable`, `internal`, `execution`, or a word only another server that answers the same API writes | transient error | `Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: invalid regular expression in label_replace(): (` |
+| Any other status whose body is not the API's error, such as a proxy's page or a redirect | transient error | `Prometheus query failed with HTTP status 503 Service Unavailable` |
+| A `matrix`, `scalar` or `string` result, which a query ingestor does not read | transient error | `Prometheus query returned unsupported result type 'matrix'` |
+| A `vector` that holds a native histogram | transient error | `Prometheus query returned unsupported result type 'native histogram'` |
+| A response above `MAX BODY SIZE` | transient error | `Prometheus query response exceeds MAX BODY SIZE 16MiB` |
+| A successful status whose body is not the API's answer | transient error | `failed to decode Prometheus query response` |
+| A request that could not be sent, or had no answer within `timeout_ms` | transient error | `failed to send Prometheus query`, then the transport's cause |
+| A response body that ended early or outlasted `timeout_ms` | transient error | `failed to read Prometheus query response`, then the transport's cause |
 
-No failure names the request's URL, which carries the PromQL, the instant and any credentials `addr`
-holds.
+A rejection quotes the API's own `errorType` and message, and one that is misconfigured names the
+query as the statement writes it. The status decides ahead of the `errorType`: a server that refuses
+access refuses it whatever else it says.
+
+No failure names the request's URL, which carries the instant and any credentials `addr` holds beside
+the PromQL.
 
 One sample can also fail alone, when its value is neither a number nor one of the API's non-finite
 strings, or its instant does not fit a timestamp. Prometheus writes neither, though another server

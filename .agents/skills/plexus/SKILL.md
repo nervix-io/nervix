@@ -74,7 +74,9 @@ confirms. Follow its metadata, sorted-header, recovery and shared client section
 For RabbitMQ publication, read [Emitters → RabbitMQ](../../../docs/src/emitters.md#rabbitmq) for
 the queue/default-exchange and named-exchange choices, `MANDATORY`, persistence, exact AMQP
 `PROPERTIES` types and envelope alterations. Do not promise consumer completion from a publisher
-confirm or message durability from routing alone.
+confirm or message durability from routing alone. Provision the queue or the exchange and the user's
+permissions first: while the broker has no such queue or exchange, or refuses the login or the access,
+`DESCRIBE INGESTOR` and `DESCRIBE EMITTER` show it as `misconfigured:`.
 
 For connector-specific event counts, including Redis publishes with no subscribers, read
 [Connector-declared events](../../../docs/src/metrics-and-observability.md#connector-declared-events)

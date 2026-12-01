@@ -668,7 +668,9 @@ current connection, retry and deadline limits.
   Use `metadata.query`, `metadata.evaluated_at` and `TIMESTAMP AT metadata.evaluated_at` for the
   query and its evaluation instant. A `matrix`, `scalar` or `string` result or a native histogram
   fails the poll; ask for an instant vector. A failed poll is not sent again, so its instant stays
-  a gap in the series.
+  a gap in the series. `DESCRIBE INGESTOR` shows a query the API finds invalid, and a `401` or `403`,
+  as `misconfigured:`: correct the `QUERY` with `ALTER`, or the access, and the next poll reads. Every
+  other failure is its transient error. Read `Ingestors` → `When A Prometheus Poll Fails`.
 - Treat Kafka `NO ACK` emitter success as local librdkafka producer-queue admission. Even in
   `ATTACHED` mode, Nervix does not wait for a broker delivery receipt before completing its ACK
   share. `ACK` waits for each record's delivery report, and its `ACK TIMEOUT` replaces the

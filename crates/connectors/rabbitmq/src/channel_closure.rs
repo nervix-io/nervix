@@ -5,9 +5,10 @@
 //! - **Owns.** Listening to the events of the emitter's connection, reading the one reason Lapin
 //!   reports for each channel the broker closes, and recognizing in that reason the broker's
 //!   refusal of a message body larger than its `max_message_size`.
-//! - **Depends on.** Lapin's connection, events and errors, and Tokio's timer.
-//! - **Must not know.** Records, the messages a write holds, publishing modes, outcomes, or the
-//!   host.
+//! - **Depends on.** Lapin's connection, events and errors, the crate's answer owner, the outcomes the
+//!   RabbitMQ vocabulary declares, `futures-util`'s streams, and the primitives boundary's timer.
+//! - **Must not know.** Records, the messages a write holds, publishing modes, what a write answers
+//!   for its records, or the host.
 //!
 //! # One reason for each lost channel
 //!
@@ -30,7 +31,9 @@
 //! RabbitMQ compares the body of each published message, and nothing written around it, with its
 //! `max_message_size`. A larger body closes the channel with reply code 406 and the text
 //! `PRECONDITION_FAILED - message size <size> is larger than configured max size <limit>`, or
-//! `... larger than max size <limit>` when the limit is the broker's own 512 MiB ceiling.
+//! `... larger than max size <limit>` when the limit is the broker's own 512 MiB ceiling. Every failed
+//! precondition has that code, so the RabbitMQ vocabulary declares the beginning of the text as the
+//! rejection of a message, and the limit is read from the rest of it.
 
 #![cfg_attr(
     nervix_lint,
@@ -47,10 +50,10 @@
 use std::{pin::Pin, time::Duration};
 
 use futures_util::{Stream, StreamExt as _};
-use lapin::{
-    Channel, Connection, ErrorKind, Event,
-    protocol::{AMQPErrorKind, AMQPSoftError},
-};
+use lapin::{Channel, Connection, Event};
+use nervix_models::{ConnectorOutcome, RABBITMQ_MESSAGE_SIZE_REFUSAL, RABBITMQ_REPLY_CODES};
+
+use crate::answer::BrokerAnswer;
 
 /// How long the emitter waits for its connection to report why the broker closed a channel. Lapin
 /// reports the reason as soon as it has answered the broker's close, so the wait normally ends at
@@ -66,8 +69,6 @@ use lapin::{
 )]
 const CLOSE_REASON_BUDGET: Duration = Duration::from_secs(5);
 
-/// What every reply text of the broker's size refusal begins with, up to the refused size.
-const SIZE_REFUSAL: &str = "PRECONDITION_FAILED - message size ";
 /// What follows the refused size when the limit is the broker's configured `max_message_size`.
 const CONFIGURED_LIMIT: &str = "is larger than configured max size ";
 /// What follows the refused size when the limit is the broker's own ceiling.
@@ -87,21 +88,26 @@ pub(crate) enum ChannelClosure {
 
 impl From<lapin::Error> for ChannelClosure {
     fn from(reason: lapin::Error) -> Self {
-        if let ErrorKind::ProtocolError(error) = reason.kind()
-            && let AMQPErrorKind::Soft(AMQPSoftError::PRECONDITIONFAILED) = error.kind()
-            && let Some(limit) = Self::refused_limit(error.get_message().as_str())
-        {
-            return Self::MessageTooLarge { limit, reason };
+        let refused_limit = match BrokerAnswer::of(&reason) {
+            Some(answer) => Self::refused_limit(&answer),
+            None => None,
+        };
+        match refused_limit {
+            Some(limit) => Self::MessageTooLarge { limit, reason },
+            None => Self::Unattributed(reason),
         }
-        Self::Unattributed(reason)
     }
 }
 
 impl ChannelClosure {
-    /// The limit a reply text of the broker's size refusal names, and nothing for any other text.
-    fn refused_limit(text: &str) -> Option<usize> {
-        let refusal = text.strip_prefix(SIZE_REFUSAL)?;
-        let (size, comparison) = refusal.split_once(' ')?;
+    /// The limit the broker's size refusal names, and nothing for any other answer.
+    fn refused_limit(answer: &BrokerAnswer) -> Option<usize> {
+        let declared = answer.outcome(RABBITMQ_REPLY_CODES.outcomes);
+        if declared != ConnectorOutcome::RecordRejection || !answer.is_failed_precondition() {
+            return None;
+        }
+        let refusal = answer.text().strip_prefix(RABBITMQ_MESSAGE_SIZE_REFUSAL)?;
+        let (size, comparison) = refusal.strip_prefix(' ')?.split_once(' ')?;
         if size.parse::<usize>().is_err() {
             return None;
         }
@@ -166,7 +172,10 @@ impl ChannelClosures {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use lapin::protocol::{AMQPError, AMQPHardError};
+    use lapin::{
+        ErrorKind,
+        protocol::{AMQPError, AMQPErrorKind, AMQPHardError, AMQPSoftError},
+    };
 
     use super::*;
 

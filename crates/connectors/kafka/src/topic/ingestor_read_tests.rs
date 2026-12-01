@@ -44,7 +44,7 @@ async fn a_held_group_poll_preserves_the_next_position_until_an_admitted_read() 
     }
     let executor = Executor::default();
     let host = host_on(&executor);
-    let mut ingestor = super::KafkaTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = super::KafkaTopicIngestor::open(plan, &host, 0)
         .await
         .assured("the limited consumer accepts its group configuration");
     let resumed = ingestor

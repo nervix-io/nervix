@@ -735,7 +735,7 @@ async fn open_with(
         },
     )
     .await;
-    PulsarTopicIngestor::open(&plan, host, 0)
+    PulsarTopicIngestor::open(plan, host, 0)
         .await
         .expect("the loopback broker serves the subscription")
 }
@@ -1353,7 +1353,7 @@ async fn an_instance_joins_its_owned_subscription_at_open_under_its_indexed_cons
     )
     .await;
 
-    let mut ingestor = PulsarTopicIngestor::open(&plan, &host(), 1)
+    let mut ingestor = PulsarTopicIngestor::open(plan, &host(), 1)
         .await
         .expect("the loopback broker serves the subscription");
 
@@ -1390,7 +1390,7 @@ async fn an_instance_joins_as_the_declared_type() {
         .await;
         plan.subscription.kind = kind;
 
-        let _ingestor = PulsarTopicIngestor::open(&plan, &host(), 0)
+        let _ingestor = PulsarTopicIngestor::open(plan, &host(), 0)
             .await
             .expect("the loopback broker serves the subscription");
 
@@ -1425,7 +1425,7 @@ async fn a_subscription_another_consumer_holds_is_left_to_resume_and_reported_un
     plan.subscription.kind = PulsarSubscriptionType::Exclusive;
     let host = host();
 
-    let mut ingestor = PulsarTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
         .await
         .expect("a held subscription does not keep the ingestor from starting");
     assert!(
@@ -1482,7 +1482,7 @@ async fn a_join_the_broker_refuses_for_what_is_declared_keeps_the_ingestor_from_
     )
     .await;
 
-    let Err(failure) = PulsarTopicIngestor::open(&plan, &host(), 0).await else {
+    let Err(failure) = PulsarTopicIngestor::open(plan, &host(), 0).await else {
         panic!("an unauthorized join fails the open");
     };
 
@@ -1595,7 +1595,7 @@ async fn a_provisioned_subscription_is_verified_then_joined_on_resume() {
     )
     .await;
     let host = host();
-    let mut ingestor = PulsarTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
         .await
         .expect("opening a provisioned subscription asks the broker nothing");
     assert!(
@@ -1639,7 +1639,7 @@ async fn a_missing_provisioned_subscription_is_reported_and_never_created() {
     )
     .await;
     let host = host();
-    let mut ingestor = PulsarTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
         .await
         .expect("opening a provisioned subscription asks the broker nothing");
 
@@ -1705,7 +1705,7 @@ async fn a_probe_refused_for_another_reason_does_not_say_the_subscription_exists
     )
     .await;
     let host = host();
-    let mut ingestor = PulsarTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
         .await
         .expect("opening a provisioned subscription asks the broker nothing");
 
@@ -1758,7 +1758,7 @@ async fn a_plan_connects_through_the_handle_of_the_host_that_composes_it() {
     let plan = PulsarTopicIngestorPlan::connect(settings, &host)
         .await
         .expect("the loopback broker serves the client's handshake");
-    let mut ingestor = PulsarTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
         .await
         .expect("the loopback broker serves the subscription");
 

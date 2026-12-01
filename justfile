@@ -811,6 +811,14 @@ test-emitter-destinations *args: build-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/emitter_destinations*.feature") }} {{ quote(args) }}
 
+# Exercise Kafka emission, what a stopping emitter's producer still holds and what a kept producer does
+# when its broker restarts, without unrelated client-tool preparation.
+test-kafka-emission *args: build-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/kafka_emission*.feature") }} {{ quote(args) }}
+
 # Exercise Pulsar emission and what an emitter's retained producer does when its broker drops it,
 # without unrelated client-tool preparation.
 test-pulsar-emission *args: build-deps
@@ -1750,11 +1758,12 @@ test-nkeys-signing checkout *args:
 test-pulsar-driver checkout *args:
     CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/pulsar-driver") }} cargo test --manifest-path {{ quote(checkout + "/Cargo.toml") }} --no-default-features --features compression,tokio-rustls-runtime --lib -- {{ args }}
 
-# Qualify the pinned Kafka driver's AWS-LC backend through its own tests with the product's enabled
-# features: librdkafka built against aws-lc-sys, an AWS-LC TLS context and an SSL client.
+# Qualify the pinned Kafka driver through its own tests with the product's enabled features: its
+# AWS-LC backend, which is librdkafka built against aws-lc-sys, an AWS-LC TLS context and an SSL
+# client, and its library, which holds the flush a producer's polling thread makes.
 test-kafka-driver checkout *args:
     CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/kafka-driver") }} cargo test --manifest-path {{ quote(checkout + "/Cargo.toml") }} --package rdkafka-sys --no-default-features --features aws-lc,cmake_build,curl-static,curl-rustls,libz-static,static-linking --test aws_lc -- {{ args }}
-    CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/kafka-driver") }} cargo test --manifest-path {{ quote(checkout + "/Cargo.toml") }} --package rdkafka --no-default-features --features aws-lc,cmake_build,curl-static,curl-rustls,libz-static,static-linking,tokio --test ssl_backends -- {{ args }}
+    CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/kafka-driver") }} cargo test --manifest-path {{ quote(checkout + "/Cargo.toml") }} --package rdkafka --no-default-features --features aws-lc,cmake_build,curl-static,curl-rustls,libz-static,static-linking,tokio --lib --test ssl_backends -- {{ args }}
 
 # Run the vocabulary settings' compiling and class-rejection API examples.
 test-settings:

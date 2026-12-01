@@ -6,13 +6,14 @@
 //!   entries, which checks the API root once. The one HTTP client an instance sends through. Each
 //!   poll's instant query: its URL and evaluation instant, the bounded read of its response, the
 //!   back-off hint read as that response arrives, the metadata its messages share and the instant
-//!   they are observed at. Why a query or one of its samples failed. Reading an answer into samples
-//!   belongs to the `answer` module.
+//!   they are observed at. Why a query or one of its samples failed, and whether only an operator
+//!   repairs it, as the entity declares the answer that refused it. Reading an answer into samples
+//!   belongs to the `answer` module, and what a refusal says to the `rejection` module.
 //! - **Depends on.** The connector contract's paced ingestor, host handle, shared HTTP client
 //!   configuration, outward TLS policy, back-off hint and physical time, the vocabulary's client
-//!   entries, API root, response bound, unsupported results and timestamps, the node's DNS
-//!   resolver, the primitives boundary's cooperative budget, `async-trait`, `error-stack`,
-//!   `meticulous`, `thiserror`, `reqwest` and `url`.
+//!   entries, API root, response bound, unsupported results, declared outcomes, string literals and
+//!   timestamps, the node's DNS resolver, the primitives boundary's cooperative budget,
+//!   `async-trait`, `error-stack`, `meticulous`, `thiserror`, `reqwest` and `url`.
 //! - **Must not know.** How a name is looked up, a connection secured or a `Retry-After` read, the
 //!   domain clock, when the host polls or what it makes of a failed poll, runtime collectors,
 //!   relays, branches, schedules, registry state, placement computation, or another connector
@@ -43,8 +44,6 @@
     )
 )]
 
-use std::future::Future;
-
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -56,14 +55,17 @@ use nervix_connector::{
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
-    ClientConfigEntry, PayloadSizeLimit, PrometheusApiRoot, PrometheusUnsupportedResult, Timestamp,
+    ClientConfigEntry, ConnectorOutcome, ExternalOutcomeDeclaration, ExternalResponseCode,
+    PayloadSizeLimit, PrometheusApiRoot, PrometheusUnsupportedResult, Timestamp, string_literal,
 };
-use reqwest::Client as HttpClient;
+use reqwest::{Client as HttpClient, StatusCode};
 use thiserror::Error;
 use url::Url;
 
 mod answer;
+mod rejection;
 use answer::PrometheusQueryResponse;
+pub use rejection::{PrometheusRejection, RejectionErrorType};
 
 const PROMETHEUS: &str = "prometheus";
 
@@ -100,7 +102,6 @@ impl PrometheusQueryIngestorPlan {
     }
 }
 
-#[derive(Clone)]
 struct PrometheusQuery {
     api_root: PrometheusApiRoot,
     expression: String,
@@ -113,20 +114,22 @@ pub struct PrometheusQueryIngestor {
     query: PrometheusQuery,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum PrometheusQueryIngestorError {
     #[error("failed to send Prometheus query")]
     QueryRequest,
     /// An answer that is not the API's own, such as a proxy's page, has only its status.
     #[error("Prometheus query failed with HTTP status {status}")]
-    QueryStatus { status: reqwest::StatusCode },
-    /// The API refused the query, in the words of its own `errorType` and `error`. The answer that
-    /// holds them was read within `MAX BODY SIZE`.
-    #[error("Prometheus rejected the query with HTTP status {status}: {error_type}: {error}")]
-    QueryRejected {
-        status: reqwest::StatusCode,
-        error_type: String,
-        error: String,
+    QueryStatus { status: StatusCode },
+    /// The API refused the query, and a later poll can get another answer.
+    #[error("Prometheus rejected the query with {rejection}")]
+    QueryRejected { rejection: PrometheusRejection },
+    /// The API refused this query, and answers every poll of it the same way until an operator
+    /// changes the statement or the server.
+    #[error("Prometheus rejected query {} with {rejection}", string_literal(query))]
+    QueryMisconfigured {
+        query: String,
+        rejection: PrometheusRejection,
     },
     /// The response announced or carried more than the ingestor's `MAX BODY SIZE`. It names the
     /// bound and never the body.
@@ -148,7 +151,37 @@ pub enum PrometheusQueryIngestorError {
     InvalidTimestamp,
 }
 
-#[async_trait]
+impl PrometheusQueryIngestorError {
+    /// What this failure means for the poll it ends. A failure no refusal explains is transient.
+    fn outcome(&self) -> ConnectorOutcome {
+        match self {
+            Self::QueryStatus { status } => PrometheusQueryIngestor::refusal_outcome(*status, None),
+            Self::QueryMisconfigured { .. } => ConnectorOutcome::Misconfiguration,
+            Self::QueryRejected { .. }
+            | Self::QueryRequest
+            | Self::ResponseTooLarge { .. }
+            | Self::ReadResponse
+            | Self::DecodeResponse
+            | Self::UnsupportedResultType { .. }
+            | Self::InvalidSampleValue
+            | Self::EncodeSample
+            | Self::InvalidTimestamp => ConnectorOutcome::Transient,
+        }
+    }
+
+    /// `failure` with the wait its answer stated. Only a transient failure keeps one: an operator's
+    /// repair ends a misconfiguration, not the time a server names.
+    fn hinted(failure: Report<Self>, hint: Option<BackoffHint>) -> Report<Self> {
+        let Some(hint) = hint else {
+            return failure;
+        };
+        match failure.current_context().outcome() {
+            ConnectorOutcome::Transient => failure.attach(hint),
+            ConnectorOutcome::RecordRejection | ConnectorOutcome::Misconfiguration => failure,
+        }
+    }
+}
+
 impl IngestorConnector for PrometheusQueryIngestor {
     const KIND: nervix_models::IngestorEntityKind = nervix_models::IngestorEntityKind::Prometheus(
         nervix_models::PrometheusIngestorEntity::Query,
@@ -157,33 +190,15 @@ impl IngestorConnector for PrometheusQueryIngestor {
     type Plan = PrometheusQueryIngestorPlan;
 
     async fn open(
-        plan: &Self::Plan,
+        plan: Self::Plan,
         host: &IngestorHost,
         _instance_index: u64,
     ) -> IngestorResult<Self> {
         let client = Self::open_client(&plan.client_config, host)?;
         Ok(Self {
             client,
-            query: plan.query.clone(),
+            query: plan.query,
         })
-    }
-
-    #[expect(
-        clippy::manual_async_fn,
-        reason = "async_trait boxes async methods; this entry returns the native future"
-    )]
-    fn open_owned(
-        plan: Self::Plan,
-        host: &IngestorHost,
-        _instance_index: u64,
-    ) -> impl Future<Output = IngestorResult<Self>> + Send {
-        async move {
-            let client = Self::open_client(&plan.client_config, host)?;
-            Ok(Self {
-                client,
-                query: plan.query,
-            })
-        }
     }
 }
 
@@ -194,14 +209,13 @@ impl PacedIngestorConnector for PrometheusQueryIngestor {
         _host: &IngestorHost,
         scheduled_at: Timestamp,
     ) -> IngestorResult<IngestorPoll> {
-        let read = || IngestorError::Read {
-            connector: PROMETHEUS,
-        };
         let response = self
             .query_at(scheduled_at)
             .await
-            .change_context_lazy(read)?;
-        let samples = response.samples().change_context_lazy(read)?;
+            .map_err(Self::failed_poll)?;
+        let samples = response
+            .samples(&self.query.expression)
+            .map_err(Self::failed_poll)?;
         let metadata =
             Self::poll_metadata(&self.query.expression, scheduled_at, response.body.len());
         let mut messages = Vec::with_capacity(samples.len());
@@ -250,6 +264,42 @@ impl PrometheusQueryIngestor {
         HttpClientConfig::new(config, "Prometheus", dns, tls_policy).build()
     }
 
+    /// What an answer of `status` that refuses its query means, as the query entity declares it: by
+    /// the status, or else by the `errorType` where the answer is in the API's own words. An answer
+    /// the entity declares neither way is transient.
+    fn refusal_outcome(
+        status: StatusCode,
+        error_type: Option<&RejectionErrorType>,
+    ) -> ConnectorOutcome {
+        let declared = Self::KIND.external_outcomes();
+        let status = ExternalResponseCode::Number(status.as_u16().into());
+        if let Some(outcome) = ExternalOutcomeDeclaration::outcome_of(declared, status) {
+            return outcome;
+        }
+        let Some(error_type) = error_type else {
+            return ConnectorOutcome::Transient;
+        };
+        let error_type = ExternalResponseCode::Code(error_type.as_str());
+        match ExternalOutcomeDeclaration::outcome_of(declared, error_type) {
+            Some(outcome) => outcome,
+            None => ConnectorOutcome::Transient,
+        }
+    }
+
+    /// `failure` as the failure of the poll it ended: the external setup's, where only an operator
+    /// repairs it, or a read a later poll tries again.
+    fn failed_poll(failure: Report<PrometheusQueryIngestorError>) -> Report<IngestorError> {
+        let connector = PROMETHEUS;
+        let context = match failure.current_context().outcome() {
+            ConnectorOutcome::Misconfiguration => IngestorError::Misconfigured { connector },
+            // A query sends no record the server could refuse.
+            ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
+                IngestorError::Read { connector }
+            }
+        };
+        failure.change_context(context)
+    }
+
     /// The values of the fields a query ingestor declares, in their declared order, for one poll:
     /// the same for every sample of it, so its messages share one copy however many there are.
     fn poll_metadata(
@@ -296,12 +346,16 @@ impl PrometheusQueryIngestor {
             }),
             Err(unread) if status.is_success() => Err(unread),
             Err(unread) => {
-                let failure =
-                    unread.change_context(PrometheusQueryIngestorError::QueryStatus { status });
-                Err(match backoff_hint {
-                    Some(hint) => failure.attach(hint),
-                    None => failure,
-                })
+                let refused = PrometheusQueryIngestorError::QueryStatus { status };
+                let failure = match refused.outcome() {
+                    // The status alone names what the operator repairs, so what stopped the read of
+                    // a body that could not change it is no cause of this failure.
+                    ConnectorOutcome::Misconfiguration => Report::new(refused),
+                    ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
+                        unread.change_context(refused)
+                    }
+                };
+                Err(PrometheusQueryIngestorError::hinted(failure, backoff_hint))
             }
         }
     }
@@ -504,18 +558,18 @@ mod tests {
             .expect("a declared configuration prepares a plan")
         };
 
-        let prepared = plan();
-        let borrowed = PrometheusQueryIngestor::open(&prepared, &host, 0)
-            .await
-            .expect("the node resolver can open a borrowed plan");
-        let ingestor = PrometheusQueryIngestor::open_owned(prepared, &host, 0)
+        let ingestor = PrometheusQueryIngestor::open(plan(), &host, 0)
             .await
             .expect("the node resolver can open the prepared plan");
         assert_eq!(
             ingestor.query.api_root.url().as_str(),
             "http://prometheus:9090/base"
         );
-        assert_eq!(borrowed.query.api_root, ingestor.query.api_root);
+        assert_eq!(ingestor.query.expression, "up");
+        assert_eq!(
+            ingestor.query.max_body_size,
+            nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE
+        );
 
         let timeout = vec![ClientConfigEntry {
             key: "timeout_ms".to_string(),
@@ -526,7 +580,7 @@ mod tests {
                 .expect_err("invalid Prometheus timeout");
         assert!(error.to_string().contains("Prometheus timeout_ms"));
 
-        let Err(unresolved) = PrometheusQueryIngestor::open_owned(
+        let Err(unresolved) = PrometheusQueryIngestor::open(
             plan(),
             &nervix_connector_fake::FakeIngestorHost::default().host(),
             0,
@@ -869,6 +923,136 @@ mod tests {
                 stated.as_ref(),
                 "{status}"
             );
+        }
+    }
+
+    /// A status that refuses the client access says the same whatever its body holds, so what stopped
+    /// the read of it is no part of the failure an operator repairs.
+    #[nervix_primitives::test]
+    async fn a_refused_access_is_its_status_alone_when_its_body_cannot_be_read() {
+        let bound = PayloadSizeLimit::new(
+            NonZeroU64::new(1).expect("one is not zero"),
+            nervix_models::ByteSizeUnit::B,
+        )
+        .expect("one byte is a byte count");
+        for (status, code) in [
+            ("401 Unauthorized", StatusCode::UNAUTHORIZED),
+            ("403 Forbidden", StatusCode::FORBIDDEN),
+        ] {
+            let refused = query_response_within(
+                status,
+                &[("Retry-After", "30")],
+                "<html>a page past the bound</html>",
+                Framing::Announced,
+                bound,
+            )
+            .await
+            .expect_err("a body past the bound is not read");
+            assert_eq!(
+                refused.current_context(),
+                &PrometheusQueryIngestorError::QueryStatus { status: code }
+            );
+            assert!(refused.downcast_ref::<BackoffHint>().is_none(), "{status}");
+            let failure = PrometheusQueryIngestor::failed_poll(refused);
+            assert_eq!(
+                failure.current_context(),
+                &IngestorError::Misconfigured {
+                    connector: PROMETHEUS
+                }
+            );
+            assert_eq!(
+                format!("{failure:#}"),
+                format!(
+                    "the external setup for the prometheus ingestor prevents this operation: \
+                     Prometheus query failed with HTTP status {status}"
+                )
+            );
+        }
+    }
+
+    /// One poll against a loopback endpoint that refuses it: what only an operator repairs is a
+    /// failure of the external setup, and everything else a read a later poll tries again.
+    #[nervix_primitives::test]
+    async fn a_refused_poll_is_the_setups_failure_only_where_an_operator_repairs_it() {
+        let setup = IngestorError::Misconfigured {
+            connector: PROMETHEUS,
+        };
+        let read = IngestorError::Read {
+            connector: PROMETHEUS,
+        };
+        for (status, body, context, cause) in [
+            (
+                "401 Unauthorized",
+                "Unauthorized\n",
+                setup,
+                "Prometheus query failed with HTTP status 401 Unauthorized",
+            ),
+            (
+                "403 Forbidden",
+                r#"{"status":"error","errorType":"unavailable","error":"not for this tenant"}"#,
+                setup,
+                "Prometheus rejected query 'sum(' with HTTP status 403 Forbidden: unavailable: \
+                 not for this tenant",
+            ),
+            (
+                "400 Bad Request",
+                r#"{"status":"error","errorType":"bad_data","error":"parse error"}"#,
+                setup,
+                "Prometheus rejected query 'sum(' with HTTP status 400 Bad Request: bad_data: \
+                 parse error",
+            ),
+            (
+                "400 Bad Request",
+                "<html>bad request</html>",
+                read,
+                "Prometheus query failed with HTTP status 400 Bad Request",
+            ),
+            (
+                "422 Unprocessable Entity",
+                r#"{"status":"error","errorType":"execution","error":"too many samples"}"#,
+                read,
+                "Prometheus rejected the query with HTTP status 422 Unprocessable Entity: \
+                 execution: too many samples",
+            ),
+            (
+                "503 Service Unavailable",
+                "<html>upstream unavailable</html>",
+                read,
+                "Prometheus query failed with HTTP status 503 Service Unavailable",
+            ),
+            (
+                "200 OK",
+                r#"{"status":"success","data":{"resultType":"scalar","result":[0,"2"]}}"#,
+                read,
+                "Prometheus query returned unsupported result type 'scalar'",
+            ),
+        ] {
+            let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("test Prometheus listener should bind");
+            let address = listener
+                .local_addr()
+                .expect("test Prometheus listener should have an address");
+            let server = answer_once(listener, Framing::Announced.response(status, &[], body));
+            let mut ingestor = ingestor_of(
+                address,
+                "sum(",
+                nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE,
+            );
+            let polled = ingestor
+                .poll(
+                    &nervix_connector_fake::FakeIngestorHost::default().host(),
+                    Timestamp::from_unix_nanos(0),
+                )
+                .await;
+            let Err(failure) = polled else {
+                panic!("{status} {body} must fail its poll");
+            };
+            server
+                .await
+                .expect("test Prometheus response task should finish");
+            assert_eq!(failure.current_context(), &context, "{status} {body}");
+            assert_eq!(format!("{failure:#}"), format!("{context}: {cause}"));
         }
     }
 

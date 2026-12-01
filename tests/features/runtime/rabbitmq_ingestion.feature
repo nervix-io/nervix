@@ -893,3 +893,119 @@ Feature: RabbitMQ ingestion
       | cluster_size | replica_count |
       | 1            | 0             |
       | 3            | 1             |
+
+  # RabbitMQ answers a consumer of a queue it does not have with NOT_FOUND and closes its channel. A
+  # queue the operator has yet to provision is a setup problem, so the ingestor waits the longest
+  # wait of its RETRY POLICY between attempts, and reads the queue once it exists.
+  @rabbitmq_outcomes
+  Scenario Outline: A RabbitMQ ingestor names its missing queue and reads it once the operator provisions it
+    Given RabbitMQ is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec
+        FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
+        FROM rabbit_main QUEUE 'unprovisioned_{{test_id}}'
+          MODE <mode> ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "rabbit_notifications" on the leader node contains
+      """
+      misconfigured: RabbitMQ queue 'unprovisioned_{{test_id}}' does not exist
+      """
+    And within "30s" DESCRIBE INGESTOR "rabbit_notifications" on the leader node contains
+      """
+      reconnect backoff: 2s
+      """
+    When RabbitMQ message is published to queue "unprovisioned_{{test_id}}"
+      """
+      {"user_id":42}
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      "user_id":42
+      """
+    And within "30s" DESCRIBE INGESTOR "rabbit_notifications" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size | mode                                   |
+      | 1            | ACK SEQUENTIAL                         |
+      | 3            | ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms |
+
+  # RabbitMQ answers a login it does not accept by closing the connection, and a consumer its user
+  # may not read the queue as by closing the channel, both with ACCESS_REFUSED. Only the operator
+  # repairs either.
+  @rabbitmq_outcomes
+  Scenario Outline: A RabbitMQ ingestor the broker refuses access is shown as misconfigured until the operator repairs it
+    Given RabbitMQ is running
+    And RabbitMQ user "reader-{{test_id}}" connects at placeholder "rabbitmq_reader_addr"
+    And RabbitMQ user "reader-{{test_id}}" <standing>
+    And RabbitMQ queue "guarded_{{test_id}}" exists
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec
+        FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_reader_addr}}' };
+      CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
+        FROM rabbit_main QUEUE 'guarded_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "rabbit_notifications" on the leader node contains
+      """
+      misconfigured: <refusal>
+      """
+    And within "30s" DESCRIBE INGESTOR "rabbit_notifications" on the leader node contains
+      """
+      reconnect backoff: 2s
+      """
+    When RabbitMQ message is published to queue "guarded_{{test_id}}"
+      """
+      {"user_id":43}
+      """
+    And the operator lets RabbitMQ user "reader-{{test_id}}" access everything
+    Then within "30s" the relay subscription receives a payload
+      """
+      "user_id":43
+      """
+    And within "30s" DESCRIBE INGESTOR "rabbit_notifications" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size | standing                 | refusal                                                                                                                                        |
+      | 1            | is unknown to the broker | RabbitMQ answered 403: ACCESS_REFUSED - Login was refused                                                                                      |
+      | 3            | is unknown to the broker | RabbitMQ answered 403: ACCESS_REFUSED - Login was refused                                                                                      |
+      | 1            | may access nothing       | access to RabbitMQ queue 'guarded_{{test_id}}' was refused: RabbitMQ answered 403: ACCESS_REFUSED - read access to queue 'guarded_{{test_id}}' |
+      | 3            | may access nothing       | access to RabbitMQ queue 'guarded_{{test_id}}' was refused: RabbitMQ answered 403: ACCESS_REFUSED - read access to queue 'guarded_{{test_id}}' |

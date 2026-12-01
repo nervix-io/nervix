@@ -448,8 +448,9 @@ Relay admission:
   `direction="outbound"` the refusals this node received for its own deliveries. The capacity
   reasons, `memory`, `queue_item`, `terminal_outcome` and `channel_busy`, hold the delivery back,
   and its sender asks again; a count of them that keeps rising on a sender means its deliveries are
-  waiting for the receiver's room, and its ingestors are held with them. Every other reason fails the
-  delivery at once. See [Held Deliveries](./interconnect.md#held-deliveries)
+  waiting for the receiver's room, and its ingestors are held with them. A stopping node also refuses
+  with `queue_item`, from the end of its relay intake until its interconnect stops. Every other reason
+  fails the delivery at once. See [Held Deliveries](./interconnect.md#held-deliveries)
 - `nervix_interconnect_relay_admissions_total` and
   `nervix_interconnect_relay_admission_wait_seconds_total`: attempts resolved, by `outcome`
   (`admitted`, `rejected`, `cancelled`), and the time they spent between an accepted reservation

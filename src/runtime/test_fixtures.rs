@@ -382,6 +382,16 @@ pub(super) async fn attach_loopback_cluster(
     node_id: &ClusterNodeName,
 ) -> ClusterNodeIncarnation {
     let interconnect = crate::application::test_fixtures::test_interconnect("test", node_id).await;
+    attach_loopback_cluster_over(runtime, node_id, interconnect).await
+}
+
+/// [`attach_loopback_cluster`] over `interconnect`, a transport bound under the node's name whose
+/// test keeps what it receives.
+pub(super) async fn attach_loopback_cluster_over(
+    runtime: &super::Runtime,
+    node_id: &ClusterNodeName,
+    interconnect: Transport,
+) -> ClusterNodeIncarnation {
     // Nothing serves gRPC or the web console in a runtime test. Gossip only announces these
     // addresses, so they name the interconnect listener.
     let interconnect_addr = interconnect.local_addr();

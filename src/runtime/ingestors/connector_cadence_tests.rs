@@ -324,16 +324,22 @@ impl IngestorConnector for DisturbedIngestor {
 
     type Plan = FakeIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         instance_index: u64,
-    ) -> IngestorResult<Self> {
-        Ok(Self {
-            fake: FakeIngestor::open(plan, host, instance_index).await?,
-            suspension: Duration::ZERO,
-            hold: None,
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            Ok(Self {
+                fake: FakeIngestor::open(plan, host, instance_index).await?,
+                suspension: Duration::ZERO,
+                hold: None,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {

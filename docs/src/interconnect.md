@@ -1448,13 +1448,22 @@ forgot below a newer channel of a shorter one. The floors and every retained wat
 peer's bound process epoch.
 
 A receiver that has never opened a channel refuses a nonzero continuation as `channel_unopened`,
-before reserving a body. After a quick owner restart, the runtime keeps that definitely unadmitted
-payload and its ACKs under its existing channel gate, opens a fresh channel at sequence zero and
-retries within the original admission deadline. A prior interrupted send makes its outcome
-uncertain and forbids this retry; a retained channel still requires its exact next position, and a
-forgotten channel still returns `Retired`, unless the continuation captured a longer budget than
-every delivery that channel recorded. No floor covers such a continuation, which was never granted,
-so it is refused as `channel_unopened` and reopened the same way.
+before reserving a body, and answers its status and its cancellation as `Indeterminate`. It holds
+nothing of such a delivery, and no request that still reaches it can open the channel at that
+position, so the answer is final and records nothing. A node that returns as a new run before
+membership removes it answers this way for the channels its earlier run held, and the sender's wait
+for the earlier run's outcome ends there.
+
+The sender then tells two cases apart. A delivery that no run can have admitted, because none of its
+sends handed its body over or because the run that took the body answered that it refused the batch,
+keeps its payload and its ACKs under its existing channel gate, opens a fresh channel at sequence
+zero and is retried within the original admission deadline. A delivery whose body an earlier run
+took without deciding it ends as indeterminate at once, and its channel reopens under a fresh
+incarnation: only the run that ended could have told whether it admitted the batch. A retained
+channel still requires its exact next position, and a forgotten channel still returns `Retired`,
+unless the continuation captured a longer budget than every delivery that channel recorded. No floor
+covers such a continuation, which was never granted, so it is refused as `channel_unopened` and
+reopened the same way.
 
 Lost terminal replies remain reconcilable while their watermark is retained. Every attempt and
 outbound correlation keeps the retention of its own delivery: twice the
@@ -1493,17 +1502,20 @@ submissions can be collected into the same branch delivery under `FLUSH EACH`.
 A receiver refuses a grant for capacity when its relay budget cannot reserve the body, the largest
 decoded batch and decode scratch, when its application queue has no item left, when the capacity it
 keeps for terminal admission outcomes is taken, or when the delivery's channel still has an
-unadmitted batch. The grant request is itself charged to the relay budget while the receiver reads
-and decodes it, and it takes only room the budget has free: a request the budget has no room left to
-read or decode is drained unkept and refused for memory like any other, so a full budget is answered
-at once instead of holding the request, and its admission stream, until room returns. Every other
-refusal is permanent for the grant that asked: its sender epoch, body length or admission
-registration is wrong, its content conflicts with what its delivery identity was first granted with,
-its channel was never opened, its sequence is out of order, or its admission registration is
-already active. The refusal crosses
-the wire as a typed `RelayGrantRefusal`, never as an HTTP status or text, and the sender decides
-from its class alone. A permanent refusal fails that grant at once; only a definitely unadmitted
-`channel_unopened` continuation can open a fresh channel as described above.
+unadmitted batch. A node whose application no longer takes what its transport receives, as a
+stopping node's does not once its relay intake ended, refuses every new grant the same way: it could
+only take the body and refuse it. Its peers hold their batches back meanwhile, and the run that
+replaces the stopping one takes them when the node returns before membership removes it. The grant
+request is itself charged to the relay budget while the receiver reads and decodes it, and it takes
+only room the budget has free: a request the budget has no room left to read or decode is drained
+unkept and refused for memory like any other, so a full budget is answered at once instead of
+holding the request, and its admission stream, until room returns. Every other refusal is permanent
+for the grant that asked: its sender epoch, body length or admission registration is wrong, its
+content conflicts with what its delivery identity was first granted with, its channel was never
+opened, its sequence is out of order, or its admission registration is already active. The refusal
+crosses the wire as a typed `RelayGrantRefusal`, never as an HTTP status or text, and the sender
+decides from its class alone. A permanent refusal fails that grant at once; only a definitely
+unadmitted `channel_unopened` continuation can open a fresh channel as described above.
 
 A capacity refusal holds every delivery back, a routed, owner-ingress or subscription fan-out one
 alike, and so does a send that fails in transport while its receiver stays live: neither has a
@@ -1600,13 +1612,19 @@ receiver run its latest exchange addressed: that run holds the delivery's attemp
 anything does. Only the sender's task touches the record, so it takes no lock. When a delivery
 ends without any of its sends having started an exchange, the sender asks the receiver nothing: the
 delivery fails as never having reached that node, and the channel's next delivery takes its unused
-position.
+position. The record also names the run a send hands the delivery's body to, from immediately before
+the body leaves until that run answers that it refused the batch. While it names a run, only that run
+can decide the delivery. While it names none, no run can have admitted it, which is what lets the
+sender open a fresh channel for the batch when a new run refuses the earlier run's channel, as
+[Bounded Correlation And Peer Owners](#bounded-correlation-and-peer-owners) describes.
 
 The [relay reconciliation and receiver-restart simulations](./interconnect-simulation.md#relay-reconciliation-and-cancellation)
 check this boundary through the production authenticated connection. They lose the reply after an
 Arrow batch reaches the receiver, reconnect to the same process or restart it, and require
 reconciliation within this retention contract and an indeterminate result against a new process
-epoch.
+epoch. The three-node `relay_consumer_restart` Cucumber scenario restarts the node that runs a
+relay's consumer while the relay's owner holds a batch for it, and requires that batch and the
+batches of every other branch to arrive exactly once.
 
 Each attempt carries the channel and admission identities it was granted under. Once the receiver
 has delivered an attempt's terminal outcome, it retires that same attempt: it advances the channel

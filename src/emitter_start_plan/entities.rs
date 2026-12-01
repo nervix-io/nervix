@@ -52,7 +52,7 @@ single_client_emitter_plan! {
     KafkaTopicEmitterPlan {
         topic: nervix_models::KafkaTopicName,
         partition_from_branch: bool,
-        mode: BrokerPublishingMode,
+        publication: BrokerPublication,
         batch: Option<EmitterBatchPolicy>,
     }
 }
