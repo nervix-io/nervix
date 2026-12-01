@@ -2044,8 +2044,10 @@ connection timeout: a broker that cannot be reached, or one that refuses because
 is still connected to the subscription, is reported as a runtime error that attached sessions
 observe, and does not prevent the drop. A node removes owned subscriptions one at a time and
 applies the drop once its removals have ended, so a drop whose broker cannot be reached completes
-only after that timeout for each owned subscription it removes. The subscription then remains until
-the operator removes it or the broker expires it. `STOP`, a node restart, a relocation and a restore
+only after that timeout for each owned subscription it removes. A change that rebuilds the domain,
+such as a transaction that also creates a processor, removes all the subscriptions it replaces at
+once, so a broker that does not answer delays it by that timeout once. The subscription then remains
+until the operator removes it or the broker expires it. `STOP`, a node restart, a relocation and a restore
 keep the subscription. Replacing the ingestor with `ALTER PULSAR TOPIC INGESTOR`, by
 `SET FROM ...` or by an operation such as `SET TOPIC` or `SET SUBSCRIPTION`, removes the preceding
 owned subscription after its consumers stop and before the replacement starts, unless the

@@ -313,24 +313,17 @@ impl Runtime {
             Some(local_node_id),
         ))
         .await?;
-        // What a replaced MQTT input leaves at its broker is retired on every node that runs units of
-        // the domain, and the instances that start here owe their sessions what it leaves behind.
-        // Nothing here fails the rebuild: a broker that does not answer is the transient error of
-        // the instance that retires its session as it starts.
-        let mut retiring_mqtt = BTreeMap::new();
-        for (name, retirement) in retiring {
-            nervix_primitives::task::consume_budget().await;
-            if retirement.mqtt_previous().is_some() {
-                retiring_mqtt.insert(name, retirement);
-            } else {
-                Box::pin(self.retire_ingestor_input(retirement)).await;
-            }
-        }
-        Box::pin(self.retire_rebuilt_mqtt_inputs(
+        // What the replaced inputs leave at their brokers is retired here, and the MQTT instances
+        // that start here owe their sessions what could not be retired. Nothing here fails the
+        // rebuild: a broker that does not answer is the transient error of the instance that
+        // retires its session as it starts. The inputs retire at once, because the previous
+        // execution stays installed meanwhile and the cluster ends the pause when this node takes
+        // longer than it is waited for.
+        Box::pin(self.retire_rebuilt_ingestor_inputs(
             previous_revision.as_deref(),
             revision.as_deref(),
             Some(local_node_id),
-            retiring_mqtt,
+            retiring,
         ))
         .await;
 
