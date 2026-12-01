@@ -64,6 +64,7 @@ use nervix_primitives::{sync::Semaphore, time::timeout};
 use subscription::{DeliveredMessage, RedisSubscription};
 use thiserror::Error;
 
+use super::outcomes;
 use crate::connection::{Dialling, RedisServer};
 
 const REDIS: &str = "redis";
@@ -303,6 +304,18 @@ pub struct RedisPubSubIngestor {
     stream: Option<RedisSubscription>,
 }
 
+impl RedisPubSubIngestor {
+    fn transport_failure(
+        error: Report<RedisPubSubIngestorError>,
+        operation: IngestorError,
+    ) -> Report<IngestorError> {
+        if outcomes::misconfiguration(&error).is_some() {
+            return error.change_context(IngestorError::Misconfigured { connector: REDIS });
+        }
+        error.change_context(operation)
+    }
+}
+
 #[async_trait]
 impl IngestorConnector for RedisPubSubIngestor {
     const KIND: nervix_models::IngestorEntityKind =
@@ -351,11 +364,9 @@ impl IngestorConnector for RedisPubSubIngestor {
             let dns = host
                 .dns()
                 .change_context(IngestorError::Resume { connector: REDIS })?;
-            let stream = self
-                .subscriber
-                .subscribe(&dns)
-                .await
-                .change_context(IngestorError::Resume { connector: REDIS })?;
+            let stream = self.subscriber.subscribe(&dns).await.map_err(|error| {
+                Self::transport_failure(error, IngestorError::Resume { connector: REDIS })
+            })?;
             self.stream = Some(stream);
         }
         Ok(IngestorResume::Ready)
@@ -395,7 +406,10 @@ impl BrokerIngestorConnector for RedisPubSubIngestor {
             Ok(message) => message,
             Err(error) => {
                 self.stream = None;
-                return Err(error.change_context(IngestorError::Read { connector: REDIS }));
+                return Err(Self::transport_failure(
+                    error,
+                    IngestorError::Read { connector: REDIS },
+                ));
             }
         };
         Ok(IngestorBatch::Messages(vec![RedisPubSubIngestorMessage {

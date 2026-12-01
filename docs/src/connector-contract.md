@@ -2041,11 +2041,12 @@ The host runs four ingestor loop families, with a listener using the broker loop
 | Request scoped | Bind endpoint routes to request intake, admit and dispatch each request there, replay retained quiesce work, then unbind on close. | The endpoint ingestor has no polling transport or broker position. |
 | Client batches | Keep the producers of one client ingestor, admit their batches one at a time through one admission worker per execution, give each admitted batch one ACK root, and answer each batch with its outcome. | There is no ingestor connector: producers submit Arrow IPC batches through the session protocol. |
 
-The host gives `IngestorConnector::open` a plan prepared for one instance. The connector can move
-the parts it keeps into that instance. Each MQTT unit receives its own plan with shared rendered
-client entries. The Prometheus query ingestor takes the validated API root, query expression and
-response body limit from its plan. The HTTP and Prometheus clients take their resolver and outward
-TLS policy from `IngestorHost` when they open.
+The composition path opens every unit through `IngestorConnector::open`, handing over the plan it
+converted for that unit alone. A connector can move the parts it keeps for the life of its instance
+out of that plan, as the [Prometheus query](#integration-specific-boundaries) ingestor does. Units
+whose configuration their node renders once for all of them, as
+[MQTT's](#shared-instance-configuration) are, each take a plan of their own that shares the rendered
+entries.
 
 The broker, paced and request-scoped loops each drain what their instance's quiesce buffer
 retained once the ingestor resumes, oldest first. A retained payload stays in its buffer, counted
@@ -4094,6 +4095,46 @@ answer:
   The manual sections of [Redis ingestion](./ingestors.md#redis-pubsub) and
   [emission](./emitters.md#redis-pubsub) define the public behavior, and
   [Database client pools](./database-client-pools.md) the bounds.
+- **Prometheus query.** `PROMETHEUS QUERY` is an ingestor; the crate has no emitter. It implements
+  `IngestorConnector` and `PacedIngestorConnector`. Its plan carries configuration only: the API
+  root its client's `addr` names, the statement's query and `MAX BODY SIZE`, and the client's other
+  resolved entries. The composition root makes that plan with
+  `PrometheusQueryIngestorPlan::from_rendered_config`, which reads `addr` once, through the
+  vocabulary's `PrometheusApiRoot`, the owner of the rule the registry and the pre-commit check hold
+  the same client to. Entries that break the rule fail the ingestor's start, with the broken rule as
+  the typed cause, and no poll parses an address again. `open` moves the root, the query and
+  the bound out of the unit's plan into its instance. The ingestor declares the two services it
+  reaches, its node's resolver and outward TLS policy. It takes both as it opens, and a poll takes
+  nothing from the handle it is given.
+
+  Opening builds the one HTTP client the instance sends through, with the shared `HttpClientConfig`
+  that [HTTP client transport](#http-client-transport) describes. It reads the host's trust store
+  and the client's TLS files, and a file it cannot use fails the start. It makes no lookup and no
+  connection. The instance keeps that HTTP client, whose own pool holds the connections, for as long
+  as it lives. It therefore has none to acquire, end or repair, and keeps the contract's defaults
+  for `resume`, `suspend`, `close`, `needs_resume` and `verify_entity`: it is ready before the API
+  has answered anything, an API it cannot reach shows as failed polls, and a failed poll leaves it
+  ready for the next.
+
+  A poll sends one instant query, evaluated at the instant the host scheduled the poll for, and
+  reads the answer within the client's `timeout_ms` and the statement's `MAX BODY SIZE`. Each float
+  sample becomes one message: the object the vocabulary declares as `PrometheusSample`, no headers,
+  and the query and evaluation instant as metadata, one copy of which all messages of the poll
+  share. A sample whose value or instant that object cannot hold goes to
+  `IngestorPoll::undecodable`, and the samples beside it are delivered. Any other failure ends the
+  whole poll beneath `IngestorError::Read`, which is transient, with the
+  [back-off hint](#back-off-hints) a `429` or `503` states. The connector sends no failed query
+  again. The host drops a poll that a stop or a quiesce change meets, and nothing of its answer
+  enters the graph. Reading the TLS files and decoding an answer still run on the host's
+  asynchronous task rather than on the
+  [node's bounded executor](#blocking-work-and-the-nodes-executor).
+
+  The entity declares that the node a unit is scheduled on runs it, that the host polls it on the
+  domain cadence its `EVERY` names, for the first time one period after that cadence binds, that a
+  poll's samples enter the graph in batches of at most 1024, and that the node's resolver is
+  required. `NO ACK` is its only mode, and its position class and acknowledgement confirmation are
+  `none`. Of its two quiesce modes, `BUFFER` keeps the host polling while the ingestor is paused and
+  `SUSPEND` does not. [Prometheus ingestion](./ingestors.md#prometheus) defines the public behavior.
 - **Listening entities.** A configured server-side listening port is bound on every live Nervix
   node, independent of leadership and placement. This includes Syslog and server endpoint
   listeners. The host owns their lifecycle across joins, restarts, elections, and shutdown;
