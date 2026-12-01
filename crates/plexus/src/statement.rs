@@ -138,6 +138,7 @@ pub fn statement_parser<'src>()
         crate::node_control::cordon_node_parser().map(Statement::CordonNode),
         crate::node_control::uncordon_node_parser().map(Statement::UncordonNode),
         crate::node_control::drain_node_parser().map(Statement::DrainNode),
+        crate::operation::resolve_operation_parser().map(Statement::ResolveOperation),
         crate::relocation::relocate_parser().map(Statement::Relocate),
         crate::rebind_resource::rebind_resource_parser().map(Statement::RebindResource),
         crate::reset_wasm_state::reset_wasm_state_parser().map(Statement::ResetWasmState),
@@ -149,6 +150,7 @@ pub fn statement_parser<'src>()
         crate::describe_cluster::describe_cluster_parser().map(Statement::DescribeCluster),
         crate::describe_license::describe_license_parser().map(Statement::DescribeLicense),
         crate::show_transactions::show_transactions_parser().map(Statement::ShowTransactions),
+        crate::operation::show_operations_parser().map(Statement::ShowOperations),
         crate::describe_transaction::describe_transaction_parser()
             .map(Statement::DescribeTransaction),
         crate::show_create::show_create_parser().map(Statement::ShowCreate),

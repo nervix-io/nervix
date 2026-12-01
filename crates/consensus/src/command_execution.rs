@@ -287,6 +287,16 @@ pub enum CommandExecutionEffect {
         source: String,
         stop: nervix_models::StopDomain,
         start_version: u64,
+        /// How its request left the stop before the stop ended, so an execution resumed after a
+        /// leader change answers that and never requests the stop again.
+        withdrawn: Option<crate::StopRequestWithdrawal>,
+    },
+    /// A `CANCEL '<id>'` or an `ENFORCE '<id>'`. The entry that decides it records its outcome
+    /// here, so an execution resumed after a leader change only answers with it.
+    ResolveOperation {
+        operation: CommandExecutionReference,
+        resolution: nervix_models::OperationResolution,
+        outcome: Option<crate::OperationResolutionOutcome>,
     },
     /// A domain `START`. The consensus write that starts the domain records its revision in
     /// `started_at`, so an execution resumed after a leader change only waits for the domain to
@@ -637,6 +647,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::Transaction { .. }
                 | CommandExecutionEffect::Statement { .. }
                 | CommandExecutionEffect::StopDomain { .. }
+                | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -661,6 +672,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::TransactionRequest(_)
                 | CommandExecutionEffect::Statement { .. }
                 | CommandExecutionEffect::StopDomain { .. }
+                | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -688,6 +700,22 @@ impl CommandExecution {
         restore.record(step, users);
     }
 
+    /// How the request of the `STOP` this execution applies was withdrawn, if it was.
+    pub fn stop_withdrawal(&self) -> Option<&crate::StopRequestWithdrawal> {
+        let CommandExecutionEffect::StopDomain { withdrawn, .. } = self.effect()? else {
+            return None;
+        };
+        withdrawn.as_ref()
+    }
+
+    /// What the `CANCEL '<id>'` or `ENFORCE '<id>'` this execution applies did, once decided.
+    pub fn operation_resolution(&self) -> Option<&crate::OperationResolutionOutcome> {
+        let CommandExecutionEffect::ResolveOperation { outcome, .. } = self.effect()? else {
+            return None;
+        };
+        outcome.as_ref()
+    }
+
     /// The revision at which the `START` this execution applies started its domain, once the
     /// start committed.
     pub fn domain_start_revision(&self) -> Option<u64> {
@@ -701,6 +729,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::TransactionRequest(_)
                 | CommandExecutionEffect::Statement { .. }
                 | CommandExecutionEffect::StopDomain { .. }
+                | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
@@ -737,6 +766,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::Transaction { .. }
                 | CommandExecutionEffect::Statement { .. }
                 | CommandExecutionEffect::StopDomain { .. }
+                | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::CreateUser { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -768,6 +798,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::TransactionRequest(_)
                 | CommandExecutionEffect::Statement { .. }
                 | CommandExecutionEffect::StopDomain { .. }
+                | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::DropNode { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -871,6 +902,7 @@ impl CommandExecution {
             | CommandExecutionEffect::Transaction { .. }
             | CommandExecutionEffect::Statement { .. }
             | CommandExecutionEffect::StopDomain { .. }
+            | CommandExecutionEffect::ResolveOperation { .. }
             | CommandExecutionEffect::StartDomain { .. }
             | CommandExecutionEffect::DropNode { .. }
             | CommandExecutionEffect::RotateLicenseClusterKey { .. }

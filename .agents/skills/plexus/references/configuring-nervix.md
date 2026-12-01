@@ -896,6 +896,8 @@ Choose checks relevant to the configured graph:
   joins, or by its startup checks, names the setting and both values; read
   [Node Settings](https://docs.nervix.io/node-settings.html) directly for the rules, which is
   outside the curated Plexus index.
+- `SHOW OPERATIONS;` lists every operation that waits with no time limit, such as a `STOP`, with the
+  id `CANCEL '<id>';` and `ENFORCE '<id>';` end it by.
 - `SHOW TRANSACTIONS;` checks open/committing progress and retained commit, revert, failure, or
   expiry outcomes.
 - Recover an interrupted command under its original execution reference. A transaction's state
