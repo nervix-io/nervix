@@ -1734,7 +1734,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Kafka broker error, by librdkafka's name: upper-case words joined by underscores, as rd_kafka_err2name names the code the broker answered with; for example `MSG_SIZE_TOO_LARGE` |
 | Buffers | PARTITION FROM BRANCH native topic metadata response: driver default, receive.message.max.bytes 100000000; when full, fails the publish for the host to retry<br>records the producer queues under ACK: driver default, queue.buffering.max.messages 100000, queue.buffering.max.kbytes 1048576; when full, holds back what fills it<br>records the producer queues under NO ACK: driver default, queue.buffering.max.messages 100000, queue.buffering.max.kbytes 1048576; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
 | Network waits | PARTITION FROM BRANCH topic metadata, including connector executor admission: driver default, socket.timeout.ms, 60 s; maximum 300 s<br>a produce request: driver default, request.timeout.ms, 30 s<br>delivery under NO ACK: driver default, delivery.timeout.ms, 300 s<br>delivery under ACK: `ACK TIMEOUT`<br>a failed publish under ACK, for the reports of the records its purge gave up: `ACK TIMEOUT`<br>destroying a producer, for its polling thread and the reports of the records its purge failed: driver default, 100 ms poll, then a 500 ms flush |
-| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.<br>librdkafka sends a failed produce request again by itself, up to message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK the emitter's RETRY POLICY retries what is unresolved after that; under NO ACK a record librdkafka gives up is lost. Unless the client's CONFIG sets enable.idempotence=true or max.in.flight.requests.per.connection=1, a resend can put one key's records out of order under NO ACK and ACK PARALLEL.<br>message.max.bytes 1000000<br>A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through the emitter's error arms.<br>A producer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes rust-rdkafka's 100 ms poll or 500 ms flush, and librdkafka then joins its threads, a broker thread still resolving a name included. |
+| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.<br>librdkafka sends a failed produce request again by itself, up to message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK the emitter's RETRY POLICY retries what is unresolved after that; under NO ACK a record librdkafka gives up is lost. Unless the client's CONFIG sets enable.idempotence=true or max.in.flight.requests.per.connection=1, a resend can put one key's records out of order under NO ACK and ACK PARALLEL.<br>librdkafka ends an idempotent producer for good once it can no longer keep its promise, such as when the broker lost records it had confirmed or does not let the client write idempotently. The emitter opens another producer at its next attempt. Idempotence holds within one producer: under ACK a record the ended one sent without an answer can be stored twice; under NO ACK the records it queued are lost, and the first record through the next one waits for the broker's answer.<br>message.max.bytes 1000000<br>A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through the emitter's error arms.<br>A producer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes rust-rdkafka's 100 ms poll or 500 ms flush, and librdkafka then joins its threads, a broker thread still resolving a name included. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#kafka-topic-emit).
@@ -1813,14 +1813,39 @@ flight, and a producer whose configuration disagrees fails to start.
 a time on each broker connection. `ACK SEQUENTIAL` has one record in flight per instance, so no
 resend reorders it. Which of these to use is the client's choice, and Nervix changes none of them.
 
-An emitter instance creates one producer and keeps it. librdkafka connects to its brokers again by
-itself, so after a broker restart or a lost connection the emitter goes on with the same producer,
-and an idempotent one keeps the producer id its broker gave it. While no broker answers, the emitter
-keeps its records under `ACK` and tries again on its `RETRY POLICY`; under `NO ACK` they wait in the
-producer for up to `delivery.timeout.ms`. librdkafka can also end an idempotent producer for good,
-for example when the broker grants it no idempotent writes or lost records it had confirmed. The
-emitter then keeps its records and reports librdkafka's fatal error on each attempt, until `STOP`
-and `START` open another producer.
+An emitter instance has one producer at a time and keeps it. librdkafka connects to its brokers
+again by itself, so after a broker restart or a lost connection the emitter goes on with the same
+producer, and an idempotent one keeps the producer id its broker gave it. While no broker answers,
+the emitter keeps its records under `ACK` and tries again on its `RETRY POLICY`; under `NO ACK` they
+wait in the producer for up to `delivery.timeout.ms`.
+
+librdkafka can end an idempotent producer for good, once it can no longer promise that the broker
+stores each record once and in order. That is so when the broker answers a record out of sequence or
+no longer knows the producer's id, as after it lost records it had confirmed, and when it does not
+let the client write idempotently at all. Only a client whose `CONFIG` sets
+`enable.idempotence=true`, or a key that implies it, has such a producer. An ended producer takes no
+record any more, so the emitter destroys it and opens another one at its next attempt. It recovers
+by itself once the broker does, without `STOP` and `START`. Until an attempt succeeds,
+`DESCRIBE EMITTER` shows librdkafka's reason, as the transient error or, while the broker refuses
+the client (`CLUSTER_AUTHORIZATION_FAILED`), as `misconfigured`, where every attempt waits the retry
+policy's `MAX`. A record the emitter gives up meanwhile names the broker's code, such as
+`OUT_OF_ORDER_SEQUENCE_NUMBER`, as `error.external_code`.
+
+The broker gives the new producer an id of its own, so it takes the new producer's records whatever
+it holds against the ended one, and it cannot tell that one of them is a record the ended producer
+sent before. What idempotence promises therefore holds within one producer:
+
+- Under `ACK`, the records the ended producer got no confirmation for stay unresolved, and the
+  emitter sends them again through the new one, in order and before later records. A record that the
+  broker had stored although its answer did not arrive is then stored twice, as after any attempt
+  that ends without that answer, and its second copy can follow records stored after the first.
+- Under `NO ACK`, the emitter keeps no copy of a record the producer took. The records the ended
+  producer still queued, and any it had sent that the broker then refuses, are lost, as every record
+  librdkafka gives up is. The emitter keeps the ended producer until the broker answered the ones it
+  had sent, so destroying it cuts none off, and meanwhile reports how many it waits for. The first
+  record through the new producer is published as under `ACK SEQUENTIAL`: the emitter keeps it until
+  the broker answers, whatever `linger.ms` says, and hands over the rest only then. A broker that
+  refuses every new producer therefore costs no record the emitter publishes meanwhile.
 
 The producer keeps librdkafka's topic auto-creation default. A broker that permits it can create a
 missing topic during producer metadata discovery, before the first record is written. Nervix's
