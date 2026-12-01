@@ -3,10 +3,10 @@
 //! Layer: test harness.
 //! - **Owns.** Cancelled openings, replacement payload delivery, established-reset assertions,
 //!   scripted subprotocol answers, a signaling handshake answered on every connection, ping reports
-//!   ordered around a held signaling handshake, upgrades refused and connections closed until the
-//!   client is let in, how a silent, oversized-message or failed-handshake peer reads the ending of
-//!   the connection it never read and of its replacement, and what a peer that never reads reports
-//!   the client wrote on each connection.
+//!   ordered around a held signaling handshake, upgrades refused, connections closed and first
+//!   messages answered until the client is let in, how a silent, oversized-message or
+//!   failed-handshake peer reads the ending of the connection it never read and of its replacement,
+//!   and what a peer that never reads reports the client wrote on each connection.
 //! - **Depends on.** The shared WebSocket peer, execution primitives and the public protocol.
 //! - **Must not know.** Scenario state, connector internals or runtime ownership handles.
 
@@ -771,6 +771,47 @@ async fn an_ending_peer_closes_every_connection_until_it_lets_the_client_in() {
             assert!(matches!(peer.next().await, PeerEvent::Connected(_)));
             assert!(matches!(peer.next().await, PeerEvent::SentClose(_)));
             drop(ended);
+        }
+        peer.send_payload();
+        let mut socket = open_to_ending_peer(address)
+            .await
+            .assured("the peer lets the next connection in");
+        assert_eq!(receive_text(&mut socket).await, "{\"user_id\":42}");
+        assert!(matches!(peer.next().await, PeerEvent::Connected(_)));
+        drop(socket);
+        peer.stop().await;
+    })
+    .await
+    .assured("the fixture qualifies within its existing budget");
+}
+
+#[nervix_primitives::test]
+async fn an_ending_peer_answers_every_first_message_until_it_lets_the_client_in() {
+    timeout(PEER_WAIT, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .assured("the fixture binds");
+        let address = listener.local_addr().assured("the listener has an address");
+        let mut peer = WebsocketPeer::ending(
+            listener,
+            ScriptedEnding::Reject("{\"error\":\"not today\"}".to_string()),
+        );
+        for _ in 0..2 {
+            let mut rejected = open_to_ending_peer(address)
+                .await
+                .assured("the peer accepts the upgrade before it answers");
+            rejected
+                .send(Message::Text("{\"op\":\"subscribe\"}".to_string()))
+                .await
+                .assured("the client sends its subscription");
+            assert_eq!(
+                receive_text(&mut rejected).await,
+                "{\"error\":\"not today\"}"
+            );
+            assert!(matches!(peer.next().await, PeerEvent::Connected(_)));
+            assert!(matches!(peer.next().await, PeerEvent::RejectedSignaling(_)));
+            rejected.close(None).await.assured("the client closes");
+            drop(rejected);
         }
         peer.send_payload();
         let mut socket = open_to_ending_peer(address)

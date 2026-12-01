@@ -4,10 +4,10 @@
 //! - **Owns.** Listening connections, bounded events, opening cancellation, public connection
 //!   confirmation, payload release, graceful-close observations, a first message above the
 //!   client's limit, a first signaling handshake refused or left unanswered, a signaling handshake
-//!   answered on every connection, upgrades refused with one HTTP status and connections closed
-//!   with one status until the client is let in, how an unread connection ended and the messages
-//!   the client wrote before it, measured reconnect instants, scripted subprotocol answers and
-//!   measured client ping arrivals.
+//!   answered on every connection, upgrades refused with one HTTP status, connections closed with
+//!   one status and first messages answered with one text until the client is let in, how an unread
+//!   connection ended and the messages the client wrote before it, measured reconnect instants,
+//!   scripted subprotocol answers and measured client ping arrivals.
 //! - **Depends on.** Execution primitives, I/O errors and the WebSocket protocol.
 //! - **Must not know.** Scenario state, connector internals or runtime ownership handles.
 
@@ -180,11 +180,55 @@ async fn end_accepted(
     if !report(events, PeerEvent::SentClose(at)) {
         return Ok(false);
     }
-    // The client can acknowledge the Close or end TCP. The next connection is timed from the Close.
-    match timeout(PEER_WAIT, socket.next()).await {
-        Ok(_) => Ok(true),
-        Err(error) => Err(io::Error::other(error)),
+    await_client_end(&mut socket).await?;
+    Ok(true)
+}
+
+/// Accepts an opening upgrade, answers the client's first message with `answer` and waits for the
+/// client to end the connection. Whether the peer goes on reporting is returned.
+async fn reject_accepted(
+    stream: TcpStream,
+    answer: &str,
+    events: &mpsc::Sender<PeerEvent>,
+) -> io::Result<bool> {
+    let mut socket = match tokio_tungstenite::accept_async(stream).await {
+        Ok(socket) => socket,
+        Err(WebsocketError::Protocol(ProtocolError::HandshakeIncomplete)) => return Ok(true),
+        Err(error) => return opening_failure(error).map(|_cancelled| true),
+    };
+    if !report(events, PeerEvent::Connected(Instant::now())) {
+        return Ok(false);
     }
+    match timeout(PEER_WAIT, socket.next()).await {
+        Ok(Some(Ok(_))) => {}
+        Ok(Some(Err(error))) => return opening_failure(error).map(|_cancelled| true),
+        Ok(None) => return Ok(true),
+        Err(error) => return Err(io::Error::other(error)),
+    }
+    let at = Instant::now();
+    socket
+        .send(Message::Text(answer.to_string()))
+        .await
+        .map_err(io::Error::other)?;
+    if !report(events, PeerEvent::RejectedSignaling(at)) {
+        return Ok(false);
+    }
+    await_client_end(&mut socket).await?;
+    Ok(true)
+}
+
+/// Waits until the client closes the connection or ends TCP, whatever it sends before. The peer
+/// accepts its next connection only then.
+async fn await_client_end(socket: &mut WebSocketStream<TcpStream>) -> io::Result<()> {
+    let ended = timeout(PEER_WAIT, async {
+        while let Some(Ok(message)) = socket.next().await {
+            nervix_primitives::task::consume_budget().await;
+            if let Message::Close(_) = message {
+                return;
+            }
+        }
+    });
+    ended.await.map_err(io::Error::other)
 }
 
 /// Serves one connection the peer lets in: one payload, then frames until the client closes it.
@@ -229,6 +273,9 @@ pub(super) enum PeerEvent {
     /// The peer answered an opening upgrade with its scripted refusal. The instant is taken before
     /// the answer is written, so the client cannot have read the answer earlier.
     RefusedUpgrade(Instant),
+    /// The peer answered the client's first message with its scripted text. The instant is taken
+    /// before the answer is written, so the client cannot have read the answer earlier.
+    RejectedSignaling(Instant),
     ReceivedClose,
     TransportFailure(tokio_tungstenite::tungstenite::Error),
     Ended,
@@ -335,6 +382,9 @@ pub(crate) enum ScriptedEnding {
     RefuseUpgrade(StatusCode),
     /// Accepts the opening upgrade and closes the connection with this frame.
     Close(CloseFrame<'static>),
+    /// Accepts the opening upgrade and answers the client's first message with this text, which the
+    /// client's signaling protocol rejects.
+    Reject(String),
 }
 
 /// What a subprotocol peer answers to the `sec-websocket-protocol` offer of every opening upgrade.
@@ -928,9 +978,10 @@ impl WebsocketPeer {
     }
 
     /// Ends every connection as `ending` scripts until [`Self::send_payload`] lets the client in, and
-    /// reports the instant of each ending: the one before it answers an upgrade with its refusal, or
-    /// the one before it sends its Close. The connection that is let in gets one payload, is read
-    /// until the client closes it and reported, and the peer then keeps letting the client in.
+    /// reports the instant of each ending: the one before it answers an upgrade with its refusal,
+    /// sends its Close or answers the client's first message. The connection that is let in gets one
+    /// payload, is read until the client closes it and reported, and the peer then keeps letting the
+    /// client in.
     pub(crate) fn ending(listener: TcpListener, ending: ScriptedEnding) -> Self {
         let (events_tx, events) = mpsc::channel(64);
         let (payload_tx, mut let_in) = oneshot::channel();
@@ -958,6 +1009,11 @@ impl WebsocketPeer {
                     }
                     ScriptedEnding::Close(close) => {
                         if !end_accepted(stream, close.clone(), &events_tx).await? {
+                            return Ok(());
+                        }
+                    }
+                    ScriptedEnding::Reject(answer) => {
+                        if !reject_accepted(stream, answer, &events_tx).await? {
                             return Ok(());
                         }
                     }

@@ -25,7 +25,7 @@ use rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::AsyncReadExt as _;
 use tokio_rustls::TlsAcceptor;
-use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::{Error as WebsocketError, error::TlsError, http::StatusCode};
 
 use super::{
     opening::{AttemptFailure, TlsFailure},
@@ -450,8 +450,9 @@ fn answering_bytes(listener: TcpListener, answer: &'static [u8]) -> AbortOnDropH
             let Ok((mut connection, _)) = listener.accept().await else {
                 return;
             };
-            // What the client sent is read first, so closing the connection does not reset it.
-            let mut sent = [0_u8; 1024];
+            // What the client sent is read first, so closing the connection does not reset it. A
+            // client's first TLS record or its upgrade request fits a whole TLS record.
+            let mut sent = vec![0_u8; 16 * 1024];
             if connection.read(&mut sent).await.is_err() {
                 continue;
             }
@@ -571,6 +572,69 @@ async fn a_connection_that_ends_during_the_tls_handshake_is_a_network_failure() 
         matches!(decisive(&failure), AttemptFailure::Transport { .. }),
         "{failure:?}"
     );
+}
+
+/// What the driver reports of TLS itself, beside the I/O error of a handshake, is a failure of TLS
+/// too.
+#[test]
+fn a_tls_error_of_the_driver_is_a_tls_misconfiguration_with_its_cause() {
+    let address = SocketAddr::from(([127, 0, 0, 1], 443));
+    for (error, cause) in [
+        (
+            TlsError::InvalidDnsName,
+            "the endpoint's host is no name a certificate can carry",
+        ),
+        (
+            TlsError::Rustls(rustls::Error::AlertReceived(
+                rustls::AlertDescription::AccessDenied,
+            )),
+            "received fatal alert: AccessDenied",
+        ),
+    ] {
+        let mut attempts = FailedAttempts::default();
+        attempts.push(AttemptFailure::of(address, WebsocketError::Tls(error)));
+        let failure = attempts.into_report(None);
+        assert_eq!(*failure.current_context(), setup(), "{cause}");
+        assert_eq!(
+            decisive(&failure).to_string(),
+            format!("TLS with the WebSocket endpoint at {address} failed: {cause}")
+        );
+    }
+}
+
+/// A server that answers the upgrade with neither an upgrade nor a refusal breaks the protocol,
+/// which says nothing about the setup.
+#[nervix_primitives::test]
+async fn an_answer_that_is_no_upgrade_is_a_failure_of_the_connection() {
+    let fixture = DnsFixture::start().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .assured("a loopback TCP port is available");
+    let address = listener.local_addr().assured("the listener is bound");
+    let _server = answering_bytes(listener, b"HTTP/1.1 101 Switching Protocols\r\n\r\n");
+    let failure = opening_failure(&fixture, endpoint(format!("ws://{address}/socket"))).await;
+    assert_eq!(*failure.current_context(), unopened());
+    let AttemptFailure::Transport {
+        address: attempted,
+        failure: cause,
+    } = decisive(&failure)
+    else {
+        panic!("{failure:?}");
+    };
+    assert_eq!(*attempted, address);
+    assert!(matches!(**cause, WebsocketError::Protocol(_)), "{cause:?}");
+}
+
+/// An opening that tried no address and still had time keeps no cause but its own.
+#[test]
+fn an_opening_without_an_attempt_is_a_resume_failure_alone() {
+    let failure = FailedAttempts::default().into_report(None);
+    assert_eq!(*failure.current_context(), unopened());
+    let contexts = failure
+        .frames()
+        .filter(|frame| matches!(frame.kind(), FrameKind::Context(_)))
+        .count();
+    assert_eq!(contexts, 1, "{failure:?}");
 }
 
 /// An address that refuses its connection says nothing about the setup either.

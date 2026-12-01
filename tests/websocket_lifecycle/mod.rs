@@ -122,10 +122,11 @@ async fn peer_receives_close(world: &mut ScenarioWorld) {
             | PeerEvent::ReceivedPing(_)
             | PeerEvent::UnreadConnectionEnded(_)
             | PeerEvent::UnreadConnectionReplayed(_)
-            | PeerEvent::RefusedUpgrade(_) => {
+            | PeerEvent::RefusedUpgrade(_)
+            | PeerEvent::RejectedSignaling(_) => {
                 panic!(
                     "the lifecycle peer reports neither subprotocol offers, pings, unread \
-                     connections nor refused upgrades"
+                     connections nor refused clients"
                 )
             }
         }

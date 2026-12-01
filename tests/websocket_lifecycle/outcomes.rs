@@ -1,8 +1,9 @@
 //! A peer that ends an outbound WebSocket connection until the scenario lets the client in.
 //!
 //! Layer: test harness.
-//! - **Owns.** A peer that answers every opening upgrade with one HTTP status, or closes every
-//!   connection with one status, and how far apart the client finds it again.
+//! - **Owns.** A peer that answers every opening upgrade with one HTTP status, closes every
+//!   connection with one status or answers the first message of every connection with one text, and
+//!   how far apart the client finds it again.
 //! - **Depends on.** The scenario-local peer and public Plexus statements.
 //! - **Must not know.** The connector's classification of those answers or the host's retry state.
 
@@ -49,6 +50,13 @@ async fn peer_closes_connections(world: &mut ScenarioWorld, code: u16, reason: S
     start_ending_peer(world, ScriptedEnding::Close(close)).await;
 }
 
+#[given(
+    expr = "a WebSocket ending peer answers the first message of every connection with {string}"
+)]
+async fn peer_rejects_signaling(world: &mut ScenarioWorld, answer: String) {
+    start_ending_peer(world, ScriptedEnding::Reject(answer)).await;
+}
+
 #[when("the WebSocket ending peer lets the client in")]
 fn peer_lets_client_in(world: &mut ScenarioWorld) {
     world
@@ -72,7 +80,9 @@ async fn peer_ends_connections_apart(world: &mut ScenarioWorld, ends: usize, gap
     while seen < ends {
         nervix_primitives::task::consume_budget().await;
         let at = match peer.next().await {
-            PeerEvent::RefusedUpgrade(at) | PeerEvent::SentClose(at) => at,
+            PeerEvent::RefusedUpgrade(at)
+            | PeerEvent::SentClose(at)
+            | PeerEvent::RejectedSignaling(at) => at,
             PeerEvent::Connected(_) => continue,
             _ => panic!("the ending peer reports only its openings and its endings"),
         };

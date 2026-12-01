@@ -1600,9 +1600,9 @@ operating system refusing a bind because another socket holds the address.
 
 ### Connector Status Observation
 
-An outbound WebSocket peer's Close preserves its status code and reason as a typed resume failure
-during signaling, or a read failure after readiness, or beneath a misconfiguration where the entity
-declares its code one. A Close without a status has its own typed
+An outbound WebSocket peer's Close preserves its status code and reason as the typed cause of a
+resume failure during signaling or a read failure after readiness, and of a misconfiguration where
+the entity declares its code one. A Close without a status has its own typed
 state, distinct from an ended stream. The signaling engine reports that distinction to its caller;
 the outbound connection flushes the queued reply within the one-second control-frame budget before
 returning the resume failure. Transport failures keep the WebSocket driver's

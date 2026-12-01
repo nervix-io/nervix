@@ -349,6 +349,57 @@ Feature: Websocket client ingestion
       | 1            |
       | 3            |
 
+  # A peer that closes with 1008 before the client's signaling completes refuses the setup the same
+  # way. The connection never became ready, so the ingestor is no longer shown as misconfigured once
+  # one does, without waiting for a batch.
+  @websocket_outcomes
+  Scenario Outline: A WebSocket peer that closes with 1008 during signaling is shown as misconfigured until signaling completes on <cluster_size> nodes
+    Given a WebSocket ending peer closes every connection with code 1008 and reason "unknown subscriber"
+    And node-1 starts with runtime-reconnect-max = 4s
+    And node-2 starts with runtime-reconnect-max = 4s
+    And node-3 starts with runtime-reconnect-max = 4s
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA notification ( user_id I64 );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE SIGNALING PROTOCOL subscribe_user FORMAT JSON ON CONNECT
+        SEND JAQ '{op: "subscribe"}'
+        WAIT JAQ '.user_id == 42' TIMEOUT 30s;
+      CREATE WEBSOCKETS CLIENT ws_main WITH SIGNALING PROTOCOL subscribe_user
+        CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
+        FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "ws_notifications" on every node contains
+      """
+      misconfigured: peer closed before signaling completed with code 1008: unknown subscriber
+      """
+    And within "30s" DESCRIBE INGESTOR "ws_notifications" on every node contains
+      """
+      reconnect backoff: 4s
+      """
+    And the last command output contains
+      """
+      transient error: -
+      """
+    And the WebSocket ending peer ends 2 connections at least "4s" apart
+    When the WebSocket ending peer lets the client in
+    Then within "60s" DESCRIBE INGESTOR "ws_notifications" on every node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # An endpoint whose certificate the client does not trust fails the TLS of every attempt the same
   # way until an operator gives the client the authority that signed it, or corrects the endpoint.
   @websocket_outcomes
@@ -545,3 +596,45 @@ Feature: Websocket client ingestion
       | 1            | 404    | 404 Not Found           |
       | 1            | 503    | 503 Service Unavailable |
       | 3            | 503    | 503 Service Unavailable |
+
+  # A message the signaling protocol's own FAIL JAQ guard rejects is no answer of the transport. What
+  # the protocol declares stays a transient failure, and the ingestor reconnects on its ordinary
+  # cadence.
+  @websocket_outcomes
+  Scenario Outline: A WebSocket peer whose answer a FAIL JAQ guard rejects is reconnected on the ordinary cadence on <cluster_size> nodes
+    Given a WebSocket ending peer answers the first message of every connection with '{"error":"subscription refused"}'
+    And node-1 starts with runtime-reconnect-max = 10m
+    And node-2 starts with runtime-reconnect-max = 10m
+    And node-3 starts with runtime-reconnect-max = 10m
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA notification ( user_id I64 );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE SIGNALING PROTOCOL subscribe_user FORMAT JSON ON CONNECT
+        SEND JAQ '{op: "subscribe"}'
+        WAIT JAQ '.user_id == 42' FAIL JAQ '.error' TIMEOUT 30s;
+      CREATE WEBSOCKETS CLIENT ws_main WITH SIGNALING PROTOCOL subscribe_user
+        CONFIG { 'endpoint' = '{{websocket_peer}}' };
+      CREATE WEBSOCKETS CONNECTION INGESTOR ws_notifications
+        FROM ws_main MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then the WebSocket ending peer ends 4 connections at least "250ms" apart
+    And within "30s" DESCRIBE INGESTOR "ws_notifications" on every node contains
+      """
+      transient error: signaling rejected by FAIL JAQ matcher '.error': subscription refused
+      """
+    And the last command output contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
