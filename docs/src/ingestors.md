@@ -2427,10 +2427,6 @@ asynchronous DNS resolver on initial subscribe and every resume after a disconne
 consume a pooled command connection. DNS and connection failures follow the ingestor's
 [retry cadence](#retry-cadence); Redis Pub/Sub does not replay messages missed while disconnected.
 
-When Redis refuses a login or subscription with `NOAUTH`, `WRONGPASS` or `NOPERM`,
-`DESCRIBE INGESTOR` shows the refusal under `misconfigured`. The ingestor waits its maximum
-reconnect interval before trying again.
-
 The subscription and an emitter's command connections of one client reach the server the same way.
 For `rediss://`, or `valkeys://`, TLS verifies the original hostname and negotiates only the
 algorithms the cluster's [outward TLS policy](cryptography.md#outward-tls-policy) allows when the
@@ -2470,11 +2466,36 @@ that loss.
 `idle_timeout_ms` is a positive whole number of schedulable milliseconds. The
 subscription sends a same-connection `PING` after half that interval without activity and requires
 activity within the remaining half. Activity means a complete Redis message or probe reply.
-A failed probe is a transient read failure visible in
-`DESCRIBE INGESTOR`, followed by the existing reconnect backoff. A healthy idle connection stays
-subscribed. Time spent waiting for read-ahead room is outside an active idle read. Neither the
-message capacity nor the quiesce byte bound includes kernel buffers or bytes in a partial wire
-frame. Configure both bounds for the expected payload sizes.
+A probe that goes unanswered is a transient read failure visible in `DESCRIBE INGESTOR`, followed by
+the existing reconnect backoff. A healthy idle connection stays subscribed. Time spent waiting for
+read-ahead room is outside an active idle read. Neither the message capacity nor the quiesce byte
+bound includes kernel buffers or bytes in a partial wire frame. Configure both bounds for the
+expected payload sizes.
+
+#### Redis answers and outcomes
+
+On its connection the ingestor logs in with `AUTH`, or with `HELLO` over RESP3, sends `SELECT` when
+`addr` names a database other than 0, subscribes with `SUBSCRIBE` or `PSUBSCRIBE`, and later sends the
+idle `PING`. Redis refuses any of them with an error reply: a prefix, such as `NOPERM`, then a text.
+The prefix alone decides here. The three prefixes the
+[`REDIS PUBSUB` emitter declares](connector-capabilities.md#redis-pubsub-emit) as misconfigured mean
+the same to an ingestor, and every other reply is transient. No reply rejects a record, because a
+subscription sends none.
+
+| What the subscription met | Shown as | `<failure>` |
+| --- | --- | --- |
+| `WRONGPASS`: a login whose user or password Redis does not accept | misconfigured | `"WRONGPASS": invalid username-password pair or user is disabled.` |
+| `NOAUTH`: a client without a password, where Redis requires a login | misconfigured | `"NOAUTH": Authentication required.` |
+| `NOPERM`: a command or a channel the user has no permission for | misconfigured | `NoPerm: No permissions to access a channel` |
+| Any other reply, such as the `ERR` of a server that has no password or no such database, `OOM` to a subscription while Redis holds its `maxmemory`, or `BUSY` while it runs a script | transient error | `ResponseError: DB index is out of range` |
+| A connection that cannot be opened, that is lost, or that runs out of `connect_timeout_ms` or `idle_timeout_ms` | transient error | The connection's own cause |
+
+`DESCRIBE INGESTOR` shows `misconfigured: <failure>` or `transient error: <failure>`. After a
+transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence). After a
+misconfigured one it waits the longest, the node's `--runtime-reconnect-max`, from the first failure
+until an operator repairs the setup. The user it logs in as needs permission for `SUBSCRIBE` or
+`PSUBSCRIBE` and its channel or pattern, for `PING`, and for `SELECT` when `addr` names a database
+other than 0.
 
 ### MQTT
 

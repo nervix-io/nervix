@@ -1181,10 +1181,12 @@ failure, and its retry carries every message but the rejected one and those alre
 Headers do not count, so a `MAX SIZE` no larger than `max_message_size` keeps every batch message
 within it.
 
-Redis rejects a value above its `proto-max-bulk-len` itself, and that rejection follows
-the error arms like the ones above, as `destination_limit` with the reply's error prefix as
-`error.external_code`. ZeroMQ fixes no limit; a receiving socket configured with a
-maximum message size drops a larger message after the sending socket has accepted it.
+Redis tells a client no limit either. It refuses a message above its `proto-max-bulk-len` with an
+`ERR` reply, which only its text tells from any other `ERR`, and every member follows the error arms
+like the ones above, as `destination_limit` with `ERR` as `error.external_code`; see
+[Redis answers and outcomes](#redis-answers-and-outcomes). ZeroMQ fixes no limit; a receiving socket
+configured with a maximum message size drops a larger message after the sending socket has accepted
+it.
 
 ### Database writes
 
@@ -2311,8 +2313,9 @@ See the [REDIS PUBSUB capability and mirror reference](connector-capabilities.md
 `CHANNEL` uses the same rule as [Redis ingestion](ingestors.md#redis-pubsub): a nonempty literal
 of at most 1,024 UTF-8 bytes, preserved exactly. A star in `CHANNEL 'Orders:EU/*'` is part of the
 channel name. Pub/Sub has no transport headers or per-message envelope, so payload fields must
-carry application attributes. `BATCH` is optional; the emitter learns no additional size limit
-from Redis, whose `proto-max-bulk-len` refusal follows the error arms.
+carry application attributes. `BATCH` is optional; the emitter learns no size limit from Redis,
+which refuses a payload above its `proto-max-bulk-len` as
+[Redis answers and outcomes](#redis-answers-and-outcomes) describes.
 
 Redis Pub/Sub has no subscriber delivery acknowledgment. The awaited `PUBLISH` response confirms
 server acceptance only.
@@ -2323,18 +2326,6 @@ rates under `destination:`; `/metrics` exports it as
 `nervix_emitter_connector_events_total{event="published_without_subscribers",…}`. A response naming
 one or more receivers leaves the counter unchanged. This observation changes no acknowledgement,
 retry or subscriber-delivery guarantee. See [Connector-declared events](metrics-and-observability.md#connector-declared-events).
-
-Redis reports a refused login or missing permission as `NOAUTH`, `WRONGPASS` or `NOPERM`.
-`DESCRIBE EMITTER` shows the refusal under `misconfigured`, and the emitter waits the
-`RETRY POLICY` maximum before its next attempt. This covers both opening command connections
-and publishing. A checkout that reaches its deadline can show a refusal Redis sent during the
-wait if the pool has no established connection. Other pool and network failures and replies such
-as `OOM` or `READONLY` use the ordinary retry schedule.
-
-When Redis sends a generic error containing `Protocol error: invalid bulk length` or
-`string exceeds maximum allowed size`, the error arms receive the affected record as
-`destination_limit`. Redis sends the first reply when a payload exceeds `proto-max-bulk-len` and
-closes that connection. The pool replaces it when publishing another record.
 
 A `REDIS CLIENT` declares its connection-pool bounds; see
 [Database Client Connection Pools](database-client-pools.md). Every publish checks a command
@@ -2362,10 +2353,50 @@ For `rediss://`, TLS still verifies the configured hostname. A command connectio
 Pub/Sub subscription of the same client is: what it trusts, which client certificate it presents,
 which algorithms it negotiates, what an unreadable part of the host's trust store leaves trusted, and
 the refusal of an address with the driver's `#insecure` fragment are described once, in
-[Redis Pub/Sub](ingestors.md#redis-pubsub) ingestion. While the pool cannot open its `POOL SIZE MIN`
-connections, `DESCRIBE EMITTER` shows the same reason `DESCRIBE INGESTOR` does, such as a certificate
-that names another host; a publish that later waits for a connection that cannot be opened shows the
-`connect_timeout_ms` its checkout ran out of.
+[Redis Pub/Sub](ingestors.md#redis-pubsub) ingestion. While the pool cannot reach Redis for its
+`POOL SIZE MIN` connections, or cannot secure one, `DESCRIBE EMITTER` shows the same reason
+`DESCRIBE INGESTOR` does, such as a certificate that names another host; a publish that later waits
+for such a connection shows the `connect_timeout_ms` its checkout ran out of.
+
+#### Redis answers and outcomes
+
+Redis refuses a command with an error reply: a prefix, such as `NOPERM`, then a text. The
+`External outcomes` declared above say what a reply means. The prefix decides. Redis gives the
+refusal of a payload that is too large no prefix of its own, so a reply whose prefix is `ERR`, and no
+other, also has its text searched for the two declared fragments, in any letter case. A reply that
+matches neither way is transient.
+
+| What the emitter met | Outcome | What the emitter does |
+| --- | --- | --- |
+| A reply with the prefix `NOAUTH`, `WRONGPASS` or `NOPERM` | Misconfigured | Keeps its records, shows the reply on its [`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), such as `NoPerm: No permissions to access a channel`, and tries again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A reply to a `PUBLISH` with the prefix `ERR` and `Protocol error: invalid bulk length` or `string exceeds maximum allowed size` in its text | Record rejection | Rejects the record through the error arms, as `destination_limit` of the `publish` operation with `ERR` as `error.external_code` and a message such as `ResponseError: Protocol error: invalid bulk length`, and publishes the write's other records. The refusal of a batch message rejects every member |
+| Any other reply, such as `BUSY` while Redis runs a script; no answer within the driver's 500 ms; a connection that is lost or cannot be opened | Transient | Keeps its records and tries again on its `RETRY POLICY`'s backoff |
+
+Redis sends the first of the two texts for a payload above its `proto-max-bulk-len`, 512 MiB unless
+its configuration sets another, then closes the connection the payload arrived on. The pool opens
+another for the next record.
+
+A refused `PUBLISH` reaches the emitter at once, and its prefix is the `error.external_code` of the
+rows the emitter [gives up](#giving-up) on. Redis can also refuse the connection a publish was to
+use, which reaches the emitter through its pool:
+
+- Over RESP2, which an `addr` without `protocol=resp3` uses, the driver keeps no prefix of a refused
+  login. Every refused `AUTH` is misconfigured, including the `ERR` of a server that has no password,
+  and `DESCRIBE EMITTER` shows `Password authentication failed - AuthenticationFailed`. Rows the
+  emitter gives up on then carry no `error.external_code`.
+- While the pool opens its `POOL SIZE MIN` connections, a refused login keeps the emitter from
+  opening, as misconfigured. Rows the emitter gives up on then carry no `error.external_code`, over
+  either protocol.
+- A checkout reports a refused login or a refused `PING` only once its `connect_timeout_ms` has
+  passed. The publish then fails as misconfigured if the pool's last failure during that wait was
+  such a refusal and the pool has no connection established, and otherwise as transient, with the
+  elapsed deadline. A connection under its `PING` is established, so a refused `PING` can show either
+  way from one attempt to the next.
+- A refused `SELECT`, which a connection sends when `addr` names a database other than 0, is
+  transient whatever its prefix.
+
+The user an emitter logs in as needs permission for `PING`, for `PUBLISH` to its channel, and for
+`SELECT` when `addr` names a database other than 0.
 
 ### MQTT
 
