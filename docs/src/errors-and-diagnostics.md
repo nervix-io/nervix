@@ -52,7 +52,7 @@ including through transaction planning and commit wrappers. Resource resolution,
 worker admission and cancellation have distinct contexts. Admission failure never claims that a
 key failed validation. Rendered WebSockets and Prometheus values retain their owning configuration
 errors; the public projection uses their value-free key contexts. Redis's capacity refusal keeps
-the ingestor plan's typed range error beneath `OfflineClientConfigError` for
+the ingestor's typed range error beneath `OfflineClientConfigError` for
 `subscription_buffer_messages`. See [Connector Contract](connector-contract.md) for the offline boundary.
 
 Kafka's offline check retains `rdkafka::error::KafkaError` beneath `OfflineClientConfigError`.

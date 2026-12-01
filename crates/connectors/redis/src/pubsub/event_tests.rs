@@ -1,6 +1,10 @@
-//! Layer: test harness.
+//! Checks of the events a Redis emitter reports beside the outcome of each record.
+//!
+//! Outside the layer order: a test harness.
+//!
 //! - **Owns.** Event observations and delivery outcomes through the production Redis emitter.
-//! - **Depends on.** The connector contract, counting RESP peer and retained host double.
+//! - **Depends on.** The connector contract, the counting RESP peer, and the scripted emitter host
+//!   and its pool waits.
 //! - **Must not know.** The server's metrics, graph, retries or acknowledgement maps.
 
 use meticulous::{OptionExt as _, ResultExt as _};
