@@ -107,7 +107,6 @@ pub enum HttpRequestIngestorError {
     ResponseTooLarge { limit: PayloadSizeLimit },
 }
 
-#[async_trait]
 impl IngestorConnector for HttpRequestIngestor {
     const KIND: nervix_models::IngestorEntityKind =
         nervix_models::IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Request);
@@ -115,7 +114,7 @@ impl IngestorConnector for HttpRequestIngestor {
     type Plan = HttpRequestIngestorPlan;
 
     async fn open(
-        plan: &Self::Plan,
+        plan: Self::Plan,
         host: &IngestorHost,
         _instance_index: u64,
     ) -> IngestorResult<Self> {
@@ -632,7 +631,7 @@ mod tests {
         let host = nervix_connector_fake::FakeIngestorHost::default()
             .with_dns(dns)
             .host();
-        HttpRequestIngestor::open(&plan, &host, 0)
+        HttpRequestIngestor::open(plan, &host, 0)
             .await
             .expect("a valid polling plan opens")
     }
@@ -641,7 +640,7 @@ mod tests {
     async fn an_ingestor_on_a_node_without_its_resolver_fails_to_open_and_names_the_resolver() {
         let plan = polling_plan("http://127.0.0.1:9/events".to_string(), "false");
         let opened = HttpRequestIngestor::open(
-            &plan,
+            plan,
             &nervix_connector_fake::FakeIngestorHost::default().host(),
             0,
         )

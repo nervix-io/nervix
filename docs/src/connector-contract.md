@@ -2049,11 +2049,10 @@ The host runs four ingestor loop families, with a listener using the broker loop
 | Request scoped | Bind endpoint routes to request intake, admit and dispatch each request there, replay retained quiesce work, then unbind on close. | The endpoint ingestor has no polling transport or broker position. |
 | Client batches | Keep the producers of one client ingestor, admit their batches one at a time through one admission worker per execution, give each admitted batch one ACK root, and answer each batch with its outcome. | There is no ingestor connector: producers submit Arrow IPC batches through the session protocol. |
 
-The composition path opens every unit through `IngestorConnector::open_owned`, handing over the plan
-it converted for that unit alone. The contract's own `open_owned` lends that plan to `open`. A
-connector that keeps parts of its plan for as long as its instance lives implements `open_owned` and
-moves them out of the plan instead, as the [Prometheus query](#integration-specific-boundaries)
-ingestor does. Units whose configuration their node renders once for all of them, as
+The composition path opens every unit through `IngestorConnector::open`, handing over the plan it
+converted for that unit alone. A connector can move the parts it keeps for the life of its instance
+out of that plan, as the [Prometheus query](#integration-specific-boundaries) ingestor does. Units
+whose configuration their node renders once for all of them, as
 [MQTT's](#shared-instance-configuration) are, each take a plan of their own that shares the rendered
 entries.
 
@@ -4130,7 +4129,7 @@ answer:
   `PrometheusQueryIngestorPlan::from_rendered_config`, which reads `addr` once, through the
   vocabulary's `PrometheusApiRoot`, the owner of the rule the registry and the pre-commit check hold
   the same client to. Entries that break the rule fail the ingestor's start, with the broken rule as
-  the typed cause, and no poll parses an address again. `open_owned` moves the root, the query and
+  the typed cause, and no poll parses an address again. `open` moves the root, the query and
   the bound out of the unit's plan into its instance. The ingestor declares the two services it
   reaches, its node's resolver and outward TLS policy. It takes both as it opens, and a poll takes
   nothing from the handle it is given.

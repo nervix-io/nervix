@@ -346,29 +346,13 @@ pub trait IngestorConnector: Send + Sized + 'static {
             reason = "the host installs one driver before admitting ingestor work"
         )
     )]
-    /// Opens the instance `instance_index` of `plan`, reaching its node only through `host`.
-    async fn open(
-        plan: &Self::Plan,
-        host: &IngestorHost,
-        instance_index: u64,
-    ) -> IngestorResult<Self>;
-
-    /// Opens an instance from a plan prepared for it alone. A connector can move values it needs
-    /// for the life of the instance directly out of this plan.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "the host opens the unit's prepared plan before admitting ingestor work"
-        )
-    )]
-    fn open_owned(
+    /// Opens the instance `instance_index` from its prepared plan and reaches its node through
+    /// `host`. The connector can move the parts it keeps into the instance.
+    fn open(
         plan: Self::Plan,
         host: &IngestorHost,
         instance_index: u64,
-    ) -> impl Future<Output = IngestorResult<Self>> + Send {
-        async move { Self::open(&plan, host, instance_index).await }
-    }
+    ) -> impl Future<Output = IngestorResult<Self>> + Send;
 
     fn needs_resume(&mut self) -> bool {
         false

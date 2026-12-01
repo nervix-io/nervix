@@ -580,7 +580,7 @@ pub(crate) async fn open_ingestor(
     let plan = SqsQueueIngestorPlan::new(config, queue, host)
         .await
         .expect("the ingestor client configuration is valid");
-    SqsQueueIngestor::open(&plan, host, 0)
+    SqsQueueIngestor::open(plan, host, 0)
         .await
         .expect("opening an ingestor sends no request")
 }
@@ -781,7 +781,7 @@ async fn a_ca_file_smithy_cannot_trust_fails_the_client_configuration_of_both_di
         let plan = SqsQueueIngestorPlan::new(&config, queue, &host).await;
         let report = match plan {
             Ok(plan) => {
-                let mut ingestor = SqsQueueIngestor::open(&plan, &host, 0)
+                let mut ingestor = SqsQueueIngestor::open(plan, &host, 0)
                     .await
                     .expect("opening an ingestor sends no request");
                 let resume = ingestor.resume(&host).await;

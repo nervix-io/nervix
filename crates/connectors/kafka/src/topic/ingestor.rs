@@ -700,69 +700,79 @@ impl IngestorConnector for KafkaTopicIngestor {
     /// Opens one instance, which keeps what it takes from its host handle for as long as it
     /// lives: the node-owned executor it admits its driver jobs and its consumer's retirement
     /// through, and in domain-offset mode the domain-owned offsets it keeps its positions in.
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         instance_index: u64,
-    ) -> IngestorResult<Self> {
-        let config = plan.offset_mode.consumer_config(&plan.config);
-        let control = KafkaControl::new(&config, host.executor())
-            .change_context(IngestorError::Open { connector: KAFKA })?;
-        let consumer = KafkaConsumerHandle::create(&config, host.executor())
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let plan = &plan;
+            Box::pin(async move {
+                let config = plan.offset_mode.consumer_config(&plan.config);
+                let control = KafkaControl::new(&config, host.executor())
+                    .change_context(IngestorError::Open { connector: KAFKA })?;
+                let consumer = KafkaConsumerHandle::create(&config, host.executor())
+                    .await
+                    .change_context(IngestorError::Open { connector: KAFKA })?;
+                let mut offset_mode = match &plan.offset_mode {
+                    KafkaTopicIngestorOffsetMode::ConsumerGroup {
+                        group_id,
+                        commit,
+                        committed_partitions,
+                        ..
+                    } => InstanceOffsetMode::ConsumerGroup {
+                        group_id: group_id.clone(),
+                        commit: *commit,
+                        committed_partitions: committed_partitions.clone(),
+                    },
+                    KafkaTopicIngestorOffsetMode::Domain { .. } => InstanceOffsetMode::Domain {
+                        offsets: host
+                            .domain_offsets()
+                            .change_context(IngestorError::Open { connector: KAFKA })?,
+                    },
+                };
+                // A consumer-group member services its group whenever the host holds its reads back: for
+                // its read allowance, and while a payload it read waits for the node's extension workers.
+                let allowance_hold = if let InstanceOffsetMode::ConsumerGroup {
+                    committed_partitions,
+                    ..
+                } = &mut offset_mode
+                {
+                    if let Some(partitions) = committed_partitions {
+                        partitions.paused_for_topology = Some(BTreeSet::new());
+                    }
+                    Some(
+                        KafkaAllowanceHold::new(&config)
+                            .change_context(IngestorError::Open { connector: KAFKA })?,
+                    )
+                } else {
+                    None
+                };
+                Ok(Self {
+                    control,
+                    consumer,
+                    settings: plan.settings,
+                    topic: plan.topic.clone(),
+                    offset_mode,
+                    // librdkafka keeps retrying a commit it could not send for as long as the group has no
+                    // reachable coordinator, so the ingestor stops waiting at the entity's declared commit
+                    // wait and the commit fails. The commit stays the instance's one commit in flight,
+                    // which the next commit waits for first.
+                    commits: GroupCommits::new(KAFKA_COMMIT_ANSWER_DEADLINE),
+                    rejections_outstanding: false,
+                    instance_index,
+                    assignment: KafkaConsumerAssignment::default(),
+                    observed_generation: None,
+                    allowance_hold,
+                    pending_read_error: None,
+                })
+            })
             .await
-            .change_context(IngestorError::Open { connector: KAFKA })?;
-        let mut offset_mode = match &plan.offset_mode {
-            KafkaTopicIngestorOffsetMode::ConsumerGroup {
-                group_id,
-                commit,
-                committed_partitions,
-                ..
-            } => InstanceOffsetMode::ConsumerGroup {
-                group_id: group_id.clone(),
-                commit: *commit,
-                committed_partitions: committed_partitions.clone(),
-            },
-            KafkaTopicIngestorOffsetMode::Domain { .. } => InstanceOffsetMode::Domain {
-                offsets: host
-                    .domain_offsets()
-                    .change_context(IngestorError::Open { connector: KAFKA })?,
-            },
-        };
-        // A consumer-group member services its group whenever the host holds its reads back: for
-        // its read allowance, and while a payload it read waits for the node's extension workers.
-        let allowance_hold = if let InstanceOffsetMode::ConsumerGroup {
-            committed_partitions,
-            ..
-        } = &mut offset_mode
-        {
-            if let Some(partitions) = committed_partitions {
-                partitions.paused_for_topology = Some(BTreeSet::new());
-            }
-            Some(
-                KafkaAllowanceHold::new(&config)
-                    .change_context(IngestorError::Open { connector: KAFKA })?,
-            )
-        } else {
-            None
-        };
-        Ok(Self {
-            control,
-            consumer,
-            settings: plan.settings,
-            topic: plan.topic.clone(),
-            offset_mode,
-            // librdkafka keeps retrying a commit it could not send for as long as the group has no
-            // reachable coordinator, so the ingestor stops waiting at the entity's declared commit
-            // wait and the commit fails. The commit stays the instance's one commit in flight,
-            // which the next commit waits for first.
-            commits: GroupCommits::new(KAFKA_COMMIT_ANSWER_DEADLINE),
-            rejections_outstanding: false,
-            instance_index,
-            assignment: KafkaConsumerAssignment::default(),
-            observed_generation: None,
-            allowance_hold,
-            pending_read_error: None,
-        })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {

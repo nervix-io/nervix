@@ -756,7 +756,6 @@ struct ConfirmingChannelIngestor {
     progress: StdArc<ConfirmationProgress>,
 }
 
-#[async_trait]
 impl IngestorConnector for ConfirmingChannelIngestor {
     const KIND: nervix_models::IngestorEntityKind =
         nervix_models::IngestorEntityKind::Kafka(nervix_models::KafkaIngestorEntity::Topic);
@@ -764,7 +763,7 @@ impl IngestorConnector for ConfirmingChannelIngestor {
     type Plan = ();
 
     async fn open(
-        _plan: &Self::Plan,
+        _plan: Self::Plan,
         _host: &nervix_connector::IngestorHost,
         _instance_index: u64,
     ) -> nervix_connector::IngestorResult<Self> {

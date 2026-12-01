@@ -1047,24 +1047,31 @@ impl IngestorConnector for PulsarTopicIngestor {
     /// An instance of an owned subscription joins it here. An instance of a provisioned one joins
     /// in its first resume instead, where a subscription the operator has not provisioned yet is
     /// the ingestor's transient status rather than a failure that keeps the ingestor from starting.
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         _host: &IngestorHost,
         instance_index: u64,
-    ) -> IngestorResult<Self> {
-        let consumer = match plan.subscription.ownership {
-            PulsarSubscriptionOwnership::Ingestor { .. } => plan
-                .consumer_at_open(instance_index)
-                .await
-                .change_context(IngestorError::Open { connector: PULSAR })?,
-            PulsarSubscriptionOwnership::Provisioned => None,
-        };
-        Ok(Self {
-            plan: plan.clone(),
-            instance_index,
-            consumer,
-            pending_read_error: None,
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let consumer = match plan.subscription.ownership {
+                PulsarSubscriptionOwnership::Ingestor { .. } => {
+                    Box::pin(plan.consumer_at_open(instance_index))
+                        .await
+                        .change_context(IngestorError::Open { connector: PULSAR })?
+                }
+                PulsarSubscriptionOwnership::Provisioned => None,
+            };
+            Ok(Self {
+                plan,
+                instance_index,
+                consumer,
+                pending_read_error: None,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {

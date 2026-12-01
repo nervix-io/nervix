@@ -1148,34 +1148,40 @@ impl IngestorConnector for MqttTopicIngestor {
 
     type Plan = MqttTopicIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         instance_index: u64,
-    ) -> IngestorResult<Self> {
-        // The instance takes its unit's overflow report and its node's resolver once, here, and
-        // keeps both for every connection it opens. A node without its resolver opens no
-        // instance.
-        let read_ahead_overflow = host.read_ahead_overflow();
-        let dns = host
-            .dns()
-            .change_context(IngestorError::Open { connector: MQTT })?;
-        // A session the preceding input left with another subscription is retired before the
-        // first connection, through the phase a refused subscription retires its session in.
-        let connection = match &plan.first_connection_retirement {
-            Some(retirement) if retirement.is_outstanding() => {
-                MqttIngestorConnection::RetiringSubscription
-            }
-            Some(_) | None => MqttIngestorConnection::Disconnected,
-        };
-        Ok(Self {
-            plan: plan.clone(),
-            instance_index,
-            dns,
-            read_ahead_overflow,
-            connection,
-            replay: VecDeque::new(),
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            // The instance takes its unit's overflow report and its node's resolver once, here, and
+            // keeps both for every connection it opens. A node without its resolver opens no
+            // instance.
+            let read_ahead_overflow = host.read_ahead_overflow();
+            let dns = host
+                .dns()
+                .change_context(IngestorError::Open { connector: MQTT })?;
+            // A session the preceding input left with another subscription is retired before the
+            // first connection, through the phase a refused subscription retires its session in.
+            let connection = match &plan.first_connection_retirement {
+                Some(retirement) if retirement.is_outstanding() => {
+                    MqttIngestorConnection::RetiringSubscription
+                }
+                Some(_) | None => MqttIngestorConnection::Disconnected,
+            };
+            Ok(Self {
+                plan,
+                instance_index,
+                dns,
+                read_ahead_overflow,
+                connection,
+                replay: VecDeque::new(),
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -1692,10 +1698,10 @@ mod tests {
         let second_unit = resolving_node(&fixture);
         let prepared =
             MqttTopicIngestorPlan::new(settings("mqtt://127.0.0.1:1883", MqttSession::Persistent));
-        let first = MqttTopicIngestor::open(&prepared, &first_unit.host(), 0)
+        let first = MqttTopicIngestor::open(prepared.clone(), &first_unit.host(), 0)
             .await
             .expect("an MQTT ingestor opens without connecting");
-        let second = MqttTopicIngestor::open(&prepared, &second_unit.host(), 0)
+        let second = MqttTopicIngestor::open(prepared, &second_unit.host(), 0)
             .await
             .expect("an MQTT ingestor opens without connecting");
 
@@ -2106,7 +2112,7 @@ mod tests {
         let host = resolving_node(&fixture).host();
         let broker = ScriptedBroker::start().await;
         let plan = MqttTopicIngestorPlan::new(settings(&broker.addr(), MqttSession::Persistent));
-        let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+        let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
             .await
             .expect("an MQTT ingestor opens without connecting");
         let grant = async {
@@ -2185,7 +2191,7 @@ mod tests {
             "mqtt://missing.nervix.test:1883",
             MqttSession::Clean,
         ));
-        let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+        let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
             .await
             .expect("an MQTT ingestor opens without connecting");
 
@@ -2229,7 +2235,7 @@ mod tests {
             MqttTopicIngestorPlan::new(settings("mqtt://127.0.0.1:1883", MqttSession::Clean));
         let unresolving = FakeIngestorHost::default();
 
-        let Err(error) = MqttTopicIngestor::open(&plan, &unresolving.host(), 0).await else {
+        let Err(error) = MqttTopicIngestor::open(plan, &unresolving.host(), 0).await else {
             panic!("an ingestor that dials by name needs its node's resolver");
         };
 

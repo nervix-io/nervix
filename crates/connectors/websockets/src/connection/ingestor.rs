@@ -579,46 +579,52 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
 
     type Plan = WebsocketsConnectionIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        let tls_connector = if plan.endpoint.requires_tls {
-            let config = RustlsClientConfigProvider::new(&plan.entries, &host.tls_policy())
-                .build_with_default_roots()
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let tls_connector = if plan.endpoint.requires_tls {
+                let config = RustlsClientConfigProvider::new(&plan.entries, &host.tls_policy())
+                    .build_with_default_roots()
+                    .change_context(IngestorError::Open {
+                        connector: WEBSOCKETS.keyword(),
+                    })?;
+                Some(Connector::Rustls(config))
+            } else {
+                None
+            };
+            let dns = host.dns().change_context(IngestorError::Open {
+                connector: WEBSOCKETS.keyword(),
+            })?;
+            // The host hands the protocol over as the shared value it compiled, and nothing for an
+            // ingestor whose client names no protocol.
+            let signaling_protocol = host
+                .signaling_protocol::<WebsocketsSignalingProtocol>()
                 .change_context(IngestorError::Open {
                     connector: WEBSOCKETS.keyword(),
                 })?;
-            Some(Connector::Rustls(config))
-        } else {
-            None
-        };
-        let dns = host.dns().change_context(IngestorError::Open {
-            connector: WEBSOCKETS.keyword(),
-        })?;
-        // The host hands the protocol over as the shared value it compiled, and nothing for an
-        // ingestor whose client names no protocol.
-        let signaling_protocol = host
-            .signaling_protocol::<WebsocketsSignalingProtocol>()
-            .change_context(IngestorError::Open {
-                connector: WEBSOCKETS.keyword(),
-            })?;
-        Ok(Self {
-            endpoint: plan.endpoint.clone(),
-            dns,
-            connect_timeout: plan.connect_timeout,
-            tls_connector,
-            signaling_protocol,
-            connection: None,
-            pending: handshake::HandshakeFrames::new(plan.handshake_capacity),
-            read_ahead: None,
-            headers: plan.headers.clone(),
-            ping_interval: plan.ping_interval,
-            idle_deadline: plan.idle_deadline,
-            transport_config: plan.transport_config,
-            largest_signaling_message: plan.largest_signaling_message,
-        })
+            Ok(Self {
+                endpoint: plan.endpoint,
+                dns,
+                connect_timeout: plan.connect_timeout,
+                tls_connector,
+                signaling_protocol,
+                connection: None,
+                pending: handshake::HandshakeFrames::new(plan.handshake_capacity),
+                read_ahead: None,
+                headers: plan.headers,
+                ping_interval: plan.ping_interval,
+                idle_deadline: plan.idle_deadline,
+                transport_config: plan.transport_config,
+                largest_signaling_message: plan.largest_signaling_message,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -910,7 +916,7 @@ mod tests {
             WebsocketsConnectionIngestorPlan::new(entries, WebsocketsUpgradeHeaders::default())
                 .assured("the endpoint and deadline are valid");
         let host = fixture.host();
-        let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor opens");
         let failure = timeout(Duration::from_secs(10), ingestor.resume(&host))
@@ -984,7 +990,7 @@ mod tests {
         let plan =
             WebsocketsConnectionIngestorPlan::new(entries, WebsocketsUpgradeHeaders::default())
                 .assured("a plan reads no file");
-        let failure = WebsocketsConnectionIngestor::open(&plan, &fixture.host(), 0)
+        let failure = WebsocketsConnectionIngestor::open(plan, &fixture.host(), 0)
             .await
             .err()
             .assured("the ingestor cannot add a section it cannot parse to its roots");
@@ -1005,7 +1011,7 @@ mod tests {
             WebsocketsUpgradeHeaders::default(),
         )
         .assured("the endpoint is valid");
-        let failure = WebsocketsConnectionIngestor::open(&plan, &host(), 0)
+        let failure = WebsocketsConnectionIngestor::open(plan, &host(), 0)
             .await
             .err()
             .assured("an ingestor that dials by name needs its node's resolver");
@@ -1035,7 +1041,7 @@ mod tests {
             .with_dns(fixture.resolver)
             .with_signaling_protocol("a protocol this connector does not read")
             .host();
-        let failure = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let failure = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .err()
             .assured("the connector reads only the protocol representation it compiles");
@@ -1072,7 +1078,7 @@ mod tests {
         let plan =
             WebsocketsConnectionIngestorPlan::new(config, headers).assured("the endpoint is valid");
         let host = fixture.host();
-        let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor opens");
         let server = async {
@@ -1117,7 +1123,7 @@ mod tests {
             .with_dns(fixture.resolver)
             .with_signaling_protocol(signaling)
             .host();
-        let ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor opens");
         (ingestor, listener)
@@ -1515,7 +1521,7 @@ mod tests {
                 .assured("the upgrade response is sent");
             (authority, path)
         });
-        let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor can open");
         assert_eq!(
@@ -1588,7 +1594,7 @@ mod tests {
         )
         .assured("the endpoint is valid");
         let host = fixture.host();
-        let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor opens");
         let (resumed, (offer, upgraded)) = tokio::join!(
@@ -1668,7 +1674,7 @@ mod tests {
             )
             .assured("the endpoint is valid");
             let host = fixture.host();
-            let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+            let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
                 .await
                 .assured("the ingestor opens");
             let (resumed, _) = tokio::join!(
@@ -1731,7 +1737,7 @@ mod tests {
         )
         .assured("the WebSocket endpoint is valid");
         let host = fixture.host();
-        let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor opens");
         let (resumed, _) = tokio::join!(
@@ -1775,7 +1781,7 @@ mod tests {
                 .assured("the WebSocket upgrade succeeds");
             drop(socket);
         });
-        let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor can open");
         assert_eq!(
