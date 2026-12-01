@@ -182,6 +182,7 @@ impl TestDependencies {
         start_pulsar_auth => "pulsar-auth",
         start_rabbitmq => "rabbitmq",
         start_redis => "redis",
+        start_redis_with_small_bulk_limit => "redis-small-bulk-limit",
         start_mqtt => "mqtt",
         start_clickhouse => "clickhouse",
         start_postgres => "postgres",
