@@ -10,6 +10,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_connector::EmitterStartResult;
 use nervix_connector_kafka::{KafkaTopicEmitter, KafkaTopicEmitterConfig};
 
 use super::{
@@ -30,12 +31,12 @@ impl EmitterComposition for KafkaTopicEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
-    ) -> KafkaTopicEmitterConfig {
-        KafkaTopicEmitterConfig {
+    ) -> EmitterStartResult<KafkaTopicEmitterConfig> {
+        Ok(KafkaTopicEmitterConfig {
             config: self.client.config.entries.clone(),
             topic: self.topic.clone(),
             mode: self.mode,
             partition_from_branch: self.partition_from_branch,
-        }
+        })
     }
 }

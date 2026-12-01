@@ -11236,6 +11236,20 @@ async fn given_resource_directory_additionally_contains(
     }
 }
 
+/// Removes every file of a resource directory, so a connector that reads one of them again finds
+/// nothing. What a connector already read stays with it.
+#[when(expr = "the files of resource directory {string} are removed")]
+async fn when_resource_directory_files_are_removed(world: &mut ScenarioWorld, placeholder: String) {
+    let resource_dir = world
+        .placeholders
+        .get(&placeholder)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("resource directory placeholder '{placeholder}' must exist"));
+    if let Err(error) = std::fs::remove_dir_all(&resource_dir) {
+        panic!("failed to remove the files of resource directory '{placeholder}': {error}");
+    }
+}
+
 #[given(expr = "node {string} has resource directory {string} with file {string} of {int} MiB")]
 async fn given_node_has_large_resource_file(
     world: &mut ScenarioWorld,

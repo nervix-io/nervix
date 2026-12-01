@@ -11,6 +11,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_connector::EmitterStartResult;
 use nervix_connector_otel::{
     OtelExportConfig, OtelLogsEmitter, OtelLogsEmitterConfig, OtelMetricsEmitter,
     OtelMetricsEmitterConfig, OtelTracesEmitter, OtelTracesEmitterConfig,
@@ -65,10 +66,10 @@ impl EmitterComposition for OtelLogsEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         input: &MappedRowRequests,
-    ) -> OtelLogsEmitterConfig {
-        OtelLogsEmitterConfig {
+    ) -> EmitterStartResult<OtelLogsEmitterConfig> {
+        Ok(OtelLogsEmitterConfig {
             export: self.export.export_config(input),
-        }
+        })
     }
 }
 
@@ -86,10 +87,10 @@ impl EmitterComposition for OtelTracesEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         input: &MappedRowRequests,
-    ) -> OtelTracesEmitterConfig {
-        OtelTracesEmitterConfig {
+    ) -> EmitterStartResult<OtelTracesEmitterConfig> {
+        Ok(OtelTracesEmitterConfig {
             export: self.export.export_config(input),
-        }
+        })
     }
 }
 
@@ -107,10 +108,10 @@ impl EmitterComposition for OtelMetricsEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         input: &MappedRowRequests,
-    ) -> OtelMetricsEmitterConfig {
-        OtelMetricsEmitterConfig {
+    ) -> EmitterStartResult<OtelMetricsEmitterConfig> {
+        Ok(OtelMetricsEmitterConfig {
             export: self.export.export_config(input),
             metric: self.metric.clone(),
-        }
+        })
     }
 }

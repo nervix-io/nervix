@@ -10,6 +10,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_connector::EmitterStartResult;
 use nervix_connector_rabbitmq::{
     RabbitMqExchangeEmitter, RabbitMqExchangeEmitterConfig, RabbitMqQueueEmitter,
     RabbitMqQueueEmitterConfig,
@@ -38,12 +39,12 @@ impl EmitterComposition for RabbitMqQueueEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
-    ) -> RabbitMqQueueEmitterConfig {
-        RabbitMqQueueEmitterConfig {
+    ) -> EmitterStartResult<RabbitMqQueueEmitterConfig> {
+        Ok(RabbitMqQueueEmitterConfig {
             config: self.client.config.entries.clone(),
             queue: self.queue.clone(),
             mode: self.mode,
-        }
+        })
     }
 }
 
@@ -55,11 +56,11 @@ impl EmitterComposition for RabbitMqExchangeEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
-    ) -> RabbitMqExchangeEmitterConfig {
-        RabbitMqExchangeEmitterConfig {
+    ) -> EmitterStartResult<RabbitMqExchangeEmitterConfig> {
+        Ok(RabbitMqExchangeEmitterConfig {
             config: self.client.config.entries.clone(),
             exchange: self.exchange.clone(),
             mode: self.mode,
-        }
+        })
     }
 }
