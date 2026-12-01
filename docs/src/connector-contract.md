@@ -3415,9 +3415,9 @@ only when the field is absent, and fills an absent `timestamp` from the batch's 
 An absent `platform` takes the typed plan's platform, resolved from the entity's `PLATFORM` option
 or its declared `other` default. A codec-supplied platform is preserved. The strict Sentry client
 schema requires a positive request timeout, and its native DSN parser runs at the existing
-pre-commit offline boundary without network I/O, and again when the emitter's plan is converted. Both the
-envelope header and the event carry that identity, and every attempt sends the retained envelope
-byte for byte, including after the host resumes the emitter. Preparation checks the final event
+pre-commit offline boundary without network I/O, and again when the emitter's plan is converted.
+Both the envelope header and the event carry that identity, and every attempt sends the retained
+envelope byte for byte, including after the host resumes the emitter. Preparation checks the final event
 against the vocabulary-owned 1 MB decompressed event limit. It writes every other member with the value it
 read, a number exactly within the 64-bit integer range and otherwise as the nearest 64-bit float. Both classify a definite local refusal as a record rejection;
 their transport and service failures retain their existing retry boundaries.

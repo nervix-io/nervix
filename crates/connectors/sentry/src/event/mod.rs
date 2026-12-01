@@ -846,6 +846,49 @@ mod tests {
         );
     }
 
+    /// An emitter's HTTP client is built once, when it opens, so a TLS file its settings name that
+    /// cannot be read then is a configuration it cannot open with.
+    #[nervix_primitives::test]
+    async fn an_emitter_whose_client_names_an_unreadable_tls_file_cannot_open() {
+        let dns = nervix_dns::DnsResolver::load(
+            nervix_dns::DnsConfiguration::system(),
+            nervix_dns::DnsSettings::default(),
+        )
+        .await
+        .expect("the host's resolver configuration loads");
+        let plan = SentryEventEmitterConfig::from_rendered_config(
+            vec![
+                setting("dsn", "https://key@sentry.invalid/42"),
+                setting("tls_ca_file", "/does/not/exist/ca.pem"),
+            ],
+            PLATFORM.to_owned(),
+        )
+        .expect("the DSN names a project");
+
+        let opened = <SentryEventEmitter as nervix_connector::EmitterConnector>::open(
+            plan,
+            nervix_connector_fake::FakeEmitterHost::default()
+                .with_dns(dns)
+                .host(),
+        )
+        .await;
+
+        let Err(refusal) = opened else {
+            panic!("an unreadable TLS file leaves nothing to open");
+        };
+        assert_eq!(
+            refusal.current_context(),
+            &EmitterOpenError::InvalidConfiguration { connector: SENTRY }
+        );
+        assert!(
+            matches!(
+                refusal.downcast_ref::<nervix_connector::HttpClientConfigError>(),
+                Some(nervix_connector::HttpClientConfigError::Tls { label: "Sentry" })
+            ),
+            "the refusal keeps the cause of the client that could not be built: {refusal:#}"
+        );
+    }
+
     #[nervix_primitives::test]
     async fn an_emitter_takes_its_resolver_and_tls_policy_from_the_handle_it_is_opened_with() {
         let dns = nervix_dns::DnsResolver::load(
