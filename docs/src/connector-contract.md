@@ -836,9 +836,9 @@ supported: a delivery is a `message` for a `CHANNEL` and a `pmessage` for a `PAT
 array or a RESP3 push, and the reader moves its channel, pattern and payload bytes out of the
 parsed reply without copying them. Any other reply ends the read as an unexpected response.
 Waiting for handoff room precedes the read and does not spend its idle interval. A failed probe
-closes the connection and reaches the host's existing reconnect policy. Ingestor suspend and close
-abort and join the exact reader before a replacement can open; queued messages are otherwise
-delivered before a terminal read failure.
+closes the connection and fails the read, and the host tries again on the ingestor's
+[retry cadence](#retry-cadence). Ingestor suspend and close abort and join the exact reader before a
+replacement can open; queued messages are otherwise delivered before a terminal read failure.
 
 ### DNS for MQTT
 
@@ -863,9 +863,9 @@ transport, so no other connection path exists.
 
 A failed lookup reaches the driver as the resolver's `DnsLookupError`, which the driver keeps as the
 cause of its connection error. The connector finds it there and reports `MqttConnectionError::Resolve`
-with the host and the lookup failure; every other failure keeps the driver's own description. A
-ingestor reports the failure as a resume failure and retries on its declared `RETRY POLICY`, or on
-the host's reconnect cadence in `MODE NO ACK`. An emitter's event loop reports it as the emitter's
+with the host and the lookup failure; every other failure keeps the driver's own description. An
+ingestor reports the failure as a resume failure and tries again on its
+[retry cadence](#retry-cadence). An emitter's event loop reports it as the emitter's
 transient error and reconnects on the emitter's retry policy. Neither acknowledges undelivered
 data: an ingestor that cannot connect receives nothing, and a QoS 1 or 2 emitter confirms a record only
 once the broker acknowledges it, so the input stays unacknowledged while the broker name does not
@@ -2116,13 +2116,8 @@ entity declares, which states what its positions still mean once their connectio
 | `replayable` | `KAFKA TOPIC`, `PULSAR TOPIC` | The host retains the positions, suspends the ingestor, and reestablishes its assignment. It retries the same rejection before polling any later batch or committing a later position, so a retried rejection must not depend on a poll. The [Kafka ingestor](#integration-specific-boundaries) therefore seeks each rejected partition it is assigned at once, and starts every other one at its earliest rejected record when its consumer group assigns it again, until a commit passes that record. |
 <!-- connector-matrix:position:end -->
 
-The broker host applies the same retry backoff to a failed resume, a failed read and a requested
-reconnect. A successful connection alone does not reset it: the next accepted batch resets the
-backoff and clears the transient failure. This prevents a peer that accepts and immediately closes
-from keeping every reconnect at the floor delay. An ingestor with no declared retry policy uses the
-host's 250 ms initial delay, doubling to at most 30 seconds. Stop and quiesce changes interrupt the
-wait, including the change that cancelled the read the delay follows; see
-[Interrupted reads](#interrupted-reads).
+After any failure of the transport the host waits out the ingestor's [retry cadence](#retry-cadence)
+before its next attempt.
 
 The outbound WebSocket ingestor sends a Close frame on suspension or close and waits for the peer's
 Close within a one-second budget covering both the send and the reply. The transport is detached
@@ -2165,6 +2160,41 @@ sequenceDiagram
         Host->>Host: Apply declared retry policy
     end
 ```
+
+### Retry cadence
+
+The host tries an ingestor's transport again on one cadence, which the ingestor's loop owns as one
+`IngestorRetryCadence`: after a failed resume, a failed read, a requested reconnect, a failed
+acknowledgement, a failed rejection, and a failed service of a transport it holds while a payload
+waits. The cadence is the delivery mode's declared `RETRY POLICY`, or the node's reconnect policy
+(`runtime-reconnect-initial` and `runtime-reconnect-max`) for a mode that declares none, paced
+ingestors included. Each wait is exactly the policy's, with no floor beneath it and no fixed retry
+beside it: the first failure waits `BACKOFF`, each further one waits longer up to `MAX`, and a
+misconfiguration waits `MAX`. A successful connection alone does not reset the cadence: the next
+accepted batch, or a paced ingestor's next successful poll, resets it and clears the transient
+failure. This prevents a peer that accepts and immediately closes from keeping every reconnect at
+the shortest wait. Stop and quiesce changes interrupt the wait, including the change that cancelled
+the read the wait follows; see [Interrupted reads](#interrupted-reads).
+
+Each wait publishes its failure and its length as it starts, so `reconnect wait:` in
+`DESCRIBE INGESTOR` is the wait that runs. A failure met while a batch settles is published at once
+and again when the wait starts, because settling the rest of the batch and suspending the connection
+take time of their own, and another position of the batch may have cleared the failure meanwhile. A
+batch the graph failed waits on the same cadence without a transport failure to publish. A failure
+of a held transport's service is published the same way and waits on a copy of the cadence that
+starts with the hold, so the hold's own end neither advances nor resets the loop's.
+
+A paced ingestor's polls keep their `EVERY` beats: a failed poll is followed by the next beat, or by
+the instant of a [back-off hint](#back-off-hints). `IngestorResume::Waiting` is no failure. It names
+its own delay because the connector waits for an assignment only the cluster can make.
+
+A driver's retries do not stand beneath the cadence. A connector turns off every connection or
+request its driver would repeat by itself, or gives the driver the policy its plan carries, so the
+host never retries on top of a driver that also retries. Where a driver offers neither, the entity's
+driver limits and its manual section state what it repeats and its bound, and the host's wait paces
+only the next call into it. Two ingestors rest on that today: librdkafka reconnects to its brokers
+between `reconnect.backoff.ms` and `reconnect.backoff.max.ms`, and ZeroMQ's driver retries a refused
+connection. Neither declares it in its driver limits yet.
 
 ### Ingestor host policy
 
@@ -2248,8 +2278,9 @@ its place. The hook services transport control without deciding the outcome of r
 held by the host. A transport that must read to keep its session, such as a WebSocket client that
 answers pings, parks what it reads in a declared read-ahead that its next read hands over first,
 and reads nothing further once that read-ahead is full. A transport error before a read goes
-through the broker loop's retry policy. During intake the host reports and retries transport maintenance while the held
-batch continues through its allowance, its wait and normal settlement.
+through the broker loop's [retry cadence](#retry-cadence). During intake the host reports and retries
+transport maintenance on the same cadence while the held batch continues through its allowance, its
+wait and normal settlement.
 
 Every Kafka consumer group and every WebSocket client offers the hook. A Kafka consumer's
 maintenance is due half of librdkafka's configured `max.poll.interval.ms` after the consumer's
@@ -3852,9 +3883,9 @@ answer:
   of a durable consumer. The client reports a lost connection through its event callback, and the
   instance ends the subscription or pull with a read failure once it has handed over every message
   the client received before the loss, so the host shows the loss as a transient error and resumes
-  the instance: a `NATS SUBJECT` instance on its reconnect cadence, which connects and subscribes
-  again, and a `NATS STREAM` instance on its `RETRY POLICY`, which connects, looks its consumer up
-  and pulls again. The client never reconnects in the background: the driver cannot be told to
+  the instance on its [retry cadence](#retry-cadence): a `NATS SUBJECT` instance connects and
+  subscribes again, and a `NATS STREAM` instance connects, looks its consumer up and pulls again.
+  The client never reconnects in the background: the driver cannot be told to
   make no attempt of its own, so it makes one, which only lets its connection task end. Core NATS
   retains nothing for a subscription that is not connected, so messages published while a
   `NATS SUBJECT` instance reconnects never reach it, while a stream keeps them for its consumer as
@@ -4652,11 +4683,11 @@ inventory.
 ## Local Host Capabilities
 
 The shared host retry law takes a validated positive multiplier and a jitter percentage from
-`NodeCapabilities`. Initial delay and maximum delay continue to come from the declared retry
-policy. Between attempts the host multiplies the delay, optionally adds zero through the selected
-percentage, and clamps it to the policy ceiling, including arithmetic overflow. Defaults preserve
-doubling without jitter. MQTT's event-loop reconnect uses the same law as ingestor and emitter
-host retries. Reset still restores the policy's initial delay.
+`NodeCapabilities`. Initial delay and maximum delay come from the declared retry policy, or from the
+node's reconnect policy where a mode declares none. Between attempts the host multiplies the delay,
+optionally adds zero through the selected percentage, and clamps it to the policy ceiling, including
+arithmetic overflow. Defaults preserve doubling without jitter. MQTT's event-loop reconnect uses the
+same law as ingestor and emitter host retries. Reset still restores the policy's initial delay.
 
 Kafka's domain-assignment retry and partition watch, and the Syslog stream intake queue and read
 chunk, likewise receive typed node capabilities. The stream queue remains bounded with
