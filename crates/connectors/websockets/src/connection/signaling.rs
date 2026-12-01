@@ -2,29 +2,36 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Compiled wire formats and ordered jaq clauses, handshake state and timeout, frame
-//!   encoding and matching, the bound a caller sets on the messages a session sends,
-//!   accepted-data delivery through the caller's connector, and typed peer-Close and stream-end
-//!   outcomes with the peer's status and reason retained.
+//! - **Owns.** Compiling a typed signaling plan, the compiled wire format and ordered jaq clauses,
+//!   handshake state and timeout, frame encoding and matching, the bound a caller sets on the
+//!   messages a session sends, accepted-data delivery through the caller's connector, and typed
+//!   peer-Close and stream-end outcomes with the peer's status and reason retained.
 //! - **Depends on.** The connector contract, typed signaling plans and host services, vocabulary
 //!   values, jaq, protobuf reflection, execution primitives, WebSocket transport, and contextual errors.
 //! - **Must not know.** Configuration Models, Plexus, registry or resource-store state, graph
 //!   routing, relays, collectors, endpoint selection, or host intake and retry policy.
 //!
-//! Current boundary violation: `compile_parts` takes `SignalingWireFormat` and
-//! `SignalingProtocolOnConnect` from the configuration Model and parses its timeout text.
-//! The decision layer owns conversion to a typed signaling plan before this engine compiles it.
-//! The module also defines `SignalingDataEmitter`; the accepted-data host service belongs to the
-//! shared connector contract, not an interface owned by this integration.
+//! Current boundary violation: the module defines `SignalingDataEmitter`. The accepted-data host
+//! service belongs to the shared connector contract, not an interface owned by this integration.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        engine,
+        reason = "owns the engines and infrastructure boundary declared above"
+    )
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::input(plans, reason = "the host supplies a decided signaling plan")
+)]
 
 use std::{future::Future, time::Duration};
 
 use error_stack::{AttachmentKind, FrameKind, Report, ResultExt as _};
 use futures_util::{SinkExt, StreamExt};
 use nervix_jaq::{JaqNativeFormat, StatefulJaqProgram};
-use nervix_models::{
-    SignalingProtocolName, SignalingProtocolOnConnect, SignalingWireFormat, parse_duration_text,
-};
+use nervix_models::SignalingProtocolName;
 use nervix_primitives::{sync::Arc, time};
 use prost::Message as ProstMessage;
 use prost_reflect::{
@@ -37,6 +44,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{Error as WebSocketError, Message, protocol::frame::coding::CloseCode},
+};
+
+mod plan;
+
+pub use plan::{
+    SignalingPlan, SignalingPlanStep, SignalingPlanWait, SignalingProtobufDescriptors,
+    SignalingWire,
 };
 
 /// How much of a rejection value is carried into the failure reason.
@@ -216,19 +230,11 @@ fn signaling_frame_encode_error_message(error: &Report<SignalingFrameEncodeError
 pub enum SignalingProtocolCompileError {
     #[error("signaling protocol '{protocol}' {clause} program #{index} is invalid: {reason}")]
     InvalidJaqProgram {
-        protocol: String,
+        protocol: SignalingProtocolName,
         clause: &'static str,
         index: usize,
         reason: String,
     },
-    #[error("signaling protocol '{protocol}' has invalid timeout '{timeout}': {reason}")]
-    InvalidTimeout {
-        protocol: String,
-        timeout: String,
-        reason: String,
-    },
-    #[error("signaling protocol '{protocol}' requires compiled protobuf message descriptors")]
-    MissingProtobufDescriptors { protocol: String },
 }
 
 #[derive(Debug, Error)]
@@ -271,21 +277,6 @@ pub enum WebsocketSignalingError {
     Ended,
 }
 
-/// The protobuf message types a signaling protocol speaks in each direction.
-pub struct SignalingProtobufDescriptors {
-    pub send: MessageDescriptor,
-    pub wait: MessageDescriptor,
-}
-
-#[derive(Debug)]
-enum CompiledSignalingWire {
-    Native(JaqNativeFormat),
-    Protobuf {
-        send: MessageDescriptor,
-        wait: MessageDescriptor,
-    },
-}
-
 /// Running position of each clause kind, for one-based diagnostics across all phases.
 #[derive(Default)]
 struct ClauseCounts {
@@ -321,10 +312,54 @@ struct CompiledWaitStep {
     accept_data: bool,
 }
 
+/// The programs of one protocol, compiled under the name a failure reports.
+struct ProgramCompiler {
+    protocol: SignalingProtocolName,
+}
+
+impl ProgramCompiler {
+    /// Compiles `program`, the one its `clause` numbers `index`.
+    fn compile(
+        &self,
+        clause: &'static str,
+        index: usize,
+        program: &str,
+    ) -> error_stack::Result<Arc<StatefulJaqProgram>, SignalingProtocolCompileError> {
+        match StatefulJaqProgram::compile(program) {
+            Ok(compiled) => Ok(Arc::new(compiled)),
+            Err(error) => {
+                let reason = error.current_context().to_string();
+                Err(
+                    error.change_context(SignalingProtocolCompileError::InvalidJaqProgram {
+                        protocol: self.protocol.clone(),
+                        clause,
+                        index,
+                        reason,
+                    }),
+                )
+            }
+        }
+    }
+
+    /// Compiles every matcher of one clause, which share the number of that clause.
+    fn compile_matchers(
+        &self,
+        clause: &'static str,
+        index: usize,
+        matchers: &[String],
+    ) -> error_stack::Result<Vec<Arc<StatefulJaqProgram>>, SignalingProtocolCompileError> {
+        let mut compiled = Vec::with_capacity(matchers.len());
+        for matcher in matchers {
+            compiled.push(self.compile(clause, index, matcher)?);
+        }
+        Ok(compiled)
+    }
+}
+
 /// A signaling protocol with its jaq programs compiled and its wire format resolved.
 #[derive(Debug)]
 pub struct CompiledSignalingProtocol {
-    wire: CompiledSignalingWire,
+    wire: SignalingWire,
     accept_data: bool,
     steps: Vec<CompiledSignalingStep>,
     fails: Vec<Arc<StatefulJaqProgram>>,
@@ -339,113 +374,71 @@ impl CompiledSignalingProtocol {
         value: JsonValue,
     ) -> error_stack::Result<Message, SignalingFrameEncodeError> {
         let value = match &self.wire {
-            CompiledSignalingWire::Native(JaqNativeFormat::Raw) => {
+            SignalingWire::Native(JaqNativeFormat::Raw) => {
                 use meticulous::ResultExt as _;
                 let text = serde_json::to_string(&value)
                     .assured("serde_json::Value contains only JSON-representable values");
                 JsonValue::String(text)
             }
-            CompiledSignalingWire::Native(_) | CompiledSignalingWire::Protobuf { .. } => value,
+            SignalingWire::Native(_) | SignalingWire::Protobuf(_) => value,
         };
         self.encode_frame(value)
     }
 
-    /// Compile a signaling contract after the decision layer has resolved its endpoint binding.
-    pub fn compile_parts(
-        protocol_name: &SignalingProtocolName,
-        format: &SignalingWireFormat,
-        on_connect: &SignalingProtocolOnConnect,
-        protobuf: Option<SignalingProtobufDescriptors>,
+    /// Compiles the handshake `plan` decided.
+    pub fn compile(
+        plan: SignalingPlan,
     ) -> error_stack::Result<Self, SignalingProtocolCompileError> {
-        let name = protocol_name.as_str();
-        let wire = match JaqNativeFormat::try_from(format) {
-            Ok(format) => CompiledSignalingWire::Native(format),
-            Err(()) => {
-                let SignalingProtobufDescriptors { send, wait } = protobuf.ok_or_else(|| {
-                    Report::new(SignalingProtocolCompileError::MissingProtobufDescriptors {
-                        protocol: name.to_string(),
-                    })
-                })?;
-                CompiledSignalingWire::Protobuf { send, wait }
-            }
-        };
+        let SignalingPlan {
+            protocol,
+            wire,
+            accept_data,
+            steps: planned_steps,
+            fail_matchers,
+            timeout,
+        } = plan;
+        let programs = ProgramCompiler { protocol };
         // Programs are numbered across the whole protocol so a diagnostic points at the clause the
         // operator wrote, not at an offset within some phase.
         let mut counts = ClauseCounts::default();
-        let compile = |clause: &'static str, index: usize, program: &str| {
-            let mapping_input = StatefulJaqProgram::compile(program).map(Arc::new);
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    let reason = error.current_context().to_string();
-                    error.change_context(SignalingProtocolCompileError::InvalidJaqProgram {
-                        protocol: name.to_string(),
-                        clause,
-                        index,
-                        reason,
-                    })
-                }),
-            }
-        };
-
-        let mut steps = Vec::with_capacity(on_connect.steps.len());
-        for step in &on_connect.steps {
-            steps.push(match step {
-                nervix_models::SignalingStep::Send(programs) => CompiledSignalingStep::Send(
-                    programs
-                        .iter()
-                        .map(|program| compile("SEND JAQ", counts.next_send(), program))
-                        .collect::<error_stack::Result<Vec<_>, _>>()?,
-                ),
-                nervix_models::SignalingStep::Wait(wait) => {
+        let mut steps = Vec::with_capacity(planned_steps.len());
+        for step in planned_steps {
+            let compiled = match step {
+                SignalingPlanStep::Send(sends) => {
+                    let mut compiled = Vec::with_capacity(sends.len());
+                    for send in sends {
+                        compiled.push(programs.compile("SEND JAQ", counts.next_send(), &send)?);
+                    }
+                    CompiledSignalingStep::Send(compiled)
+                }
+                SignalingPlanStep::Wait(wait) => {
                     let index = counts.next_wait();
+                    let matchers = programs.compile_matchers("WAIT JAQ", index, &wait.matchers)?;
+                    let capture = match &wait.capture {
+                        Some(capture) => Some(programs.compile("CAPTURE", index, capture)?),
+                        None => None,
+                    };
+                    let fails =
+                        programs.compile_matchers("FAIL JAQ", index, &wait.fail_matchers)?;
                     CompiledSignalingStep::Wait(CompiledWaitStep {
-                        matchers: wait
-                            .matchers
-                            .iter()
-                            .map(|matcher| compile("WAIT JAQ", index, matcher))
-                            .collect::<error_stack::Result<Vec<_>, _>>()?,
-                        capture: wait
-                            .capture
-                            .as_deref()
-                            .map(|capture| compile("CAPTURE", index, capture))
-                            .transpose()?,
-                        fails: wait
-                            .fail_matchers
-                            .iter()
-                            .map(|matcher| compile("FAIL JAQ", index, matcher))
-                            .collect::<error_stack::Result<Vec<_>, _>>()?,
+                        matchers,
+                        capture,
+                        fails,
                         accept_data: wait.accept_data,
                     })
                 }
-            });
+            };
+            steps.push(compiled);
         }
 
-        let fails = on_connect
-            .fail_matchers
-            .iter()
-            .enumerate()
-            .map(|(index, matcher)| compile("FAIL JAQ", index + 1, matcher))
-            .collect::<error_stack::Result<Vec<_>, _>>()?;
-
-        let timeout = {
-            let mapping_input = parse_duration_text(&on_connect.timeout);
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    let reason = error.to_string();
-                    error.change_context(SignalingProtocolCompileError::InvalidTimeout {
-                        protocol: name.to_string(),
-                        timeout: on_connect.timeout.clone(),
-                        reason,
-                    })
-                }),
-            }
-        }?;
+        let mut fails = Vec::with_capacity(fail_matchers.len());
+        for (position, matcher) in fail_matchers.iter().enumerate() {
+            fails.push(programs.compile("FAIL JAQ", position + 1, matcher)?);
+        }
 
         Ok(Self {
             wire,
-            accept_data: on_connect.accept_data,
+            accept_data,
             steps,
             fails,
             timeout,
@@ -454,15 +447,15 @@ impl CompiledSignalingProtocol {
 
     fn format_name(&self) -> &'static str {
         match &self.wire {
-            CompiledSignalingWire::Native(format) => format.name(),
-            CompiledSignalingWire::Protobuf { .. } => "PROTOBUF",
+            SignalingWire::Native(format) => format.name(),
+            SignalingWire::Protobuf(_) => "PROTOBUF",
         }
     }
 
     /// Serialize one SEND program output into the frame that carries it.
     fn encode_frame(&self, value: JsonValue) -> SignalingFrameEncodeResult<Message> {
         match &self.wire {
-            CompiledSignalingWire::Native(format) => {
+            SignalingWire::Native(format) => {
                 let encoded = format.write_value(value).change_context(
                     SignalingFrameEncodeError::Native {
                         format: format.name(),
@@ -485,7 +478,7 @@ impl CompiledSignalingProtocol {
             }
             // The protobuf failure keeps its codec error as the frame beneath it, so the detail is
             // the whole chain.
-            CompiledSignalingWire::Protobuf { send, .. } => {
+            SignalingWire::Protobuf(SignalingProtobufDescriptors { send, .. }) => {
                 let mapping_input = encode_protobuf_payload(send, &value).map(Message::Binary);
                 match mapping_input {
                     Ok(mapped_value) => Ok(mapped_value),
@@ -507,13 +500,13 @@ impl CompiledSignalingProtocol {
         match &self.wire {
             // Binary formats never travel as text frames, but a text format may arrive in either
             // frame kind: peers commonly send textual payloads as binary frames.
-            CompiledSignalingWire::Native(format) => {
+            SignalingWire::Native(format) => {
                 if format.is_binary() && is_text {
                     return None;
                 }
                 format.read_single_value(payload).ok()
             }
-            CompiledSignalingWire::Protobuf { wait, .. } => {
+            SignalingWire::Protobuf(SignalingProtobufDescriptors { wait, .. }) => {
                 if is_text {
                     return None;
                 }
@@ -1015,11 +1008,6 @@ mod representation_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use nervix_models::{
-        CreateSignalingProtocol, DurationTextError, ModelName, ResourceName,
-        SignalingProtobufConfig, SignalingProtocolName, SignalingProtocolOnConnect, SignalingStep,
-        SignalingWaitStep, SignalingWireFormat,
-    };
     use nervix_primitives::sync::{StdArc, blocking::Mutex};
     use prost_reflect::{
         DescriptorPool,
@@ -1033,43 +1021,34 @@ mod tests {
 
     use super::*;
 
-    macro_rules! compile_fixture {
-        ($protocol:expr, $protobuf:expr $(,)?) => {{
-            let protocol = $protocol;
-            CompiledSignalingProtocol::compile_parts(
-                &protocol.name,
-                &protocol.format,
-                &protocol.on_connect,
-                $protobuf,
-            )
-        }};
-    }
-
-    fn protocol(
-        format: SignalingWireFormat,
-        on_connect: SignalingProtocolOnConnect,
-    ) -> CreateSignalingProtocol {
-        CreateSignalingProtocol {
-            labels: Default::default(),
-            name: SignalingProtocolName::from(
-                &ModelName::parse("handshake").expect("valid identifier"),
-            ),
-            format,
-            on_connect,
+    /// A handshake over `format` that has no step yet.
+    fn plan(format: JaqNativeFormat) -> SignalingPlan {
+        SignalingPlan {
+            protocol: SignalingProtocolName::parse("handshake").expect("valid identifier"),
+            wire: SignalingWire::Native(format),
+            accept_data: false,
+            steps: Vec::new(),
+            fail_matchers: Vec::new(),
+            timeout: Duration::from_secs(5),
         }
     }
 
-    fn on_connect(
+    /// A handshake over `format` of one exchange, which `fail_matchers` end.
+    fn one_exchange(
+        format: JaqNativeFormat,
         send_programs: &[&str],
         wait_matchers: &[&str],
         fail_matchers: &[&str],
-    ) -> SignalingProtocolOnConnect {
-        SignalingProtocolOnConnect {
-            accept_data: false,
+    ) -> SignalingPlan {
+        SignalingPlan {
             steps: steps(send_programs, wait_matchers),
-            fail_matchers: fail_matchers.iter().map(|p| p.to_string()).collect(),
-            timeout: "5s".to_string(),
+            fail_matchers: programs(fail_matchers),
+            ..plan(format)
         }
+    }
+
+    fn programs(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|program| program.to_string()).collect()
     }
 
     /// Records what reached ingestion, and when relative to the handshake finishing.
@@ -1119,33 +1098,42 @@ mod tests {
         );
     }
 
+    /// What a step waits for when it waits for `matchers` alone.
+    fn waiting(matchers: &[&str]) -> SignalingPlanWait {
+        SignalingPlanWait {
+            matchers: programs(matchers),
+            capture: None,
+            fail_matchers: Vec::new(),
+            accept_data: false,
+        }
+    }
+
     /// A send step followed by a wait step, the ordinary shape of a one-exchange handshake.
-    fn steps(sends: &[&str], matchers: &[&str]) -> Vec<SignalingStep> {
+    fn steps(sends: &[&str], matchers: &[&str]) -> Vec<SignalingPlanStep> {
         vec![
-            SignalingStep::Send(sends.iter().map(|p| p.to_string()).collect()),
-            SignalingStep::Wait(SignalingWaitStep::new(
-                matchers.iter().map(|p| p.to_string()).collect(),
-            )),
+            SignalingPlanStep::Send(programs(sends)),
+            SignalingPlanStep::Wait(waiting(matchers)),
         ]
     }
 
     /// The same pair, with the wait step opening the relay when it completes.
-    fn accepting_steps(sends: &[&str], matchers: &[&str]) -> Vec<SignalingStep> {
-        let mut built = steps(sends, matchers);
-        if let Some(SignalingStep::Wait(wait)) = built.last_mut() {
-            wait.accept_data = true;
-        }
-        built
+    fn accepting_steps(sends: &[&str], matchers: &[&str]) -> Vec<SignalingPlanStep> {
+        vec![
+            SignalingPlanStep::Send(programs(sends)),
+            SignalingPlanStep::Wait(SignalingPlanWait {
+                accept_data: true,
+                ..waiting(matchers)
+            }),
+        ]
     }
 
-    fn captured_steps(sends: &[&str], matcher: &str, capture: &str) -> Vec<SignalingStep> {
+    /// The same pair, with the wait step capturing from the frame that completes it.
+    fn captured_steps(sends: &[&str], matcher: &str, capture: &str) -> Vec<SignalingPlanStep> {
         vec![
-            SignalingStep::Send(sends.iter().map(|p| p.to_string()).collect()),
-            SignalingStep::Wait(SignalingWaitStep {
-                matchers: vec![matcher.to_string()],
+            SignalingPlanStep::Send(programs(sends)),
+            SignalingPlanStep::Wait(SignalingPlanWait {
                 capture: Some(capture.to_string()),
-                fail_matchers: Vec::new(),
-                accept_data: false,
+                ..waiting(&[matcher])
             }),
         ]
     }
@@ -1195,23 +1183,15 @@ mod tests {
             &ProtobufDeserializeOptions::new().deny_unknown_fields(true),
         )
         .expect_err("the message has no field named unknown");
-        let level = compile_fixture!(
-            &protocol(
-                SignalingWireFormat::Protobuf(SignalingProtobufConfig {
-                    resource: ResourceName::parse("proto_bundle").expect("valid identifier"),
-                    resource_version: 1,
-                    config: Vec::new(),
-                    send_message: "nervix.test.Level".to_string(),
-                    wait_message: "nervix.test.Level".to_string(),
-                }),
-                on_connect(&["{level: 1}"], &[".level == 1"], &[]),
-            ),
-            Some(SignalingProtobufDescriptors {
+        let level = CompiledSignalingProtocol::compile(SignalingPlan {
+            wire: SignalingWire::Protobuf(SignalingProtobufDescriptors {
                 send: descriptor.clone(),
                 wait: descriptor.clone(),
             }),
-        )
-        .expect("the protocol compiles with its descriptors");
+            steps: steps(&["{level: 1}"], &[".level == 1"]),
+            ..plan(JaqNativeFormat::Json)
+        })
+        .expect("the protocol compiles over its message types");
         let unencodable = level
             .encode_frame(json!({"unknown": 1}))
             .expect_err("the SEND output has no field named unknown");
@@ -1281,13 +1261,12 @@ mod tests {
 
     #[test]
     fn compiles_a_native_protocol() {
-        let compiled = compile_fixture!(
-            &protocol(
-                SignalingWireFormat::Json,
-                on_connect(&["{id: 1}"], &[".id == 1"], &[".error"]),
-            ),
-            None,
-        )
+        let compiled = CompiledSignalingProtocol::compile(one_exchange(
+            JaqNativeFormat::Json,
+            &["{id: 1}"],
+            &[".id == 1"],
+            &[".error"],
+        ))
         .expect("protocol should compile");
 
         assert_eq!(compiled.timeout, Duration::from_secs(5));
@@ -1297,13 +1276,12 @@ mod tests {
 
     #[test]
     fn rejects_an_invalid_send_program() {
-        let error = compile_fixture!(
-            &protocol(
-                SignalingWireFormat::Json,
-                on_connect(&["{id: 1}", ".["], &[".id == 1"], &[]),
-            ),
-            None,
-        )
+        let error = CompiledSignalingProtocol::compile(one_exchange(
+            JaqNativeFormat::Json,
+            &["{id: 1}", ".["],
+            &[".id == 1"],
+            &[],
+        ))
         .expect_err("invalid program must fail to compile");
 
         assert!(
@@ -1320,83 +1298,100 @@ mod tests {
         assert!(error.contains::<nervix_jaq::JaqProgramError>());
     }
 
-    #[test]
-    fn requires_descriptors_for_a_protobuf_protocol() {
-        let error = compile_fixture!(
-            &protocol(
-                SignalingWireFormat::Protobuf(SignalingProtobufConfig {
-                    resource: ResourceName::parse("proto_bundle").expect("valid identifier"),
-                    resource_version: 1,
-                    config: Vec::new(),
-                    send_message: "nervix.test.Subscribe".to_string(),
-                    wait_message: "nervix.test.Ack".to_string(),
-                }),
-                on_connect(&["{id: 1}"], &[".id == 1"], &[]),
-            ),
-            None,
-        )
-        .expect_err("protobuf protocol needs descriptors");
-
-        assert!(matches!(
-            error.current_context(),
-            SignalingProtocolCompileError::MissingProtobufDescriptors { .. }
-        ));
+    /// Two exchanges, the second of which captures and guards, under two guards of their own.
+    fn two_exchanges(
+        sends: [&str; 3],
+        second: SignalingPlanWait,
+        fail_matchers: &[&str],
+    ) -> SignalingPlan {
+        let [first_send, second_send, third_send] = sends;
+        SignalingPlan {
+            steps: vec![
+                SignalingPlanStep::Send(programs(&[first_send, second_send])),
+                SignalingPlanStep::Wait(waiting(&[".id == 1"])),
+                SignalingPlanStep::Send(programs(&[third_send])),
+                SignalingPlanStep::Wait(second),
+            ],
+            fail_matchers: programs(fail_matchers),
+            ..plan(JaqNativeFormat::Json)
+        }
     }
 
     #[test]
-    fn invalid_timeout_keeps_the_parser_cause() {
-        for (timeout, reason) in [
-            ("not-a-duration", "expected number at 0"),
+    fn an_invalid_program_names_its_clause_and_that_clauses_number_in_the_protocol() {
+        const SENDS: [&str; 3] = ["{id: 1}", "{id: 2}", "{id: 3}"];
+        const GUARDS: &[&str] = &[".error", ".denied"];
+        let second = SignalingPlanWait {
+            capture: Some("{session}".to_string()),
+            fail_matchers: programs(&[".closed"]),
+            ..waiting(&[".id == 3"])
+        };
+        CompiledSignalingProtocol::compile(two_exchanges(SENDS, second.clone(), GUARDS))
+            .expect("every program of the two exchanges compiles");
+
+        let matcher = SignalingPlanWait {
+            matchers: programs(&[".id == 3", ".["]),
+            ..second.clone()
+        };
+        let capture = SignalingPlanWait {
+            capture: Some(".[".to_string()),
+            ..second.clone()
+        };
+        let guard = SignalingPlanWait {
+            fail_matchers: programs(&[".closed", ".["]),
+            ..second.clone()
+        };
+        for (invalid, expected) in [
             (
-                "18446744073709551615s 1000000000ns",
-                "it is longer than a duration can be",
+                two_exchanges(["{id: 1}", ".[", "{id: 3}"], second.clone(), GUARDS),
+                ("SEND JAQ", 2),
+            ),
+            (
+                two_exchanges(["{id: 1}", "{id: 2}", ".["], second.clone(), GUARDS),
+                ("SEND JAQ", 3),
+            ),
+            (two_exchanges(SENDS, matcher, GUARDS), ("WAIT JAQ", 2)),
+            (two_exchanges(SENDS, capture, GUARDS), ("CAPTURE", 2)),
+            (two_exchanges(SENDS, guard, GUARDS), ("FAIL JAQ", 2)),
+            (
+                two_exchanges(SENDS, second, &[".error", ".["]),
+                ("FAIL JAQ", 2),
             ),
         ] {
-            let mut configured = protocol(
-                SignalingWireFormat::Json,
-                on_connect(&["{id: 1}"], &[".id == 1"], &[]),
-            );
-            configured.on_connect.timeout = timeout.to_string();
-            let error = compile_fixture!(&configured, None).expect_err("the timeout must parse");
-            assert!(matches!(
-                error.current_context(),
-                SignalingProtocolCompileError::InvalidTimeout {
-                    timeout: invalid,
-                    reason: given,
-                    ..
-                } if invalid == timeout && given == reason
-            ));
-            assert_eq!(
-                error
-                    .downcast_ref::<DurationTextError>()
-                    .map(ToString::to_string),
-                Some(reason.to_string())
-            );
+            let error = CompiledSignalingProtocol::compile(invalid)
+                .expect_err("one program of the two exchanges does not compile");
+            let SignalingProtocolCompileError::InvalidJaqProgram {
+                protocol,
+                clause,
+                index,
+                reason,
+            } = error.current_context();
+            assert_eq!((*clause, *index), expected);
+            assert_eq!(protocol.as_str(), "handshake");
+            assert!(reason.starts_with("invalid jaq program: "), "{reason}");
         }
     }
 
     #[test]
     fn encodes_text_and_binary_frames_by_format() {
-        let json = compile_fixture!(
-            &protocol(
-                SignalingWireFormat::Json,
-                on_connect(&["{id: 1}"], &[".id == 1"], &[]),
-            ),
-            None,
-        )
+        let json = CompiledSignalingProtocol::compile(one_exchange(
+            JaqNativeFormat::Json,
+            &["{id: 1}"],
+            &[".id == 1"],
+            &[],
+        ))
         .expect("protocol should compile");
         assert!(matches!(
             json.encode_frame(json!({"id": 1})),
             Ok(Message::Text(_))
         ));
 
-        let cbor = compile_fixture!(
-            &protocol(
-                SignalingWireFormat::Cbor,
-                on_connect(&["{id: 1}"], &[".id == 1"], &[]),
-            ),
-            None,
-        )
+        let cbor = CompiledSignalingProtocol::compile(one_exchange(
+            JaqNativeFormat::Cbor,
+            &["{id: 1}"],
+            &[".id == 1"],
+            &[],
+        ))
         .expect("protocol should compile");
         assert!(matches!(
             cbor.encode_frame(json!({"id": 1})),
@@ -1406,13 +1401,12 @@ mod tests {
 
     #[test]
     fn rejects_a_raw_send_output_that_is_not_a_string() {
-        let raw = compile_fixture!(
-            &protocol(
-                SignalingWireFormat::Raw,
-                on_connect(&["{id: 1}"], &[". == \"ok\""], &[]),
-            ),
-            None,
-        )
+        let raw = CompiledSignalingProtocol::compile(one_exchange(
+            JaqNativeFormat::Raw,
+            &["{id: 1}"],
+            &[". == \"ok\""],
+            &[],
+        ))
         .expect("protocol should compile");
 
         assert!(raw.encode_frame(json!({"id": 1})).is_err());
@@ -1421,7 +1415,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn failed_send_keeps_its_jaq_cause() {
         let error = run_against_peer(
-            protocol(SignalingWireFormat::Json, on_connect(&["empty"], &[], &[])),
+            one_exchange(JaqNativeFormat::Json, &["empty"], &[], &[]),
             Vec::new(),
         )
         .await
@@ -1436,7 +1430,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn failed_frame_encoding_keeps_its_format_cause() {
         let error = run_against_peer(
-            protocol(SignalingWireFormat::Raw, on_connect(&["{id: 1}"], &[], &[])),
+            one_exchange(JaqNativeFormat::Raw, &["{id: 1}"], &[], &[]),
             Vec::new(),
         )
         .await
@@ -1450,13 +1444,12 @@ mod tests {
 
     #[test]
     fn decodes_only_frames_the_format_can_carry() {
-        let json = compile_fixture!(
-            &protocol(
-                SignalingWireFormat::Json,
-                on_connect(&["{id: 1}"], &[".id == 1"], &[]),
-            ),
-            None,
-        )
+        let json = CompiledSignalingProtocol::compile(one_exchange(
+            JaqNativeFormat::Json,
+            &["{id: 1}"],
+            &[".id == 1"],
+            &[],
+        ))
         .expect("protocol should compile");
 
         assert_eq!(
@@ -1470,13 +1463,12 @@ mod tests {
         );
         assert_eq!(json.decode_frame(b"not json", true), None);
 
-        let cbor = compile_fixture!(
-            &protocol(
-                SignalingWireFormat::Cbor,
-                on_connect(&["{id: 1}"], &[".id == 1"], &[]),
-            ),
-            None,
-        )
+        let cbor = CompiledSignalingProtocol::compile(one_exchange(
+            JaqNativeFormat::Cbor,
+            &["{id: 1}"],
+            &[".id == 1"],
+            &[],
+        ))
         .expect("protocol should compile");
         let encoded = JaqNativeFormat::Cbor
             .write_value(json!({"id": 1}))
@@ -1548,23 +1540,24 @@ mod tests {
     /// The peer stays connected after its script ends so an unfinished handshake times out rather
     /// than seeing a close, and any script violation fails the test rather than the peer task.
     async fn run_against_peer(
-        protocol: CreateSignalingProtocol,
+        plan: SignalingPlan,
         steps: Vec<PeerStep>,
     ) -> error_stack::Result<Vec<Vec<u8>>, WebsocketSignalingError> {
         let connector = RecordingEmitter::default();
-        run_against_peer_with(protocol, steps, &connector)
+        run_against_peer_with(plan, steps, &connector)
             .await
             .map(|()| connector.accepted())
     }
 
     async fn run_against_peer_with(
-        protocol: CreateSignalingProtocol,
+        plan: SignalingPlan,
         steps: Vec<PeerStep>,
         connector: &RecordingEmitter,
     ) -> error_stack::Result<(), WebsocketSignalingError> {
         let (server_io, client_io) = tokio::io::duplex(8 * 1024);
-        let compiled =
-            Arc::new(compile_fixture!(&protocol, None).expect("protocol should compile"));
+        let compiled = CompiledSignalingProtocol::compile(plan)
+            .map(Arc::new)
+            .expect("protocol should compile");
         let failure = StdArc::new(Mutex::new(None::<String>));
         let peer_failure = StdArc::clone(&failure);
 
@@ -1613,15 +1606,13 @@ mod tests {
     #[nervix_primitives::test]
     async fn timing_out_names_only_the_matchers_that_never_matched() {
         let error = run_against_peer(
-            protocol(
-                SignalingWireFormat::Json,
-                SignalingProtocolOnConnect {
-                    accept_data: false,
-                    steps: steps(&["{id: 1}", "{id: 2}"], &[".id == 1", ".id == 2"]),
-                    fail_matchers: Vec::new(),
-                    timeout: "200ms".to_string(),
-                },
-            ),
+            SignalingPlan {
+                accept_data: false,
+                steps: steps(&["{id: 1}", "{id: 2}"], &[".id == 1", ".id == 2"]),
+                fail_matchers: Vec::new(),
+                timeout: Duration::from_millis(200),
+                ..plan(JaqNativeFormat::Json)
+            },
             vec![
                 PeerStep::Expect(r#"{"id": 1}"#.to_string()),
                 PeerStep::Expect(r#"{"id": 2}"#.to_string()),
@@ -1644,15 +1635,13 @@ mod tests {
     #[nervix_primitives::test]
     async fn payload_arriving_before_the_relay_opens_is_dropped() {
         let buffered = run_against_peer(
-            protocol(
-                SignalingWireFormat::Json,
-                SignalingProtocolOnConnect {
-                    accept_data: false,
-                    steps: steps(&["{id: 1}"], &[".id == 1 and .result == null"]),
-                    fail_matchers: vec![".error".to_string()],
-                    timeout: "5s".to_string(),
-                },
-            ),
+            SignalingPlan {
+                accept_data: false,
+                steps: steps(&["{id: 1}"], &[".id == 1 and .result == null"]),
+                fail_matchers: programs(&[".error"]),
+                timeout: Duration::from_secs(5),
+                ..plan(JaqNativeFormat::Json)
+            },
             vec![
                 PeerStep::Expect(r#"{"id": 1}"#.to_string()),
                 PeerStep::Send(Message::Text(r#"{"seq":1}"#.to_string())),
@@ -1672,21 +1661,19 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_later_step_sends_with_state_captured_by_an_earlier_one() {
         let buffered = run_against_peer(
-            protocol(
-                SignalingWireFormat::Json,
-                SignalingProtocolOnConnect {
-                    accept_data: false,
-                    steps: captured_steps(&[r#"{op: "auth"}"#], ".authed", "{token: .data.token}")
-                        .into_iter()
-                        .chain(steps(
-                            &[r#"{op: "subscribe", token: $state.token}"#],
-                            &[".subscribed"],
-                        ))
-                        .collect(),
-                    fail_matchers: Vec::new(),
-                    timeout: "5s".to_string(),
-                },
-            ),
+            SignalingPlan {
+                accept_data: false,
+                steps: captured_steps(&[r#"{op: "auth"}"#], ".authed", "{token: .data.token}")
+                    .into_iter()
+                    .chain(steps(
+                        &[r#"{op: "subscribe", token: $state.token}"#],
+                        &[".subscribed"],
+                    ))
+                    .collect(),
+                fail_matchers: Vec::new(),
+                timeout: Duration::from_secs(5),
+                ..plan(JaqNativeFormat::Json)
+            },
             vec![
                 PeerStep::Expect(r#"{"op": "auth"}"#.to_string()),
                 PeerStep::Send(Message::Text(
@@ -1708,18 +1695,16 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_later_step_withholds_its_sends_until_the_current_one_is_satisfied() {
         let error = run_against_peer(
-            protocol(
-                SignalingWireFormat::Json,
-                SignalingProtocolOnConnect {
-                    accept_data: false,
-                    steps: steps(&[r#"{op: "first"}"#], &[r#".acked == "first""#])
-                        .into_iter()
-                        .chain(steps(&[r#"{op: "second"}"#], &[r#".acked == "second""#]))
-                        .collect(),
-                    fail_matchers: Vec::new(),
-                    timeout: "200ms".to_string(),
-                },
-            ),
+            SignalingPlan {
+                accept_data: false,
+                steps: steps(&[r#"{op: "first"}"#], &[r#".acked == "first""#])
+                    .into_iter()
+                    .chain(steps(&[r#"{op: "second"}"#], &[r#".acked == "second""#]))
+                    .collect(),
+                fail_matchers: Vec::new(),
+                timeout: Duration::from_millis(200),
+                ..plan(JaqNativeFormat::Json)
+            },
             // The peer never acknowledges the first step, so the second must never be written.
             vec![
                 PeerStep::Expect(r#"{"op": "first"}"#.to_string()),
@@ -1743,20 +1728,18 @@ mod tests {
     async fn accept_data_opens_the_relay_mid_handshake() {
         let connector = RecordingEmitter::default();
         let error = run_against_peer_with(
-            protocol(
-                SignalingWireFormat::Json,
-                SignalingProtocolOnConnect {
-                    accept_data: false,
-                    // Acknowledging the first subscription opens the relay, even though the
-                    // handshake continues negotiating the second.
-                    steps: accepting_steps(&[r#"{op: "first"}"#], &[r#".acked == "first""#])
-                        .into_iter()
-                        .chain(steps(&[r#"{op: "second"}"#], &[r#".acked == "second""#]))
-                        .collect(),
-                    fail_matchers: Vec::new(),
-                    timeout: "200ms".to_string(),
-                },
-            ),
+            SignalingPlan {
+                accept_data: false,
+                // Acknowledging the first subscription opens the relay, even though the
+                // handshake continues negotiating the second.
+                steps: accepting_steps(&[r#"{op: "first"}"#], &[r#".acked == "first""#])
+                    .into_iter()
+                    .chain(steps(&[r#"{op: "second"}"#], &[r#".acked == "second""#]))
+                    .collect(),
+                fail_matchers: Vec::new(),
+                timeout: Duration::from_millis(200),
+                ..plan(JaqNativeFormat::Json)
+            },
             vec![
                 PeerStep::Expect(r#"{"op": "first"}"#.to_string()),
                 // Arrives before the relay opens, so it is not payload yet.
@@ -1790,16 +1773,14 @@ mod tests {
     async fn accept_data_on_connect_streams_from_the_first_frame() {
         let connector = RecordingEmitter::default();
         let error = run_against_peer_with(
-            protocol(
-                SignalingWireFormat::Json,
-                SignalingProtocolOnConnect {
-                    // The relay is open before anything is negotiated.
-                    accept_data: true,
-                    steps: steps(&[r#"{op: "subscribe"}"#], &[".subscribed"]),
-                    fail_matchers: Vec::new(),
-                    timeout: "200ms".to_string(),
-                },
-            ),
+            SignalingPlan {
+                // The relay is open before anything is negotiated.
+                accept_data: true,
+                steps: steps(&[r#"{op: "subscribe"}"#], &[".subscribed"]),
+                fail_matchers: Vec::new(),
+                timeout: Duration::from_millis(200),
+                ..plan(JaqNativeFormat::Json)
+            },
             vec![
                 PeerStep::Expect(r#"{"op": "subscribe"}"#.to_string()),
                 PeerStep::Send(Message::Binary(br#"{"seq":1}"#.to_vec())),
@@ -1826,23 +1807,19 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_step_scoped_fail_guard_rejects_during_its_own_step() {
         let error = run_against_peer(
-            protocol(
-                SignalingWireFormat::Json,
-                SignalingProtocolOnConnect {
-                    accept_data: false,
-                    steps: vec![
-                        SignalingStep::Send(vec![r#"{op: "subscribe"}"#.to_string()]),
-                        SignalingStep::Wait(SignalingWaitStep {
-                            matchers: vec![".subscribed".to_string()],
-                            capture: None,
-                            fail_matchers: vec![".denied".to_string()],
-                            accept_data: false,
-                        }),
-                    ],
-                    fail_matchers: Vec::new(),
-                    timeout: "200ms".to_string(),
-                },
-            ),
+            SignalingPlan {
+                accept_data: false,
+                steps: vec![
+                    SignalingPlanStep::Send(programs(&[r#"{op: "subscribe"}"#])),
+                    SignalingPlanStep::Wait(SignalingPlanWait {
+                        fail_matchers: programs(&[".denied"]),
+                        ..waiting(&[".subscribed"])
+                    }),
+                ],
+                fail_matchers: Vec::new(),
+                timeout: Duration::from_millis(200),
+                ..plan(JaqNativeFormat::Json)
+            },
             vec![
                 PeerStep::Expect(r#"{"op": "subscribe"}"#.to_string()),
                 PeerStep::Send(Message::Text(r#"{"denied":"quota"}"#.to_string())),
@@ -1861,18 +1838,16 @@ mod tests {
     async fn payload_is_dropped_when_the_opening_step_is_never_satisfied() {
         let connector = RecordingEmitter::default();
         let error = run_against_peer_with(
-            protocol(
-                SignalingWireFormat::Json,
-                SignalingProtocolOnConnect {
-                    accept_data: false,
-                    steps: accepting_steps(&[r#"{op: "first"}"#], &[r#".acked == "first""#])
-                        .into_iter()
-                        .chain(steps(&[r#"{op: "second"}"#], &[r#".acked == "second""#]))
-                        .collect(),
-                    fail_matchers: Vec::new(),
-                    timeout: "200ms".to_string(),
-                },
-            ),
+            SignalingPlan {
+                accept_data: false,
+                steps: accepting_steps(&[r#"{op: "first"}"#], &[r#".acked == "first""#])
+                    .into_iter()
+                    .chain(steps(&[r#"{op: "second"}"#], &[r#".acked == "second""#]))
+                    .collect(),
+                fail_matchers: Vec::new(),
+                timeout: Duration::from_millis(200),
+                ..plan(JaqNativeFormat::Json)
+            },
             vec![
                 PeerStep::Expect(r#"{"op": "first"}"#.to_string()),
                 // The marked matcher is never satisfied, so ingestion never opens.
@@ -1899,15 +1874,13 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_capture_that_does_not_produce_an_object_fails_the_handshake() {
         let error = run_against_peer(
-            protocol(
-                SignalingWireFormat::Json,
-                SignalingProtocolOnConnect {
-                    accept_data: false,
-                    steps: captured_steps(&["{id: 1}"], ".id == 1", ".id"),
-                    fail_matchers: Vec::new(),
-                    timeout: "5s".to_string(),
-                },
-            ),
+            SignalingPlan {
+                accept_data: false,
+                steps: captured_steps(&["{id: 1}"], ".id == 1", ".id"),
+                fail_matchers: Vec::new(),
+                timeout: Duration::from_secs(5),
+                ..plan(JaqNativeFormat::Json)
+            },
             vec![
                 PeerStep::Expect(r#"{"id": 1}"#.to_string()),
                 PeerStep::Send(Message::Text(r#"{"id":1}"#.to_string())),
@@ -1925,15 +1898,13 @@ mod tests {
     #[nervix_primitives::test]
     async fn failed_capture_keeps_its_jaq_cause() {
         let error = run_against_peer(
-            protocol(
-                SignalingWireFormat::Json,
-                SignalingProtocolOnConnect {
-                    accept_data: false,
-                    steps: captured_steps(&["{id: 1}"], ".id == 1", "empty"),
-                    fail_matchers: Vec::new(),
-                    timeout: "5s".to_string(),
-                },
-            ),
+            SignalingPlan {
+                accept_data: false,
+                steps: captured_steps(&["{id: 1}"], ".id == 1", "empty"),
+                fail_matchers: Vec::new(),
+                timeout: Duration::from_secs(5),
+                ..plan(JaqNativeFormat::Json)
+            },
             vec![
                 PeerStep::Expect(r#"{"id": 1}"#.to_string()),
                 PeerStep::Send(Message::Text(r#"{"id":1}"#.to_string())),
@@ -1951,16 +1922,14 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_fail_matcher_rejects_before_a_lenient_wait_matcher_consumes_the_frame() {
         let error = run_against_peer(
-            protocol(
-                SignalingWireFormat::Json,
-                SignalingProtocolOnConnect {
-                    // Deliberately lenient: the matcher would also accept the error frame.
-                    accept_data: false,
-                    steps: steps(&["{id: 1}"], &[".id == 1"]),
-                    fail_matchers: vec![".error".to_string()],
-                    timeout: "5s".to_string(),
-                },
-            ),
+            SignalingPlan {
+                // Deliberately lenient: the matcher would also accept the error frame.
+                accept_data: false,
+                steps: steps(&["{id: 1}"], &[".id == 1"]),
+                fail_matchers: programs(&[".error"]),
+                timeout: Duration::from_secs(5),
+                ..plan(JaqNativeFormat::Json)
+            },
             vec![
                 PeerStep::Expect(r#"{"id": 1}"#.to_string()),
                 PeerStep::Send(Message::Text(
