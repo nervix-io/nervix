@@ -880,8 +880,8 @@ HTTP headers.
 Some ingestors receive transport metadata alongside the decoded payload body. They expose it through two functions:
 
 - `read_header(name)` returns the first value as an optional `STRING`, or `NULL` when the header is absent
-- `read_headers(name)` returns every value in transport order as required `LIST<STRING>`, or an
-  empty list when the header is absent
+- `read_headers(name)` returns a required `LIST<STRING>` in the order the connector's header model
+  keeps the values, or an empty list when the header is absent
 
 The `name` argument can be any expression that returns `STRING`. Both functions are available in top-level `FILTER WHERE` and in per-route `SET` / `WHERE` expressions for these ingestors:
 
@@ -1523,10 +1523,11 @@ it runs at that instant, and its `metadata.polled_at` stays the instant it was d
 instant falls at or after the due instant after it is dropped, and the poll due then runs. With
 `EVERY 10s`, a poll at 12:00:00 answered `429` with `Retry-After: 15` moves the 12:00:10 poll to
 12:00:15, and 12:00:20 polls as usual; with `Retry-After: 3600`, 12:00:10 is dropped and 12:00:20
-polls. While the wait lasts, `DESCRIBE INGESTOR` shows it on its `server back-off:` line, such as
-`server back-off: Retry-After 1h`, until a poll succeeds. Any other failing status, and a
-`Retry-After` read the one way [the connector contract](connector-contract.md#back-off-hints)
-states that reads as none, defers nothing.
+polls. `DESCRIBE INGESTOR` shows the wait on its `server back-off:` line, such as
+`server back-off: Retry-After 1h`, beside the failure whose answer stated it: the two clear
+together, and a later failure replaces both. Any other failing status, and a `Retry-After` read the
+one way [the connector contract](connector-contract.md#back-off-hints) states that reads as none,
+defers nothing.
 
 | What the poll met | `<failure>` |
 | --- | --- |
@@ -2219,10 +2220,11 @@ its message wherever the ingestor's route programs or its `TIMESTAMP AT` read `m
 with class `validation` and operation `admit`, and refuses nothing in an ingestor that reads none.
 
 `read_header` and `read_headers` read the AMQP header table, separately from these basic properties.
-The declared model is `sorted_by_name` with exact names: one value per name, visited in ascending
-byte order, with case-sensitive lookup. It does not preserve publisher insertion order or repeated
-entries of the same name. Copy a header or metadata value into a schema field when downstream
-processing needs it; neither is carried through a relay automatically.
+`DESCRIBE INGESTOR` shows `sorted_by_name` with exact names. The table keeps one value per name and
+orders the names by their bytes. For example, `tenant` comes before `zone` even if the publisher
+wrote `zone` first. `read_headers("Tenant")` returns a one-element list if `Tenant` is present and
+an empty list if only `tenant` is present. Copy a header or metadata value into a schema field
+when downstream processing needs it.
 
 #### Consumption and settlement
 
@@ -2263,14 +2265,26 @@ cannot overtake downstream work from that connection.
 A payload its codec refuses is consumed and acknowledged, and its decode rejection follows
 `ON GENERAL ERROR`; see [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
+#### Queue verification and broker errors
+
+Nervix verifies the queue by starting a consumer on the configured name. The broker's answer to
+that request also tells Nervix whether the queue exists and the client may consume from it.
+Provision the queue outside Nervix. See [verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities).
+
+The queue ingestor treats reply codes `403 ACCESS_REFUSED` and `404 NOT_FOUND` as setup problems.
+For example, if the broker refuses the login or denies read access to the queue, `DESCRIBE INGESTOR`
+shows the refusal on its `misconfigured:` line. If the queue is missing, for example after it
+expired, it shows
+`RabbitMQ queue '<name>' does not exist` on that line. The instance waits the longest delay in its
+retry cadence before each new attempt, starting with the first failure. A failure such as a lost
+connection, an expired deadline or an unclassified reply is transient and uses the ordinary
+schedule. See [retry cadence](#retry-cadence).
+
 #### Suspension and reconnects
 
 Suspension cancels the consumer and RabbitMQ requeues unacknowledged in-flight deliveries. Other
 consumers on the same queue continue. Queue length, message TTL, overflow, and auto-expiry policies
-remain in force. Nervix never creates a queue. While the broker has none of the configured name,
-because it was never provisioned or auto-expiry deleted it, `DESCRIBE INGESTOR` shows
-`RabbitMQ queue '<name>' does not exist` on its `misconfigured:` line, and the instance tries again
-after the longest wait of its [retry cadence](#retry-cadence) until the operator provisions it.
+remain in force.
 
 A connection that closes while an acknowledged-mode delivery is still unacknowledged, because the broker restarted,
 closed it, or the network dropped it, also makes RabbitMQ requeue that delivery. The acknowledgement
@@ -2302,11 +2316,8 @@ connected to as written. Resolution, the TCP connection, for `amqps` the TLS han
 handshake, opening the channel, setting the prefetch window and starting the consumer share the
 client's `connect_timeout_ms`, 30 seconds when it is left out; the broker certificate must name the
 host `addr` names. A connection that fails or runs out of that deadline, including a name that does
-not resolve, is an ingestor error that `DESCRIBE INGESTOR` shows as the transient error, and the
-instance tries again on its [retry cadence](#retry-cadence), without acknowledging anything. A login
-the broker refuses and a queue the client's user may not read are setup problems: the broker answers
-both with `ACCESS_REFUSED`, `DESCRIBE INGESTOR` shows its answer on the `misconfigured:` line, and
-the instance tries again after the longest wait of that cadence.
+not resolve, cannot start a consumer or acknowledge any deliveries. For how Nervix reports and
+retries these failures, see [queue verification and broker errors](#queue-verification-and-broker-errors).
 
 The client's `addr` is an AMQP URI whose scheme is `amqp` or `amqps`, which names a host, and whose
 port, when it names one, is not 0. Lapin would take `localhost` for an address that names no host,
@@ -3363,10 +3374,11 @@ out as text.
 
 - `metric` holds the series' labels in ascending name order, its `__name__` among them where the
   series has one. A label named `value` or `timestamp` stays under `metric`, beside the sample's own.
-- `value` is a JSON number: an integer the API writes as an integer stays that integer, and any other
-  value is the shortest text of the same float. JSON has no number for `NaN`, `+Inf` or `-Inf`, so
-  each travels as the string the API writes it as, for the codec to judge per record. A `string`
-  wire field reads it, and a `number` wire field refuses that record as a
+- `value` is a JSON number: an integer the API writes stays that integer where it fits 64 bits, and
+  any other value is the shortest text of the same float, so `18446744073709551616` arrives as
+  `1.8446744073709552e+19`. JSON has no number for `NaN`, `+Inf` or `-Inf`, so each travels as the
+  string the API writes it as, for the codec to judge per record. A `string` wire field reads it,
+  and a `number` wire field refuses that record as a
   [decode rejection](#when-the-codec-refuses-a-payload), while the samples beside it are delivered.
 - `timestamp` is the sample's own instant as RFC 3339 text in UTC, read from the digits of the API's
   decimal seconds so that no float rounds them. Prometheus reports it to the millisecond.
@@ -3421,8 +3433,9 @@ the poll met decides how `DESCRIBE INGESTOR` shows it and when the next query ru
 A `429 Too Many Requests` or `503 Service Unavailable` with one valid `Retry-After` defers the query
 after a transient failure to the instant it names, by at most one `EVERY` interval, as for
 [an HTTP poll](#when-an-http-poll-fails): a deferred query keeps the instant it was due as its
-evaluation instant, so the series stays on its grid, and `DESCRIBE INGESTOR` shows the wait on its
-`server back-off:` line until a query succeeds.
+evaluation instant, so the series stays on its grid. `DESCRIBE INGESTOR` shows the wait on its
+`server back-off:` line beside the failure whose answer stated it: the two clear together, and a
+later failure replaces both.
 
 | What the poll met | Shown as | `<failure>` |
 | --- | --- | --- |
@@ -3430,13 +3443,13 @@ evaluation instant, so the series stays on its grid, and `DESCRIBE INGESTOR` sho
 | A `401` or `403` whose body is the API's error | misconfigured | `Prometheus rejected query 'up' with HTTP status 403 Forbidden: forbidden: this tenant may not read it` |
 | A `401` or `403` with any other body, or one the poll cannot read | misconfigured | `Prometheus query failed with HTTP status 401 Unauthorized` |
 | A query the API refuses for any other reason: `timeout`, `canceled`, `unavailable`, `internal`, `execution`, or a word only another server that answers the same API writes | transient error | `Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: invalid regular expression in label_replace(): (` |
-| Any other status whose body is not the API's error, such as a proxy's page or a redirect | transient error | `Prometheus query failed with HTTP status 503 Service Unavailable` |
+| Any other failing status whose body is not the API's error, such as a proxy's page or a redirect, or whose body the poll cannot read | transient error | `Prometheus query failed with HTTP status 503 Service Unavailable`, then what stopped the read of a body it cannot read, such as `Prometheus query response exceeds MAX BODY SIZE 16MiB` |
 | A `matrix`, `scalar` or `string` result, which a query ingestor does not read | transient error | `Prometheus query returned unsupported result type 'matrix'` |
 | A `vector` that holds a native histogram | transient error | `Prometheus query returned unsupported result type 'native histogram'` |
-| A response above `MAX BODY SIZE` | transient error | `Prometheus query response exceeds MAX BODY SIZE 16MiB` |
+| A successful response above `MAX BODY SIZE` | transient error | `Prometheus query response exceeds MAX BODY SIZE 16MiB` |
 | A successful status whose body is not the API's answer | transient error | `failed to decode Prometheus query response` |
 | A request that could not be sent, or had no answer within `timeout_ms` | transient error | `failed to send Prometheus query`, then the transport's cause |
-| A response body that ended early or outlasted `timeout_ms` | transient error | `failed to read Prometheus query response`, then the transport's cause |
+| A successful response whose body ended early or outlasted `timeout_ms` | transient error | `failed to read Prometheus query response`, then the transport's cause |
 
 A rejection quotes the API's own `errorType` and message, and one that is misconfigured names the
 query as the statement writes it. The status decides ahead of the `errorType`: a server that refuses
@@ -3445,10 +3458,10 @@ access refuses it whatever else it says.
 No failure names the request's URL, which carries the instant and any credentials `addr` holds beside
 the PromQL.
 
-One sample can also fail alone, when its value is neither a number nor one of the API's non-finite
-strings, or its instant does not fit a timestamp. Prometheus writes neither, though another server
-that answers the same API can. That sample is left out and reported to every attached session as a
-server error, and the samples beside it are delivered.
+A sample the ingestor cannot turn into its object fails no poll. The ingestor consumes it as a
+[decode rejection](#when-the-codec-refuses-a-payload) of its connector, as
+[Prometheus Samples](#prometheus-samples) describes, and the samples beside it are delivered. The
+poll that read it succeeds, so it clears the failure of an earlier one.
 
 #### Prometheus Response Bound
 
@@ -3479,7 +3492,8 @@ cadence and delivers retained results in order after resume. It retains each int
 payload: `MAX SIZE` counts the bytes of its samples' JSON, `ON OVERFLOW` drops whole batches, and
 `nervix_ingestor_quiesce_buffered_records` and `nervix_ingestor_quiesce_dropped_total` count batches
 rather than samples. On resume, each retained batch enters the graph as an ingest group of its own,
-oldest first.
+oldest first. Memory-pressure quiesce skips queries under either mode; see
+[Quiesce Modes](#quiesce-modes).
 
 A quiesce change or a stop that meets a query in flight abandons that query and keeps nothing of its
 answer. A hold that begins or ends during a query therefore leaves a gap of one occurrence, under
@@ -3508,8 +3522,8 @@ rendered address into the checked API root the ingestor uses for its queries.
 
 #### Prometheus Client Transport
 
-A query travels through the HTTP client Nervix shares with Sentry and OTEL over HTTP, and inherits
-its [transport contract](connector-contract.md#http-client-transport):
+A query travels through the HTTP client Nervix shares with HTTP polling, Sentry and OTEL over HTTP,
+and inherits its [transport contract](connector-contract.md#http-client-transport):
 
 - Each query is one `GET` to `api/v1/query` beneath `addr`, with the PromQL in its `query` parameter
   and the due instant, in decimal seconds, in its `time` parameter. The PromQL travels in the URL, so
