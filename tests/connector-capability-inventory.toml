@@ -2611,7 +2611,7 @@ scenarios = [
 capability = "error.external_code"
 entity = "REDIS PUBSUB EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/redis_emission.feature", scenario = "A Redis emitter whose user may publish to no channel gives up its row with the server's error prefix" },
+  { feature = "tests/features/runtime/redis_emission.feature", scenario = "A Redis emitter without channel permission reports misconfiguration and keeps the server's error prefix if it gives up" },
 ]
 
 [[capability]]

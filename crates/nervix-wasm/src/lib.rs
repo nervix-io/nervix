@@ -3,7 +3,7 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Engine configuration, instance lifetime, linear-memory and table limits, the guest
-//!   contract's one memory, one table and the WebAssembly features a guest may use, epoch
+//!   contract's one memory, one table, WebAssembly features and fixed engine behavior, epoch
 //!   deadlines, the host half of the C ABI, the guest snapshot and state description calls, and
 //!   the classification of every failed guest operation, including a guest's verdict on the saved
 //!   state it was asked to restore.
@@ -21,6 +21,7 @@
     )
 )]
 
+mod engine_contract;
 mod guest_proposals;
 mod settings;
 use std::{
@@ -688,6 +689,7 @@ impl WasmRuntime {
         wasmtime_config.wasm_features(WasmFeatures::all(), false);
         wasmtime_config.wasm_features(GUEST_WASM_FEATURES, true);
         wasmtime_config.relaxed_simd_deterministic(RELAXED_SIMD_DETERMINISTIC);
+        engine_contract::configure(&mut wasmtime_config);
         wasmtime_config.consume_fuel(true);
         wasmtime_config.epoch_interruption(true);
         // Modules already compile independently on the node's bulk workers. Letting each

@@ -4092,6 +4092,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/redis/src/pubsub/__fuzz__/pubsub__outcomes__tests__bolero_redis_replies_follow_their_declared_outcomes/corpus"
+domain_version = 1
+features = []
+id = "redis-declared-outcomes"
+invariant = "Every declared Redis error reply decodes through the Redis driver's parser and reaches its declared outcome with surrounding diagnostic text. Named Redis codes take precedence over generic size-error text, and an unrelated code remains transient."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-connector-redis"
+random_iterations = 256
+source = "crates/connectors/redis/src/pubsub/outcomes.rs"
+test = "pubsub::outcomes::tests::bolero_redis_replies_follow_their_declared_outcomes"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/pulsar/src/topic/__fuzz__/topic__receipt_tests__bolero_receipts_keep_exact_unanswered_counts_and_the_first_failure/corpus"
 domain_version = 1
 features = []

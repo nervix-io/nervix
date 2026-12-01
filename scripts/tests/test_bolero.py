@@ -189,6 +189,7 @@ class InventoryTests(unittest.TestCase):
             "connector-entity-presentation",
             "redis-delivered-messages",
             "redis-client-plan",
+            "redis-declared-outcomes",
             "console-ingestor-source-drafts",
             "materialized-publication-lifetimes",
             "task-status-transitions",

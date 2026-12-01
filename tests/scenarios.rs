@@ -1463,6 +1463,17 @@ async fn given_redis_is_running(world: &mut ScenarioWorld) {
     refresh_dependency_configuration(world);
 }
 
+#[given("Redis with a one-MiB bulk limit is running")]
+async fn given_redis_with_small_bulk_limit_is_running(world: &mut ScenarioWorld) {
+    initialize_scenario_identity(world);
+    world
+        .dependencies
+        .start_redis_with_small_bulk_limit(&world.test_id)
+        .await
+        .expect("the Redis test container with a one-MiB bulk limit should start");
+    refresh_dependency_configuration(world);
+}
+
 #[given("MQTT is running")]
 async fn given_mqtt_is_running(world: &mut ScenarioWorld) {
     initialize_scenario_identity(world);
@@ -30691,6 +30702,19 @@ async fn given_redis_user_without_channels(world: &mut ScenarioWorld, placeholde
             .await
             .unwrap_or_else(|error| panic!("failed to create Redis user '{user}': {error}"));
     world.placeholders.insert(placeholder, address);
+}
+
+#[given(expr = "a Redis login with the wrong password is saved as placeholder {string}")]
+async fn given_redis_login_with_wrong_password(world: &mut ScenarioWorld, placeholder: String) {
+    given_redis_user_without_channels(world, placeholder.clone()).await;
+    let address = world
+        .placeholders
+        .get_mut(&placeholder)
+        .expect("the test user's address is saved");
+    let mut url = url::Url::parse(address).expect("the test user's address is a URL");
+    url.set_password(Some("deliberately-wrong-password"))
+        .expect("a Redis URL with a user supports a password");
+    *address = url.into();
 }
 
 #[given(expr = "Redis channel {string} is observed")]
