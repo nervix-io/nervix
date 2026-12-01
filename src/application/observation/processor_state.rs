@@ -13,6 +13,8 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
+use std::collections::BTreeMap;
+
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -25,13 +27,14 @@ use nervix_interconnect::{
     ReadProcessorStatePage, StreamHandlerError, StreamingResponse,
 };
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeIdentity, ClusterSchedule, CreateCorrelator,
-    CreateDeduplicator, CreateRelay, CreateReorderer, CreateSchema, CreateWindowProcessor,
-    DomainName, DomainNodeRef, DomainSchedule, Expression, FieldScope, ModelKind, NodeRef,
-    ParseAsType, ProcessorStateSection, ResolvedParametrization, ResolvedStateBranchSelection,
-    ScheduledNode, SchemaField, ShowProcessorState, StateInspectedProcessor,
-    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
-    StateInspectionPosition, StateInspectionRejection, StateInspectionStage, Unit,
+    BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
+    ClusterSchedule, CreateCorrelator, CreateDeduplicator, CreateRelay, CreateReorderer,
+    CreateSchema, CreateWindowProcessor, DomainName, DomainNodeRef, DomainSchedule, Expression,
+    FieldScope, ModelKind, NodeRef, ParseAsType, ProcessorStateSection, ResolvedParametrization,
+    ResolvedStateBranchSelection, ScheduledNode, SchemaField, ShowProcessorState,
+    StateInspectedProcessor, StateInspectionBranchSelection, StateInspectionCounts,
+    StateInspectionOrigin, StateInspectionPosition, StateInspectionRejection, StateInspectionStage,
+    Unit,
 };
 use nervix_primitives::time::timeout;
 
@@ -812,12 +815,27 @@ impl SessionServiceImpl {
         let captured = self
             .capture_partition_inspection(&pages, census, &plan, &incarnations)
             .await?;
-        let partitions = match captured {
-            partition::CensusCapture::Captured(partitions) => partitions,
-            partition::CensusCapture::Short { needed } => {
-                return Ok(ReadAttempt::CensusShort { needed });
+        match captured {
+            partition::CensusCapture::Captured(partitions) => {
+                let page = self
+                    .read_processor_units(&pages, plan, partitions, &incarnations)
+                    .await?;
+                Ok(ReadAttempt::Finished(page))
             }
-        };
+            partition::CensusCapture::Short { needed } => Ok(ReadAttempt::CensusShort { needed }),
+        }
+    }
+
+    /// The page of the units `plan` selects, read one after another up to the reply's bounds, each
+    /// without the copies of a moving branch `partitions` finds elsewhere. The pages this node
+    /// serves itself take their charges through `pages`.
+    async fn read_processor_units(
+        &self,
+        pages: &nervix_execution::Executor,
+        plan: ProcessorInspectionPlan,
+        partitions: Option<partition::PartitionInspection>,
+        incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+    ) -> Result<StateInspectionPage, StateInspectionRejection> {
         let local = self.inner.consensus.local_node_id();
         let mut units = plan.layout.node.units.iter().collect::<Vec<_>>();
         units.sort_by_key(|(unit, _)| **unit);
@@ -849,7 +867,7 @@ impl SessionServiceImpl {
                 None => None,
             };
             let request = ReadProcessorStatePage {
-                domain: domain.clone(),
+                domain: plan.domain.clone(),
                 processor: plan.processor.clone(),
                 unit: **unit,
                 control_revision: plan.control_revision,
@@ -862,7 +880,7 @@ impl SessionServiceImpl {
                 preferred_body_bytes: 0,
                 target: ClusterNodeIdentity::new(owner.clone(), incarnation),
             };
-            let page = self.processor_unit_page(&pages, request, &plan).await?;
+            let page = self.processor_unit_page(pages, request, &plan).await?;
             if let Some(partitions) = &partitions {
                 partitions.validate(**unit, &page.descriptor.partition_catalog)?;
             }
@@ -947,13 +965,13 @@ impl SessionServiceImpl {
         } else {
             None
         };
-        Ok(ReadAttempt::Finished(StateInspectionPage {
+        Ok(StateInspectionPage {
             counts,
             unit_count: u64::try_from(units.len()).assured("a bounded unit count fits u64"),
             units: output,
             continuation,
             wasm_binding: None,
-        }))
+        })
     }
 
     /// One unit's owner page: read here when this node owns the unit, its charges taken through

@@ -151,17 +151,43 @@ impl InspectionUnitRows {
     }
 }
 
-/// What each unit answered a count read, or why it was refused. A unit the read has not asked yet
-/// answers that the deadline passed, which is what it reports once the deadline has.
-type UnitAnswers = BTreeMap<Unit, Result<StateInspectionCounts, StateInspectionRejection>>;
+/// What one unit answered a count read.
+enum UnitAnswer {
+    /// The read has not asked the unit.
+    Unasked,
+    Counted(StateInspectionCounts),
+    Refused(StateInspectionRejection),
+}
+
+impl From<Result<StateInspectionCounts, StateInspectionRejection>> for UnitAnswer {
+    fn from(answer: Result<StateInspectionCounts, StateInspectionRejection>) -> Self {
+        match answer {
+            Ok(counts) => Self::Counted(counts),
+            Err(reason) => Self::Refused(reason),
+        }
+    }
+}
+
+impl UnitAnswer {
+    /// The unit's counts, or why the description has none. Only its deadline keeps a read from
+    /// asking a unit.
+    fn counts(self) -> Result<StateInspectionCounts, StateInspectionRejection> {
+        match self {
+            Self::Unasked => Err(StateInspectionRejection::Deadline),
+            Self::Counted(counts) => Ok(counts),
+            Self::Refused(reason) => Err(reason),
+        }
+    }
+}
+
+type UnitAnswers = BTreeMap<Unit, UnitAnswer>;
 
 /// The answers of a count read that has asked none of `units` yet.
 fn unanswered(units: &[Unit]) -> UnitAnswers {
-    let mut answers = UnitAnswers::new();
-    for unit in units {
-        answers.insert(*unit, Err(StateInspectionRejection::Deadline));
-    }
-    answers
+    units
+        .iter()
+        .map(|unit| (*unit, UnitAnswer::Unasked))
+        .collect()
 }
 
 impl SessionServiceImpl {
@@ -313,16 +339,16 @@ impl SessionServiceImpl {
         if let Ok(Err(reason)) = read {
             // The read could not begin, or could not take its census.
             for answer in answers.values_mut() {
-                *answer = Err(reason);
+                *answer = UnitAnswer::Refused(reason);
             }
         }
         let mut lines = Vec::new();
-        for (unit, counts) in answers {
+        for (unit, answer) in answers {
             let prefix = match unit.kind() {
                 UnitKind::Partition(partition) => format!("partition {partition}: "),
                 UnitKind::Single | UnitKind::Instance(_) => String::new(),
             };
-            match counts {
+            match answer.counts() {
                 Ok(counts) => lines.extend([
                     format!("{prefix}branches: {}", counts.branches),
                     format!("{prefix}rows: {}", counts.rows),
@@ -370,7 +396,7 @@ impl SessionServiceImpl {
                 if ReadMemory::ran_short(&pages) {
                     break;
                 }
-                answers.lock().await.insert(*unit, counts);
+                answers.lock().await.insert(*unit, counts.into());
             }
             Ok(ReadAttempt::Finished(()))
         })
