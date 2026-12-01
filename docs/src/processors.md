@@ -1209,6 +1209,14 @@ SET error_reference = error.reference,
     attempted_total = partial_output.total
 ```
 
+The record starts empty, and its `SET` sets every required field of the error relay's schema. A
+statement that leaves one unset is refused before it is stored, because no record could ever be
+built from that arm: the error names the node, the route, the arm's number, the error relay and
+every field left unset. An optional field that no assignment sets is null. What a `SET` has to set
+follows from the relay and its schema, so a change of either is refused too while it would leave an
+arm incomplete. To add a required field to an error relay's schema, alter the schema and the arms
+in one transaction.
+
 `error` is structured: `error.class` is one of the eleven [error
 classes](./errors-and-diagnostics.md#the-message-error-record), `error.node` and `error.node_kind`
 name the node whose route failed, and `error.external_code`, when an outside system refused the
@@ -1220,8 +1228,9 @@ both name the scope of every field. Error records preserve the branch in which t
 executed and never construct a new key. The condition and the assignments run through the same typed
 expression VM as ordinary `WHERE` and `SET`, so deterministic scalar functions, casts, unary
 expressions and binary expressions are supported, and an assignment may read the error-record
-assignments before it. Window aggregates and side-effect functions are not available in an error
-arm.
+assignments before it. A field of the record is null until its own assignment has run, so a required
+field cannot take the value of one that is set after it. Window aggregates and side-effect functions
+are not available in an error arm.
 
 The error relay must declare the same exact parametrizer as the source route, or be unparametrized
 when the source is unparametrized. A rejected binding identifies the node, source route, error relay,
@@ -1254,9 +1263,10 @@ ALTER JUNCTION total_orders
 Operations apply in written order, so each position counts the arms as the operations before it left
 them. A position outside the list, removing a list that is empty, and a route that does not exist or
 is not the only one to its relay are refused. The resulting list is validated exactly as the
-`CREATE` that writes it would be, so a change that leaves an arm unreachable is refused too. Window
-processors, correlators, inferencers and WASM processors have no `ALTER`; their arms change by
-dropping and creating the processor in one transaction.
+`CREATE` that writes it would be, so a change that leaves an arm unreachable, or a `SEND TO` whose
+`SET` leaves a required field unset, is refused too. Window processors, correlators, inferencers and
+WASM processors have no `ALTER`; their arms change by dropping and creating the processor in one
+transaction.
 
 On a junction, deduplicator or reorderer, a change of arms that sends to the same set of relays is
 dynamic: the next row that fails is offered to the new list, and nothing is paused. A change of that

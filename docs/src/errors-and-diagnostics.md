@@ -2311,6 +2311,18 @@ The host keeps the rejected row's source metadata and ACK attached while each ou
 handle it. Accepted rows from the same decoded group continue through their normal
 routes.
 
+The registry validates every list of error arms before the commit of every change of its domain's
+Models, so a change of the arms, of their node, or of a relay or schema they read or send to is
+refused when it would leave an arm that cannot run. An arm no error reaches is
+`RegistryError::UnreachableErrorArm`. A `WHERE` that is no condition over the scopes of its arm, and
+a `SEND TO` whose `SET` constructs no record of its relay, are `RegistryError::InvalidErrorArm`,
+which names the node, the route (for an emitter, the input relay whose rows the arm reads), the
+arm's position, and the `WHERE` or the error relay, with the cause beneath it. A `SET` that leaves
+required fields of the relay's schema unset is refused with `UnsetErrorRecordFields`, which names
+the schema and every such field in the schema's order; the other causes are the VM's own refusals.
+A record starts empty, so a field read before its assignment may be null, and a required field that
+would take it is refused as any value that may be null is.
+
 Before a domain execution or replacement becomes active, the registry plans every list of error
 arms: it resolves the schemas each list's programs read, the destination, parametrization and flush
 contract of every `SEND TO`, and lowers each `WHERE` and each ordered `SET`. The runtime binds those
