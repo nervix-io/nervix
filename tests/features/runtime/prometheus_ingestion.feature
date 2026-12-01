@@ -517,9 +517,9 @@ Feature: Prometheus ingestion
       """
 
     Examples:
-      | cluster_size | refusal                                                                                                            | failure                                                                                              |
-      | 1            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                            |
-      | 3            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                            |
+      | cluster_size | refusal                                                                                                            | failure                                                                                                |
+      | 1            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                              |
+      | 3            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                              |
       | 1            | 403; header Retry-After: 1; body {"status":"error","errorType":"unavailable","error":"the tenant may not read up"} | Prometheus rejected query 'up' with HTTP status 403 Forbidden: unavailable: the tenant may not read up |
       | 3            | 403; header Retry-After: 1; body {"status":"error","errorType":"unavailable","error":"the tenant may not read up"} | Prometheus rejected query 'up' with HTTP status 403 Forbidden: unavailable: the tenant may not read up |
 
@@ -573,12 +573,12 @@ Feature: Prometheus ingestion
       """
 
     Examples:
-      | cluster_size | refusal                                                                                     | failure                                                                                                         |
-      | 1            | 422; body {"status":"error","errorType":"execution","error":"too many samples"}             | Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: too many samples            |
-      | 3            | 422; body {"status":"error","errorType":"execution","error":"too many samples"}             | Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: too many samples            |
-      | 1            | 503; body {"status":"error","errorType":"timeout","error":"the query timed out"}            | Prometheus rejected the query with HTTP status 503 Service Unavailable: timeout: the query timed out            |
-      | 3            | 499; body {"status":"error","errorType":"canceled","error":"the query was canceled"}        | Prometheus rejected the query with HTTP status 499 <unknown status code>: canceled: the query was canceled      |
-      | 1            | 503; body {"status":"error","errorType":"unavailable","error":"the server is starting"}     | Prometheus rejected the query with HTTP status 503 Service Unavailable: unavailable: the server is starting     |
-      | 3            | 500; body {"status":"error","errorType":"internal","error":"the storage failed"}            | Prometheus rejected the query with HTTP status 500 Internal Server Error: internal: the storage failed          |
+      | cluster_size | refusal                                                                                      | failure                                                                                                        |
+      | 1            | 422; body {"status":"error","errorType":"execution","error":"too many samples"}              | Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: too many samples           |
+      | 3            | 422; body {"status":"error","errorType":"execution","error":"too many samples"}              | Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: too many samples           |
+      | 1            | 503; body {"status":"error","errorType":"timeout","error":"the query timed out"}             | Prometheus rejected the query with HTTP status 503 Service Unavailable: timeout: the query timed out           |
+      | 3            | 499; body {"status":"error","errorType":"canceled","error":"the query was canceled"}         | Prometheus rejected the query with HTTP status 499 <unknown status code>: canceled: the query was canceled     |
+      | 1            | 503; body {"status":"error","errorType":"unavailable","error":"the server is starting"}      | Prometheus rejected the query with HTTP status 503 Service Unavailable: unavailable: the server is starting    |
+      | 3            | 500; body {"status":"error","errorType":"internal","error":"the storage failed"}             | Prometheus rejected the query with HTTP status 500 Internal Server Error: internal: the storage failed         |
       | 1            | 429; body {"status":"error","errorType":"too_many_requests","error":"the tenant is limited"} | Prometheus rejected the query with HTTP status 429 Too Many Requests: too_many_requests: the tenant is limited |
-      | 3            | 502; body <html>bad gateway</html>                                                          | Prometheus query failed with HTTP status 502 Bad Gateway                                                        |
+      | 3            | 502; body <html>bad gateway</html>                                                           | Prometheus query failed with HTTP status 502 Bad Gateway                                                       |
