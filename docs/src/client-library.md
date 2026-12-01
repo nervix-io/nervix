@@ -83,6 +83,12 @@ the request and the reply's kind. The client adopts no subscription, clock attac
 redirect from such a reply. A late reply, whose call stopped waiting, completes nothing and is
 followed as before.
 
+`ExecutionHandle::with_wait_observer` takes a callback that hears the `WaitingOperation` of a command
+that waits with no time limit, such as a `STOP`, as soon as the wait begins. Its id names the
+operation for `CANCEL '<id>'` and `ENFORCE '<id>'`, which `execute` sends beside the commands the
+client waits for, so the same client can end the wait of its own command. Cancelling the call's
+token ends only the wait; `CANCEL` ends the operation.
+
 `execute_prepared_with_cancellation` takes a `CancellationToken` its caller may cancel. While a
 command, `BACKUP` included, waits for its reply, cancelling the token sends `CancelRequest` for it,
 and the call keeps waiting for the reply that ends the command. A command the server cancelled
@@ -865,7 +871,9 @@ continuation for the next read. `FORMAT JSONL` renders one complete JSON object 
 `DESCRIBE LICENSE;` returns the same typed envelope with `StateInspectionEntity::ClusterLicense`
 and its `summary`, `capabilities` and `transitions` sections, including when no domain is
 selected. Each fact is a typed column of its section, under the names
-[Cluster Licensing](node-settings.md#cluster-licensing) lists.
+[Cluster Licensing](node-settings.md#cluster-licensing) lists. `SHOW OPERATIONS;` returns it with
+`StateInspectionEntity::ClusterOperations` and the `operations` and `waits` sections
+[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
 Match `StateInspectionEntity::DomainNode` to access the domain and graph-node reference of a
 materialized-state observation.
 

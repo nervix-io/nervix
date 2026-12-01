@@ -759,6 +759,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |  |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |  |
 | External code (`error.external_code`) | HTTP status code: three decimal digits; for example `400` |  |
+| External outcomes | `400`: record rejection<br>`413`: record rejection<br>`422`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient |  |
 | Buffers | The connector holds no buffer between its transport and the host. |  |
 | Network waits | a request: name resolution, connection, TLS and the response headers: `timeout_ms`; required |  |
 | Driver limits | An event above 1,000,000 bytes is rejected. |  |

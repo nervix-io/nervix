@@ -15,28 +15,16 @@ use arrow_array::{
 };
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_client_wire::{
-    RowSchema, SessionLimits, StateInspection, StateInspectionEntity, StateInspectionPage,
-    StateInspectionResult, StateInspectionSection, StateInspectionUnit, StateRowsEncoder,
-    WireEncodeError,
-};
-use nervix_crypto::digest::Sha256;
-use nervix_models::{
-    InspectionFormat, SchemaField, StateInspectionCounts, StateInspectionOrigin,
-    StateInspectionRejection, StateInspectionStage, Unit,
-};
+use nervix_client_wire::{StateInspectionEntity, StateInspectionResult};
+use nervix_models::{StateInspectionRejection, StateInspectionStage};
 use nervix_primitives::sync::StdArc;
 
 use super::{
-    command_result::{CommandResult, RenderedStateInspection},
-    model_mutation::{command_error, command_ok},
+    cluster_inspection::{ObservedSection, observed_answer, observed_page},
+    command_result::CommandResult,
     session_service::SessionServiceImpl,
 };
-use crate::{
-    client_row::ArrowRowBatch,
-    licensing::{CapabilityName, CapabilityVerdict},
-    runtime_schema::{batch_payload_bytes, parse_as_type_from_arrow},
-};
+use crate::licensing::{CapabilityName, CapabilityVerdict};
 
 /// What one `DESCRIBE LICENSE` answer reports: the cluster's licensing state in one published
 /// policy cut, the connectivity its leader observes, and the leader that published that
@@ -329,81 +317,28 @@ impl SessionServiceImpl {
                 let summary = observed.summary();
                 let capabilities = capabilities_batch(&policy);
                 let transitions = transitions_batch(&policy);
-                let mut rows = 0_u64;
-                for batch in [&summary, &capabilities, &transitions] {
-                    let batch_rows =
-                        u64::try_from(batch.num_rows()).assured("bounded licensing rows fit u64");
-                    rows = rows
-                        .checked_add(batch_rows)
-                        .verified("bounded licensing rows fit u64");
-                }
-                match (
-                    section("summary", &summary),
-                    section("capabilities", &capabilities),
-                    section("transitions", &transitions),
-                ) {
-                    (Ok(summary), Ok(capabilities), Ok(transitions)) => {
-                        let mut bytes = 0_u64;
-                        for section_bytes in [summary.1, capabilities.1, transitions.1] {
-                            bytes = bytes
-                                .checked_add(section_bytes)
-                                .verified("bounded licensing sections fit the payload count");
-                        }
-                        let counts = StateInspectionCounts {
-                            branches: 0,
-                            rows,
-                            bytes,
-                        };
-                        let sections = vec![summary.0, capabilities.0, transitions.0];
-                        let mut fingerprint = Sha256::new();
-                        fingerprint.update(&revision.to_le_bytes());
-                        for section in &sections {
-                            fingerprint.update(
-                                &u64::try_from(section.name.len())
-                                    .assured("fixed section names fit u64")
-                                    .to_le_bytes(),
-                            );
-                            fingerprint.update(section.name.as_bytes());
-                            let schema = serde_json::to_vec(&section.schema.fields)
-                                .assured("fixed schema fields serialize");
-                            fingerprint.update(
-                                &u64::try_from(schema.len())
-                                    .assured("fixed schema fits u64")
-                                    .to_le_bytes(),
-                            );
-                            fingerprint.update(&schema);
-                            for frame in &section.frames {
-                                fingerprint.update(
-                                    &u64::try_from(frame.bytes().len())
-                                        .assured("bounded frames fit u64")
-                                        .to_le_bytes(),
-                                );
-                                fingerprint.update(frame.bytes());
-                            }
-                        }
-                        StateInspectionResult::Page(StateInspectionPage {
-                            counts,
-                            unit_count: 1,
-                            units: vec![StateInspectionUnit {
-                                unit: Unit::SINGLE,
-                                owner: origin.node_id().clone(),
-                                replicas: Vec::new(),
-                                origin: StateInspectionOrigin {
-                                    node: origin,
-                                    fingerprint: fingerprint.finish(),
-                                    generation: revision,
-                                    revision,
-                                    stage: StateInspectionStage::Stored,
-                                },
-                                counts,
-                                sections,
-                                wasm: None,
-                            }],
-                            continuation: None,
-                            wasm_binding: None,
-                        })
-                    }
-                    (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+                let page = observed_page(
+                    origin,
+                    revision,
+                    StateInspectionStage::Stored,
+                    &[
+                        ObservedSection {
+                            name: "summary",
+                            batch: &summary,
+                        },
+                        ObservedSection {
+                            name: "capabilities",
+                            batch: &capabilities,
+                        },
+                        ObservedSection {
+                            name: "transitions",
+                            batch: &transitions,
+                        },
+                    ],
+                );
+                match page {
+                    Ok(page) => StateInspectionResult::Page(page),
+                    Err(error) => {
                         tracing::debug!(error = %format_args!("{error:#}"), "licensing inspection encoding refused");
                         StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge)
                     }
@@ -411,71 +346,8 @@ impl SessionServiceImpl {
             }
             _ => StateInspectionResult::Rejected(StateInspectionRejection::NotReady),
         };
-        let state = StateInspection {
-            entity: StateInspectionEntity::ClusterLicense,
-            result: inspected,
-        };
-        let text = match state.display_text() {
-            Ok(text) => text,
-            Err(error) => return command_error(format!("{error:#}")),
-        };
-        let mut result = if matches!(state.result, StateInspectionResult::Page(_)) {
-            command_ok(text)
-        } else {
-            command_error(text)
-        };
-        result.state = Some(Box::new(RenderedStateInspection {
-            inspection: state,
-            format: InspectionFormat::Text,
-        }));
-        result
+        observed_answer(StateInspectionEntity::ClusterLicense, inspected)
     }
-}
-
-fn section(
-    name: &str,
-    batch: &RecordBatch,
-) -> Result<(StateInspectionSection, u64), Report<WireEncodeError>> {
-    let schema = RowSchema {
-        fields: batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| SchemaField {
-                name: field
-                    .name()
-                    .parse()
-                    .assured("fixed licensing field names follow the name rule"),
-                ty: parse_as_type_from_arrow(field.data_type())
-                    .assured("licensing uses shared scalar types"),
-                optional: field.is_nullable(),
-                sensitive: false,
-            })
-            .collect(),
-        branch: None,
-    };
-    let columns = ArrowRowBatch::new(&schema, batch)
-        .assured("the Row schema derives from these exact Arrow columns");
-    let limits = SessionLimits::DEFAULT;
-    let mut encoder = StateRowsEncoder::unparametrized(&limits);
-    for index in 0..batch.num_rows() {
-        encoder.push_row(|writer| columns.write_row(index, writer))?;
-    }
-    let frames = if batch.num_rows() == 0 {
-        Vec::new()
-    } else {
-        vec![encoder.finish(&limits)?]
-    };
-    Ok((
-        StateInspectionSection {
-            name: name.to_string(),
-            schema,
-            frames,
-            omitted_rows: 0,
-            watermarks: None,
-        },
-        batch_payload_bytes(batch),
-    ))
 }
 
 /// One row per catalog capability: its state, and the deadline of a permitted one.

@@ -3,10 +3,11 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The Sentry DSN and envelope endpoint, envelope encoding with its event defaults,
-//!   one event identity per prepared payload, per-record response classification, and the wait a
-//!   rate-limited project's `X-Sentry-Rate-Limits` asks for.
-//! - **Depends on.** The connector contract, its back-off hint and one reading of `Retry-After`
-//!   included, vocabulary values, `error-stack`, Tokio, `reqwest` and `sentry-types`.
+//!   one event identity per prepared payload, the requests a write sends and where an answer ends
+//!   it, and the wait a rate-limited project's `X-Sentry-Rate-Limits` asks for.
+//! - **Depends on.** The answer owner beside it, the connector contract, its back-off hint and one
+//!   reading of `Retry-After` included, vocabulary values, `error-stack`, Tokio, `reqwest` and
+//!   `sentry-types`.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
 //!   connector implementation.
 
@@ -42,16 +43,20 @@ use nervix_connector::{
     client_config_value, physical_time::actual_utc_now,
 };
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ExternalErrorCode, MessageErrorOperation, RaisedMessageError,
+    ClientConfigEntry, ConnectorKind, MessageErrorOperation, RaisedMessageError,
     RejectedErrorClass, Timestamp,
 };
 use nervix_primitives::time::Instant;
 use reqwest::{
-    Client as HttpClient, StatusCode,
+    Client as HttpClient,
     header::{CONTENT_TYPE, HeaderMap, HeaderValue},
 };
 use sentry_types::{Dsn, protocol::v7::Event};
 use thiserror::Error;
+
+use self::answer::RefusedEnvelope;
+
+mod answer;
 
 const SENTRY: &str = "sentry";
 /// The client setting that names the project.
@@ -238,21 +243,6 @@ impl SentryEventEmitter {
             .attach_printable(error.to_string())
     }
 
-    /// The status Sentry answered an envelope with, as `error.external_code` holds it: its three
-    /// decimal digits, such as `400`.
-    fn status_code(status: StatusCode) -> Option<ExternalErrorCode> {
-        ExternalErrorCode::new(status.as_str())
-    }
-
-    fn is_record_status(status: StatusCode) -> bool {
-        matches!(
-            status,
-            StatusCode::BAD_REQUEST
-                | StatusCode::PAYLOAD_TOO_LARGE
-                | StatusCode::UNPROCESSABLE_ENTITY
-        )
-    }
-
     /// The back-off hint a failing answer states: the one valid `Retry-After` it carries, measured
     /// from its arrival at `received_at`, or the longest wait its `X-Sentry-Rate-Limits` quotas
     /// name, whichever asks for longer.
@@ -428,30 +418,18 @@ impl RecordEmitter for SentryEventEmitter {
                 outcome.deliver(record.id);
                 continue;
             }
-            if Self::is_record_status(status) {
-                let message = format!("Sentry rejected the event with HTTP status {status}");
-                let code = Self::status_code(status);
-                outcome.reject(if status == StatusCode::PAYLOAD_TOO_LARGE {
-                    record.over_destination_limit(message, code)
-                } else {
-                    record.rejected(message, code)
-                });
-                continue;
+            let answer = RefusedEnvelope {
+                status,
+                headers: response.headers(),
+                received_at: actual_utc_now(),
+            };
+            match answer.settle(&record) {
+                Ok(rejected) => outcome.reject(rejected),
+                Err(failure) => {
+                    outcome.fail(failure);
+                    return outcome;
+                }
             }
-            let backoff_hint = Self::backoff_hint(response.headers(), actual_utc_now());
-            // The status stays with the failure, so an event the emitter gives up on names it as
-            // `error.external_code`.
-            let mut error = Self::publish_error(format!(
-                "Sentry envelope request returned HTTP status {status}"
-            ));
-            if let Some(code) = Self::status_code(status) {
-                error = error.attach(code);
-            }
-            outcome.fail(match backoff_hint {
-                Some(hint) => error.attach(hint),
-                None => error,
-            });
-            return outcome;
         }
         outcome
     }
@@ -658,39 +636,6 @@ mod tests {
             .class(),
             RejectedErrorClass::DestinationLimit
         );
-    }
-
-    #[test]
-    fn classifies_only_definitive_client_responses_as_record_errors() {
-        for status in [
-            StatusCode::BAD_REQUEST,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ] {
-            assert!(SentryEventEmitter::is_record_status(status));
-        }
-        for (status, code) in [
-            (StatusCode::BAD_REQUEST, "400"),
-            (StatusCode::PAYLOAD_TOO_LARGE, "413"),
-            (StatusCode::UNPROCESSABLE_ENTITY, "422"),
-            (StatusCode::TOO_MANY_REQUESTS, "429"),
-        ] {
-            assert_eq!(
-                SentryEventEmitter::status_code(status),
-                ExternalErrorCode::new(code),
-                "a status is its bare three digits, without its reason phrase"
-            );
-        }
-        for status in [
-            StatusCode::UNAUTHORIZED,
-            StatusCode::FORBIDDEN,
-            StatusCode::NOT_FOUND,
-            StatusCode::REQUEST_TIMEOUT,
-            StatusCode::TOO_MANY_REQUESTS,
-            StatusCode::SERVICE_UNAVAILABLE,
-        ] {
-            assert!(!SentryEventEmitter::is_record_status(status));
-        }
     }
 
     #[test]

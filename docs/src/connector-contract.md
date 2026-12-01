@@ -1125,8 +1125,8 @@ waits for the buffer to drain. A protocol without flow control drops what does n
 it. A buffer that drops without counting, or whose overflow fails the publish for the host to retry,
 is declared as it behaves, and a buffer that nothing bounds yet is declared unbounded, so the matrix
 shows each gap until its connector closes it. A `PROMETHEUS QUERY` or `HTTP REQUEST` response is
-bounded by its statement's `MAX BODY SIZE` (16 MiB where omitted). A response that exceeds the
-bound fails the poll, which the ingestor reports as its transient error, and the next poll reads
+bounded by its statement's `MAX BODY SIZE` (16 MiB where omitted). A successful response that exceeds
+the bound fails the poll, which the ingestor reports as its transient error, and the next poll reads
 again. The HTTP polling request's method, literal or client-secret header declarations and captured
 committed header caps are carried by the typed ingestor plan. After the host resolves client
 configuration, the connector checks the complete header values and count before opening the
@@ -3447,6 +3447,16 @@ against the vocabulary-owned 1 MB decompressed event limit. It writes every othe
 read, a number exactly within the 64-bit integer range and otherwise as the nearest 64-bit float. Both classify a definite local refusal as a record rejection;
 their transport and service failures retain their existing retry boundaries.
 
+The HTTP status Sentry answers an envelope with decides the event in it, by the
+[outcome](#failure-and-observation) the entity declares for that status: `400`, `413` and `422`
+reject the event, `401`, `403` and `404` are misconfigurations, and `429` is transient. A status the
+entity does not name, such as a `5xx` or a redirect, is transient too. The crate reads an answer
+that did not take its envelope in one place, where the status still has its type, and never reads
+the body. A rejection settles its event, and the write goes on with the next envelope. Any other
+answer ends the write beneath `EmitterWriteError::Misconfigured` or `EmitterWriteError::Publish` and
+leaves its event and every later one unanswered, and only a transient one keeps the
+[back-off hint](#back-off-hints) its headers state.
+
 The host owns that membership. It keeps every payload it offers the emitter, with its exact bytes,
 key, headers, ordering group, envelope and member positions, in the buffer beside the batches the
 members came from, and marks the members prepared so that no later attempt packs them again. A
@@ -3555,8 +3565,9 @@ The shared client owns that file through its last clone; its final drop deletes 
 The generated path and combined contents
 are not added to stored client configuration. Uploaded resources keep their own storage contract.
 `sentry-prepared-envelopes` checks complete event preservation, defaults, framing and attempt
-bytes, and `sentry-emitter-plan` the plan the composition root converts a client and its platform
-to. The one- and three-node Sentry scenarios qualify those bytes through a resumed connector after
+bytes, `sentry-refused-envelopes` what each answer that did not take its envelope means, and
+`sentry-emitter-plan` the plan the composition root converts a client and its platform to. The one-
+and three-node Sentry scenarios qualify those bytes through a resumed connector after
 a mock endpoint's `503` response, and the client that sends them, whose TLS files are removed before
 the retry, as the one the emitter opened with. See
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md#behavioral-properties).
@@ -3756,7 +3767,7 @@ field it was stated in, `BackoffHintSource`.
 
 | Source | Field | Read by |
 | --- | --- | --- |
-| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on a retryable or authentication status, the OTLP/HTTP emitter on `429` and `5xx`, the Sentry emitter on every retried status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
+| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on a retryable or authentication status, the OTLP/HTTP emitter on `429` and `5xx`, the Sentry emitter on every transient status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
 | `gRPC RetryInfo` | The `google.rpc.RetryInfo` detail of a gRPC status | The OTLP/gRPC emitter on `RESOURCE_EXHAUSTED` and the codes OTLP lists as retryable |
 | `X-Sentry-Rate-Limits` | Sentry's rate-limit field, the longest wait its quotas name | The Sentry emitter, beside `Retry-After`; the longer of the two is the hint |
 
@@ -3787,8 +3798,9 @@ answer:
 
 `DESCRIBE EMITTER` and `DESCRIBE INGESTOR` show the hint the node honours on their
 `server back-off:` line, its source and the wait it asked for, such as
-`server back-off: Retry-After 1h`, until the work it delayed succeeds. An emitter's
-`reconnect backoff:` shows the wait it scheduled, so a capped hint reads shorter there.
+`server back-off: Retry-After 1h`, beside the failure whose answer stated it: the two clear
+together, and a later failure replaces both. An emitter's `reconnect backoff:` shows the wait it
+scheduled, so a capped hint reads shorter there.
 
 ## Integration-specific boundaries
 
@@ -4038,9 +4050,13 @@ answer:
   none of them declares.
 
   Every close the broker sends is read once, by the crate's answer owner, against the
-  [outcomes](#failure-and-observation) the RabbitMQ vocabulary declares for the entity. For all
-  three, 403 and 404 are misconfigurations. For the emitters, the reply text of the size refusal is
-  a rejection of its message. Every other close is transient.
+  [outcomes](#failure-and-observation) the RabbitMQ vocabulary declares for the entity. It checks the
+  numeric reply code first, then looks for a declared fragment in the reply text. All three entities
+  treat `403` and `404` as misconfigurations. The emitters declare `311` and `312` as record rejections
+  for returned messages. For a `406` channel close, the emitter recognizes the declared
+  `PRECONDITION_FAILED - message size` text and reads the reported limit before attributing the
+  rejection to a message. Other closes, including a size reply that identifies no message, leave
+  unanswered work pending on the ordinary retry schedule.
 
   The ingestor implements `BrokerIngestorConnector`. `open` reads nothing and connects nothing, so a
   client it cannot read fails its resumes, not its start. `resume` reads the client, opens the
@@ -4151,6 +4167,18 @@ answer:
   counter, and for that pool the resolver, the executor and the outward TLS policy its
   `PooledClientHost` hands over.
 
+  An error reply of Redis is read in one place, the crate's outcome owner, against the
+  [outcomes](#failure-and-observation) the vocabulary declares for the emitter. By its prefix,
+  `NOAUTH`, `WRONGPASS` and `NOPERM` are misconfigurations on either side. The two declared texts,
+  read only in a reply whose prefix is `ERR`, are a rejection of the record whose `PUBLISH` they
+  answer. Everything else is transient. The ingestor sends its own login, database selection and
+  subscription and so reads Redis's prefix itself. The driver sets a command connection up, and
+  reports a refused RESP2 login without its prefix and a refused `SELECT` under `ERR`: the crate gives
+  the first the outcome declared for `WRONGPASS`, and the second is transient. `bb8` hands a waiting
+  checkout no failure of a connection it opens or tests, so the pool keeps the last failure `bb8`
+  gave its error sink, if that one is a misconfiguration. A checkout that runs out of its deadline
+  reports it when it came after the checkout began and the pool has no connection established.
+
   The ingestor implements `BrokerIngestorConnector`. `open` reads the client: its address, its
   deadlines, its read-ahead capacity and, for a secure address, the files and trust its connections
   use, which it reads on the node's bounded executor. It makes no lookup and no connection. A client
@@ -4169,12 +4197,12 @@ answer:
   it before the emitter opens. The emitter's `open` takes that lease and the counter of its declared
   event from its handle and performs no I/O. Opening the pool establishes its `POOL SIZE MIN`
   connections; one that cannot be established fails the emitter's initialization, and the host opens
-  the pool again on the emitter's `RETRY POLICY`. Each record borrows one command connection for its
-  `PUBLISH` through `PooledClientLease::checkout` and returns it with Redis's answer. The emitter
-  therefore holds no connection between publishes, its `suspend` and `resume` have none to end or
-  acquire, and its `finish` has nothing to send. A connection that broke fails the `PING` of a later
-  checkout, and the pool replaces it. That test makes every checkout wait for Redis, so each
-  `PUBLISH` follows one published wait, however short.
+  the pool again on the emitter's `RETRY POLICY`, after its `MAX` where Redis refused the login. Each
+  record borrows one command connection for its `PUBLISH` through `PooledClientLease::checkout` and
+  returns it with Redis's answer. The emitter therefore holds no connection between publishes, its
+  `suspend` and `resume` have none to end or acquire, and its `finish` has nothing to send. A
+  connection that broke fails the `PING` of a later checkout, and the pool replaces it. That test
+  makes every checkout wait for Redis, so each `PUBLISH` follows one published wait, however short.
 
   The manual sections of [Redis ingestion](./ingestors.md#redis-pubsub) and
   [emission](./emitters.md#redis-pubsub) define the public behavior, and

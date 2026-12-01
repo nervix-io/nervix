@@ -1025,13 +1025,15 @@ failure keeps the back-off hint its answer stated.
 
 The request URL carries the PromQL and the evaluation instant, and an API root can carry
 credentials, so a request that could not be sent keeps Reqwest's error stripped of its URL beneath
-`QueryRequest`, and no report holds that URL in any rendering. The host shows the chain of a transient
-failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints, and the next poll queries
-again at its beat. It shows a misconfiguration's specific cause on the `misconfigured:` line and polls
-again after the node's longest reconnect wait. A sample whose value or instant cannot be read fails
-only its own record, reported beside the poll's other messages. A value of `NaN`, `+Inf` or `-Inf` is
-not such a failure: it reaches the codec as the API's string, and a codec that refuses it reports a
-decode rejection.
+`QueryRequest`, and no report holds that URL in any rendering. The host shows the chain of a
+transient failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints, and the next
+poll queries again at its beat. It shows a misconfiguration's specific cause on the `misconfigured:`
+line and polls again after the node's longest reconnect wait. A sample whose value or instant cannot
+be read ends no poll: the connector hands its `InvalidSampleValue` or `InvalidTimestamp` over
+beneath `IngestorError::Decode`, and the host consumes it as a
+[decode rejection](#decode-rejections) whose refuser is the connector, while the samples beside it
+go on. A value of `NaN`, `+Inf` or `-Inf` is no such sample: it reaches the codec as the API's
+string, and a codec that refuses it is the refuser of its decode rejection.
 
 Iceberg object storage retains the Iceberg storage error contract when it installs the node's
 HTTP resolver. Invalid object URLs are `DataInvalid`, and an unsupported Azure connection string
@@ -1146,17 +1148,23 @@ refuses an address that asks for TLS without verification when a connection is o
 ingestor keeps these beneath `RedisPubSubIngestorError::Client` and `IngestorError::Open` while it
 opens, and beneath `RedisPubSubIngestorError::Connect` and `IngestorError::Resume` while it connects.
 The command pool takes its resolver from the node when its host opens it, and a node that runs without
-one fails the open with `RedisClientError::MissingNodeResolver` above the host handle's
-`HostServiceError::DnsNotInstalled`. A failure of the pool's open sits beneath the client the node
-could not open (`SharedClientError::Open`) and attaches its deepest cause, so `DESCRIBE EMITTER` shows
-the reason `DESCRIBE INGESTOR` shows for the same client. `bb8` hands a waiting checkout no failure of
-a connection it opens later, so a publish that ends without one keeps the checkout's `DeadlineElapsed`
-beneath `EmitterWriteError::Publish` for the emitter host to retry. No caller waits on the connections
-a pool opens to restore its `POOL SIZE MIN`, so the pool itself is the only witness of a restoration
-that fails: it reports `PoolMinimumError::NotRestored`, naming the minimum, above the checkout's
+one fails the open with `RedisCommandPoolError::MissingNodeResolver` above the host handle's
+`HostServiceError::DnsNotInstalled`. The same pool error type owns `CommandSetup` and `CommandCheck`,
+which retain the Redis driver's cause when it refuses setup or returns a failed checkout `PING`.
+The pool puts failures shared with the ingestor beneath `RedisCommandPoolError::Client` when it
+opens the client and `RedisCommandPoolError::Connection` when it dials. Both entities keep
+`RedisClientError::MissingConfig { key: "addr" }` for a missing address. The node wraps a pool open
+failure with the client it could not open (`SharedClientError::Open`) and attaches its deepest cause,
+so `DESCRIBE EMITTER` shows the reason `DESCRIBE INGESTOR` shows for the same client. A checkout waits
+within its own deadline while `bb8` opens connections in the background. A timeout can report a new
+authentication or permission refusal if the pool has no established connection. Other timeouts keep
+the checkout's `DeadlineElapsed` beneath `EmitterWriteError::Publish` for the emitter host to retry.
+The pool replenishes `POOL SIZE MIN` in the background. When restoration fails, the pool
+reports `PoolMinimumError::NotRestored`, naming the minimum, above the checkout's
 `DeadlineElapsed` for `connect_timeout_ms`, at `debug`, and tries again. A refused address, failed TLS
-name check or failed Redis protocol setup is a connection failure: none rejects an input message or
-changes Redis Pub/Sub's server-acceptance boundary for `PUBLISH`.
+name check or failed Redis protocol setup is a connection failure, or a misconfiguration where Redis
+refused the login: none rejects an input message or changes Redis Pub/Sub's server-acceptance
+boundary for `PUBLISH`.
 
 A Redis ingestor client must declare `subscription_buffer_messages` and `idle_timeout_ms`.
 A missing key is `RedisPubSubIngestorError::MissingConfiguration`, naming only that key; a capacity
@@ -1167,9 +1175,14 @@ failures beneath `IngestorError::Open`, before a subscription is established, no
 A Redis client's command-pool lifetimes, `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, are
 refused at `CREATE CLIENT` unless they are positive, schedulable whole milliseconds. The pool reads
 them from the client's effective entries and checks them again: an invalid value fails opening the
-pool with `RedisClientError::InvalidPoolLifetime`, naming the key above the schema's
+pool with `RedisCommandPoolError::InvalidPoolLifetime`, naming the key above the schema's
 `ClientConfigSchemaError::InvalidValue`, which the node keeps, typed, beneath the client it could
 not open (`SharedClientError::Open`). It is a configuration failure, not a record rejection.
+
+When a `PUBLISH` reply leaves a record unresolved, the emitter keeps the typed `RedisError` beneath
+`EmitterWriteError::Publish` or `Misconfigured`. The report carries any code Redis gave the reply,
+such as `NOPERM`, and the message that `DESCRIBE EMITTER` displays. Ingestor and emitter diagnostic
+labels use the declared connector name `REDIS`.
 
 A Postgres client's pool keys are refused at `CREATE CLIENT` unless `pool_acquire_timeout_ms`,
 `pool_idle_timeout_ms` and `pool_max_lifetime_ms` are positive, schedulable whole milliseconds and
@@ -1193,6 +1206,18 @@ idle pool. A server `57014` becomes `PostgresWriteError::StatementCanceled` when
 configured deadline: it reports that safe SQLSTATE and configured bound without treating every
 operator cancellation as a proven timeout. Both remain transient publish failures, with no record
 rejection or exposed server response text.
+
+Redis refuses a command with an error reply, which stays the driver's typed `RedisError` beneath the
+crate's own context. The crate classifies it once, by its prefix or by a declared text of a reply
+whose prefix is `ERR`, against the [outcomes](connector-contract.md#failure-and-observation) the
+emitter's vocabulary declares. A misconfiguration is `IngestorError::Misconfigured` while an ingestor
+resumes or reads, `EmitterWriteError::Misconfigured` for a publish or the checkout before it, and
+`EmitterOpenError::DestinationMisconfigured`, attached to the pool's failure, for a login refused
+while the pool opens. A size refusal is a record rejection of the `publish` operation with the class
+`destination_limit`. Any other reply keeps the failed operation's own context and is transient.
+`DESCRIBE` shows the reply as the driver prints it, such as `NoPerm: No permissions to access a
+channel`. The driver keeps the prefix of neither a refused RESP2 login nor a refused `SELECT`, so the
+first is classified by its kind and carries no external code, and the second is transient.
 
 Redis subscription protocol and read failures retain their driver causes beneath
 `RedisPubSubIngestorError::SubscriptionSetup` or `SubscriptionRead`. An unanswered idle probe keeps
@@ -2517,6 +2542,17 @@ retries, whatever code tonic reports for it. An answered status other than `INVA
 `RESOURCE_EXHAUSTED` or a code the OTLP specification lists as retryable is a misconfiguration
 failure. The host retries it at the emitter's retry maximum and `DESCRIBE EMITTER` shows it on its
 `misconfigured:` line.
+
+The Sentry emitter classifies an answer that did not take its envelope once, where its status still
+has its type, against the [outcomes](connector-contract.md#failure-and-observation) the event entity
+declares. A `400`, `413` or `422` rejects its event with the status as its code, a
+`destination_limit` one for `413` and a `refused` one for the others. A `401`, `403` or `404` ends
+the write as a misconfiguration and every other status as a transient failure, a status the entity
+does not name included. Both keep the status as their typed cause and as the code a given-up event
+reports, such as `Sentry envelope request returned HTTP status 401 Unauthorized` with the code `401`,
+which `DESCRIBE EMITTER` shows on its `misconfigured:` or `transient error:` line. Only a transient
+failure keeps the back-off hint its answer stated. A request that got no answer is a transient
+failure without a code.
 
 The shared HTTP client builder adds `HttpClientConfigError::Tls` above the
 `TlsClientConfigError` the common rustls configuration owner returns. HTTP polling, Prometheus,

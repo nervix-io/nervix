@@ -31,8 +31,8 @@ use nervix_client_wire::{
     ClientRequestKind, DomainInfo, EncodedFrame, Leadership, OpenIngestorDisposition, ProducerId,
     Reply, ReplyBody, ReplyBodyKind, RequestId, RowSchema, ServerFrame, ServerMessage,
     SessionLimits, SubscribeDisposition, SubscriptionHandle, SubscriptionOpened, TransferAssembly,
-    TransferPart, UnsubscribeDisposition, VerifiedFrame, WasmStateReadSequence, WasmStateRecord,
-    grpc::EXCHANGE_PATH,
+    TransferPart, UnsubscribeDisposition, VerifiedFrame, WaitingOperation, WasmStateReadSequence,
+    WasmStateRecord, grpc::EXCHANGE_PATH,
 };
 use nervix_models::{CommandExecutionReference, RelayName};
 use nervix_primitives::{
@@ -566,21 +566,20 @@ impl ExchangeRequests {
     /// Registers the waiter of `request`, with what its reply must be to answer it. The waiter is
     /// removed if its awaiting future is cancelled.
     pub(crate) fn register_for(&self, request: &ClientRequest) -> Option<PendingRequest> {
-        self.register_with_wasm_records(request, None)
+        self.register_observed(request, RequestObservers::default())
     }
 
-    pub(crate) fn register_with_wasm_records(
+    pub(crate) fn register_observed(
         &self,
         request: &ClientRequest,
-        wasm_records: Option<Arc<WasmRecordObserver>>,
+        observers: RequestObservers,
     ) -> Option<PendingRequest> {
         let mut pending = self.pending.lock();
         let registered = pending.register(ExpectedReply::of(request))?;
-        if let Some(observer) = wasm_records
-            && let PendingReplies::Open { waiters, .. } = &mut *pending
+        if let PendingReplies::Open { waiters, .. } = &mut *pending
             && let Some(waiter) = waiters.get_mut(&registered.request_id)
         {
-            waiter.wasm_records = Some(observer);
+            waiter.observers = observers;
         }
         Some(PendingRequest {
             request_id: registered.request_id,
@@ -816,7 +815,39 @@ pub(crate) struct PendingReply {
     expected: ExpectedReply,
     /// Tells the request's waiter that the server reported it still serves the request.
     progress: watch::Sender<()>,
-    wasm_records: Option<Arc<WasmRecordObserver>>,
+    observers: RequestObservers,
+}
+
+/// Who a request's caller gave to hear what arrives before its terminal reply.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RequestObservers {
+    /// Takes each record of a guest-state read.
+    pub(crate) wasm_records: Option<Arc<WasmRecordObserver>>,
+    /// Hears the operation the request's command waits with.
+    pub(crate) waits: Option<Arc<WaitObserver>>,
+}
+
+/// Hears the operation a command waits with, at each report that it waits.
+pub(crate) struct WaitObserver {
+    observe: Box<dyn Fn(WaitingOperation) + Send + Sync>,
+}
+
+impl WaitObserver {
+    pub(crate) fn new(observe: impl Fn(WaitingOperation) + Send + Sync + 'static) -> Self {
+        Self {
+            observe: Box::new(observe),
+        }
+    }
+
+    pub(crate) fn hear(&self, waiting: WaitingOperation) {
+        (self.observe)(waiting);
+    }
+}
+
+impl std::fmt::Debug for WaitObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitObserver").finish_non_exhaustive()
+    }
 }
 
 pub(crate) struct WasmRecordObserver {
@@ -960,7 +991,7 @@ impl PendingReplies {
                     reply: waiter,
                     expected,
                     progress: progressed,
-                    wasm_records: None,
+                    observers: RequestObservers::default(),
                 },
             )
             .discarded("an identity is handed out once, so no earlier waiter holds it");
@@ -974,13 +1005,16 @@ impl PendingReplies {
     /// Tells the waiter of `request_id` that the server still serves its request. A report for a
     /// request no waiter waits on any more is ignored: the server can queue one just before the
     /// request's terminal reply, so it may arrive after the reply took the waiter.
-    pub(crate) fn report_progress(&self, request_id: RequestId) {
+    ///
+    /// Returns whoever hears what the request's command waits with, to be told once the registry is
+    /// no longer locked.
+    pub(crate) fn report_progress(&self, request_id: RequestId) -> Option<Arc<WaitObserver>> {
         let Self::Open { waiters, .. } = self else {
-            return;
+            return None;
         };
-        if let Some(waiter) = waiters.get(&request_id) {
-            waiter.progress.send_replace(());
-        }
+        let waiter = waiters.get(&request_id)?;
+        waiter.progress.send_replace(());
+        waiter.observers.waits.clone()
     }
 
     /// Removes the waiter of `request_id`, because its reply arrived or its frame was never sent.
@@ -1151,7 +1185,10 @@ impl ExchangeReader {
             ServerMessage::Reply(reply) => self.deliver(reply).await,
             ServerMessage::TransferPart(part) => self.assemble(part).await,
             ServerMessage::Progress(progress) => {
-                self.pending.lock().report_progress(progress.request_id);
+                let observer = self.pending.lock().report_progress(progress.request_id);
+                if let (Some(observer), Some(waiting)) = (observer, progress.waiting) {
+                    observer.hear(waiting);
+                }
                 ReaderFlow::Continue
             }
             ServerMessage::Event(event) => self.publish(event).await,
@@ -1264,13 +1301,13 @@ impl ExchangeReader {
                 drop(pending);
                 return Self::violated(violation, "routing WASM state");
             }
-            if let Some(observer) = &waiter.wasm_records {
+            if let Some(observer) = &waiter.observers.wasm_records {
                 // Claim the record before releasing the waiter lock. A cancelled or closed
                 // request racing this callback must see that its read can no longer be replayed.
                 observer.delivered.store(true, Ordering::Release);
             }
             waiter.progress.send_replace(());
-            waiter.wasm_records.clone()
+            waiter.observers.wasm_records.clone()
         };
         if let Some(observer) = observer {
             if let Err(error) = self

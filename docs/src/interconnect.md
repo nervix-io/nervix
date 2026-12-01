@@ -609,7 +609,8 @@ covers processor state pages whose sections name every one of their bounded bodi
 report request's revision bounds and its answers with the kinds of discarded work, the recorded
 runtime publication of each transaction drop step, and the drop report and the stop report a
 command's replicated result carries, the stop report with one count of an entity for each kind a
-node's teardown cut.
+node's teardown cut, and the replicated command that calls off or forces through a waiting
+operation with the outcome its own record keeps.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current

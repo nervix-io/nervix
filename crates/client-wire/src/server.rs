@@ -324,8 +324,10 @@ impl ServerMessage {
                     let part = TransferPart::decode(frame, decoder, request_id, part)?;
                     return Ok(Self::TransferPart(part));
                 }
-                if reply.body_as_request_progress().is_some() {
-                    return Ok(Self::Progress(crate::RequestProgress { request_id }));
+                if let Some(progress) = reply.body_as_request_progress() {
+                    return Ok(Self::Progress(crate::RequestProgress::decode(
+                        decoder, request_id, progress,
+                    )?));
                 }
                 return Ok(Self::Reply(Reply::decode(
                     frame, decoder, request_id, reply,

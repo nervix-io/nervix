@@ -23,18 +23,18 @@ use nervix_models::{
     IngestorAlteration, IngestorEntityKind, IngestorEntityModel, IngestorReferenceKind,
     InspectionFormat, KafkaIngestorEntity, Literal, LookupQuery, ModelKind, ModelName,
     MqttIngestorEntity, NODE_TAG_FUNCTION, NatsIngestorEntity, NodePolicy, NodeRef,
-    NodeSelectorField, PlacementPolicy, PrometheusIngestorEntity, PulsarIngestorEntity,
-    RabbitMqIngestorEntity, RebindResource, RebindResourceMembers, RebindResourceSelection,
-    RedisIngestorEntity, RelayName, RelayParametrization, Relocation, RelocationMember,
-    RelocationPreferenceOverride, RelocationPreferenceStrategy, RelocationSelection,
-    ResetWasmState, Restore, RestoreLifecycle, RestoreMode, RestoreScope, RestoreState,
-    ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowPlacements,
-    ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
-    ShowWasmProcessorState, SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
-    StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
-    SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
-    TransactionOperationNumber, UncordonNode, UploadResource, WasmStateInspectionFormat,
-    WebsocketsIngestorEntity, ZeroMqIngestorEntity,
+    NodeSelectorField, OperationResolution, PlacementPolicy, PrometheusIngestorEntity,
+    PulsarIngestorEntity, RabbitMqIngestorEntity, RebindResource, RebindResourceMembers,
+    RebindResourceSelection, RedisIngestorEntity, RelayName, RelayParametrization, Relocation,
+    RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
+    RelocationSelection, ResetWasmState, ResolveOperation, Restore, RestoreLifecycle, RestoreMode,
+    RestoreScope, RestoreState, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors,
+    ShowNodes, ShowOperations, ShowPlacements, ShowProcessorState, ShowRelayMaterializedState,
+    ShowTransactions, ShowUdfs, ShowWasmProcessorState, SqsIngestorEntity, StartDomain,
+    StateBranchField, StateBranchSelection, StateInspectedProcessor, Statement, StopDomain,
+    SubscriptionBinding, SubscriptionLiteral, SyslogIngestorEntity, TransactionInspectionRequest,
+    TransactionInspectionTarget, TransactionOperationNumber, UncordonNode, UploadResource,
+    WasmStateInspectionFormat, WebsocketsIngestorEntity, ZeroMqIngestorEntity,
 };
 use strum::IntoEnumIterator as _;
 
@@ -183,6 +183,8 @@ pub enum StatementVariant {
     MutateEntityLabels,
     ShowLabels,
     ShowNodes,
+    ResolveOperation,
+    ShowOperations,
 }
 
 impl StatementVariant {
@@ -203,6 +205,8 @@ impl StatementVariant {
             Statement::Restore(_) => Self::Restore,
             Statement::StartDomain(_) => Self::StartDomain,
             Statement::StopDomain(_) => Self::StopDomain,
+            Statement::ResolveOperation(_) => Self::ResolveOperation,
+            Statement::ShowOperations(_) => Self::ShowOperations,
             Statement::Create(_) => Self::Create,
             Statement::AlterSchema(_) => Self::AlterSchema,
             Statement::AlterWireJsonSchema(_) => Self::AlterWireJsonSchema,
@@ -556,6 +560,13 @@ impl Arbitrary<'_> {
             StatementVariant::StopDomain => Statement::StopDomain(StopDomain {
                 wait_limit: self.wait_limit(),
             }),
+            StatementVariant::ResolveOperation => Statement::ResolveOperation(ResolveOperation {
+                resolution: self
+                    .entropy
+                    .pick([OperationResolution::Cancel, OperationResolution::Enforce]),
+                operation: self.execution_reference(),
+            }),
+            StatementVariant::ShowOperations => Statement::ShowOperations(ShowOperations),
             StatementVariant::Create => {
                 let if_not_exists = self.entropy.flag();
                 Statement::Create(CreateStatement::new(Box::new(self.model()), if_not_exists))

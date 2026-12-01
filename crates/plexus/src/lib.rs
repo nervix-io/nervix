@@ -62,6 +62,7 @@ pub mod licensing;
 pub mod lookup;
 pub mod lookup_query;
 pub mod node_control;
+pub mod operation;
 pub mod parametrizer;
 mod parser_support;
 pub mod placement;

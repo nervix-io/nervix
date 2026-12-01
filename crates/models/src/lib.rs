@@ -69,6 +69,7 @@ mod node_selector;
 mod parametrizer_partitions;
 pub use node_selector::{NODE_SCOPE, NODE_TAG_FUNCTION, NodeSelectorField};
 mod node_ref;
+mod operation;
 mod partition_epoch;
 mod partition_topology;
 mod password_credential;
@@ -256,9 +257,9 @@ pub use connector::{
     RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubEmitterChange, RedisPubSubEmitterMode,
     RedisPubSubIngestMode, RedisPubSubIngestor, RedisPubSubIngestorChange,
     RedisPubSubPublishingMode, RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability,
-    S3ConfigEntry, SENTRY_DEFAULT_PLATFORM, SENTRY_MAX_EVENT_BYTES, SQS_ATTRIBUTE_VALUES,
-    SQS_DELAY_MAXIMUM, SQS_MESSAGE_SIZE_MAXIMUM, SYSLOG_FRAME_LIMITS, SentryConfigEntry,
-    SentryEmitter, SentryEmitterChange, SentryEmitterEntity, SentryEventEmitter,
+    S3ConfigEntry, SENTRY_DEFAULT_PLATFORM, SENTRY_EVENT_STATUS_CODES, SENTRY_MAX_EVENT_BYTES,
+    SQS_ATTRIBUTE_VALUES, SQS_DELAY_MAXIMUM, SQS_MESSAGE_SIZE_MAXIMUM, SYSLOG_FRAME_LIMITS,
+    SentryConfigEntry, SentryEmitter, SentryEmitterChange, SentryEmitterEntity, SentryEventEmitter,
     SentryEventEmitterChange, SentryEventEmitterMode, SentryEventPublishingMode, SqsConfigEntry,
     SqsEmitter, SqsEmitterChange, SqsEmitterEntity, SqsIngestMode, SqsIngestor, SqsIngestorEntity,
     SqsQueueEmitter, SqsQueueEmitterChange, SqsQueueEmitterMode, SqsQueueIngestor,
@@ -370,6 +371,9 @@ pub use node_record::{
     OnnxRuntimeDetection, PropertyText, PropertyValueError, TagKey, TagValue, UndetectedReason,
 };
 pub use node_ref::{DomainNodeRef, NodeRef};
+pub use operation::{
+    OperationResolution, ResolveOperation, ShowOperations, WaitingOperation, WaitingOperationKind,
+};
 pub use parametrizer_partitions::{ParametrizerPartitions, ResolvedParametrizerPartitions};
 pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
 pub use partition_topology::{
