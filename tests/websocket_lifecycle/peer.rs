@@ -3,9 +3,10 @@
 //! Layer: test harness.
 //! - **Owns.** Listening connections, bounded events, opening cancellation, public connection
 //!   confirmation, payload release, graceful-close observations, a first message above the
-//!   client's limit, a first signaling handshake refused or left unanswered, how an unread
-//!   connection ended and the messages the client wrote before it, measured reconnect instants,
-//!   scripted subprotocol answers and measured client ping arrivals.
+//!   client's limit, a first signaling handshake refused or left unanswered, a signaling handshake
+//!   answered on every connection, how an unread connection ended and the messages the client wrote
+//!   before it, measured reconnect instants, scripted subprotocol answers and measured client ping
+//!   arrivals.
 //! - **Depends on.** Execution primitives, I/O errors and the WebSocket protocol.
 //! - **Must not know.** Scenario state, connector internals or runtime ownership handles.
 
@@ -100,6 +101,40 @@ async fn confirm_opening(
     })
     .await
     .map_err(io::Error::other)?
+}
+
+/// What a signaling peer answers a subscription with.
+const SIGNALING_READY: &str = "{\"ready\":true}";
+
+/// The one payload a signaling peer sends behind its answer.
+const SIGNALING_PAYLOAD: &str = "{\"user_id\":42}";
+
+/// Answers the client's subscription, its first text message, sends one payload behind the answer,
+/// and reads until the connection ends. A connection that subscribes to nothing is answered
+/// nothing, and one the client cancels ends without a failure.
+async fn answer_signaling(mut socket: WebSocketStream<TcpStream>) -> io::Result<()> {
+    let mut subscribed = false;
+    while let Some(message) = socket.next().await {
+        nervix_primitives::task::consume_budget().await;
+        let answered = match message {
+            Ok(Message::Close(_)) => return reply_to_close(&mut socket).await,
+            Ok(Message::Text(_)) if !subscribed => {
+                subscribed = true;
+                match socket.feed(Message::Text(SIGNALING_READY.into())).await {
+                    Ok(()) => socket.send(Message::Text(SIGNALING_PAYLOAD.into())).await,
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(_) => socket.flush().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = answered {
+            // Only an ended connection is the client's doing.
+            opening_failure(error)?;
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct WebsocketPeer {
@@ -585,7 +620,9 @@ impl WebsocketPeer {
                     .map_err(io::Error::other)?;
                 io::Result::Ok(replacement)
             };
-            let (refused_ending, replacement) = tokio::join!(refused_ending, replacement);
+            // TCP ended before the client reconnected, so the ending is read first when a delayed
+            // peer finds both.
+            let (refused_ending, replacement) = tokio::join!(biased; refused_ending, replacement);
             refused_ending?;
             let mut replacement = replacement?;
             replacement
@@ -660,7 +697,9 @@ impl WebsocketPeer {
                     .map_err(io::Error::other)?;
                 io::Result::Ok(replacement)
             };
-            let (failed_ending, replacement) = tokio::join!(failed_ending, replacement);
+            // TCP ended before the client reconnected, so the ending is read first when a delayed
+            // peer finds both.
+            let (failed_ending, replacement) = tokio::join!(biased; failed_ending, replacement);
             failed_ending?;
             let mut replacement = replacement?;
             for answer in ["{\"ready\":true}", "{\"user_id\":43}"] {
@@ -789,6 +828,37 @@ impl WebsocketPeer {
                         Err(_) => break,
                     }
                 }
+            }
+        });
+        Self {
+            events,
+            payload: None,
+            task: AbortOnDropHandle::new(task),
+        }
+    }
+
+    /// Answers the signaling of every connection the client opens, one after another, as
+    /// [`answer_signaling`] does. A client whose replaced ingestor cancelled an opening or a
+    /// handshake finds the peer again.
+    pub(crate) fn signaling(listener: TcpListener) -> Self {
+        let (events_tx, events) = mpsc::channel(64);
+        let task = nervix_primitives::task::spawn(async move {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let (stream, _) = listener.accept().await?;
+                let socket = match tokio_tungstenite::accept_async(stream).await {
+                    Ok(socket) => socket,
+                    // The client cancelled its opening before it became a WebSocket.
+                    Err(WebsocketError::Protocol(ProtocolError::HandshakeIncomplete)) => continue,
+                    Err(error) => {
+                        opening_failure(error)?;
+                        continue;
+                    }
+                };
+                if !report(&events_tx, PeerEvent::Connected(Instant::now())) {
+                    return Ok(());
+                }
+                answer_signaling(socket).await?;
             }
         });
         Self {

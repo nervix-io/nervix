@@ -1977,6 +1977,15 @@ on the emitter's `RETRY POLICY`. An emitter whose client cannot connect shows wh
 error, as in `the PULSAR broker refused the connection with AuthenticationError: ...`, and opens
 again on that policy.
 
+An emitter instance opens one producer and keeps it. After a broker restart, a lost connection, or a
+broker that closed the producer to unload or move its topic, the emitter registers the same producer
+again before it sends the next record, so the broker sees the producer name it gave at the start, and
+message sequences that go on from the last one. While a broker refuses the producer, such as on a
+topic at its `maxProducers`, the emitter keeps its records in either mode, shows the refusal as its
+transient error and tries again on its `RETRY POLICY`. A record on its way when the connection or the
+producer ended has an unknown outcome: `ACK` sends it again, and `NO ACK` acknowledged it when the
+producer took it.
+
 ### RabbitMQ
 
 Choose `RABBITMQ QUEUE` to address a queue through the default exchange, or `RABBITMQ EXCHANGE`

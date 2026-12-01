@@ -2768,6 +2768,8 @@ emitter before publishing the domain execution. The plan resolves its emitter cl
 retains its ordered source relay edges and lowered source predicates, and lowers its route, HTTP
 request fields, SQS ordering group, envelope and the mappings of row and row request emitters. It
 also converts OTEL resource literals and the Iceberg commit cadence and size into connector values.
+A Pulsar emitter's plan keeps the window and timeout its `MODE` declares, and the composition root
+converts them to the confirmation its connector publishes under.
 Initial startup, reassignment and an entity swap use that same plan. A swap publishes new ingestor and
 remote consumer edges from the new plan; it does not reconstruct the emitter from a Model in the
 host. The host resolves resource mounts and binds the lowered VM programs to installed schemas and
@@ -2804,6 +2806,18 @@ failure retains a typed lifecycle context and
 its driver cause and is transient. A resume may return `Waiting { retry_after }`; the host waits
 at least that long before trying again. Drivers that own reconnect keep their native client and its
 existing internal reconnect behavior; the host never repeats connector configuration preparation.
+
+The Pulsar emitter keeps the producer its first resume opened. A broker stops holding that producer
+when the connection ends, and when it closes the producer on a connection that stays open, as it does
+to unload the topic or to move it to another broker. A broker neither stores nor answers a message of
+a producer it does not hold, so the emitter then needs a resume before it publishes. The resume
+registers the same producer again, under the id and name it has, and its messages go on in their
+sequence, which a broker that deduplicates reads. A registration the broker refuses, such as one past
+a topic's `maxProducers`, fails the resume with the broker's server error, which a record the emitter
+gives up on names as `error.external_code`; the emitter keeps its records meanwhile, in either mode.
+A partitioned topic has one producer for each partition. The emitter publishes while a broker holds
+any of them, and each other partition registers with the next message routed to it, so one
+unavailable partition does not hold the others back.
 
 RabbitMQ isolates an uncertain publish's connection and channel before recovery and repeats its
 passive destination-existence check under the original connect budget. This is readiness validation,
@@ -3224,12 +3238,12 @@ within `ACK TIMEOUT`, because its connection stopped draining what it queued, en
 through the window, so the retry resends none of the records JetStream confirmed before it.
 
 The Pulsar emitter awaits its send receipts through the same window. A receipt confirms the record,
-a refusal about the record itself rejects it, and a driver or connection failure leaves it
-unresolved with its typed cause. An enqueue failure ends through the window, which settles every
-answer already given before the retry. The emitter sets the driver's `operation_timeout` to the
-declared `ACK TIMEOUT`, so the driver's thirty-second default cannot end a longer declared wait.
-Driver retries remain disabled; the host's declared retry policy owns another attempt. RabbitMQ
-settles its records when it loses a channel instead.
+a refusal about the record itself rejects it, and a driver or connection failure, or a broker that
+closes the producer, leaves it unresolved with its typed cause. An enqueue failure ends through the
+window, which settles every answer already given before the retry. The emitter sets the driver's
+`operation_timeout` to the declared `ACK TIMEOUT`, so the driver's thirty-second default cannot end
+a longer declared wait. Driver retries remain disabled; the host's declared retry policy owns
+another attempt. RabbitMQ settles its records when it loses a channel instead.
 
 Under Pulsar `NO ACK`, accepting a record still delivers it. The emitter retains its receipt until
 it resolves, without retaining the payload or its upstream acknowledgement. Completed receipts
@@ -3805,13 +3819,22 @@ answer:
   command, and resolves the acknowledgement with the broker's `CommandAckResponse`, its server
   error, or the client's operation timeout. A negative acknowledgement returns whether the consumer
   sent its redelivery request, with the connection error that kept it from being sent, where the
-  released crate only logs that error. A TLS connection takes a complete rustls client
-  configuration from Nervix, because the released crate's rustls path presents no client certificate
-  and reads neither of its insecure options, so the shared TLS provider owns trust and identity for
-  this connector as it does for the others. A connection that failed for good returns its error,
-  where the released crate replaces it with a fixed message, so a broker's `AuthenticationError`
-  reaches the host, and the fork logs neither the `CONNECT` frame nor an authentication response,
-  which carry the client's credential.
+  released crate only logs that error. A producer holds a registration or none. It takes one only
+  together with the connection the broker took it on, where 6.9.0, which the fork builds on, moves
+  the producer to its new connection before the broker answers, so that a broker which refuses the
+  producer receives its messages and stores none. The fork reads the broker's
+  `CommandCloseProducer`, which 6.9.0 drops: the close ends the producer's registration, and the
+  messages that wait for a receipt resolve with it. `Producer::is_registered` says whether a producer
+  has to register first, and `Producer::reconnect`, which the emitter's resume calls, registers it
+  without a message. A send registers by itself, once, only a partition no broker holds a producer
+  of, or a producer whose registration ended since the emitter looked. A connection attempt runs to
+  its end although its caller was dropped, where 6.9.0 leaves every later operation on that broker
+  waiting for it. A TLS connection takes a complete rustls client configuration from Nervix, because
+  the released crate's rustls path presents no client certificate and reads neither of its insecure
+  options, so the shared TLS provider owns trust and identity for this connector as it does for the
+  others. A connection that failed for good returns its error, where the released crate replaces it
+  with a fixed message, so a broker's `AuthenticationError` reaches the host, and the fork logs
+  neither the `CONNECT` frame nor an authentication response, which carry the client's credential.
   The connector authenticates a token under the broker's `token` method. A certificate without a
   token authenticates under `tls`, the method that makes a broker read the TLS session, and carries
   no data. With both, the token names the role and the certificate satisfies a broker's
@@ -4145,10 +4168,10 @@ answer:
   Transport failure requires another resume of the retained ingestor.
   The entity's [host policy](#ingestor-host-policy) declares that each intake flushes its ingest
   group, and its quiesce modes that what it reads while paused passes through the quiesce control.
-  The composition path hands the connector the compiled signaling protocol its client names. While
-  the host holds its loop, such as while a frame waits for the node's extension workers, the
-  ingestor's hold hook keeps reading so it answers the peer's pings, parking the first data frame it
-  reads for its next read.
+  The start plan carries the signaling protocol its client names as the decision layer planned it,
+  and the composition path hands the connector what that plan compiled to. While the host holds its
+  loop, such as while a frame waits for the node's extension workers, the ingestor's hold hook keeps
+  reading so it answers the peer's pings, parking the first data frame it reads for its next read.
   The ingestor's position carries no external acknowledgement, and its acknowledge and reject operations are
   no-ops; reconnection supplies no durable replay guarantee. The host owns graph intake, routing,
   quiesce, admission and retry cadence. Server endpoint listeners use the server's request-scoped
@@ -4159,22 +4182,30 @@ answer:
   caller supplies the accepted-data emitter, and the host still owns intake and routing. A failed
   handshake returns its typed failure and leaves the connection to the caller, which decides how
   that connection ends: the outbound connection offers the Close its classification names, and an
-  endpoint session keeps its own contract. Domain
-  activation resolves the endpoint's VHOST and signaling reference first. The runtime binds the
-  pinned protobuf resource, when present, and hands its send and wait message descriptors to the
-  compiler. The compiled artifact retains the wire format, compiled jaq programs and timeout;
+  endpoint session keeps its own contract.
+  The compiler takes a typed `SignalingPlan` and nothing else: the protocol's name, its wire format,
+  its steps in order with their programs, matchers, captures and guards, the matchers that end any
+  step, when received data becomes payload, and the time the whole handshake may take. The wire
+  variant of a protobuf format holds the send and wait message descriptors, so a plan cannot lack
+  them. Domain activation plans every declared protocol and reads its `TIMEOUT` there, and resolves
+  an endpoint's VHOST and signaling reference; the runtime loads the protobuf resource version a
+  protocol pins, converts the planned protocol to the connector's plan and compiles it. Sharing the
+  engine with endpoint sessions transfers no planning, resource resolution or routing into the
+  connector. The compiled artifact retains the wire format, compiled jaq programs and time limit;
   each connection owns its handshake state. The compiler never chooses a graph route or an
   endpoint listener. A number keeps its value between a frame and the programs that read and
   write it: a protobuf `double` to its bits.
-  The compiler currently also receives the configuration Model's `SignalingWireFormat` and
-  `SignalingProtocolOnConnect`, and parses the latter's timeout text. This contradicts the
-  connector engine's typed-plan input boundary: the decision layer must convert those Model
-  fields and the duration into a typed signaling plan before compilation. The crate and
-  signaling module's ownership headers name this violation; sharing the engine with endpoint
-  sessions does not transfer Model conversion, resource resolution or routing into the connector.
+  A domain's execution compiles each planned protocol once, when it is built, and every endpoint and
+  ingestor of the domain shares it. Declaring or dropping a protocol changes nothing a running
+  domain executes, so the execution may lack the protocol an ingestor's client names by now, or hold
+  what an earlier declaration of that name compiled to. An ingestor's start therefore takes the
+  shared protocol only when it was compiled from exactly the plan the start carries, and compiles
+  that plan otherwise.
   The accepted-data callback is currently the crate's own `SignalingDataEmitter` interface. Its
   host service belongs in the shared connector contract; the signaling module's header names
-  this separate host-interface ownership violation.
+  this host-interface ownership violation.
+  A registered property plans generated declarations in every wire format and requires their
+  conversion to the connector's plan to preserve the complete handshake.
   Registered conversion properties exercise complete messages with explicit scalar presence:
   double and float bits, full-width integers, booleans, strings, ordered repeated fields and
   absent defaults. The generated JSON omits empty repeated fields, which protobuf does not
@@ -4456,15 +4487,16 @@ the mounted-certificate scenario uses an account that requires a client certific
 
 The host's ingestor start keeps every connector report it composes an ingestor from. A client
 configuration that does not resolve, a connector plan that fails, such as a Syslog, WebSocket,
-Pulsar or SQS plan, an instance whose `open` fails, and a domain cadence that does not bind all stay
-beneath the ingestor's initialize failure, which names the ingestor and its domain.
-Host-owned refusals, such as a missing node resolver, signaling protocol or endpoint, Kafka
-`DOMAIN` offsets this node does not own, or a delivery-mode duration that does not parse, are typed
-causes in the same place. Host decoding returns the codec's report through the ingest group
-unchanged, and the decode rejection that replaces the refused payload renders its whole chain once
-as the rejection's message; the host never renders a codec failure into text before that boundary.
-A refusal for room keeps the executor's report beneath the intake's dispatch failure, which an ingestor
-loop reports with its whole chain. A context whose
+Pulsar or SQS plan, a signaling protocol whose descriptors do not load or whose programs do not
+compile, an instance whose `open` fails, and a domain cadence that does not bind all stay beneath
+the ingestor's initialize failure, which names the ingestor and its domain. Host-owned refusals,
+such as a missing node resolver or endpoint, Kafka `DOMAIN` offsets this node does not own, or a
+delivery-mode duration that does not parse, are typed causes in the same place. Host decoding
+returns the codec's report through the ingest group unchanged, and the decode rejection that
+replaces the refused payload renders its whole chain once as the rejection's message; the host never
+renders a codec failure into text before that boundary. A refusal for room keeps the executor's
+report beneath the intake's dispatch failure, which an ingestor loop reports with its whole chain. A
+context whose
 parser or driver error is its `#[source]` leaves that error out of its own message, because the
 report carries the source as the frame beneath it: a rendered chain names each cause once. A
 Syslog `addr` that does not parse therefore reads as the key and the shape it expected, followed by

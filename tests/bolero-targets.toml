@@ -312,6 +312,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__signaling_protocols__tests__bolero_signaling_plans_preserve_every_planned_handshake/corpus"
+domain_version = 1
+features = []
+id = "websocket-signaling-plans"
+invariant = "A generated signaling declaration plans to its name, its wire format with every binding it pins, its data acceptance, its ordered steps with every program, capture and guard, and the exact duration its time limit names; the connector plan converted from it, over the message types of every format, reads back as the complete planned protocol."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/signaling_protocols_tests.rs"
+test = "runtime::signaling_protocols::tests::bolero_signaling_plans_preserve_every_planned_handshake"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/otel/src/otlp/__fuzz__/otlp__hex_id_properties__bolero_hex_ids_match_the_scalar_reference/corpus"
 domain_version = 1
 features = []
@@ -4013,6 +4028,21 @@ package = "nervix-connector-pulsar"
 random_iterations = 256
 source = "crates/connectors/pulsar/src/topic/message_times_tests.rs"
 test = "topic::message_times_tests::bolero_message_times_are_the_milliseconds_containing_what_their_record_sets"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__pulsar__properties__bolero_the_plan_a_pulsar_connector_opens_with_reads_back_as_its_declaration/corpus"
+domain_version = 1
+features = []
+id = "pulsar-emitter-plan"
+invariant = "The plan a Pulsar emitter's connector opens with, read back, is what its statement declares: the client's entries in their order, the topic, PARTITION FROM BRANCH, and either NO ACK or the exact acknowledgement window and timeout, where ACK SEQUENTIAL and ACK PARALLEL MAX 1 declare the same window."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/pulsar_properties.rs"
+test = "runtime::emitter_connectors::pulsar::properties::bolero_the_plan_a_pulsar_connector_opens_with_reads_back_as_its_declaration"
 test_target = "lib"
 
 [[target]]

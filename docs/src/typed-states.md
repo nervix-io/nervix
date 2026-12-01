@@ -1199,7 +1199,9 @@ arithmetic and failure contracts.
 
 One in-memory domain activation plan resolves each relay's compiled schema, branch retention and
 materialized-state presence; each codec's schema and wire definition; and each endpoint's VHOST and
-signaling reference. A missing reference is a typed planning failure before installation. The
+signaling reference. It plans each signaling protocol with its time limit as a duration instead of
+the text the statement wrote, and a WebSockets connection's start plan holds that planned protocol
+instead of its name. A missing reference is a typed planning failure before installation. The
 same plan shape feeds running and passive builds. Passive builds retain the planned materialized
 relay identities and endpoint routes, while admission remains stopped. A server-side listener stays
 bound on every live node independently of graph placement or domain leadership.

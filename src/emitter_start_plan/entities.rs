@@ -57,13 +57,24 @@ single_client_emitter_plan! {
     }
 }
 
+/// How a broker emitter's `MODE` declares that it learns whether a record was accepted. The
+/// composition root converts it to the form its connector publishes under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrokerPublication {
+    NoAck,
+    Ack {
+        window: AckWindow,
+        ack_timeout: Duration,
+    },
+}
+
 single_client_emitter_plan! {
     /// A Pulsar emitter: the topic its producer publishes to, and how it learns that a record was
     /// accepted.
     PulsarTopicEmitterPlan {
         topic: nervix_models::PulsarTopicName,
         partition_from_branch: bool,
-        mode: BrokerPublishingMode,
+        publication: BrokerPublication,
         batch: Option<EmitterBatchPolicy>,
     }
 }

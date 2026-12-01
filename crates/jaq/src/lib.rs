@@ -35,7 +35,7 @@ use jaq_fmts::{
     write::{self as jaq_write, Writer as JaqWriter},
 };
 use jaq_json::{Num as JaqNum, Val as JaqVal};
-use nervix_models::{CodecJaqFormat, SignalingWireFormat};
+use nervix_models::CodecJaqFormat;
 use serde::Deserialize as _;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use strum::IntoStaticStr;
@@ -404,18 +404,6 @@ macro_rules! declare_jaq_native_formats {
             fn from(format: CodecJaqFormat) -> Self {
                 match format {
                     $(CodecJaqFormat::$Common => Self::$Common,)+
-                }
-            }
-        }
-
-        impl TryFrom<&SignalingWireFormat> for JaqNativeFormat {
-            type Error = ();
-
-            fn try_from(format: &SignalingWireFormat) -> Result<Self, Self::Error> {
-                match format {
-                    $(SignalingWireFormat::$Common => Ok(Self::$Common),)+
-                    $(SignalingWireFormat::$SignalingOnly => Ok(Self::$SignalingOnly),)+
-                    SignalingWireFormat::Protobuf(_) => Err(()),
                 }
             }
         }
