@@ -283,7 +283,7 @@ impl Runtime {
     }
 
     /// Receive one descriptor's exact revision. A partial, extra or corrupted body never becomes
-    /// an installable checkpoint. The allocation is admitted before any body bytes are consumed.
+    /// an installable checkpoint. The allocation is admitted before the body's stream opens.
     pub(super) async fn fetch_state_checkpoint(
         &self,
         target: &ClusterNodeName,
@@ -400,6 +400,13 @@ impl Runtime {
             described.snapshot.lsm = descriptor.lsm;
             return Ok((described.snapshot, described.reservation));
         }
+        // The payload is admitted before its stream opens. An open stream holds its slot and its
+        // receive window until it ends, and other fetches open theirs while they hold restore
+        // metadata, so a stream waiting for that class could wait for work that waits for a stream.
+        let admission = executor
+            .reserve(MemoryClass::RestoreMetadata, descriptor.length.max(1))
+            .await
+            .change_context_lazy(failure)?;
         let mut body = dispatcher
             .request_stream(
                 target,
@@ -419,10 +426,6 @@ impl Runtime {
             })
             .change_context(failure()));
         }
-        let admission = executor
-            .reserve(MemoryClass::RestoreMetadata, descriptor.length.max(1))
-            .await
-            .change_context_lazy(failure)?;
         let mut payload = Vec::with_capacity(capacity);
         let mut hasher = blake3::Hasher::new();
         while let Some(chunk) = body.next_chunk().await.change_context_lazy(failure)? {

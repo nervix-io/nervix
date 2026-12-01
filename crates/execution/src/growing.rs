@@ -100,6 +100,14 @@ impl Executor {
         }
     }
 
+    /// The share of `class` an operation that ran short of `current` bytes, and was found to need
+    /// `needed`, runs again within: everything it needed and at least twice what it had, up to the
+    /// whole class. It is [`Self::within_allowance`]'s own rule, for an owner that runs its attempts
+    /// itself.
+    pub fn next_share(&self, class: MemoryClass, current: u64, needed: u64) -> u64 {
+        next_charge(current, needed, self.budget_capacity(class))
+    }
+
     /// Run a CPU job whose charge grows while it runs, without ever waiting for room while holding
     /// any.
     ///

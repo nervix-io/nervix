@@ -1,6 +1,6 @@
 //! Layer: control plane.
 //! Owns: admitted inference inspection schemas and their sensitivity at one committed revision.
-//! Depends on: owned schedule snapshots, typed configuration and bulk execution admission.
+//! Depends on: owned schedule snapshots, typed configuration and bounded execution admission.
 //! Must not know: ONNX values, branch tasks, checkpoint storage or tensor encoding.
 
 #![cfg_attr(
@@ -15,11 +15,12 @@ use nervix_models::CreateInferencer;
 
 use super::*;
 
-/// Lay out an inferencer's inspection sections under a charge for their metadata. A bulk class
-/// without room for that charge holds the layout back: it runs again, from the same owned schedule,
-/// once the whole charge is free.
+/// Lay out an inferencer's inspection sections under a charge of `class` for their metadata. A
+/// class without room for that charge holds the layout back: it runs again, from the same owned
+/// schedule, once the whole charge is free.
 pub(super) async fn prepare(
     executor: &Executor,
+    class: MemoryClass,
     mut schedule: ClusterSchedule,
     domain: &DomainName,
     processor: &NodeRef,
@@ -32,7 +33,7 @@ pub(super) async fn prepare(
     executor
         .run_cpu_growing(
             CpuClass::Bulk,
-            MemoryClass::Bulk,
+            class,
             1,
             schedule,
             move |schedule, memory, cancellation| {
@@ -56,7 +57,7 @@ struct MeasuredLayout {
     memory: Reservation,
 }
 
-/// How measuring a layout's metadata went: admitted, or short of room in the bulk class.
+/// How measuring a layout's metadata went: admitted, or short of room in its class.
 enum Measured {
     Admitted(MeasuredLayout),
     Short { needed: u64 },
@@ -163,8 +164,8 @@ fn measure(
     }))
 }
 
-/// The declared sections under their charge, or the charge they need when the bulk class has no
-/// room for it now.
+/// The declared sections under their charge, or the charge they need when its class has no room
+/// for it now.
 enum AdmittedSections {
     Admitted {
         sections: Vec<SectionLayout>,

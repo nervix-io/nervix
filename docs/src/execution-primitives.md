@@ -475,10 +475,25 @@ a charge of no bytes that is granted at once. A job whose memory its caller cann
 such as a compilation whose library keeps the code it generates or a storage job that streams what
 its caller already holds, takes the admission token instead (`Executor::reserve_admission`, one byte,
 `ADMISSION_TOKEN_BYTES`): the least charge that still waits in its class's order, which a charge of
-no bytes never does. An operation that holds several classes takes them in
-one order: state-read and restore metadata before bulk. Work an operation waits for on another
-task, such as a processor's checkpoint a backup cut asks for, runs before the operation takes its
-shares, so the operation never holds a share while that task waits for room of its own.
+no bytes never does.
+
+An operation that holds several classes takes them in one order: state-read and restore metadata
+before bulk, and before a bulk stream's receive window (`BulkWindow`) and stream slot, which an open
+stream holds until it ends. Two operations that took them in opposite orders could each hold what
+the other waits for. So no operation waits for state-read or restore metadata room while it holds
+bulk memory or an open bulk stream:
+
+- An operation that knows what it keeps of the earlier classes takes it first. A transferred
+  snapshot's install reads its state-read share from the container in place and takes it before it
+  charges the container, and a checkpoint fetch admits its payload before it opens the stream.
+- An operation that keeps memory across steps that take classes of their own keeps it in the class
+  it takes first. A state inspection keeps the census of a moving partition in state-read memory,
+  and admits it together with one share of that class for the steps that may need it
+  (`Executor::allowance_of`), so no step waits for the class while the operation holds part of it.
+
+Work an operation waits for on another task, such as a processor's checkpoint a backup cut asks for,
+runs before the operation takes its shares, so the operation never holds a share while that task
+waits for room of its own.
 
 ## Executor Admission And Draining
 

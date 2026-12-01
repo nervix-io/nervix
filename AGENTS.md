@@ -410,8 +410,9 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   (`Executor::within_allowance`) it draws every charge of that class from without waiting, and a
   synchronous job that outgrows its charge gives everything back and runs again under the charge it
   needs (`Executor::run_cpu_growing`). An operation that holds several classes takes them in one
-  order, state-read and restore metadata before bulk. Loss is reserved for cluster disruption
-  ([Planned operations cost backpressure, never
+  order, state-read and restore metadata before bulk and before it opens a bulk stream, and charges
+  what it keeps while a later step waits for memory to the class it takes first. Loss is reserved
+  for cluster disruption ([Planned operations cost backpressure, never
   data](#planned-operations-cost-backpressure-never-data)). `task::spawn_cpu` belongs to the
   executor's worker pools, `spawn_blocking` to its storage workers, and `block_in_place` to no file
   by default. An embedded engine's own parallelism (ONNX Runtime's threads, WASM parallel

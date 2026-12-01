@@ -36,9 +36,9 @@ use nervix_models::{
 use nervix_primitives::time::timeout;
 
 use super::inspection_pages::{
-    InspectionGrowth, add_counts, distinct_field, grow_inspection, inspection_owner,
-    inspection_refusal, owner_page_refusal, rendered_inspection, resume_position,
-    within_owner_page_shares,
+    InspectionGrowth, ReadAttempt, ReadMemory, add_counts, distinct_field, grow_inspection,
+    inspection_owner, inspection_refusal, owner_page_refusal, rendered_inspection, resume_position,
+    within_owner_page_shares, within_read_memory,
 };
 use crate::{
     application::{AppError, command_result::CommandResult, session_service::SessionServiceImpl},
@@ -619,16 +619,19 @@ pub(in crate::application) struct OwnerPage {
 }
 
 impl SessionServiceImpl {
+    /// The layout of `processor`'s sections. An inferencer's is charged to `class`, taken through
+    /// `executor`.
     async fn prepared_processor_layout(
         &self,
         executor: &nervix_execution::Executor,
+        class: nervix_execution::MemoryClass,
         schedule: ClusterSchedule,
         domain: &DomainName,
         processor: &NodeRef,
     ) -> Result<ProcessorLayout, StateInspectionRejection> {
         match processor.kind {
             ModelKind::Inferencer => {
-                inferencer::prepare(executor, schedule, domain, processor).await
+                inferencer::prepare(executor, class, schedule, domain, processor).await
             }
             ModelKind::Deduplicator | ModelKind::WindowProcessor => {
                 let charge = executor.charge_nothing(nervix_execution::MemoryClass::Bulk);
@@ -685,8 +688,11 @@ impl SessionServiceImpl {
         rendered_inspection(state, show.format)
     }
 
+    /// The plan of a read, whose layout the read keeps from one unit's page to the next: what it
+    /// keeps is charged to the state-read class, taken through `executor`.
     async fn processor_inspection_plan(
         &self,
+        executor: &nervix_execution::Executor,
         domain: &DomainName,
         show: &ShowProcessorState,
     ) -> Result<ProcessorInspectionPlan, StateInspectionRejection> {
@@ -694,7 +700,8 @@ impl SessionServiceImpl {
         let state = self.inner.consensus.current_runtime_state().await;
         let layout = self
             .prepared_processor_layout(
-                self.inner.runtime.inspection_executor(),
+                executor,
+                nervix_execution::MemoryClass::StateRead,
                 state.schedule,
                 domain,
                 &processor,
@@ -785,11 +792,32 @@ impl SessionServiceImpl {
         domain: &DomainName,
         show: &ShowProcessorState,
     ) -> Result<StateInspectionPage, StateInspectionRejection> {
-        let plan = self.processor_inspection_plan(domain, show).await?;
+        let executor = self.inner.runtime.inspection_executor();
+        within_read_memory(executor, |memory| {
+            self.read_processor_state(memory, domain, show)
+        })
+        .await
+    }
+
+    /// One attempt at a whole read, within `memory`.
+    async fn read_processor_state(
+        &self,
+        memory: ReadMemory,
+        domain: &DomainName,
+        show: &ShowProcessorState,
+    ) -> Result<ReadAttempt<StateInspectionPage>, StateInspectionRejection> {
+        let ReadMemory { pages, census } = memory;
+        let plan = self.processor_inspection_plan(&pages, domain, show).await?;
         let incarnations = self.live_node_incarnations().await;
-        let partitions = self
-            .capture_partition_inspection(&plan, &incarnations)
+        let captured = self
+            .capture_partition_inspection(&pages, census, &plan, &incarnations)
             .await?;
+        let partitions = match captured {
+            partition::CensusCapture::Captured(partitions) => partitions,
+            partition::CensusCapture::Short { needed } => {
+                return Ok(ReadAttempt::CensusShort { needed });
+            }
+        };
         let local = self.inner.consensus.local_node_id();
         let mut units = plan.layout.node.units.iter().collect::<Vec<_>>();
         units.sort_by_key(|(unit, _)| **unit);
@@ -834,7 +862,7 @@ impl SessionServiceImpl {
                 preferred_body_bytes: 0,
                 target: ClusterNodeIdentity::new(owner.clone(), incarnation),
             };
-            let page = self.processor_unit_page(request, &plan).await?;
+            let page = self.processor_unit_page(&pages, request, &plan).await?;
             if let Some(partitions) = &partitions {
                 partitions.validate(**unit, &page.descriptor.partition_catalog)?;
             }
@@ -919,25 +947,26 @@ impl SessionServiceImpl {
         } else {
             None
         };
-        Ok(StateInspectionPage {
+        Ok(ReadAttempt::Finished(StateInspectionPage {
             counts,
             unit_count: u64::try_from(units.len()).assured("a bounded unit count fits u64"),
             units: output,
             continuation,
             wasm_binding: None,
-        })
+        }))
     }
 
-    /// One unit's owner page: read here when this node owns the unit, otherwise received from the
-    /// owner through the bounded page operation.
+    /// One unit's owner page: read here when this node owns the unit, its charges taken through
+    /// `pages`, otherwise received from the owner through the bounded page operation.
     async fn processor_unit_page(
         &self,
+        pages: &nervix_execution::Executor,
         mut request: ReadProcessorStatePage,
         plan: &ProcessorInspectionPlan,
     ) -> Result<OwnerPage, StateInspectionRejection> {
         if request.target.node_id() == self.inner.consensus.local_node_id() {
             return self
-                .native_processor_state_page(request, PageReply::Local)
+                .native_processor_state_page(pages, request, PageReply::Local)
                 .await;
         }
         if request.max_rows != 0 {
@@ -1055,15 +1084,15 @@ impl SessionServiceImpl {
     }
 
     /// Reads one page of a local unit's processor state within the allowances it draws every
-    /// charge from ([`within_owner_page_shares`]), and projects its columns into the sections'
-    /// complete fields. `reply` says how the page reaches its reader.
-    pub(in crate::application) async fn native_processor_state_page(
+    /// charge from ([`within_owner_page_shares`]), taken through `executor`, and projects its
+    /// columns into the sections' complete fields. `reply` says how the page reaches its reader.
+    async fn native_processor_state_page(
         &self,
+        executor: &nervix_execution::Executor,
         request: ReadProcessorStatePage,
         reply: PageReply,
     ) -> Result<OwnerPage, StateInspectionRejection> {
         let request = &request;
-        let executor = self.inner.runtime.inspection_executor();
         let share = reply.initial_share(executor, request.max_rows, u64::from(request.max_bytes));
         let read = within_owner_page_shares(executor, share, |page_executor| async move {
             self.native_processor_state_page_with(&page_executor, request, reply)
@@ -1098,6 +1127,7 @@ impl SessionServiceImpl {
         let layout = self
             .prepared_processor_layout(
                 executor,
+                nervix_execution::MemoryClass::Bulk,
                 state.schedule,
                 &request.domain,
                 &request.processor,
@@ -1356,8 +1386,9 @@ impl SessionServiceImpl {
         request: ReadProcessorStatePage,
     ) -> Result<StateInspectionCounts, StateInspectionRejection> {
         if request.target.node_id() == self.inner.consensus.local_node_id() {
+            let executor = self.inner.runtime.inspection_executor();
             let page = self
-                .native_processor_state_page(request, PageReply::Local)
+                .native_processor_state_page(executor, request, PageReply::Local)
                 .await?;
             return Ok(page.descriptor.counts);
         }

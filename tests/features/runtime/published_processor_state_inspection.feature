@@ -354,3 +354,59 @@ Feature: Typed inspection of published deduplicator keys and window state
       | cluster_size |
       | 1            |
       | 3            |
+
+  @published_processor_state_inspection
+  Scenario Outline: A window read after a restart returns every window of a unit before their next batch
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (tenant STRING, seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge sealed-windows-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE WINDOW PROCESSOR retained FROM incoming
+        WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB
+        PARAMETRIZED BY by_tenant
+        TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq);
+      START;
+      """
+    And http payload is posted to node "node-1" with host "sealed-windows-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "sealed-windows-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "sealed-windows-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":3}
+      """
+    Given client "writer" is connected to node "node-1"
+    Then within "30s" client "writer" sees window "retained" hold 3 rows
+    # A restarted owner publishes each window's checkpoint, sealed as it was stored, until the
+    # branch's next batch. A read opens every one of them, and each takes restore metadata of its own
+    # while the read keeps the ones before it open.
+    When the cluster is restarted
+    Then within "60s" a client of every node sees window "retained" hold 3 rows
+    And the last processor state counts 3 rows in 2 branches
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
