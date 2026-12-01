@@ -30,7 +30,9 @@ use super::{
     composition::{
         BrokerLoop, ComposedUnit, IngestorComposition, NoClient, PacedLoop, PolledIngestor,
     },
-    connector::{IngestorStart, RuntimeIngestorHost, RuntimeIngestorHostSpec},
+    connector::{
+        IngestorStart, RuntimeIngestorHost, RuntimeIngestorHostSpec, cadence::IngestorRetryCadence,
+    },
 };
 
 /// The one field of the relay the fixture's ingestor feeds.
@@ -310,6 +312,7 @@ impl ComposingNode {
         let IngestorStart {
             instance,
             intake,
+            retry,
             connector_host,
             ..
         } = start;
@@ -349,6 +352,10 @@ impl ComposingNode {
                 ingestor.unit,
             ),
             intake,
+            retry: IngestorRetryCadence::new(
+                retry,
+                nervix_connector::RetryBackoffSettings::default(),
+            ),
             general_error_policy: GeneralErrorPolicy::Log,
             rate_limit: None,
             connector_host,

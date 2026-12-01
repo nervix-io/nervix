@@ -962,7 +962,6 @@ async fn a_flush_due_while_a_read_waits_happens_without_cancelling_the_read() {
     } = Fixture::new();
     host.flush_every = Some(Duration::from_millis(250));
     let unacknowledged = BrokerIngestorPolicy {
-        error_retry: nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
         unacknowledged_poll_batch: NonZeroUsize::MIN,
         acknowledgement: IngestorAckPolicy::None,
         retry: crate::runtime::reconnect_backoff::reconnect_policy(
