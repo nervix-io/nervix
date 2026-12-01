@@ -1,7 +1,9 @@
-//! The scenario-held failure of one ingestor and how often its task rechecks it.
+//! The scenario-held failure of one ingestor: an intake its task rechecks, or a peer that refuses
+//! every resume.
 //!
 //! Layer: test harness, outside the product layer order.
-//! - **Owns.** Holding an ingestor failed, clearing it, and the recheck cadence its task reads.
+//! - **Owns.** Holding an ingestor failed, clearing it, the recheck cadence its task reads, and what
+//!   the test peer answers a resume it refuses.
 //! - **Depends on.** Vocabulary ingestor identities and the shared test injector.
 //! - **Must not know.** Connector drivers, intake decisions, placement or metric storage.
 
@@ -28,18 +30,28 @@ use super::FaultInjection;
 #[derive(Clone, Copy, Debug)]
 pub(super) enum IngestorFault {
     Intake(Duration),
-    CredentialsRefused,
+    Resume(IngestorResumeFault),
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("the test peer refused the ingestor's credentials")]
-pub(crate) struct IngestorCredentialsRefused;
+/// What the test peer answers every resume of the ingestor it refuses.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub(crate) enum IngestorResumeFault {
+    #[error("the test peer refused the ingestor's credentials")]
+    CredentialsRefused,
+    #[error("the test peer refused the ingestor's connection")]
+    ConnectionRefused,
+}
 
-impl IngestorCredentialsRefused {
-    pub(crate) fn report(kind: IngestorEntityKind) -> Report<IngestorError> {
-        Report::new(Self).change_context(IngestorError::Misconfigured {
-            connector: kind.connector().keyword(),
-        })
+impl IngestorResumeFault {
+    /// The failure a resume of an ingestor of `kind` meets: an operator repairs refused
+    /// credentials, and a refused connection may be accepted at the next attempt.
+    pub(crate) fn report(self, kind: IngestorEntityKind) -> Report<IngestorError> {
+        let connector = kind.connector().keyword();
+        let context = match self {
+            Self::CredentialsRefused => IngestorError::Misconfigured { connector },
+            Self::ConnectionRefused => IngestorError::Resume { connector },
+        };
+        Report::new(self).change_context(context)
     }
 }
 
@@ -54,11 +66,19 @@ impl FaultInjection {
         );
     }
 
-    /// Refuses the ingestor's connection until the scenario clears the fault.
+    /// Refuses the ingestor's credentials at every resume until the scenario clears the fault.
     pub fn refuse_ingestor_credentials(&self, ingestor: &str) {
         self.inner.failed_ingestors.insert(
             ingestor.to_ascii_lowercase(),
-            IngestorFault::CredentialsRefused,
+            IngestorFault::Resume(IngestorResumeFault::CredentialsRefused),
+        );
+    }
+
+    /// Refuses the ingestor's connection at every resume until the scenario clears the fault.
+    pub fn refuse_ingestor_connection(&self, ingestor: &str) {
+        self.inner.failed_ingestors.insert(
+            ingestor.to_ascii_lowercase(),
+            IngestorFault::Resume(IngestorResumeFault::ConnectionRefused),
         );
     }
 
@@ -102,11 +122,16 @@ impl FaultInjection {
         }
     }
 
-    pub(crate) fn ingestor_credentials_refused(&self, ingestor: &IngestorName) -> bool {
-        matches!(
-            self.ingestor_fault(ingestor),
-            Some(IngestorFault::CredentialsRefused)
-        )
+    /// What the test peer answers the next resume of `ingestor`, absent while the scenario refuses
+    /// it nothing.
+    pub(crate) fn ingestor_resume_fault(
+        &self,
+        ingestor: &IngestorName,
+    ) -> Option<IngestorResumeFault> {
+        match self.ingestor_fault(ingestor) {
+            Some(IngestorFault::Resume(fault)) => Some(fault),
+            Some(IngestorFault::Intake(_)) | None => None,
+        }
     }
 
     #[cfg_attr(
