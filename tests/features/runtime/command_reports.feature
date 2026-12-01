@@ -440,3 +440,133 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       | cluster_size |
       | 1            |
       | 3            |
+
+  @command_reports_stop_partly_published_enforced
+  Scenario Outline: The report of an enforced STOP leaves out a record the destination took from a batch still on the wire on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers unscripted requests with "hold response until released"
+    And HTTP receiver "api" answers requests for "/events/acme/1" with "respond 200"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, id STRING );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge partly-enforced-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 600000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM outgoing
+        ATTACHED
+        TO api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    When http payload is posted to node "node-1" with host "partly-enforced-{{test_id}}.example.com" path "/events"
+      """
+      [{"tenant":"acme","id":"1"},{"tenant":"acme","id":"2"},{"tenant":"acme","id":"3"}]
+      """
+    # The destination took the first record, and the second one's publish is on the wire.
+    Then HTTP receiver "api" eventually receives at least 2 requests
+    When this Plexus command request with execution reference "enforcing-stop" is executed on the leader node
+      """
+      STOP ENFORCE AFTER 0s;
+      """
+    Then the typed stop report is
+      """
+      domain: {{domain}}
+      enforced by this command
+      emitter published: emitter_records_in_motion 2
+      emitter published: node_work_in_motion 1
+      emitter published: publish_on_the_wire 1
+      """
+    And the last command output contains
+      """
+      emitter 'published': steps and batches in hand (1), records still to publish (2), publishes on the wire (1)
+      """
+    And the typed stop report has a report of every node
+    And HTTP receiver "api" has captured exactly 2 requests
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @command_reports_stop_partly_published_completed
+  Scenario Outline: The report of a completed STOP leaves out a record the destination took from a batch its emitter retries on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers unscripted requests with "respond 503"
+    And HTTP receiver "api" answers requests for "/events/acme/1" with "respond 200"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, id STRING );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge partly-completed-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM outgoing
+        ATTACHED
+        TO api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    When http payload is posted to node "node-1" with host "partly-completed-{{test_id}}.example.com" path "/events"
+      """
+      [{"tenant":"acme","id":"1"},{"tenant":"acme","id":"2"},{"tenant":"acme","id":"3"}]
+      """
+    # The destination took the first record and refuses the second one, which the emitter retries
+    # with the third behind it.
+    Then HTTP receiver "api" eventually receives at least 3 requests
+    When this Plexus command request with execution reference "plain-stop" is executed on the leader node
+      """
+      STOP;
+      """
+    Then the typed stop report is
+      """
+      domain: {{domain}}
+      completed
+      emitter published: emitter_undelivered 2
+      """
+    And the last command output contains
+      """
+      emitter 'published': an emitter's undelivered records (2)
+      """
+    And the typed stop report has a report of every node
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

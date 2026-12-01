@@ -335,10 +335,7 @@ impl LocalDomainDrainSources for RuntimeDomainDrainSources<'_> {
         let mut buffered = 0;
         for messages in self.runtime.inner.emitter_buffers.iter() {
             if &messages.key().entity.domain == self.domain {
-                LocalDomainDrainStatus::tally(
-                    &mut buffered,
-                    messages.value().load(Ordering::Acquire),
-                );
+                LocalDomainDrainStatus::tally(&mut buffered, messages.value().held());
             }
         }
         buffered

@@ -1185,7 +1185,8 @@ pub trait RecordEmitter: EmitterLifecycle {
 pub trait HttpRequestEmitter: EmitterLifecycle {
     /// Sends `requests` in the order they are handed over and answers for each of them by its
     /// identity. A request the connector leaves unanswered stays with the host, which sends it
-    /// again unchanged.
+    /// again unchanged. The host hands over one request per publish, so it resolves a request's
+    /// record from the response before it sends the next one.
     async fn publish(
         &mut self,
         requests: Vec<EmitterHttpRequest>,

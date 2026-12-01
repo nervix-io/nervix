@@ -772,3 +772,83 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       | cluster_size |
       | 1            |
       | 3            |
+
+  @http_emitter_retries @http_emitter_response_acknowledgement
+  Scenario Outline: A response acknowledges its record while the next request of its flush still waits for its own on <cluster_size> nodes
+    Given Kafka is running
+    And HTTP receiver "api" is running
+    And HTTP receiver "api" answers unscripted requests with "hold response until released"
+    And HTTP receiver "api" answers requests for "/events/1" with "respond 200"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "http_answered_in_{{test_id}}" exists with 1 partitions
+    And Kafka topic "http_waiting_in_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA outbound_event (event_id STRING);
+      CREATE WIRE JSON SCHEMA outbound_event_wire MODE STRICT (event_id string);
+      CREATE WIRE JSON CODEC outbound_event_codec FROM WIRE SCHEMA outbound_event_wire TO SCHEMA outbound_event;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      };
+      CREATE KAFKA TOPIC INGESTOR answered_events
+        FROM kafka_main TOPIC 'http_answered_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'http_answered_group_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING outbound_event_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE KAFKA TOPIC INGESTOR waiting_events
+        FROM kafka_main TOPIC 'http_waiting_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'http_waiting_group_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING outbound_event_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 600000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM outgoing
+        ATTACHED
+        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
+        FLUSH EACH 10s MAX BATCH SIZE 1MiB
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    Then Kafka consumer group "http_answered_group_{{test_id}}" eventually has 1 consumers
+    And Kafka consumer group "http_waiting_group_{{test_id}}" eventually has 1 consumers
+    # Each record has a source of its own, and the emitter's cadence gathers both into one flush.
+    When Kafka message is published to topic "http_answered_in_{{test_id}}"
+      """
+      {"event_id":"1"}
+      """
+    Then within "60s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "outgoing" across physical nodes totals 1
+    When Kafka message is published to topic "http_waiting_in_{{test_id}}"
+      """
+      {"event_id":"2"}
+      """
+    Then HTTP receiver "api" eventually receives at least 2 requests
+    And HTTP receiver "api" request 1 is
+      """
+      POST /events/1
+      """
+    And HTTP receiver "api" request 2 is
+      """
+      POST /events/2
+      """
+    # The receiver holds the second response until it is released, so the flush is not finished
+    # while these steps observe the committed offsets.
+    And within "30s" Kafka consumer group "http_answered_group_{{test_id}}" next offset for topic "http_answered_in_{{test_id}}" partition 0 is "at least 1"
+    And within "2s" Kafka consumer group "http_waiting_group_{{test_id}}" next offset for topic "http_waiting_in_{{test_id}}" partition 0 is "below 1"
+    When HTTP receiver "api" releases its held responses with "respond 204"
+    Then within "30s" Kafka consumer group "http_waiting_group_{{test_id}}" next offset for topic "http_waiting_in_{{test_id}}" partition 0 is "at least 1"
+    And HTTP receiver "api" has captured exactly 2 requests
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

@@ -1034,8 +1034,8 @@ impl EmitterTaskState {
         }
     }
 
-    fn receives_input(&self, buffered_messages: usize) -> bool {
-        !self.retry.is_active() || buffered_messages == 0
+    fn receives_input(&self, held_messages: usize) -> bool {
+        !self.retry.is_active() || held_messages == 0
     }
 
     /// Finishes the emitter after the loop ended without a stop, by the deadline on the task's stop
@@ -1173,7 +1173,7 @@ struct EmitterTaskLoop<'a> {
     codec: Option<&'a Arc<CompiledCodec>>,
     input_metrics: &'a HashMap<RelayName, NodeInputMetricsHandle>,
     fault_injection: &'a ConfiguredFaultInjection,
-    buffered_messages: &'a AtomicUsize,
+    held_messages: &'a EmitterHeldMessages,
     work_cancel_rx: &'a mut watch::Receiver<bool>,
     shutdown_rx: &'a mut watch::Receiver<bool>,
     stop_rx: &'a mut watch::Receiver<Option<Instant>>,
@@ -1324,17 +1324,16 @@ impl EmitterTask {
             NodeUnitRef::new(NodeRef::new(ModelKind::Emitter, &emitter.name), unit),
         );
         let force_flush = runtime.force_flush_participant(domain, quiesce_counters.clone());
-        let emitter_buffer_count = runtime
+        let held_messages = runtime
             .inner
             .emitter_buffers
             .entry(DomainNodeUnitRef::new(
                 DomainNodeRef::node_in(domain.clone(), ModelKind::Emitter, emitter.name.clone()),
                 unit,
             ))
-            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+            .or_default()
             .clone();
-        let buffered_messages =
-            Arc::new(EmitterBufferedMessages::new(emitter_buffer_count.clone()));
+        let buffered_messages = Arc::new(EmitterBufferedMessages::new(held_messages.clone()));
         EmitterConnectorStarter::check_client_config(&plan)
             .change_context(EmitterStartError::ClientConfig)?;
         let input_collect_policy =
@@ -1524,7 +1523,7 @@ impl EmitterTask {
                 codec: codec.as_ref(),
                 input_metrics: &task_input_metrics,
                 fault_injection: &fault_injection,
-                buffered_messages: &emitter_buffer_count,
+                held_messages: &held_messages,
                 work_cancel_rx: &mut work_cancel_rx,
                 shutdown_rx: &mut shutdown_rx,
                 stop_rx: &mut stop_rx,
@@ -1631,9 +1630,7 @@ impl EmitterTaskLoop<'_> {
                 self.retention.wake(self.state.wake(self.context)),
                 self.state.retry.is_active(),
             );
-            let receive_input = self
-                .state
-                .receives_input(self.buffered_messages.load(Ordering::Acquire));
+            let receive_input = self.state.receives_input(self.held_messages.held());
             let work = match self.interaction.next_with_input(wake, receive_input).await {
                 Ok(work) => work,
                 // The emitter holds work whose cadence it cannot resolve, because the domain
@@ -1691,7 +1688,7 @@ impl EmitterTaskLoop<'_> {
                         clear_emitter_stop_signal(self.stop_signal, deadline);
                         continue;
                     }
-                    if self.buffered_messages.load(Ordering::Acquire) > 0
+                    if self.held_messages.held() > 0
                         && let Some(reason) = emitter_unavailable_reason(
                             &self.state.connector,
                             self.fault_injection,
@@ -1784,7 +1781,7 @@ impl EmitterTaskLoop<'_> {
                     }
                 }
                 RelayInteractionEvent::ForceFlush(completion) => {
-                    if self.buffered_messages.load(Ordering::Acquire) > 0
+                    if self.held_messages.held() > 0
                         && let Some(reason) = emitter_unavailable_reason(
                             &self.state.connector,
                             self.fault_injection,
@@ -1919,7 +1916,7 @@ impl EmitterTaskLoop<'_> {
                         ?reason,
                         "emitter relay interaction stopped"
                     );
-                    if self.buffered_messages.load(Ordering::Acquire) > 0
+                    if self.held_messages.held() > 0
                         && let Some(reason) = emitter_unavailable_reason(
                             &self.state.connector,
                             self.fault_injection,
