@@ -255,6 +255,9 @@ current connection, retry and deadline limits.
   Committed `http-header-fields` and `http-header-bytes` caps govern literal upgrade headers,
   including the canonical subprotocol offer, at admission and during parameter changes.
   Check the effective idle bound together with the ping cadence and the peer's inbound activity.
+  `DESCRIBE INGESTOR` shows a `401` or `403` to the upgrade, a failure of TLS and a Close with `1008`
+  as `misconfigured:`: correct the access, the client or what it sends first. Every other refusal,
+  Close or lost connection is its transient error. Read `Ingestors` → `WebSocket answers and outcomes`.
 - Every internal schema and every declared JSON, CBOR, or AVRO wire schema is non-empty; types and
   optionality match exactly. Declared wire formats are separate entity kinds even when their names
   coincide. They declare `MODE STRICT|LOOSE` after their names, and a mode-only change uses `ALTER

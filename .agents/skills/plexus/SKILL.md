@@ -23,7 +23,8 @@ header name once: a repeated literal name is refused when the statement is valid
 For outbound WebSockets, read the `WEBSOCKETS CONNECTION` section of Ingestors for literal upgrade
 headers, subprotocol offers, response-header reads, frame metadata and the closed client CONFIG key
 set, including idle deadlines after a delayed host handoff, the trust roots `tls_ca_file` adds to,
-peer Close diagnostics during signaling and how inspection redacts an endpoint. Offer
+peer Close diagnostics during signaling, which refusals and closes are shown as `misconfigured:` and
+how inspection redacts an endpoint. Offer
 subprotocols only through `HEADERS { 'sec-websocket-protocol' = '...' }`, and expect the peer to
 select one of them: any other answer fails the connection.
 For ClickHouse HTTP connection tuning, client certificates, compression and which insert failures

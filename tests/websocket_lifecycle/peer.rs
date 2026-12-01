@@ -4,9 +4,10 @@
 //! - **Owns.** Listening connections, bounded events, opening cancellation, public connection
 //!   confirmation, payload release, graceful-close observations, a first message above the
 //!   client's limit, a first signaling handshake refused or left unanswered, a signaling handshake
-//!   answered on every connection, how an unread connection ended and the messages the client wrote
-//!   before it, measured reconnect instants, scripted subprotocol answers and measured client ping
-//!   arrivals.
+//!   answered on every connection, upgrades refused with one HTTP status and connections closed
+//!   with one status until the client is let in, how an unread connection ended and the messages
+//!   the client wrote before it, measured reconnect instants, scripted subprotocol answers and
+//!   measured client ping arrivals.
 //! - **Depends on.** Execution primitives, I/O errors and the WebSocket protocol.
 //! - **Must not know.** Scenario state, connector internals or runtime ownership handles.
 
@@ -30,7 +31,7 @@ use tokio_tungstenite::{
         Error as WebsocketError, Message,
         error::ProtocolError,
         handshake::server::{ErrorResponse, Request, Response},
-        http::HeaderValue,
+        http::{HeaderValue, StatusCode},
         protocol::{CloseFrame, Role, frame::coding::CloseCode},
     },
 };
@@ -137,6 +138,84 @@ async fn answer_signaling(mut socket: WebSocketStream<TcpStream>) -> io::Result<
     Ok(())
 }
 
+/// Answers an opening upgrade with `status`. A client that gives up before the answer arrives ends
+/// without a failure.
+async fn refuse_upgrade(stream: TcpStream, status: StatusCode) -> io::Result<()> {
+    #[expect(
+        clippy::result_large_err,
+        reason = "tungstenite requires an unboxed HTTP rejection response in its handshake \
+                  callback"
+    )]
+    let refuse = |_: &Request, _: Response| -> Result<Response, ErrorResponse> {
+        let mut answer = ErrorResponse::new(Some("refused by the fixture".to_string()));
+        *answer.status_mut() = status;
+        Err(answer)
+    };
+    match tokio_tungstenite::accept_hdr_async(stream, refuse).await {
+        // The answer was written: a refusal is how the driver ends this opening.
+        Err(WebsocketError::Http(_)) => Ok(()),
+        Err(WebsocketError::Protocol(ProtocolError::HandshakeIncomplete)) => Ok(()),
+        Err(error) => opening_failure(error).map(|_cancelled| ()),
+        Ok(_) => Err(io::Error::other("the refused upgrade was accepted")),
+    }
+}
+
+/// Accepts an opening upgrade, closes the connection with `close` and waits for the client to
+/// answer or end it. Whether the peer goes on reporting is returned.
+async fn end_accepted(
+    stream: TcpStream,
+    close: CloseFrame<'static>,
+    events: &mpsc::Sender<PeerEvent>,
+) -> io::Result<bool> {
+    let mut socket = match tokio_tungstenite::accept_async(stream).await {
+        Ok(socket) => socket,
+        Err(WebsocketError::Protocol(ProtocolError::HandshakeIncomplete)) => return Ok(true),
+        Err(error) => return opening_failure(error).map(|_cancelled| true),
+    };
+    if !report(events, PeerEvent::Connected(Instant::now())) {
+        return Ok(false);
+    }
+    let at = Instant::now();
+    socket.close(Some(close)).await.map_err(io::Error::other)?;
+    if !report(events, PeerEvent::SentClose(at)) {
+        return Ok(false);
+    }
+    // The client can acknowledge the Close or end TCP. The next connection is timed from the Close.
+    match timeout(PEER_WAIT, socket.next()).await {
+        Ok(_) => Ok(true),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+/// Serves one connection the peer lets in: one payload, then frames until the client closes it.
+/// Whether the peer goes on reporting is returned.
+async fn serve_let_in(stream: TcpStream, events: &mpsc::Sender<PeerEvent>) -> io::Result<bool> {
+    let mut socket = match tokio_tungstenite::accept_async(stream).await {
+        Ok(socket) => socket,
+        Err(WebsocketError::Protocol(ProtocolError::HandshakeIncomplete)) => return Ok(true),
+        Err(error) => return opening_failure(error).map(|_cancelled| true),
+    };
+    if !report(events, PeerEvent::Connected(Instant::now())) {
+        return Ok(false);
+    }
+    socket
+        .send(Message::Text("{\"user_id\":42}".into()))
+        .await
+        .map_err(io::Error::other)?;
+    while let Some(message) = socket.next().await {
+        nervix_primitives::task::consume_budget().await;
+        match message {
+            Ok(Message::Close(_)) => {
+                reply_to_close(&mut socket).await?;
+                return Ok(report(events, PeerEvent::ReceivedClose));
+            }
+            Ok(_) => socket.flush().await.map_err(io::Error::other)?,
+            Err(error) => return opening_failure(error).map(|_cancelled| true),
+        }
+    }
+    Ok(report(events, PeerEvent::Ended))
+}
+
 pub(crate) struct WebsocketPeer {
     events: mpsc::Receiver<PeerEvent>,
     payload: Option<oneshot::Sender<()>>,
@@ -147,6 +226,9 @@ pub(super) enum PeerEvent {
     OpeningCancelled,
     Connected(Instant),
     SentClose(Instant),
+    /// The peer answered an opening upgrade with its scripted refusal. The instant is taken before
+    /// the answer is written, so the client cannot have read the answer earlier.
+    RefusedUpgrade(Instant),
     ReceivedClose,
     TransportFailure(tokio_tungstenite::tungstenite::Error),
     Ended,
@@ -245,6 +327,14 @@ pub(crate) enum FirstHandshake {
     Stalled,
     /// Starts the closing handshake with a policy refusal and retains the exact reply.
     Closed,
+}
+
+/// What an ending peer does with every connection until it lets the client in.
+pub(crate) enum ScriptedEnding {
+    /// Answers the opening upgrade with this HTTP status.
+    RefuseUpgrade(StatusCode),
+    /// Accepts the opening upgrade and closes the connection with this frame.
+    Close(CloseFrame<'static>),
 }
 
 /// What a subprotocol peer answers to the `sec-websocket-protocol` offer of every opening upgrade.
@@ -833,6 +923,50 @@ impl WebsocketPeer {
         Self {
             events,
             payload: None,
+            task: AbortOnDropHandle::new(task),
+        }
+    }
+
+    /// Ends every connection as `ending` scripts until [`Self::send_payload`] lets the client in, and
+    /// reports the instant of each ending: the one before it answers an upgrade with its refusal, or
+    /// the one before it sends its Close. The connection that is let in gets one payload, is read
+    /// until the client closes it and reported, and the peer then keeps letting the client in.
+    pub(crate) fn ending(listener: TcpListener, ending: ScriptedEnding) -> Self {
+        let (events_tx, events) = mpsc::channel(64);
+        let (payload_tx, mut let_in) = oneshot::channel();
+        let task = nervix_primitives::task::spawn(async move {
+            let mut ends_connections = true;
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let (stream, _) = listener.accept().await?;
+                if ends_connections && let_in.try_recv().is_ok() {
+                    ends_connections = false;
+                }
+                if !ends_connections {
+                    if !serve_let_in(stream, &events_tx).await? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                match &ending {
+                    ScriptedEnding::RefuseUpgrade(status) => {
+                        let at = Instant::now();
+                        refuse_upgrade(stream, *status).await?;
+                        if !report(&events_tx, PeerEvent::RefusedUpgrade(at)) {
+                            return Ok(());
+                        }
+                    }
+                    ScriptedEnding::Close(close) => {
+                        if !end_accepted(stream, close.clone(), &events_tx).await? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            events,
+            payload: Some(payload_tx),
             task: AbortOnDropHandle::new(task),
         }
     }

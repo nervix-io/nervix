@@ -3,9 +3,10 @@
 //! Layer: test harness.
 //! - **Owns.** Cancelled openings, replacement payload delivery, established-reset assertions,
 //!   scripted subprotocol answers, a signaling handshake answered on every connection, ping reports
-//!   ordered around a held signaling handshake, how a silent, oversized-message or failed-handshake
-//!   peer reads the ending of the connection it never read and of its replacement, and what a peer
-//!   that never reads reports the client wrote on each connection.
+//!   ordered around a held signaling handshake, upgrades refused and connections closed until the
+//!   client is let in, how a silent, oversized-message or failed-handshake peer reads the ending of
+//!   the connection it never read and of its replacement, and what a peer that never reads reports
+//!   the client wrote on each connection.
 //! - **Depends on.** The shared WebSocket peer, execution primitives and the public protocol.
 //! - **Must not know.** Scenario state, connector internals or runtime ownership handles.
 
@@ -28,12 +29,14 @@ use tokio_tungstenite::{
         client::IntoClientRequest as _,
         error::{ProtocolError, SubProtocolError},
         handshake::client::Request,
+        http::StatusCode,
         protocol::{CloseFrame, frame::coding::CloseCode},
     },
 };
 
 use crate::websocket_peer::{
-    FirstHandshake, PEER_WAIT, PeerEvent, SubprotocolAnswer, UnreadEnding, WebsocketPeer,
+    FirstHandshake, PEER_WAIT, PeerEvent, ScriptedEnding, SubprotocolAnswer, UnreadEnding,
+    WebsocketPeer,
 };
 
 async fn connect(address: SocketAddr) -> WebSocketStream<TcpStream> {
@@ -683,6 +686,100 @@ async fn an_unread_connections_peer_reports_what_the_client_wrote_on_every_conne
             matches!(connection.ending, UnreadEnding::WithoutClose),
             "a connection ended without a Close is reported as such"
         );
+    })
+    .await
+    .assured("the fixture qualifies within its existing budget");
+}
+
+/// Opens one connection to the ending peer at `address`, with the driver's outcome of its upgrade.
+async fn open_to_ending_peer(
+    address: SocketAddr,
+) -> Result<WebSocketStream<TcpStream>, WebsocketError> {
+    let stream = TcpStream::connect(address)
+        .await
+        .assured("the client reaches the listening fixture");
+    let request = format!("ws://{address}/events")
+        .into_client_request()
+        .assured("the bound fixture publishes a WebSocket endpoint");
+    match tokio_tungstenite::client_async(request, stream).await {
+        Ok((socket, _response)) => Ok(socket),
+        Err(error) => Err(error),
+    }
+}
+
+#[nervix_primitives::test]
+async fn an_ending_peer_refuses_every_upgrade_until_it_lets_the_client_in() {
+    timeout(PEER_WAIT, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .assured("the fixture binds");
+        let address = listener.local_addr().assured("the listener has an address");
+        let mut peer = WebsocketPeer::ending(
+            listener,
+            ScriptedEnding::RefuseUpgrade(StatusCode::FORBIDDEN),
+        );
+        for _ in 0..2 {
+            let refused = open_to_ending_peer(address).await;
+            let Err(WebsocketError::Http(response)) = refused else {
+                panic!("the fixture answers the upgrade with its status, not {refused:?}");
+            };
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(matches!(peer.next().await, PeerEvent::RefusedUpgrade(_)));
+        }
+        peer.send_payload();
+        let mut socket = open_to_ending_peer(address)
+            .await
+            .assured("the peer lets the next connection in");
+        assert_eq!(receive_text(&mut socket).await, "{\"user_id\":42}");
+        assert!(matches!(peer.next().await, PeerEvent::Connected(_)));
+        socket.close(None).await.assured("the client closes");
+        assert!(matches!(peer.next().await, PeerEvent::ReceivedClose));
+        peer.stop().await;
+    })
+    .await
+    .assured("the fixture qualifies within its existing budget");
+}
+
+#[nervix_primitives::test]
+async fn an_ending_peer_closes_every_connection_until_it_lets_the_client_in() {
+    timeout(PEER_WAIT, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .assured("the fixture binds");
+        let address = listener.local_addr().assured("the listener has an address");
+        let mut peer = WebsocketPeer::ending(
+            listener,
+            ScriptedEnding::Close(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "not allowed here".into(),
+            }),
+        );
+        for _ in 0..2 {
+            let mut ended = open_to_ending_peer(address)
+                .await
+                .assured("the peer accepts the upgrade before it closes");
+            let close = ended
+                .next()
+                .await
+                .assured("the peer sends its Close")
+                .assured("the Close is a valid frame");
+            let Message::Close(Some(frame)) = close else {
+                panic!("the peer closes with its scripted status, not {close:?}");
+            };
+            assert_eq!(frame.code, CloseCode::Policy);
+            assert_eq!(frame.reason, "not allowed here");
+            assert!(matches!(peer.next().await, PeerEvent::Connected(_)));
+            assert!(matches!(peer.next().await, PeerEvent::SentClose(_)));
+            drop(ended);
+        }
+        peer.send_payload();
+        let mut socket = open_to_ending_peer(address)
+            .await
+            .assured("the peer lets the next connection in");
+        assert_eq!(receive_text(&mut socket).await, "{\"user_id\":42}");
+        assert!(matches!(peer.next().await, PeerEvent::Connected(_)));
+        drop(socket);
+        peer.stop().await;
     })
     .await
     .assured("the fixture qualifies within its existing budget");

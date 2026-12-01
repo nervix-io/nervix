@@ -4253,8 +4253,10 @@ scheduled, so a capped hint reads shorter there.
   successive answers within that budget.
   TLS verifies the configured name, and a WebSocket upgrade retains its original URL authority,
   path and query. The ingestor host cancels a pending resume when shutdown or quiesce changes its
-  lifecycle state. DNS and connection failures remain infrastructure outcomes for the host to retry;
-  a resolved address alone never completes a Syslog record or an input acknowledgement.
+  lifecycle state. DNS and connection failures remain infrastructure outcomes for the host to retry,
+  except that a WebSocket client's [declared outcomes](#failure-and-observation) make some of its
+  server's answers misconfigurations; a resolved address alone never completes a Syslog record or an
+  input acknowledgement.
 - **WebSocket client ingestor.** The WebSocket connector crate supplies the outbound
   `WEBSOCKETS CONNECTION` ingestor through `IngestorConnector` and `BrokerIngestorConnector`. It has
   no emitter or listening endpoint. Its plan carries resolved client configuration and validated
@@ -4304,7 +4306,23 @@ scheduled, so a capped hint reads shorter there.
   a malformed offer prints a subprotocol, since an offer can carry a credential. Every other failed
   connection, TLS handshake or upgrade, an answer other than `101` and an opening response beyond
   the transport's fixed header-count and head-size limits included, gives way to the next resolved
-  address within the same budget; the declaration states those limits as driver limits. Client pings begin after
+  address within the same budget; the declaration states those limits as driver limits.
+
+  The `opening` module keeps why each address attempt failed as a typed `AttemptFailure` that names
+  the address: an HTTP status other than `101`, a failure of TLS, a transport failure or the attempt's
+  share of the deadline. The `outcomes` module reads the answer of a refused upgrade, a failed TLS
+  session and a peer's Close against the outcomes the entity declares: `401`, `403`, a failure of
+  TLS and the close code `1008` are misconfigurations, `1011`, `1012` and `1013` are transient, and an
+  answer the entity declares nothing for is transient. rustls's failure inside the driver's I/O error is
+  a failure of TLS, whether the handshake reports it or the first read of a server that refuses the
+  client's identity, and an I/O error without one is the network's. Where no address opens the
+  connection, an attempt whose answer is a misconfiguration decides the failure over the others;
+  otherwise an opening that ran out of `connect_timeout_ms` keeps its deadline, and any other the last
+  attempt, with the remaining attempts attached. A resume it ends is
+  `IngestorError::Misconfigured` or `IngestorError::Resume`. A peer's Close during signaling or after
+  readiness ends that resume or read beneath the declared outcome of its code, with the code and
+  reason as the typed cause. A message a signaling protocol's `FAIL JAQ` guard rejects is what the
+  protocol declares, no answer of the transport, and stays a resume failure. Client pings begin after
   signaling at the configured cadence, with the close handshake's existing one-second budget
   declared once in the vocabulary and shared by both transport operations, and continue alongside
   data reads. Protocol control frames remain transport concerns.
@@ -4471,7 +4489,8 @@ affected work.
 An entity declares the outcomes of its outside system's answers as `ExternalOutcomeDeclaration`
 rows: an emitter in its external-code declaration, beside the code space `error.external_code`
 reads, and an ingestor as its `EXTERNAL_OUTCOMES`. A row maps a numeric status, a named code such as
-SQLSTATE or a Prometheus `errorType`, or identified text where a driver provides only text, as AMQP
+SQLSTATE or a Prometheus `errorType`, the name an entity gives a failure that carries no code, such
+as a WebSocket client's `TLS failure`, or identified text where a driver provides only text, as AMQP
 does for a message above RabbitMQ's `max_message_size`. The capability matrix projects these
 mappings as `External outcomes`. The connector classifies the answer where it still has the
 transport type. Runtime scheduling, inspection and metrics consume that typed classification.

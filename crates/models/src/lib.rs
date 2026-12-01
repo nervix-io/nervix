@@ -270,7 +270,7 @@ pub use connector::{
     SyslogIngestorEntity, SyslogListenerClient, SyslogListenerIngestor,
     SyslogListenerIngestorAlteration, SyslogListenerIngestorChange, SyslogListenerTls,
     SyslogListenerTransport, UnmetDeliveryRequirement, UnmetPublishingRequirement,
-    WEBSOCKETS_CONTROL_FRAME_BUDGET, WaitBound, WebsocketsClientConfig,
+    WEBSOCKETS_CONTROL_FRAME_BUDGET, WEBSOCKETS_TLS_FAILURE, WaitBound, WebsocketsClientConfig,
     WebsocketsClientConfigError, WebsocketsConfigEntry, WebsocketsConnectionIngestor,
     WebsocketsConnectionIngestorChange, WebsocketsEndpointIngestor,
     WebsocketsEndpointIngestorChange, WebsocketsFrameType, WebsocketsIngestMode,
