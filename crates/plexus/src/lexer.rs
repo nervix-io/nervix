@@ -171,6 +171,7 @@ pub enum Identifier {
     Clock,
     Transaction,
     Transactions,
+    Operations,
     Operation,
     Placement,
     Placements,

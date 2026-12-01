@@ -2377,6 +2377,10 @@ impl SessionServiceImpl {
             Statement::StartDomain(_) => command_error(
                 "START runs only as an admitted command under its execution reference".to_string(),
             ),
+            Statement::ResolveOperation(resolve) => command_error(format!(
+                "{} runs only as an admitted command under its execution reference",
+                resolve.resolution.keyword()
+            )),
             Statement::StopDomain(_) => command_error(
                 "STOP runs only as an admitted command under its execution reference".to_string(),
             ),
@@ -2691,6 +2695,7 @@ impl SessionServiceImpl {
             Statement::ShowNodes(show) => self.show_nodes(show).await,
             Statement::DescribeLicense(_) => self.describe_license().await,
             Statement::ShowTransactions(_) => self.show_transactions().await,
+            Statement::ShowOperations(_) => self.show_operations().await,
             Statement::DescribeTransaction(describe) => {
                 self.describe_transaction(describe, query, session).await
             }

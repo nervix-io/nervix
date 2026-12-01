@@ -29,6 +29,29 @@ use crate::{
 };
 
 impl WireValues<'_> {
+    /// The requests a domain record lists: every kind, named and unnamed, or none.
+    pub(super) fn waiting_operations(&mut self) -> Vec<crate::WaitingOperation> {
+        let mut waiting = Vec::new();
+        for kind in crate::operation::ALL_WAITING_OPERATION_KINDS {
+            if self.arbitrary.entropy().flag() {
+                continue;
+            }
+            let id = if self.arbitrary.entropy().flag() {
+                Some(self.arbitrary.execution_reference())
+            } else {
+                None
+            };
+            waiting.push(crate::WaitingOperation {
+                id,
+                kind: *kind,
+                since: nervix_models::Timestamp::from_unix_nanos(
+                    self.arbitrary.entropy().any_i64(),
+                ),
+            });
+        }
+        waiting
+    }
+
     pub(super) fn reply_bodies(&mut self) -> Vec<ReplyBody> {
         let mut bodies = Vec::new();
         for disposition in command_dispositions() {
@@ -159,6 +182,7 @@ impl WireValues<'_> {
                 DomainPace::Unpaced
             };
             domains.push(DomainInfo {
+                waiting: self.waiting_operations(),
                 start_version: self.arbitrary.entropy().any_u64(),
                 status: status.clone(),
                 domain: self.arbitrary.name(),
@@ -340,6 +364,7 @@ pub(super) fn check(bytes: &[u8]) -> BTreeSet<wire::ReplyBody> {
         // exactly that request and never as a reply.
         let progress = crate::RequestProgress {
             request_id: original.request_id,
+            waiting: values.waiting_operations().into_iter().next(),
         };
         let frame = progress
             .encode(&SessionLimits::DEFAULT)

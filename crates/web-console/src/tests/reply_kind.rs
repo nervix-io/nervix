@@ -192,6 +192,7 @@ fn reply_of(kind: ReplyBodyKind, answering: &ClientRequest) -> ReplyBody {
         ReplyBodyKind::Choice => ready_choice_reply(),
         ReplyBodyKind::DomainList => ReplyBody::DomainList(DomainList {
             domains: vec![DomainInfo {
+                waiting: Vec::new(),
                 start_version: 1,
                 domain: domain_name("demo"),
                 status: DomainStatus::Running,

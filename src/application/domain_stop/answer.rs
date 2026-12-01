@@ -7,10 +7,12 @@
 //! - **Depends on.** The stop report, the committed stop records and the owner's waits.
 //! - **Must not know.** How the stop drained, or the session protocol's encoding.
 
+use nervix_consensus::StopRequestWithdrawal;
 use nervix_interconnect::domain_stop::StopWaitEntry;
 use nervix_models::{
-    DomainName, DomainStopCause, DomainStopReport, DomainStopping, NodeRef, NodeStopReport,
-    StopCutReason, StopCuts, StopEnding, StopReport, StopRequestId,
+    CommandExecutionReference, DomainName, DomainStopCause, DomainStopReport, DomainStopping,
+    NodeRef, NodeStopReport, StopCutReason, StopCuts, StopEnding, StopReport, StopRequestId,
+    WaitLimit,
 };
 
 use super::{NodeStopWaits, StopWaits};
@@ -129,11 +131,14 @@ pub(in crate::application) fn ending_text(
 }
 
 /// The answer of request `own`, whose stop ended as `report` tells.
-pub(in crate::application) fn stopped_answer(report: &StopReport, own: &StopRequestId) -> String {
+pub(in crate::application) fn stopped_answer(
+    report: &StopReport,
+    own: Option<&StopRequestId>,
+) -> String {
     format!(
         "stopped domain '{}': {}",
         report.domain.as_str(),
-        ending_text(&report.ending, Some(&report.teardown), Some(own))
+        ending_text(&report.ending, Some(&report.teardown), own)
     )
 }
 
@@ -180,21 +185,65 @@ pub(in crate::application) fn held_text(waits: &StopWaits) -> Option<String> {
     (!nodes.is_empty()).then(|| nodes.join("; "))
 }
 
-/// The answer of a request whose `CANCEL` withdrew it.
+/// The answer of a request that `withdrawal` withdrew.
 pub(in crate::application) fn cancelled_answer(
     domain: &DomainName,
-    after: std::time::Duration,
+    withdrawal: &StopRequestWithdrawal,
+    limit: Option<WaitLimit>,
     waits: Option<&StopWaits>,
 ) -> String {
+    let how = match (withdrawal, limit) {
+        (StopRequestWithdrawal::Command(command), _) => {
+            format!("by the CANCEL requested as '{command}'")
+        }
+        (StopRequestWithdrawal::Clause, Some(limit)) => {
+            format!("after {}", humantime::format_duration(limit.after()))
+        }
+        (StopRequestWithdrawal::Clause, None) => "by its clause".to_string(),
+    };
     let waiting = match waits {
         Some(waits) => waits_text(waits),
         None => "the work in motion".to_string(),
     };
     format!(
-        "the stop of domain '{}' was cancelled after {}: the request was withdrawn while the stop \
+        "the stop of domain '{}' was cancelled {how}: the request was withdrawn while the stop \
          was waiting for {waiting}",
         domain.as_str(),
-        humantime::format_duration(after)
+    )
+}
+
+/// The answer of the `CANCEL` that withdrew `request`, whose stop goes on for `remaining`.
+pub(in crate::application) fn cancel_answer(
+    domain: &DomainName,
+    request: &CommandExecutionReference,
+    remaining: &[StopRequestId],
+) -> String {
+    if remaining.is_empty() {
+        return format!(
+            "cancelled STOP '{request}': the stop of domain '{}' is called off and the domain \
+             runs on",
+            domain.as_str()
+        );
+    }
+    let mut others = Vec::with_capacity(remaining.len());
+    for other in remaining {
+        others.push(requester_text(other, None));
+    }
+    format!(
+        "cancelled STOP '{request}': domain '{}' keeps stopping for {}",
+        domain.as_str(),
+        others.join(", ")
+    )
+}
+
+/// The answer of the `ENFORCE` that ended the stop that held `request`.
+pub(in crate::application) fn enforce_answer(
+    report: &StopReport,
+    request: &CommandExecutionReference,
+) -> String {
+    format!(
+        "enforced STOP '{request}': {}",
+        stopped_answer(report, None)
     )
 }
 
@@ -209,7 +258,11 @@ pub(in crate::application) fn requests_text(stopping: &DomainStopping) -> String
             Some(limit) => format!(" {limit}"),
             None => String::new(),
         };
-        requests.push(format!("'{}'{clause}", reference.as_str()));
+        requests.push(format!(
+            "'{}'{clause} since {}",
+            reference.as_str(),
+            request.requested_at.as_datetime().to_rfc3339()
+        ));
     }
     requests.join(", ")
 }

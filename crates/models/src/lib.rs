@@ -69,6 +69,7 @@ mod node_selector;
 mod parametrizer_partitions;
 pub use node_selector::{NODE_SCOPE, NODE_TAG_FUNCTION, NodeSelectorField};
 mod node_ref;
+mod operation;
 mod partition_epoch;
 mod partition_topology;
 mod password_credential;
@@ -370,6 +371,9 @@ pub use node_record::{
     OnnxRuntimeDetection, PropertyText, PropertyValueError, TagKey, TagValue, UndetectedReason,
 };
 pub use node_ref::{DomainNodeRef, NodeRef};
+pub use operation::{
+    OperationResolution, ResolveOperation, ShowOperations, WaitingOperation, WaitingOperationKind,
+};
 pub use parametrizer_partitions::{ParametrizerPartitions, ResolvedParametrizerPartitions};
 pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
 pub use partition_topology::{
