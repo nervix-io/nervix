@@ -92,10 +92,16 @@ struct StopViewEntries {
 }
 
 impl StopViewEntries {
+    /// Counts `items` more of `kind`, and lists nothing for none.
     fn add(&mut self, entity: Option<NodeRef>, kind: StopWaitKind, items: u64) {
-        if items == 0 {
-            return;
+        if items != 0 {
+            self.list(entity, kind, items);
         }
+    }
+
+    /// Lists `kind` with `items` more even when that leaves it counting none, because its entry
+    /// alone says that the entity is not at rest.
+    fn list(&mut self, entity: Option<NodeRef>, kind: StopWaitKind, items: u64) {
         let total = self.entries.entry((entity, kind)).or_insert(0);
         *total = total
             .checked_add(items)
@@ -331,8 +337,13 @@ impl Runtime {
         }
     }
 
-    /// Each emitter's publish on the wire, and the records it buffers: held while a retry holds
-    /// them, and in motion while its next flush publishes them.
+    /// Each emitter's publish on the wire, and the records it holds that are neither delivered nor
+    /// rejected: held while a retry holds them, and in motion while its next flush publishes them.
+    ///
+    /// A record its connector confirmed leaves the count before the rest of its batch does. The
+    /// emitter is still in motion until it finished that batch, so its entry stays until then,
+    /// however few records are left to count: no drain sees it at rest before. What a retry holds
+    /// is no motion, so a retry that holds no such record has nothing to report.
     fn observe_stopping_emitters(&self, domain: &DomainName, view: &mut StopViewEntries) {
         for waits in self.inner.emitter_confirmation_waits.iter() {
             if &waits.key().entity.domain == domain {
@@ -354,16 +365,14 @@ impl Runtime {
                     .is_some_and(|failure| failure.retry.is_some()),
                 None => false,
             };
-            let kind = if retrying {
-                StopWaitKind::EmitterRetry
-            } else {
-                StopWaitKind::EmitterBuffer
-            };
-            view.add(
-                Some(entity_of(&messages.key().entity)),
-                kind,
-                count(messages.value().load(Ordering::Acquire)),
-            );
+            let entity = Some(entity_of(&messages.key().entity));
+            let held = messages.value().held();
+            let undelivered = count(messages.value().undelivered());
+            if retrying {
+                view.add(entity, StopWaitKind::EmitterRetry, undelivered);
+            } else if held != 0 {
+                view.list(entity, StopWaitKind::EmitterBuffer, undelivered);
+            }
         }
     }
 

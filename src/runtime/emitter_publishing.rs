@@ -297,7 +297,8 @@ impl EmitterPublishFailure {
 ///
 /// The composition root pairs every connector with what the host prepares its input with, so the
 /// task neither names an emitter crate nor learns which contract an emitter implements. The task makes one
-/// call per flush, and the connector receives one virtual call per batch, never one per row.
+/// call per flush, and the connector receives one virtual call per batch, never one per row, except
+/// an HTTP emitter's, which receives one per request, since each is an exchange of its own.
 #[async_trait]
 #[cfg_attr(
     nervix_lint,

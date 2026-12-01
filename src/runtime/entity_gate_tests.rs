@@ -19,7 +19,7 @@ use nervix_models::{
 use nervix_primitives::{
     sync::{
         Arc, StdArc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         watch,
     },
     time::Instant,
@@ -158,7 +158,10 @@ fn domain_drain_status_reports_structured_emitter_publishing_state() {
                 ModelKind::Emitter,
                 emitter.clone(),
             )),
-            Arc::new(AtomicUsize::new(pending_messages)),
+            Arc::new(EmitterHeldMessages::counting(
+                pending_messages,
+                pending_messages,
+            )),
         );
     }
 

@@ -2938,7 +2938,9 @@ normalized on the client's origin, the application headers after case-insensitiv
 the exact body bytes the codec produced or no body at all. The host evaluates `VALUES` once per
 batch and excludes rows with mapping errors before calling a row emitter or a row request emitter. It
 retains the ACKs of the source rows every record, mapped row or request carries, so no runtime ACK
-map enters the connector. Each publish is one call per write, never a virtual call per row.
+map enters the connector. Each publish is one call per write, never a virtual call per row. An HTTP
+request emitter's write is one request: the host resolves its record from the response before it
+hands over the next request.
 
 The host compiles a row or row request emitter's `VALUES` projection before opening that emitter. A failed VM
 inference or compilation retains its typed VM report beneath a `MappedValuesError` that names the
@@ -3055,18 +3057,20 @@ exactly one request or refused, every request must carry a row, and every member
 members of the requests before it in source order, so the retained requests are sent in the order
 the connector prepared them. A preparation that breaks any of these fails the attempt without a
 retry and retains nothing, because the same connector would prepare the same rows the same way
-again. The host
-applies the answers to the corresponding ACK roots and error arms. The emitter task owns its buffer,
-maximum batch size, flush cadence, the commit cadence of the rows a staging emitter holds, retry
-schedule, fault injection, stop deadline, and metrics. The connector owns the external
-operation and its completion point. A receiver's back-off hint, which a connector attaches to a
-transient failure as described in [Back-off hints](#back-off-hints), can extend, but cannot
-shorten, the host's retry backoff, and extends it only up to the retry policy's `MAX`; the backoff
-sequence advances as it would without it. A connector's own `EmitterResume::Waiting` delay is no
-hint: it bounds the next attempt from below whatever `MAX` says, and one whose end the host's
-monotonic clock cannot represent leaves the backoff alone. Every emitter retains its instance across
-transient failures; lifecycle recovery never discards staged work, a persistent session or the
-transient failure its pending work is still waiting out.
+again. The host applies the answers to the corresponding ACK roots and error arms. They are all it
+knows of a delivery: a record is delivered once the connector answers that it is, whatever the
+connector and its driver waited for, and a stop counts as undelivered every record the emitter holds
+that is neither delivered nor rejected. The emitter task owns its buffer, maximum batch size, flush
+cadence, the commit cadence of the rows a staging emitter holds, retry schedule, fault injection,
+stop deadline, and metrics. The connector owns the external operation and its completion point. A
+receiver's back-off hint, which a connector attaches to a transient failure as described in
+[Back-off hints](#back-off-hints), can extend, but cannot shorten, the host's retry backoff, and
+extends it only up to the retry policy's `MAX`; the backoff sequence advances as it would without it.
+A connector's own `EmitterResume::Waiting` delay is no hint: it bounds the next attempt from below
+whatever `MAX` says, and one whose end the host's monotonic clock cannot represent leaves the backoff
+alone. Every emitter retains its instance across transient failures; lifecycle recovery never
+discards staged work, a persistent session or the transient failure its pending work is still waiting
+out.
 
 Every `EmitterWriteError` is retried on the emitter's declared retry policy, `Misconfigured`
 included: a destination that refuses the write as the emitter is configured says nothing about the

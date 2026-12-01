@@ -471,8 +471,9 @@ use domain_execution::{
 #[cfg(test)]
 use domain_rebuild::branch_relays_from_plans;
 use emitter_buffer::{
-    DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterPublication,
-    EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows, RowToPack,
+    DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterHeldMessages,
+    EmitterPublication, EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows,
+    RowToPack,
 };
 use emitter_client::{ClientConsumerConnector, ClientPayload};
 use emitter_connectors::EmitterConnectorStarter;
