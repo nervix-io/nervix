@@ -100,12 +100,13 @@ acknowledgement its delivery mode declares, refuses a node without the resolver 
 renders the client it reads through with its templates and resource mounts, prepares what its
 connector reaches on this node beyond the shared services, converts its start plan to its
 connector's plan, opens the connector, and pairs it with the host loop and the intake its entity
-[declares](#ingestor-host-policy). A plan that pairs its entity with a loop the entity does not
-declare fails compilation. An emitter's path prepares the input the host hands the connector, which
-is its codec, its request body or its compiled `VALUES` columns, takes the handle with the lease of a
-client its entity shares, converts its start plan to its connector's plan, opens the connector, and
-pairs it with that input. Either conversion can refuse a plan its connector could never open with,
-before anything of that connector opens.
+[declares](#ingestor-host-policy). Preparing those services refuses a node that does not originate
+the domain offsets a unit keeps its positions in. A plan that pairs its entity with a loop the entity
+does not declare fails compilation. An emitter's path prepares the input the host hands the
+connector, which is its codec, its request body or its compiled `VALUES` columns, takes the handle
+with the lease of a client its entity shares, converts its start plan to its connector's plan, opens
+the connector, and pairs it with that input. Either conversion can refuse a plan its connector could
+never open with, before anything of that connector opens.
 A plan that prepares another input than the body its entity declares fails compilation too.
 A step that fails ends the composition before the next one runs, and an ingestor unit is registered
 only after the last, so one that cannot start leaves nothing running.
@@ -113,6 +114,12 @@ only after the last, so one that cannot start leaves nothing running.
 A leaf plan supplies only what its statement decided and what is particular to its connector: the
 client it reads through, the domain offsets or compiled signaling protocol its connector reaches, the
 input its connector takes, and the conversion itself. It states nothing of how the host runs it.
+One owner serves the domain offsets of every unit that keeps its positions in its domain,
+`runtime::ingestors::domain_offsets`: a leaf plan names the topic, the instances and the originating
+node, and that owner provides the service behind the connector's handle and keeps the originator the
+running unit commits through. Neither the composition path nor a running unit's registration names
+the connector those offsets belong to, and their failures name it from the entity the unit's
+statement declares.
 Rendering a client for the unit that connects is one function on both sides, which names the unit's
 index only for a connector whose clients render it. The MQTT ingestor's connector compares the
 sessions of all its instances, so its node renders every instance once and shares that rendering
@@ -2053,7 +2060,8 @@ The host runs four ingestor loop families, with a listener using the broker loop
 
 The composition path opens every unit through `IngestorConnector::open`, handing over the plan it
 converted for that unit alone. A connector can move the parts it keeps for the life of its instance
-out of that plan, as the [Prometheus query](#integration-specific-boundaries) ingestor does. Units
+out of that plan, as the [Prometheus query and Kafka topic](#integration-specific-boundaries)
+ingestors do. Units
 whose configuration their node renders once for all of them, as
 [MQTT's](#shared-instance-configuration) are, each take a plan of their own that shares the rendered
 entries.
@@ -3847,6 +3855,11 @@ scheduled, so a capped hint reads shorter there.
   the consumer holds. An eager assignment lists every partition the group gives the consumer, so
   a floor it omits is forgotten, and the member it went to resumes the partition from the
   committed offset; a cooperative assignment lists only what it adds and forgets nothing.
+  The plan of a consumer group carries the partitions the cluster committed for its topic as the
+  vocabulary's `ExternalPartitionSet`, with nothing of a running reader. An instance builds the reader
+  that holds back records of partitions not committed yet when it opens. The leader watches the
+  topic's partitions and commits a changed set, which changes the plan, so the host starts the unit
+  again over the new set.
   With `OFFSET BY DOMAIN`, the host supplies typed access to replicated next-offset state and a
   committed partition schedule. The leader observes partition topology and commits assignments;
   executing ingestors follow that schedule. An explicit `START AT` resolves every partition once per
@@ -3889,6 +3902,10 @@ scheduled, so a capped hint reads shorter there.
   the existing assignment publication. The host's announcer retains its route and follows replica
   assignment changes without reading node-wide state or execution registries. The Kafka commit and
   acknowledgement boundary remains the state's highest durable replica progress.
+  A change of the offsets' replicas rebinds them while the unit keeps running on its node. The unit
+  holds the originator of the new binding before that rebinding ends, so a commit the change overtakes
+  is recorded under it. The change itself refuses no commit and so has no record delivered again, as
+  [Incremental changes and rebuilds](execution-plans.md#incremental-changes-and-rebuilds) describes.
 
 - **Kafka client build.** Kafka clients, ingestors and emitters run librdkafka 2.12.1 through
   Nervix's fork of `rust-rdkafka`, `nervix-io/rust-rdkafka`, which carries the librdkafka backport
@@ -4712,7 +4729,7 @@ configuration that does not resolve, a connector plan that fails, such as a Sysl
 Pulsar or SQS plan, a signaling protocol whose descriptors do not load or whose programs do not
 compile, an instance whose `open` fails, and a domain cadence that does not bind all stay beneath
 the ingestor's initialize failure, which names the ingestor and its domain. Host-owned refusals,
-such as a missing node resolver or endpoint, Kafka `DOMAIN` offsets this node does not own, or a
+such as a missing node resolver or endpoint, `DOMAIN` offsets this node does not originate, or a
 delivery-mode duration that does not parse, are typed causes in the same place. Host decoding
 returns the codec's report through the ingest group unchanged, and the decode rejection that
 replaces the refused payload renders its whole chain once as the rejection's message; the host never

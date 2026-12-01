@@ -1839,13 +1839,23 @@ scenario = "Interleaved branches complete attached deliveries and commit their s
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A forced reassignment that moves a Kafka ingestor's domain-offset replica while the ingestor keeps running: the schedule rebinds the offsets under the tracked assignment barrier and hands the kept ingestor the new originator. Kafka and interconnect waits are outside the detector."
+coverage = "A forced reassignment that moves a Kafka ingestor's domain-offset replica while the ingestor keeps running: the schedule rebinds the offsets under the tracked assignment barrier, and the rebind hands the kept ingestor the new originator before it releases the barrier. Kafka and interconnect waits are outside the detector."
 examples = 1
 feature = "tests/features/cluster/narrow_schedule_activation.feature"
 id = "scenario.kept-ingestor-offsets"
 invariant = "An ingestor that keeps running while its domain offsets lose their replica commits every record delivered afterwards and leaves no diagnostic lock finding."
 invocation = "scenarios"
 scenario = "A Kafka ingestor keeps committing its domain offsets after their replica is lost"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "A Kafka ingestor commits a record while the change that replaces its domain-offset replica is held right after it bound the offsets: the commit meets the rebound assignment, and the rebind handed the kept ingestor its originator under the tracked assignment barrier. Kafka, interconnect and fault-pause waits are outside the detector."
+examples = 1
+feature = "tests/features/cluster/narrow_schedule_activation.feature"
+id = "scenario.kept-ingestor-offsets-rebind"
+invariant = "A record delivered while the replica of an ingestor's domain offsets is replaced is committed once, without a redelivery, and leaves no diagnostic lock finding."
+invocation = "scenarios"
+scenario = "A Kafka ingestor commits each record once while the replica of its domain offsets is replaced"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2705,13 +2715,23 @@ scenario = "Interleaved branches complete attached deliveries and commit their s
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: a forced reassignment that moves a Kafka ingestor's domain-offset replica while the ingestor keeps running, the rebind of the offsets under the tracked assignment barrier and the re-issued originator."
+coverage = "Under scheduling stress: a forced reassignment that moves a Kafka ingestor's domain-offset replica while the ingestor keeps running, the rebind of the offsets under the tracked assignment barrier and the originator it hands the kept ingestor there."
 examples = 1
 feature = "tests/features/cluster/narrow_schedule_activation.feature"
 id = "stress.kept-ingestor-offsets"
 invariant = "An ingestor that keeps running while its domain offsets lose their replica commits every record delivered afterwards and leaves no diagnostic lock finding."
 invocation = "stress-scenarios"
 scenario = "A Kafka ingestor keeps committing its domain offsets after their replica is lost"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Under scheduling stress: a Kafka ingestor's commit while the change that replaces its domain-offset replica is held right after it bound the offsets, and the originator the rebind handed the kept ingestor under the tracked assignment barrier."
+examples = 1
+feature = "tests/features/cluster/narrow_schedule_activation.feature"
+id = "stress.kept-ingestor-offsets-rebind"
+invariant = "A record delivered while the replica of an ingestor's domain offsets is replaced is committed once, without a redelivery, and leaves no diagnostic lock finding."
+invocation = "stress-scenarios"
+scenario = "A Kafka ingestor commits each record once while the replica of its domain offsets is replaced"
 selections = ["deloxide-stress"]
 
 [[workload]]

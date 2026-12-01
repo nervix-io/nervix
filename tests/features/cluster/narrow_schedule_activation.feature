@@ -1041,3 +1041,102 @@ Feature: Narrow schedule activation on ownership change
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     When the CLI describes backup archive "offsets.nvxb" as json through node "{{offset_owner}}"
     Then the described backup records Kafka domain offset 3 for ingestor "metric_ingestor"
+
+  @kept_ingestor_offsets @deloxide_stress
+  Scenario: A Kafka ingestor commits each record once while the replica of its domain offsets is replaced
+    Given Kafka is running
+    And runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And Kafka topic "offset_rebind_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed through the client on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA metric ( value I32, tenant STRING );
+      CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
+      CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_ingress CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      };
+      CREATE KAFKA TOPIC INGESTOR metric_ingestor
+        FROM kafka_ingress TOPIC 'offset_rebind_{{test_id}}'
+          OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 30s
+            RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING metric_codec
+        TO raw_metrics
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And these Plexus commands are executed through the client on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "ingestor" "metric_ingestor" is saved as placeholder "offset_owner"
+    And the first replica for scheduled "ingestor" "metric_ingestor" in the last cluster status is saved as placeholder "offset_replica"
+    When these Plexus commands are executed on node "{{offset_owner}}"
+      """
+      CREATE SUBSCRIPTION raw_metrics_subscription TO raw_metrics;
+      """
+    And Kafka message is published to topic "offset_rebind_{{test_id}}"
+      """
+      {"value":1,"tenant":"alpha"}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "value":1
+      """
+    # The owner binds the offsets to their new replica, and stays there while the ingestor goes on
+    # reading and committing.
+    Given the rebind of ingestor "metric_ingestor" in domain "{{domain}}" on node "{{offset_owner}}" pauses once its placement is bound
+    When node "{{offset_replica}}" is stopped
+    Then the rebind in domain "{{domain}}" on node "{{offset_owner}}" reaches its pause
+    When Kafka message is published to topic "offset_rebind_{{test_id}}"
+      """
+      {"value":2,"tenant":"alpha"}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "value":2
+      """
+    And node "{{offset_owner}}" observability metric "nervix_ingestor_transport_acknowledgements_total" with labels eventually equals 2
+      """
+      domain="{{domain}}"
+      ingestor="metric_ingestor"
+      operation="acknowledge"
+      outcome="succeeded"
+      """
+    When the paused rebind in domain "{{domain}}" on node "{{offset_owner}}" is released
+    Then node "{{offset_owner}}" eventually observes a stable leader
+    And within "30s" node "{{offset_owner}}" eventually reports scheduled "ingestor" "metric_ingestor" replicas without placeholder "offset_replica"
+    When Kafka message is published to topic "offset_rebind_{{test_id}}"
+      """
+      {"value":3,"tenant":"alpha"}
+      """
+    # A record delivered a second time would arrive before the one published after it.
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "value":3
+      """
+    And node "{{offset_owner}}" observability metric "nervix_ingestor_transport_acknowledgements_total" with labels eventually equals 3
+      """
+      domain="{{domain}}"
+      ingestor="metric_ingestor"
+      operation="acknowledge"
+      outcome="succeeded"
+      """
+    And node "{{offset_owner}}" observability metric "nervix_ingestor_transport_acknowledgements_total" with labels eventually equals 0
+      """
+      domain="{{domain}}"
+      ingestor="metric_ingestor"
+      operation="acknowledge"
+      outcome="failed"
+      """
+    When the CLI backs up "domain {{domain}} --timeout 30s" from node "{{offset_owner}}" into "offsets.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    When the CLI describes backup archive "offsets.nvxb" as json through node "{{offset_owner}}"
+    Then the described backup records Kafka domain offset 3 for ingestor "metric_ingestor"
