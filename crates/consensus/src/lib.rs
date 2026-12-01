@@ -6793,7 +6793,7 @@ fn apply_consensus_command_at(
                 return AppliedConsensusCommand::conflict(reason.to_string());
             }
             if let Err(refusal) = state.apply_domain_change(change) {
-                return AppliedConsensusCommand::conflict(refusal);
+                return AppliedConsensusCommand::conflict(refusal.current_context().clone());
             }
             changes.schedule_changed = true;
         }
@@ -6804,7 +6804,7 @@ fn apply_consensus_command_at(
                 );
             }
             if let Err(refusal) = state.apply_domain_change(change) {
-                return AppliedConsensusCommand::conflict(refusal);
+                return AppliedConsensusCommand::conflict(refusal.current_context().clone());
             }
             changes.schedule_changed = true;
         }
@@ -6818,7 +6818,7 @@ fn apply_consensus_command_at(
                 );
             }
             if let Err(refusal) = state.apply_domain_change(change) {
-                return AppliedConsensusCommand::conflict(refusal);
+                return AppliedConsensusCommand::conflict(refusal.current_context().clone());
             }
             changes.schedule_changed = true;
         }
@@ -11698,13 +11698,40 @@ mod tests {
         )
     }
 
-    /// Opens `tx-1` with one model mutation and applies its step, which replaces `before` with
-    /// `after`, leaving the step applying.
-    fn applying_model_step(
+    /// A domain of one relay, which runs on `owner`.
+    fn relay_schedule(raw: &str, owner: &str) -> ScheduledDomain {
+        let relay = nervix_models::Model::Relay(nervix_models::CreateRelay {
+            labels: Default::default(),
+            name: nervix_models::RelayName::parse("events")
+                .assured("the test relay is an identifier-shaped literal"),
+            schema: nervix_models::SchemaName::parse("event")
+                .assured("the test schema is an identifier-shaped literal"),
+            buffer: std::num::NonZeroUsize::MIN,
+            parametrization: nervix_models::RelayParametrization::Unparametrized,
+            materialized_state: None,
+        });
+        let owner = nervix_models::ClusterNodeName::parse(owner)
+            .assured("the test node name is a valid literal");
+        ScheduledDomain::new(
+            domain(raw),
+            vec![
+                nervix_models::NodeSchedule::new(
+                    relay,
+                    nervix_models::SchemaFingerprint::from_digest([1; 32]),
+                )
+                .placed_on(Some(owner.clone()), vec![owner]),
+            ],
+            Vec::new(),
+        )
+    }
+
+    /// Opens `tx-1` with one model mutation and admits its commit, whose one step makes `writes` of
+    /// `before`. Answers the impact of the step while it applies.
+    fn admitted_model_step(
         state: &mut StateMachineData,
         before: &ScheduledDomain,
-        after: &ScheduledDomain,
-    ) {
+        writes: &DomainWrites,
+    ) -> nervix_models::ExecutionStepImpactReport {
         let owner =
             UserName::parse("app_user").assured("the test owner is an identifier-shaped literal");
         let domain_id = domain("tenant");
@@ -11757,8 +11784,7 @@ mod tests {
         );
         let report = crate::transaction_report::test_report_archive("tx-1", &domain_id, 1);
         let mut decision = crate::transaction::test_commit_plan("tx-1", 1);
-        let writes = DomainWrites::between(Some(before), Some(after));
-        decision.steps[0].kind = crate::transaction::test_schedule_step(&writes);
+        decision.steps[0].kind = crate::transaction::test_schedule_step(writes);
         let plan = crate::transaction_plan::test_admission_plan(state, &domain_id, decision);
         let mut step_impact = plan.decision().steps[0].impact.clone();
         *step_impact.actual_mut() = nervix_models::ActualExecutionStepImpact::applying();
@@ -11773,7 +11799,15 @@ mod tests {
                 plan: Box::new(plan),
             },
         );
-        let change = captured_inputs(state, "tenant").model_change(Some(after));
+        step_impact
+    }
+
+    /// Applies `change` as the admitted step of `tx-1`, with `impact`.
+    fn advance_model_step(
+        state: &mut StateMachineData,
+        impact: nervix_models::ExecutionStepImpactReport,
+        change: DomainChange,
+    ) -> super::TransactionMutationResponse {
         let advanced = apply_consensus_command(
             state,
             &ConsensusCommand::AdvanceTransactionCommit {
@@ -11783,7 +11817,7 @@ mod tests {
                 at: nervix_models::Timestamp::from_unix_nanos(4),
                 result: Box::new(TransactionStepResult {
                     published_drop: None,
-                    impact: step_impact,
+                    impact,
                     result: TransactionCommandResult {
                         success: true,
                         message: "rebound".to_string(),
@@ -11801,10 +11835,26 @@ mod tests {
         let ConsensusResponse::Transaction(response) = advanced.response else {
             panic!("a transaction step answers with a transaction response");
         };
-        response
+        *response
+    }
+
+    /// Opens `tx-1` with one model mutation and applies its step, which replaces `before` with
+    /// `after`, leaving the step applying.
+    fn applying_model_step(
+        state: &mut StateMachineData,
+        before: &ScheduledDomain,
+        after: &ScheduledDomain,
+    ) {
+        let writes = DomainWrites::between(Some(before), Some(after));
+        let impact = admitted_model_step(state, before, &writes);
+        let change = captured_inputs(state, "tenant").model_change(Some(after));
+        advance_model_step(state, impact, change)
             .result
             .expect("the model step applies against the captured schedule");
-        assert_eq!(state.schedule.scheduled(&domain_id).as_ref(), Some(after));
+        assert_eq!(
+            state.schedule.scheduled(&domain("tenant")).as_ref(),
+            Some(after)
+        );
     }
 
     /// What putting back the schedule the applying step of `tx-1` found reads of the domain as it is
@@ -11860,6 +11910,77 @@ mod tests {
         );
         scheduled.schedule.nodes.insert(node.identity(), node);
         scheduled
+    }
+
+    #[test]
+    fn a_transaction_step_that_reads_less_than_it_was_admitted_with_is_refused_whole() {
+        let before = relay_schedule("tenant", "node-1");
+        let after = relay_schedule("tenant", "node-2");
+        let writes = DomainWrites::between(Some(&before), Some(&after));
+        let mut state = StateMachineData::default();
+        let impact = admitted_model_step(&mut state, &before, &writes);
+        let unread = DomainChange {
+            reads: captured_inputs(&state, "tenant").planning_reads(),
+            writes,
+        };
+        let admitted = state.clone();
+
+        let refused = advance_model_step(&mut state, impact, unread)
+            .result
+            .expect_err("a step makes its change from what it was admitted with");
+
+        assert!(
+            matches!(
+                &refused,
+                TransactionMutationError::InvalidStepResult { id } if id == "tx-1"
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(state, admitted);
+    }
+
+    #[test]
+    fn a_transaction_step_whose_writes_fit_no_schedule_is_refused_whole() {
+        let before = relay_schedule("tenant", "node-1");
+        let (unit, placed) = before
+            .placement
+            .units()
+            .next()
+            .verified("the fixture places its relay");
+        let unscheduled = nervix_models::NodeUnitRef::new(
+            nervix_models::NodeRef::new(
+                unit.node.kind,
+                nervix_models::ModelName::parse("missing")
+                    .assured("the test entity is an identifier-shaped literal"),
+            ),
+            unit.unit,
+        );
+        let writes = DomainWrites {
+            models: nervix_models::ModelsWrite::Keep,
+            units: BTreeMap::from([(
+                unscheduled,
+                nervix_models::UnitWrite::Place(Box::new(placed.clone())),
+            )]),
+        };
+        let mut state = StateMachineData::default();
+        let impact = admitted_model_step(&mut state, &before, &writes);
+        let reads = captured_inputs(&state, "tenant")
+            .model_step_reads(&writes, &nervix_models::ChangeDependencies::default());
+        let admitted = state.clone();
+
+        let refused = advance_model_step(&mut state, impact, DomainChange { reads, writes })
+            .result
+            .expect_err("a unit of a node the Models do not schedule cannot be placed");
+
+        assert!(
+            matches!(
+                &refused,
+                TransactionMutationError::StepConflict { id, reason }
+                    if id == "tx-1" && reason.contains("missing")
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(state, admitted);
     }
 
     #[test]

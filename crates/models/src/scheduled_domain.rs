@@ -406,19 +406,6 @@ impl NodeSchedule {
         self
     }
 
-    /// Adds `holding`, the units a partition transition keeps scheduled beyond the current count,
-    /// to this node's declared units. A unit already scheduled keeps its placement.
-    #[must_use]
-    pub fn with_holding_units(mut self, holding: &[Unit]) -> Self {
-        for unit in holding {
-            if !self.placement.units.contains_key(unit) {
-                let scheduled = ScheduledUnit::unplaced(&self.node.config);
-                self.placement.units.insert(*unit, scheduled);
-            }
-        }
-        self
-    }
-
     /// The cluster nodes every unit of this node is placed on, with `primary` owning its state.
     #[must_use]
     pub fn placed_on(
@@ -499,10 +486,6 @@ pub struct ChangeDependencies {
     pub units: BTreeSet<NodeUnitRef>,
     /// Nodes whose runs the decision counts on until its change commits: one that holds a gate for
     /// it, holds state captured or prepared for it, or answered a question it was decided from.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::identity(node, reason = "the cluster nodes whose runs the decision counts on")
-    )]
     pub runs: BTreeSet<ClusterNodeName>,
 }
 

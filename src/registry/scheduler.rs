@@ -1226,13 +1226,11 @@ mod tests {
         std::fs::remove_dir_all(path).expect("closed registry directory");
     }
 
-    #[cfg(feature = "testing")]
-    use nervix_models::ModelName;
     use nervix_models::{
         AckMode, CodecName, CreateIngestor, CreateJunction, EndpointName, GeneralErrorPolicy,
-        HttpEndpointIngestor, HttpIngestor, IngestorEntity, IngestorName, NodeParametrization,
-        ProcessorInputs, SyslogIngestor, SyslogListenerIngestor, WebsocketsEndpointIngestor,
-        WebsocketsIngestor,
+        HttpEndpointIngestor, HttpIngestor, IngestorEntity, IngestorName, ModelName,
+        NodeParametrization, ProcessorInputs, SyslogIngestor, SyslogListenerIngestor,
+        WebsocketsEndpointIngestor, WebsocketsIngestor,
     };
     use nonzero_ext::nonzero;
 

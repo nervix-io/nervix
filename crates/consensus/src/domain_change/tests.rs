@@ -29,7 +29,7 @@ use nervix_models::{
     Timestamp, TransportIngestorInput, Unit, UnitWrite,
 };
 
-use super::{DomainChange, DomainPlanningInputs, DomainReadConflict};
+use super::{DomainChange, DomainPlanningInputs, DomainReadConflict, validate_same_reads};
 use crate::{
     ConsensusCommand, ConsensusConflict, ConsensusResponse, StateMachineData,
     apply_consensus_command, schedule_records::DomainWriteError,
@@ -822,6 +822,52 @@ fn larger_buffer(state: &StateMachineData, raw: &str) -> DomainChange {
         .checked_add(1)
         .assured("the test relays have small buffers");
     inputs.model_change(Some(&after))
+}
+
+/// The change that moves the relay `raw` onto `owner`, replicated to `replica`.
+fn replicated_move(
+    state: &StateMachineData,
+    raw: &str,
+    owner: &str,
+    replica: &str,
+) -> DomainChange {
+    let captured = inputs(state);
+    let mut after = captured
+        .scheduled()
+        .verified("the test domain is scheduled")
+        .clone();
+    let moved = relay_unit(raw);
+    let placed = after
+        .placement
+        .unit_mut(&moved)
+        .verified("the test domain schedules this relay");
+    placed.primary_node = Some(node(owner));
+    placed.assigned_nodes = vec![node(owner), node(replica)];
+    captured.placement_change(Some(&after))
+}
+
+#[test]
+fn a_decision_that_would_use_another_node_than_planned_is_refused() {
+    let state = cluster([relay("events", "node-1", &[])]);
+    let planned = relocation(&state, "events", "node-2").reads;
+    let onto_another = relocation(&state, "events", "node-4").reads;
+    let with_replica = replicated_move(&state, "events", "node-2", "node-3").reads;
+    for (current, node_used_by_one_side) in [(onto_another, "node-2"), (with_replica, "node-3")] {
+        let refused = validate_same_reads(std::slice::from_ref(&planned), &[current])
+            .expect_err("the two decisions use different nodes");
+        assert_eq!(
+            refused.current_context(),
+            &DomainReadConflict::Eligibility {
+                domain: tenant(),
+                node: node(node_used_by_one_side),
+            }
+        );
+    }
+    validate_same_reads(
+        std::slice::from_ref(&planned),
+        std::slice::from_ref(&planned),
+    )
+    .assured("one decision reads the same inputs twice from one state");
 }
 
 #[test]

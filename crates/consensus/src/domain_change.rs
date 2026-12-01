@@ -926,29 +926,29 @@ impl StateMachineData {
     pub(super) fn changed_schedule(
         &self,
         change: &DomainChange,
-    ) -> Result<ScheduleRecords, ConsensusConflict> {
+    ) -> error_stack::Result<ScheduleRecords, ConsensusConflict> {
         let domain = change.domain();
         if let Err(conflict) = self.validate_domain_reads(&change.reads) {
-            return Err(ConsensusConflict::DomainReads {
-                cause: conflict.current_context().clone(),
-            });
+            let cause = conflict.current_context().clone();
+            return Err(conflict.change_context(ConsensusConflict::DomainReads { cause }));
         }
         for unit in change.writes.units.keys() {
             if !change.reads.units.contains_key(unit) && self.schedule.unit(domain, unit).is_some()
             {
-                return Err(ConsensusConflict::DomainReads {
+                return Err(Report::new(ConsensusConflict::DomainReads {
                     cause: DomainReadConflict::Unit {
                         domain: domain.clone(),
                         unit: unit.clone(),
                     },
-                });
+                }));
             }
         }
         match self.schedule.after(domain, &change.writes) {
             Ok(schedule) => Ok(schedule),
-            Err(error) => Err(ConsensusConflict::DomainWrites {
-                cause: error.current_context().clone(),
-            }),
+            Err(error) => {
+                let cause = error.current_context().clone();
+                Err(error.change_context(ConsensusConflict::DomainWrites { cause }))
+            }
         }
     }
 
@@ -956,7 +956,7 @@ impl StateMachineData {
     pub(super) fn apply_domain_change(
         &mut self,
         change: &DomainChange,
-    ) -> Result<(), ConsensusConflict> {
+    ) -> error_stack::Result<(), ConsensusConflict> {
         self.schedule = self.changed_schedule(change)?;
         Ok(())
     }

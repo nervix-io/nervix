@@ -1512,9 +1512,8 @@ impl SessionServiceImpl {
         let schedule = self.inner.consensus.current_schedule().await;
         let scheduled_domain = schedule.domain(domain);
         let emitter_ref = NodeRef::new(ModelKind::Emitter, &describe.name);
-        let scheduled_node = scheduled_domain
-            .and_then(|domain| domain.node(&emitter_ref))
-            .map(|placed| placed.cloned());
+        let placed = scheduled_domain.and_then(|domain| domain.node(&emitter_ref));
+        let scheduled_node = placed.map(|placed| placed.cloned());
         let configured = match self
             .inner
             .registry

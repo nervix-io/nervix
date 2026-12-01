@@ -1,12 +1,13 @@
-//! Tests of what a planned handoff's commit counts on, and of what its destination checks before it
-//! prepares the moved state, before it confirms a prepared move and before it activates one.
+//! Tests of what a planned handoff's commit counts on, of how its commit is told in the committed
+//! schedule, and of what its destination checks before it prepares the moved state, before it
+//! confirms a prepared move and before it activates one.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Coverage of the runs a handoff's commit counts on, of a destination's refusal to
-//!   become a new placement destination while its own process incarnation is terminating, at
-//!   preparation and at confirmation, and of its refusal to activate a move prepared for an earlier
-//!   run of itself.
+//! - **Owns.** Coverage of the runs a handoff's commit counts on, of the committed schedule that
+//!   holds a handoff's move, of a destination's refusal to become a new placement destination while
+//!   its own process incarnation is terminating, at preparation and at confirmation, and of its
+//!   refusal to activate a move prepared for an earlier run of itself.
 //! - **Depends on.** The ownership handoff control plane and the server test fixture.
 //! - **Must not know.** Connector implementations or runtime execution details.
 
@@ -26,13 +27,15 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName, ModelKind,
-    ModelName, NodeRef, NodeSchedule, ScheduledDomain, SchemaFingerprint, Unit,
+    ModelName, NodeRef, NodeSchedule, NodeUnitRef, ScheduledDomain, ScheduledUnit,
+    SchemaFingerprint, Unit,
 };
 use nervix_recovery::Discarded as _;
 
 use super::{
     super::test_fixtures::{TestService, build_test_service},
-    planned_handoff_dependencies,
+    mark_complete_ownership_transitions, ownership_fingerprints, planned_handoff_dependencies,
+    planned_ownership_moves,
 };
 use crate::runtime::OwnershipHandoffError;
 
@@ -86,6 +89,68 @@ fn a_regrouped_ingestor_counts_on_every_node_that_captures_or_prepares_its_state
             .is_empty(),
         "a schedule that moves nothing counts on no run"
     );
+}
+
+/// A commit whose answer was lost is told from the committed schedule: what was prepared for a move
+/// is kept only while that schedule holds the move exactly as its own operation planned it.
+#[test]
+fn a_move_is_found_committed_only_as_its_own_operation_planned_it() {
+    let current = instanced_ingestor_domain(&[&["node-1"]]);
+    let mut committed = instanced_ingestor_domain(&[&["node-2"]]);
+    let moved = planned_ownership_moves(Some(&current), Some(&committed))
+        .pop()
+        .verified("the fixture moves its one instance");
+    let moved_unit = NodeUnitRef::new(moved.entity.clone(), moved.unit);
+    mark_complete_ownership_transitions(Some(&current), &mut committed);
+    let operation = committed
+        .placement
+        .unit(&moved_unit)
+        .and_then(|unit| unit.ownership_transition.as_ref())
+        .verified("the planned move records its transition")
+        .id
+        .clone();
+    let target_of = |scheduled: &ScheduledDomain| {
+        ownership_fingerprints(scheduled)
+            .assured("the fixture domain is encodable")
+            .target(&moved_unit)
+    };
+    let planned_target = target_of(&committed);
+    let holds_move = |scheduled: &ScheduledDomain, operation: &str, target: [u8; 32]| {
+        let fingerprints =
+            ownership_fingerprints(scheduled).assured("the fixture domain is encodable");
+        moved.belongs_to_committed_transition(scheduled, &fingerprints, operation, target)
+    };
+    let changed = |change: &dyn Fn(&mut ScheduledUnit)| {
+        let mut scheduled = committed.clone();
+        let unit = scheduled
+            .placement
+            .unit_mut(&moved_unit)
+            .verified("the fixture places its one instance");
+        change(unit);
+        scheduled
+    };
+
+    assert!(holds_move(&committed, &operation, planned_target));
+    assert!(!holds_move(&committed, "another-operation", planned_target));
+    assert!(!holds_move(&current, &operation, planned_target));
+
+    let mut unscheduled = committed.clone();
+    unscheduled.placement.remove_unit(&moved_unit);
+    for another in [
+        changed(&|unit| unit.primary_node = Some(node("node-3"))),
+        changed(&|unit| unit.ownership_transition = None),
+        unscheduled,
+    ] {
+        assert!(
+            !holds_move(&another, &operation, planned_target),
+            "the committed unit is not the one the state was prepared for"
+        );
+        let own_target = target_of(&another);
+        assert!(
+            !holds_move(&another, &operation, own_target),
+            "the committed unit does not hold the move"
+        );
+    }
 }
 
 #[nervix_primitives::test]

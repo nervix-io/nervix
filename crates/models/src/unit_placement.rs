@@ -20,7 +20,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
     num::NonZeroU64,
 };
 
@@ -185,7 +184,9 @@ impl ScheduledUnit {
         self.assigned_nodes.iter().any(|assigned| assigned == node)
     }
 
-    /// Whether `other` gives this unit the same primary owner and the same replicas.
+    /// Whether `other` gives this unit the same primary owner and the same replicas. A difference
+    /// that fails this check is an assignment change, which activates narrowly instead of rebuilding
+    /// the domain.
     pub fn has_same_assignment_as(&self, other: &Self) -> bool {
         self.primary_node == other.primary_node && self.assigned_nodes == other.assigned_nodes
     }
@@ -248,10 +249,6 @@ impl RecordGeneration {
         Self(number)
     }
 
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-
     /// The generation the next write of this record leaves.
     pub fn next(self) -> Self {
         Self(
@@ -268,12 +265,6 @@ impl RecordGeneration {
             Some(current) => current.next(),
             None => Self::FIRST,
         }
-    }
-}
-
-impl fmt::Display for RecordGeneration {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
     }
 }
 
@@ -356,13 +347,6 @@ impl NodePlacement {
         }
     }
 
-    /// Records `transition` as the ownership move of every unit of this node.
-    pub fn record_ownership_transition_of_every_unit(&mut self, transition: &OwnershipTransition) {
-        for unit in self.units.values_mut() {
-            unit.ownership_transition = Some(transition.clone());
-        }
-    }
-
     /// The unit of a node with exactly one execution unit, regardless of its unit kind.
     pub fn single_unit(&self) -> &ScheduledUnit {
         self.sole_unit()
@@ -389,17 +373,6 @@ impl NodePlacement {
             1 => self.units.values_mut().next(),
             _ => None,
         }
-    }
-
-    /// The units of this node assigned to `node_id`, as their primary or a replica, in unit order.
-    pub fn units_assigned_to(&self, node_id: &ClusterNodeName) -> Vec<Unit> {
-        let mut units = Vec::new();
-        for (unit, scheduled) in &self.units {
-            if scheduled.is_assigned_to(node_id) {
-                units.push(*unit);
-            }
-        }
-        units
     }
 
     /// Whether any unit of this node is assigned to `node_id`, as its primary or a replica.
@@ -432,19 +405,6 @@ impl NodePlacement {
             Some(unit) => unit.replica_nodes(),
             None => Vec::new(),
         }
-    }
-
-    /// True when `other` gives every unit of this node the same primary owner and the same replica
-    /// set. A schedule difference that fails this check is an assignment change, which activates
-    /// narrowly instead of rebuilding the domain.
-    pub fn has_same_assignment_as(&self, other: &Self) -> bool {
-        self.units
-            .iter()
-            .map(|(key, unit)| (key, &unit.primary_node, &unit.assigned_nodes))
-            .eq(other
-                .units
-                .iter()
-                .map(|(key, unit)| (key, &unit.primary_node, &unit.assigned_nodes)))
     }
 
     /// The guest-state generation of every branch, when this is a WASM processor's placement.

@@ -58,8 +58,9 @@ pub(super) async fn prepare_inferencer_checkpoint(
     lifecycles: &[&BranchLifecycleRecord],
 ) -> Result<StagedArtifact, Report<InferencerRestoreError>> {
     let reference = NodeRef::new(ModelKind::Inferencer, descriptor.entity.clone());
+    let scheduled = scheduled.ok_or_else(|| Report::new(InferencerRestoreError::NotScheduled))?;
     let PlacedNode { node, placement } = scheduled
-        .and_then(|scheduled| scheduled.node(&reference))
+        .node(&reference)
         .ok_or_else(|| Report::new(InferencerRestoreError::NotScheduled))?;
     // A branch's partitions place an archived key's state in the unit the restored count gives the
     // key, whichever unit archived it: a holding unit a shrinking count dropped included.

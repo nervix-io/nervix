@@ -352,13 +352,11 @@ impl SessionServiceImpl {
         &self,
         reads: &DomainReads,
     ) -> error_stack::Result<(), SchedulePlanningStale> {
-        self.inner
-            .consensus
-            .validate_domain_reads(reads)
-            .map_err(|error| {
-                let conflict = error.current_context().clone();
-                error.change_context(SchedulePlanningStale::Read(conflict))
-            })
+        if let Err(error) = self.inner.consensus.validate_domain_reads(reads) {
+            let conflict = error.current_context().clone();
+            return Err(error.change_context(SchedulePlanningStale::Read(conflict)));
+        }
+        Ok(())
     }
 
     pub(in crate::application) async fn capture_domain_schedule_planning_snapshot(
