@@ -1025,13 +1025,15 @@ failure keeps the back-off hint its answer stated.
 
 The request URL carries the PromQL and the evaluation instant, and an API root can carry
 credentials, so a request that could not be sent keeps Reqwest's error stripped of its URL beneath
-`QueryRequest`, and no report holds that URL in any rendering. The host shows the chain of a transient
-failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints, and the next poll queries
-again at its beat. It shows a misconfiguration's specific cause on the `misconfigured:` line and polls
-again after the node's longest reconnect wait. A sample whose value or instant cannot be read fails
-only its own record, reported beside the poll's other messages. A value of `NaN`, `+Inf` or `-Inf` is
-not such a failure: it reaches the codec as the API's string, and a codec that refuses it reports a
-decode rejection.
+`QueryRequest`, and no report holds that URL in any rendering. The host shows the chain of a
+transient failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints, and the next
+poll queries again at its beat. It shows a misconfiguration's specific cause on the `misconfigured:`
+line and polls again after the node's longest reconnect wait. A sample whose value or instant cannot
+be read ends no poll: the connector hands its `InvalidSampleValue` or `InvalidTimestamp` over
+beneath `IngestorError::Decode`, and the host consumes it as a
+[decode rejection](#decode-rejections) whose refuser is the connector, while the samples beside it
+go on. A value of `NaN`, `+Inf` or `-Inf` is no such sample: it reaches the codec as the API's
+string, and a codec that refuses it is the refuser of its decode rejection.
 
 Iceberg object storage retains the Iceberg storage error contract when it installs the node's
 HTTP resolver. Invalid object URLs are `DataInvalid`, and an unsupported Azure connection string

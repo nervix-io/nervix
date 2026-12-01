@@ -756,9 +756,10 @@ A returned nonempty message batch is `delivered`; a successful answer carrying n
 an oversized-only answer, a resume request or end of input, is `empty`. A read returning an error is
 `failed`. A broker's interrupted answer is `interrupted` even when it returns a gathered prefix;
 that prefix still contributes its raw payloads and bytes and follows the existing intake path.
-A paced poll cancelled by a quiesce change or stop is `interrupted`. Partial per-record poll
-failures retain their existing error reporting; the poll's payload presence determines its
-successful read outcome. A driver error that prevents a poll is `failed`.
+A paced poll cancelled by a quiesce change or stop is `interrupted`. A message a poll read that its
+connector cannot decode is a [decode rejection](ingestors.md#when-the-codec-refuses-a-payload)
+rather than a failed poll, and the payloads the poll returned beside it decide whether it is
+`delivered` or `empty`. A driver error that prevents a poll is `failed`.
 
 Raw payload and byte totals measure the batches a broker read or paced poll returned, before
 decoding, filtering, timestamp admission or waiting for unfolding capacity. Replaying a retained
@@ -817,7 +818,7 @@ decode rejection is also available separately as a diagnostic.
 | `nervix_ingestor_quiesce_dropped_total` | Counter | Payloads discarded by `DROP`, buffer overflow, memory-pressure zero capacity or an interrupting termination. |
 | `nervix_ingestor_quiesce_rejected_total` | Counter | Endpoint requests or connections quiesce refused, once per request for each refusing ingestor. |
 | `nervix_ingestor_transport_redeliveries_total` | Counter | Pending settlement positions discarded after a RabbitMQ, SQS or MQTT ingestor reconnects because its broker will redeliver the unconfirmed positions. |
-| `nervix_ingestor_decode_rejections_total` | Counter | Payloads consumed after the codec refused them, each reported under `ON GENERAL ERROR`. |
+| `nervix_ingestor_decode_rejections_total` | Counter | Payloads consumed after the codec refused them, and messages of a paced poll its connector could not decode, each reported under `ON GENERAL ERROR`. |
 | `nervix_ingestor_oversized_payloads_total` | Counter | Payloads dropped because they exceeded the entity's message-size bound, such as a Syslog UDP datagram above `max_message_size`. |
 
 These three additional counters are available in `/metrics`:

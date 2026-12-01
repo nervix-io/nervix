@@ -1125,8 +1125,8 @@ waits for the buffer to drain. A protocol without flow control drops what does n
 it. A buffer that drops without counting, or whose overflow fails the publish for the host to retry,
 is declared as it behaves, and a buffer that nothing bounds yet is declared unbounded, so the matrix
 shows each gap until its connector closes it. A `PROMETHEUS QUERY` or `HTTP REQUEST` response is
-bounded by its statement's `MAX BODY SIZE` (16 MiB where omitted). A response that exceeds the
-bound fails the poll, which the ingestor reports as its transient error, and the next poll reads
+bounded by its statement's `MAX BODY SIZE` (16 MiB where omitted). A successful response that exceeds
+the bound fails the poll, which the ingestor reports as its transient error, and the next poll reads
 again. The HTTP polling request's method, literal or client-secret header declarations and captured
 committed header caps are carried by the typed ingestor plan. After the host resolves client
 configuration, the connector checks the complete header values and count before opening the
@@ -3787,8 +3787,9 @@ answer:
 
 `DESCRIBE EMITTER` and `DESCRIBE INGESTOR` show the hint the node honours on their
 `server back-off:` line, its source and the wait it asked for, such as
-`server back-off: Retry-After 1h`, until the work it delayed succeeds. An emitter's
-`reconnect backoff:` shows the wait it scheduled, so a capped hint reads shorter there.
+`server back-off: Retry-After 1h`, beside the failure whose answer stated it: the two clear
+together, and a later failure replaces both. An emitter's `reconnect backoff:` shows the wait it
+scheduled, so a capped hint reads shorter there.
 
 ## Integration-specific boundaries
 
@@ -4038,9 +4039,13 @@ answer:
   none of them declares.
 
   Every close the broker sends is read once, by the crate's answer owner, against the
-  [outcomes](#failure-and-observation) the RabbitMQ vocabulary declares for the entity. For all
-  three, 403 and 404 are misconfigurations. For the emitters, the reply text of the size refusal is
-  a rejection of its message. Every other close is transient.
+  [outcomes](#failure-and-observation) the RabbitMQ vocabulary declares for the entity. It checks the
+  numeric reply code first, then looks for a declared fragment in the reply text. All three entities
+  treat `403` and `404` as misconfigurations. The emitters declare `311` and `312` as record rejections
+  for returned messages. For a `406` channel close, the emitter recognizes the declared
+  `PRECONDITION_FAILED - message size` text and reads the reported limit before attributing the
+  rejection to a message. Other closes, including a size reply that identifies no message, leave
+  unanswered work pending on the ordinary retry schedule.
 
   The ingestor implements `BrokerIngestorConnector`. `open` reads nothing and connects nothing, so a
   client it cannot read fails its resumes, not its start. `resume` reads the client, opens the

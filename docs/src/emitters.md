@@ -2155,11 +2155,11 @@ printing its value. The registry checks exact types, nullability and sensitivity
 carries the original evaluated properties and timestamp. `write_header` remains separate: writing
 a header named `content_type` sets an AMQP table entry, not the basic `content_type` property.
 
-The header model is `sorted_by_name` with exact names, shared with the queue ingestor. Write each
-literal header name once: `CREATE` and `ALTER` refuse repeated names, and the AMQP table carries
-one value per exact name in ascending byte order. Header insertion order is not a transport
-contract. Neither a header nor a property reaches an output automatically; set every value the
-emitter should send explicitly.
+Both emitters use `sorted_by_name` with exact names, the same model the queue ingestor reads.
+RabbitMQ's header table carries one value per name and orders names by their bytes. For example,
+`tenant` comes before `zone` even if `write_header` wrote `zone` first, and `Tenant` is a distinct
+name. `CREATE` and `ALTER` refuse repeated literal names. If two writes compute the same name at
+run time, the later value wins. Set every header or property the emitter should send explicitly.
 
 ```plexus,ignore
 CREATE RABBITMQ QUEUE EMITTER notifications FROM events
@@ -2183,21 +2183,27 @@ envelope fields. The same operations apply to an `EXCHANGE` emitter. `SHOW CREAT
 
 #### Unroutable messages and publishing outcomes
 
-Nervix never declares a queue, an exchange or a binding. Whenever it connects, the emitter checks
-that its queue or its exchange exists with a passive declaration before it publishes. While the
-broker has none of that name, `DESCRIBE EMITTER` shows `RabbitMQ queue '<name>' does not exist` or
-`RabbitMQ exchange '<name>' does not exist` on its
-[`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), and the
-emitter publishes nothing: it confirms nothing, so its input stays unacknowledged, and checks again
-after its `RETRY POLICY`'s `MAX` until the operator provisions it. An exchange deleted beneath the
-emitter is answered to its next publish. The broker takes no message published after the deletion,
-and the emitter names the exchange the same way and keeps the records it could not publish.
+Before publishing on a newly opened connection, the emitter checks that its configured queue or
+exchange exists. It uses a passive declaration, an AMQP request that looks up an existing name.
+Provision the destination and any bindings outside Nervix. The emitter checks the destination again
+after reconnecting. See [verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities).
 
-A login the broker refuses, a publish the client's user has no write access for, and a destination
-the user may not look up are setup problems too. The broker answers each with `ACCESS_REFUSED`,
-which `DESCRIBE EMITTER` shows on the same line, and the emitter keeps its records and tries again
-after `MAX` until the operator repairs it. Under `GIVE UP AFTER`, a record the emitter gives up on
-carries the broker's reply code, such as `403`, as `error.external_code`.
+The broker's reply tells Nervix what can be retried and what can be settled.
+
+- **Misconfigured.** `403 ACCESS_REFUSED` means the broker refused the login, lookup or write.
+  `404 NOT_FOUND` during verification means the destination is missing. A publish that finds its
+  named exchange has disappeared also gets `404`. `DESCRIBE EMITTER` shows the refusal or
+  `RabbitMQ queue '<name>' does not exist` or `RabbitMQ exchange '<name>' does not exist` on its
+  `misconfigured:` line. The emitter keeps the unresolved records unacknowledged and waits its
+  `RETRY POLICY`'s `MAX` from the first failure. `GIVE UP AFTER` still applies. When the emitter
+  gives up after a broker reply, the error carries its decimal code, such as `403`, as
+  `error.external_code`. See [emitter outcomes and lifecycle](metrics-and-observability.md#emitter-outcomes-and-lifecycle).
+- **Transient.** A lost connection, a timeout or an unclassified reply leaves the unresolved
+  records pending on the ordinary retry schedule. For example, a `406 PRECONDITION_FAILED`
+  reply about a queue setting uses this schedule.
+- **Record rejection.** When the broker returns a message with `311 CONTENT_TOO_LARGE` or
+  `312 NO_ROUTE`, or reports a size refusal the emitter can tie to a message, the emitter sends
+  that message's records through its error arms. Other messages keep their own outcomes.
 
 A message no binding routes, such as one whose key no binding of a direct exchange names or one for
 a queue deleted under a `RABBITMQ QUEUE` emitter, is the broker's to drop unless the emitter writes
@@ -2240,10 +2246,14 @@ publisher confirms or a durable destination. A transient message can be routed a
 without surviving a broker restart. A lost confirm or round-trip answer can cause a retry to
 repeat a message the broker already accepted, so consumers must tolerate duplicates.
 
-The broker's `max_message_size`, 16 MiB by default in RabbitMQ 4.x, bounds each message body;
-headers do not count. The broker closes the channel a larger body arrives on, and the emitter
-rejects that message through the error arms in either mode, instead of retrying it or
-acknowledging it, then keeps publishing on a new channel of the same connection; see
+The broker's `max_message_size`, 16 MiB by default in RabbitMQ 4.x, applies to the message body
+alone. A larger body prompts the broker to close the channel with `406 PRECONDITION_FAILED`. Nervix
+looks for the exact text `PRECONDITION_FAILED - message size` at the start of the reply and reads
+the size and limit, as in `PRECONDITION_FAILED - message size 2000 is larger than configured max size 1024`.
+If that identifies an oversized message in the pending write, the emitter rejects its records in
+either mode as `destination_limit` of operation `publish`, with `406` as `error.external_code`.
+It can then keep publishing on a new channel of the same connection once the earlier messages
+have known outcomes. Otherwise it leaves unanswered messages for retry. See
 [Broker and message emitters](#broker-and-message-emitters).
 
 #### Client connections and deadlines
