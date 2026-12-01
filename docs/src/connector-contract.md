@@ -3447,6 +3447,16 @@ against the vocabulary-owned 1 MB decompressed event limit. It writes every othe
 read, a number exactly within the 64-bit integer range and otherwise as the nearest 64-bit float. Both classify a definite local refusal as a record rejection;
 their transport and service failures retain their existing retry boundaries.
 
+The HTTP status Sentry answers an envelope with decides the event in it, by the
+[outcome](#failure-and-observation) the entity declares for that status: `400`, `413` and `422`
+reject the event, `401`, `403` and `404` are misconfigurations, and `429` is transient. A status the
+entity does not name, such as a `5xx` or a redirect, is transient too. The crate reads an answer
+that did not take its envelope in one place, where the status still has its type, and never reads
+the body. A rejection settles its event, and the write goes on with the next envelope. Any other
+answer ends the write beneath `EmitterWriteError::Misconfigured` or `EmitterWriteError::Publish` and
+leaves its event and every later one unanswered, and only a transient one keeps the
+[back-off hint](#back-off-hints) its headers state.
+
 The host owns that membership. It keeps every payload it offers the emitter, with its exact bytes,
 key, headers, ordering group, envelope and member positions, in the buffer beside the batches the
 members came from, and marks the members prepared so that no later attempt packs them again. A
@@ -3555,8 +3565,9 @@ The shared client owns that file through its last clone; its final drop deletes 
 The generated path and combined contents
 are not added to stored client configuration. Uploaded resources keep their own storage contract.
 `sentry-prepared-envelopes` checks complete event preservation, defaults, framing and attempt
-bytes, and `sentry-emitter-plan` the plan the composition root converts a client and its platform
-to. The one- and three-node Sentry scenarios qualify those bytes through a resumed connector after
+bytes, `sentry-refused-envelopes` what each answer that did not take its envelope means, and
+`sentry-emitter-plan` the plan the composition root converts a client and its platform to. The one-
+and three-node Sentry scenarios qualify those bytes through a resumed connector after
 a mock endpoint's `503` response, and the client that sends them, whose TLS files are removed before
 the retry, as the one the emitter opened with. See
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md#behavioral-properties).
@@ -3756,7 +3767,7 @@ field it was stated in, `BackoffHintSource`.
 
 | Source | Field | Read by |
 | --- | --- | --- |
-| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on a retryable or authentication status, the OTLP/HTTP emitter on `429` and `5xx`, the Sentry emitter on every retried status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
+| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on a retryable or authentication status, the OTLP/HTTP emitter on `429` and `5xx`, the Sentry emitter on every transient status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
 | `gRPC RetryInfo` | The `google.rpc.RetryInfo` detail of a gRPC status | The OTLP/gRPC emitter on `RESOURCE_EXHAUSTED` and the codes OTLP lists as retryable |
 | `X-Sentry-Rate-Limits` | Sentry's rate-limit field, the longest wait its quotas name | The Sentry emitter, beside `Retry-After`; the longer of the two is the hint |
 

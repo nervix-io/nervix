@@ -3010,6 +3010,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | HTTP status code: three decimal digits; for example `400` |
+| External outcomes | `400`: record rejection<br>`413`: record rejection<br>`422`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | a request: name resolution, connection, TLS and the response headers: `timeout_ms`; required |
 | Driver limits | An event above 1,000,000 bytes is rejected. |
@@ -3068,7 +3069,7 @@ inherits its transport contract:
   as [Connection Identity](name-resolution.md#connection-identity) describes.
 - No redirect is followed, so the envelope and its `X-Sentry-Auth` header go only to the DSN's
   host. A `3xx` answer is the answer to its envelope and is retried, as the table below retries
-  every status it does not list, so a `dsn` whose host redirects holds the emitter in retry until
+  every status it does not name, so a `dsn` whose host redirects holds the emitter in retry until
   it names the host that accepts envelopes.
 
 #### Sentry events
@@ -3118,8 +3119,9 @@ Preparation refuses an event before anything is sent when the payload is not a J
 a field is one the Sentry event protocol cannot read, such as a numeric `level`, an `event_id`
 that is not a UUID or a `timestamp` that is neither Unix seconds nor an RFC 3339 string, and when
 the event exceeds the 1,000,000-byte limit. Every record the payload carries then follows
-the error arms with one `refused` message error of the `publish` operation, which names the
-cause; the envelope is neither sent nor retained for a retry.
+the error arms with one message error of the `publish` operation, which names the cause:
+`destination_limit` for an event over the limit and `validation` for the others. The envelope is
+neither sent nor retained for a retry.
 
 A write sends its envelopes one at a time, in order, and the answer to each decides its event:
 
@@ -3127,17 +3129,29 @@ A write sends its envelopes one at a time, in order, and the answer to each deci
 | --- | --- |
 | A `2xx` status | The event is delivered and its records are acknowledged. |
 | `400`, `413` or `422` | Sentry rejected the event. Its records follow the error arms with a message error of the `publish` operation naming the status, `destination_limit` for `413`, which refuses an event larger than Sentry takes, and `refused` for the others, and the write continues with the next envelope. |
-| Any other status, such as `401`, `403`, `404`, `408`, `429` or a `5xx` | The write stops. This event and every later one stay retained and are sent again on the mode's `RETRY POLICY`, while the events delivered before it stay delivered. |
-| No answer within `timeout_ms`, or a failed lookup, connection or TLS handshake | As for a retried status. |
+| `401`, `403` or `404` | Sentry refuses the project's key or has no such project, which only an operator repairs. The write stops, and this event and every later one stay retained, while the events delivered before it stay delivered. `DESCRIBE EMITTER` shows the status on its `misconfigured:` line, and each retry waits the policy's `MAX`, from the first one on. |
+| Any other status, such as `429`, a `5xx` or a redirect | The write stops. This event and every later one stay retained and are sent again on the mode's `RETRY POLICY`, while the events delivered before it stay delivered. `DESCRIBE EMITTER` shows the status on its `transient error:` line. |
+| No answer within `timeout_ms`, or a failed lookup, connection or TLS handshake | As for any other status. |
 
-Such an event is sent again until Sentry delivers or rejects it, so a revoked key or a deleted
-project holds the emitter in retry until an operator repairs its client. On every retried status,
-Nervix reads `Retry-After` the one way every connector reads it, as whole seconds or an HTTP date
-taken against actual UTC, and `X-Sentry-Rate-Limits`, taking the longest delay any of its quotas
-names, whatever their categories. When the longer of the two exceeds the policy's next backoff
-delay, the next attempt waits for it instead, up to `MAX` and no further; a value Nervix cannot
-read, such as fractional `Retry-After` seconds or a date in a zone other than `GMT`, extends
-nothing.
+Either line names the status, such as
+`misconfigured: Sentry envelope request returned HTTP status 401 Unauthorized`, and its three digits
+are the `error.external_code` of an event Sentry rejected and of one the emitter gave up.
+
+An event Sentry neither took nor rejected is sent again, byte for byte, until Sentry does either, so
+a revoked key or a deleted project holds the emitter until an operator repairs it. Once the project
+accepts the key again, the next retry delivers the event. Sending to another project takes another
+client, named with `SET CLIENT` or put in the place of the one the emitter names, and either change
+first drains what the emitter holds, which a project that refuses the event never lets it do. The
+change then fails at its drain deadline and the emitter keeps its event, unless
+[`GIVE UP AFTER`](#giving-up) failed the event before.
+
+On a status that is neither a rejection nor a misconfiguration, Nervix reads `Retry-After` the one
+way every connector reads it, as whole seconds or an HTTP date taken against actual UTC, and
+`X-Sentry-Rate-Limits`, taking the longest delay any of its quotas names, whatever their
+categories. When the longer of the two exceeds the policy's next backoff delay, the next attempt
+waits for it instead, up to `MAX` and no further; a value Nervix cannot read, such as fractional
+`Retry-After` seconds or a date in a zone other than `GMT`, extends nothing. The wait a rejection or
+a misconfiguration asks for is not read.
 
 ### OTEL
 
