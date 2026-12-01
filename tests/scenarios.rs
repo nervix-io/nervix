@@ -2359,7 +2359,10 @@ async fn given_http_receiver_answers_with(
     http_receiver(world, &name).script(responses);
 }
 
+/// The answer of every request the script leaves unanswered. Given again later, the answer replaces
+/// the earlier one, so an endpoint that kept refusing its client accepts it again.
 #[given(expr = "HTTP receiver {string} answers unscripted requests with {string}")]
+#[when(expr = "HTTP receiver {string} answers unscripted requests with {string}")]
 async fn given_http_receiver_answers_unscripted_requests_with(
     world: &mut ScenarioWorld,
     name: String,
