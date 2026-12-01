@@ -96,9 +96,8 @@ beyond the executor ceilings below.
 
 These counts bound admission, not threads. Jobs run on the process-wide blocking pool, so a
 class's count is the number of its jobs that may be on that pool at once. A class is guaranteed its
-share of admission; it is not guaranteed an idle thread. Apart from the classes, only work that
-waits rather than computes uses the pool: a Kafka producer's final drain and partition
-inspection, which wait on the broker, and the one read of the resolver configuration at startup.
+share of admission; it is not guaranteed an idle thread. Apart from the classes, only the one read
+of the resolver configuration at startup uses the pool.
 A class is its workers and nothing more: a job that finds every worker busy waits for one, in the
 order it asked, and nothing bounds how many jobs wait. Busy workers and a full memory class are
 backpressure on the machine's resources, never a reason to refuse work: every job waits for a

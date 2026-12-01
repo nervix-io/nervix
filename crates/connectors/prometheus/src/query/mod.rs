@@ -44,8 +44,6 @@
     )
 )]
 
-use std::future::Future;
-
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -104,7 +102,6 @@ impl PrometheusQueryIngestorPlan {
     }
 }
 
-#[derive(Clone)]
 struct PrometheusQuery {
     api_root: PrometheusApiRoot,
     expression: String,
@@ -185,7 +182,6 @@ impl PrometheusQueryIngestorError {
     }
 }
 
-#[async_trait]
 impl IngestorConnector for PrometheusQueryIngestor {
     const KIND: nervix_models::IngestorEntityKind = nervix_models::IngestorEntityKind::Prometheus(
         nervix_models::PrometheusIngestorEntity::Query,
@@ -194,33 +190,15 @@ impl IngestorConnector for PrometheusQueryIngestor {
     type Plan = PrometheusQueryIngestorPlan;
 
     async fn open(
-        plan: &Self::Plan,
+        plan: Self::Plan,
         host: &IngestorHost,
         _instance_index: u64,
     ) -> IngestorResult<Self> {
         let client = Self::open_client(&plan.client_config, host)?;
         Ok(Self {
             client,
-            query: plan.query.clone(),
+            query: plan.query,
         })
-    }
-
-    #[expect(
-        clippy::manual_async_fn,
-        reason = "async_trait boxes async methods; this entry returns the native future"
-    )]
-    fn open_owned(
-        plan: Self::Plan,
-        host: &IngestorHost,
-        _instance_index: u64,
-    ) -> impl Future<Output = IngestorResult<Self>> + Send {
-        async move {
-            let client = Self::open_client(&plan.client_config, host)?;
-            Ok(Self {
-                client,
-                query: plan.query,
-            })
-        }
     }
 }
 
@@ -580,18 +558,18 @@ mod tests {
             .expect("a declared configuration prepares a plan")
         };
 
-        let prepared = plan();
-        let borrowed = PrometheusQueryIngestor::open(&prepared, &host, 0)
-            .await
-            .expect("the node resolver can open a borrowed plan");
-        let ingestor = PrometheusQueryIngestor::open_owned(prepared, &host, 0)
+        let ingestor = PrometheusQueryIngestor::open(plan(), &host, 0)
             .await
             .expect("the node resolver can open the prepared plan");
         assert_eq!(
             ingestor.query.api_root.url().as_str(),
             "http://prometheus:9090/base"
         );
-        assert_eq!(borrowed.query.api_root, ingestor.query.api_root);
+        assert_eq!(ingestor.query.expression, "up");
+        assert_eq!(
+            ingestor.query.max_body_size,
+            nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE
+        );
 
         let timeout = vec![ClientConfigEntry {
             key: "timeout_ms".to_string(),
@@ -602,7 +580,7 @@ mod tests {
                 .expect_err("invalid Prometheus timeout");
         assert!(error.to_string().contains("Prometheus timeout_ms"));
 
-        let Err(unresolved) = PrometheusQueryIngestor::open_owned(
+        let Err(unresolved) = PrometheusQueryIngestor::open(
             plan(),
             &nervix_connector_fake::FakeIngestorHost::default().host(),
             0,

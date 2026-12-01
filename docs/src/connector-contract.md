@@ -1013,8 +1013,8 @@ workers instead of being refused, because nothing could present again the rows t
 accepted.
 
 No driver call that parks its thread runs on an asynchronous worker. A connector runs such a call
-in the executor's storage class with a declared deadline as its bound, or as a declared owner of the
-runtime's blocking pool. Kafka ingestor control calls use the connector storage class: metadata,
+in the executor's storage class with a declared deadline as its bound, or leaves it to a thread its
+driver has anyway. Kafka ingestor control calls use the connector storage class: metadata,
 watermark and timestamp lookups, seeks and assignments run off the async workers, and so does the
 destruction of a consumer or a producer, as [Kafka client retirement](#kafka-client-retirement)
 describes.
@@ -1031,13 +1031,14 @@ Consumer-group commits retain one admitted job per ingestor instance until the c
 including when the waiting caller is cancelled or its thirty-second deadline expires. Admission
 refusals remain transient ingestor failures; they never reject a record as invalid.
 
-librdkafka's producer flush still runs on the runtime's blocking pool as a declared owner outside
-the executor. The host's physical flush deadline bounds the caller's wait; a native flush step
-already running keeps its producer handle until the driver returns, even if the caller stops
-waiting. The producer's destruction is a connector storage job like a consumer's.
-[Blocking work outside the executor](./execution-primitives.md#blocking-work-outside-the-executor)
-lists every declared owner, and the boundary check rejects any other connector code that names the
-pool.
+librdkafka's producer flush parks its thread until every record was answered, so the producer's own
+polling thread makes it, as [Finishing an emitter](#finishing-an-emitter) describes: a finish takes
+no connector worker, which another broker's unanswered control call or commit can hold for longer
+than a finish has, and no thread of the runtime's blocking pool, which every executor class shares.
+The producer's destruction is a connector storage job like a consumer's. No connector is an owner of
+the blocking pool, and the boundary check rejects connector code that names it. [Blocking work
+outside the executor](./execution-primitives.md#blocking-work-outside-the-executor) lists the owners
+there are.
 
 The ingestor and emitter traits carry source-local compiler execution contracts. Polling, message/header
 access, acknowledgements, publish, retry, flush and commit callbacks are recurring. Ingestor open and
@@ -1062,27 +1063,26 @@ to 100 milliseconds and any delivery report it is serving. rust-rdkafka then pur
 producer still queues or has in flight, flushes for up to 500 milliseconds so that their reports
 are served, and librdkafka joins its threads, a broker thread still resolving a name included.
 
-An ingestor or partition inspector shares its consumer with the driver jobs it admits, an emitter shares
-its producer with the flush its finish runs, and any of them can hold the last handle. An ingestor goes
-when its host's task ends after the ingestor's loop, or when composing its ingestor's instances fails;
-an inspector goes when its watch ends; a control job keeps running after its caller is cancelled,
-and a job the connector queue refuses lets its handle go unrun; and a consumer-group commit can be
-answered after its ingestor is gone. An emitter goes when its emitter's task ends after the emitter's finish,
-when a swap or `ALTER` replaces it, or when composing its emitter fails after the emitter started; and
-a flush keeps running on the runtime's blocking pool after its finish's caller stops waiting for it,
-until librdkafka's flush returns. Whichever of them lets the last handle go hands the client to its
-retirement and carries on at once, on an async worker, a connector worker or a blocking-pool thread
-alike. The retirement destroys the client in one connector storage job. Busy workers hold that job
-until one frees instead of refusing it, because nothing could present the client again, and the
-job runs under a commands charge the client took before it was created, so retiring a client asks
-the node for nothing it could refuse. A client that cannot take that charge is not created: the
-ingestor's open or the inspector's start fails with the transient
-`KafkaTopicIngestorError::RetirementAdmission`, and the emitter's start fails with
+An ingestor or partition inspector shares its consumer with the driver jobs it admits, an emitter
+shares its producer with the partition lookups it admits, and any of them can hold the last handle.
+An ingestor goes when its host's task ends after the ingestor's loop, or when composing its
+ingestor's instances fails; an inspector goes when its watch ends; a control job keeps running after
+its caller is cancelled, and a job the connector queue refuses lets its handle go unrun; and a
+consumer-group commit can be answered after its ingestor is gone. An emitter goes when its emitter's
+task ends after the emitter's finish, when a swap or `ALTER` replaces it, or when composing its
+emitter fails after the emitter started; a finish its caller stopped waiting for holds no handle of
+its own. Whichever of them lets the last handle go hands the client to its retirement and carries on
+at once, on an async worker or a connector worker alike. The retirement destroys the client in one
+connector storage job. Busy workers hold that job until one frees instead of refusing it, because
+nothing could present the client again, and the job runs under a commands charge the client took
+before it was created, so retiring a client asks the node for nothing it could refuse. A client that
+cannot take that charge is not created: the ingestor's open or the inspector's start fails with the
+transient `KafkaTopicIngestorError::RetirementAdmission`, and the emitter's start fails with
 `KafkaProducerStartError::RetirementAdmission` beneath `EmitterOpenError::Initialize`, which its
 emitter retries after its retry delay like any emitter that could not start. Nothing waits for a
 retirement and nothing cancels it, since a destruction cannot stop part way. It takes the native
-client alone, never the ingestor's or emitter's host or its intake, and Nervix never hands a client to
-another ingestor or emitter, so a replacement opens a client of its own.
+client alone, never the ingestor's or emitter's host or its intake, and Nervix never hands a client
+to another ingestor or emitter, so a replacement opens a client of its own.
 
 An ingestor-open failure during graph construction propagates through the runtime installation
 report, before an ingestor host loop exists. The control-plane installation supervisor retries that
@@ -2049,11 +2049,10 @@ The host runs four ingestor loop families, with a listener using the broker loop
 | Request scoped | Bind endpoint routes to request intake, admit and dispatch each request there, replay retained quiesce work, then unbind on close. | The endpoint ingestor has no polling transport or broker position. |
 | Client batches | Keep the producers of one client ingestor, admit their batches one at a time through one admission worker per execution, give each admitted batch one ACK root, and answer each batch with its outcome. | There is no ingestor connector: producers submit Arrow IPC batches through the session protocol. |
 
-The composition path opens every unit through `IngestorConnector::open_owned`, handing over the plan
-it converted for that unit alone. The contract's own `open_owned` lends that plan to `open`. A
-connector that keeps parts of its plan for as long as its instance lives implements `open_owned` and
-moves them out of the plan instead, as the [Prometheus query](#integration-specific-boundaries)
-ingestor does. Units whose configuration their node renders once for all of them, as
+The composition path opens every unit through `IngestorConnector::open`, handing over the plan it
+converted for that unit alone. A connector can move the parts it keeps for the life of its instance
+out of that plan, as the [Prometheus query](#integration-specific-boundaries) ingestor does. Units
+whose configuration their node renders once for all of them, as
 [MQTT's](#shared-instance-configuration) are, each take a plan of their own that shares the rendered
 entries.
 
@@ -2835,12 +2834,12 @@ emitter before publishing the domain execution. The plan resolves its emitter cl
 retains its ordered source relay edges and lowered source predicates, and lowers its route, HTTP
 request fields, SQS ordering group, envelope and the mappings of row and row request emitters. It
 also converts OTEL resource literals and the Iceberg commit cadence and size into connector values.
-A Pulsar emitter's plan keeps the window and timeout its `MODE` declares, and the composition root
-converts them to the confirmation its connector publishes under. A Sentry emitter's plan keeps its
-client and its effective platform, and the composition root converts the rendered client to the
-project its `dsn` names, read by Sentry's own parser, beside the client's other settings in their
-order. A `dsn` that names no project makes no plan: the conversion refuses it as a configuration the
-emitter could never open with, and never shows it.
+A Kafka or Pulsar emitter's plan keeps the window and timeout its `MODE` declares, and the
+composition root converts them to the confirmation its connector publishes under. A Sentry emitter's
+plan keeps its client and its effective platform, and the composition root converts the rendered
+client to the project its `dsn` names, read by Sentry's own parser, beside the client's other
+settings in their order. A `dsn` that names no project makes no plan: the conversion refuses it as a
+configuration the emitter could never open with, and never shows it.
 Initial startup, reassignment and an entity swap use that same plan. A swap publishes new ingestor and
 remote consumer edges from the new plan; it does not reconstruct the emitter from a Model in the
 host. The host resolves resource mounts and binds the lowered VM programs to installed schemas and
@@ -2889,6 +2888,14 @@ gives up on names as `error.external_code`; the emitter keeps its records meanwh
 A partitioned topic has one producer for each partition. The emitter publishes while a broker holds
 any of them, and each other partition registers with the next message routed to it, so one
 unavailable partition does not hold the others back.
+
+The Kafka emitter keeps the producer its first resume created. librdkafka connects to its brokers
+again by itself, so no later resume has anything to acquire: after a broker restart, a lost
+connection or a failed publish the emitter publishes through the same producer, which keeps the
+identity its brokers know, such as the producer id of an idempotent one. A publish that fails
+meanwhile is retried as any other, and a broker that comes back answers the retry. An idempotent
+producer that librdkafka ended with a fatal error takes no record any more and is kept as well,
+until the emitter starts again.
 
 RabbitMQ isolates an uncertain publish's connection and channel before recovery, and the host's
 verification repeats its passive destination-existence check within the new connection's budget.
@@ -3151,7 +3158,7 @@ the emitter's transient error that `DESCRIBE EMITTER` shows and as an error even
 
 | Emitter | What the client holds once a publish returns | What finishing does with it |
 | --- | --- | --- |
-| Kafka | `NO ACK`: records librdkafka has queued and not yet sent, for up to the client's `linger.ms` or until a batch fills. `ACK`: nothing a completed publish reported delivered, but a record a failed publish stopped waiting for stays until librdkafka gives it up | Waits inside librdkafka's flush until the producer queue is empty or the deadline passes, which sends the queued records at once whatever `linger.ms` says, in both modes, and counts the records whose delivery report has not been served when the deadline passes |
+| Kafka | `NO ACK`: records librdkafka has queued and not yet sent, for up to the client's `linger.ms` or until a batch fills. `ACK`: nothing a completed publish reported delivered, but a record a failed publish stopped waiting for stays until librdkafka gives it up | Has the producer's polling thread flush, which sends the queued records at once whatever `linger.ms` says, in both modes, until the last record's delivery report is served or the deadline passes, and counts the records whose report has not been served by then |
 | Pulsar | `NO ACK`: accepted messages whose broker receipts have not arrived. `ACK`: nothing a completed publish reported delivered | Retains the receipts and waits for them until the finish deadline; reports a driver failure or the count still unanswered at that deadline |
 | MQTT | `QOS 0`: publishes the client took and its event loop has not yet written and flushed to the broker connection, which a client cut off from its broker holds until it connects again. `QOS 1` and `QOS 2`: nothing | Waits until the event loop has flushed every publish the client took or the deadline passes; reports a failed flush or the count still unflushed at that deadline |
 | NATS SUBJECT | Nothing after a write whose connection flushed; after a failed or timed-out write, its pending count and connection expectation until the client's buffer is settled | Drains and flushes the Core NATS client by the deadline, then verifies the pending write's connection. A connection change fails finish with the uncertain record count; a driver failure retains its typed cause; an expired deadline reports the pending count. Only a flush on the expected connection answers Flushed |
@@ -3175,11 +3182,13 @@ without finishing it and reports the released records as the drop's undelivered 
 librdkafka sends lingering records at once only while a call to its flush is waiting: each broker
 thread checks that state when it next serves its partitions. rust-rdkafka's `flush` calls
 librdkafka's flush without waiting and polls in between, so on a loaded node the broker threads miss
-that instant and the records linger past the deadline. The Kafka finish therefore waits inside
-librdkafka's flush itself, in steps of at most a second, while the producer's polling thread takes
-the delivery reports that end the flush. The flush holds a handle of its own, so a flush its finish's
-caller stopped waiting for keeps the producer until it returns, and then retires it if the emitter is
-gone, as [Kafka client retirement](#kafka-client-retirement) describes.
+that instant and the records linger past the deadline. A call that waits parks its thread for as
+long as a record has no answer. The Kafka finish therefore asks the producer's polling thread for
+it, through the `flush_in_background` of Nervix's `rust-rdkafka` fork: for as long as the finish
+waits, that thread makes librdkafka's flush wait in rounds of ten milliseconds and serves every
+delivery report that is ready between them. The finish itself waits for the last report, so it parks
+no thread, and nothing else the node does delays it. Dropping the finish ends the flush: what the
+producer still holds lingers again, and a later finish sends it.
 
 The Kafka emitter counts the records its producer holds itself. librdkafka's out-queue length adds
 every event waiting in the producer's queue, its errors, statistics and unserved delivery reports
@@ -3189,9 +3198,9 @@ from just before the emitter hands it over until librdkafka gives the opaque bac
 when the producer does not take the record, or to the producer's polling thread with the record's
 served delivery report. The report ends the record's retention before it reaches a confirmed
 publish awaiting it, so a publish that read every answer leaves nothing a finish counts. A finish
-that finds no retained record has nothing to send. A finish whose flush gives up while librdkafka
-still holds a message whose report its polling thread is serving, after every record's report was
-served, has flushed, since no record is left. Otherwise `Unsent` counts the records still retained.
+that finds no retained record has nothing to send. A finish ends with the last record's report, also
+while librdkafka still holds the message whose report its polling thread is serving, since no record
+is left. At its deadline `Unsent` counts the records still retained.
 Because a record stays retained until its report is served, the producer always asks for every
 record's report and sets `delivery.report.only.error` to `false` after the client's own entries.
 That property is reserved for Nervix, so client admission refuses it rather than accepting a value
@@ -3871,7 +3880,9 @@ answer:
   Nervix's fork of `rust-rdkafka`, `nervix-io/rust-rdkafka`, which carries the librdkafka backport
   of the duplicate `FETCH_STOP` fix and builds librdkafka's TLS on AWS-LC instead of OpenSSL. The
   fork also names an error code as librdkafka's `rd_kafka_err2name` does and tells a broker's codes
-  from librdkafka's own, which the Kafka emitter's `error.external_code` reads. Its
+  from librdkafka's own, which the Kafka emitter's `error.external_code` reads. It flushes a
+  producer on its polling thread while a `BackgroundFlush` lives, which the Kafka emitter's finish
+  asks for; the released crate's `flush` parks its caller. Its
   `aws-lc` feature compiles librdkafka with CMake against the libcrypto and libssl that
   `aws-lc-sys` builds with its `ssl` feature: the same `aws-lc-sys` `aws-lc-rs` links, so Kafka
   TLS, SASL SCRAM and OAUTHBEARER share the product's one AWS-LC. The fork's build reads the
@@ -4131,7 +4142,7 @@ answer:
   `PrometheusQueryIngestorPlan::from_rendered_config`, which reads `addr` once, through the
   vocabulary's `PrometheusApiRoot`, the owner of the rule the registry and the pre-commit check hold
   the same client to. Entries that break the rule fail the ingestor's start, with the broken rule as
-  the typed cause, and no poll parses an address again. `open_owned` moves the root, the query and
+  the typed cause, and no poll parses an address again. `open` moves the root, the query and
   the bound out of the unit's plan into its instance. The ingestor declares the two services it
   reaches, its node's resolver and outward TLS policy. It takes both as it opens, and a poll takes
   nothing from the handle it is given.

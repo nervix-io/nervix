@@ -57,17 +57,19 @@ macro_rules! endpoint_entity {
             const KIND: nervix_models::IngestorEntityKind =
                 nervix_models::IngestorEntityKind::$connector(nervix_models::$entity::Endpoint);
             type Plan = EndpointIntakePlan;
-            async fn open(
-                plan: &Self::Plan,
+            fn open(
+                plan: Self::Plan,
                 _host: &nervix_connector::IngestorHost,
                 _instance_index: u64,
-            ) -> IngestorResult<Self> {
-                Ok(Self(EndpointIntake {
-                    runtime: plan.runtime.clone(),
-                    routes: plan.routes.clone(),
-                    mode: plan.mode.clone(),
-                    bound: None,
-                }))
+            ) -> impl Future<Output = IngestorResult<Self>> + Send {
+                async move {
+                    Ok(Self(EndpointIntake {
+                        runtime: plan.runtime,
+                        routes: plan.routes,
+                        mode: plan.mode,
+                        bound: None,
+                    }))
+                }
             }
             async fn close(&mut self) -> IngestorResult<()> {
                 self.0.unbind();

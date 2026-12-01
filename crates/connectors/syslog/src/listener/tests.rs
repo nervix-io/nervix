@@ -699,7 +699,7 @@ async fn a_failed_accept_keeps_an_established_connection_and_rebinds() {
     .expect("the TCP plan is valid");
     // A TCP listener takes nothing from its node: only a TLS listener reads the outward TLS policy.
     let host = nervix_connector_fake::FakeIngestorHost::default().host();
-    let mut ingestor = SyslogListenerIngestor::open(&plan, &host, 0)
+    let mut ingestor = SyslogListenerIngestor::open(plan, &host, 0)
         .await
         .expect("the ingestor opens");
     ingestor.resume(&host).await.expect("the listener binds");

@@ -45,7 +45,7 @@ async fn a_dropped_ingestor_destroys_its_joined_consumer_on_a_connector_worker()
     publish(&broker).await;
     let executor = Executor::default();
     let host = host_on(&executor);
-    let mut ingestor = KafkaTopicIngestor::open(&group_plan(&broker), &host, 0)
+    let mut ingestor = KafkaTopicIngestor::open(group_plan(&broker), &host, 0)
         .await
         .assured("the ingestor accepts its group and broker configuration");
     ingestor
@@ -122,7 +122,7 @@ async fn a_destruction_waits_for_the_busy_connector_worker() {
     let broker = cluster();
     let executor = single_connector_worker();
     let host = host_on(&executor);
-    let ingestor = KafkaTopicIngestor::open(&group_plan(&broker), &host, 0)
+    let ingestor = KafkaTopicIngestor::open(group_plan(&broker), &host, 0)
         .await
         .assured("the ingestor accepts its group and broker configuration");
     let full = BusyConnectorWorker::fill(&executor).await;
@@ -150,7 +150,7 @@ async fn a_commit_waiting_for_a_place_after_its_ingestor_was_dropped_runs_and_th
     let broker = cluster();
     let executor = single_connector_worker();
     let host = host_on(&executor);
-    let mut ingestor = KafkaTopicIngestor::open(&group_plan(&broker), &host, 0)
+    let mut ingestor = KafkaTopicIngestor::open(group_plan(&broker), &host, 0)
         .await
         .assured("the ingestor accepts its group and broker configuration");
     let full = BusyConnectorWorker::fill(&executor).await;
@@ -196,7 +196,7 @@ async fn a_commit_answered_after_its_ingestor_was_dropped_keeps_the_consumer_unt
     publish(&broker).await;
     let executor = Executor::default();
     let host = host_on(&executor);
-    let mut ingestor = KafkaTopicIngestor::open(&group_plan(&broker), &host, 0)
+    let mut ingestor = KafkaTopicIngestor::open(group_plan(&broker), &host, 0)
         .await
         .assured("the ingestor accepts its group and broker configuration");
     ingestor
@@ -258,7 +258,7 @@ async fn a_control_job_that_outlives_its_ingestor_destroys_the_consumer_on_a_con
     let broker = cluster();
     let executor = Executor::default();
     let host = host_on(&executor);
-    let ingestor = KafkaTopicIngestor::open(&group_plan(&broker), &host, 0)
+    let ingestor = KafkaTopicIngestor::open(group_plan(&broker), &host, 0)
         .await
         .assured("the ingestor accepts its group and broker configuration");
     let before = executor.snapshot().connector_storage;
@@ -309,7 +309,7 @@ async fn a_consumer_holds_the_charge_of_its_retirement_from_its_creation() {
 
     let plan = group_plan(&broker);
     let host = host_on(&executor);
-    let mut opening = Box::pin(KafkaTopicIngestor::open(&plan, &host, 0));
+    let mut opening = Box::pin(KafkaTopicIngestor::open(plan, &host, 0));
     let first_poll = poll_fn(|context| Poll::Ready(opening.as_mut().poll(context))).await;
     assert!(
         first_poll.is_pending(),

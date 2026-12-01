@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Converting the decided Kafka topic plan to its connector's plan.
-//! - **Depends on.** The composition path, the connector and the decided start plan.
+//! - **Depends on.** The composition path, the conversion of a declared broker publication, the
+//!   connector and the decided start plan.
 //! - **Must not know.** Models, placement, buffering, flush cadence or retry scheduling.
 
 #![cfg_attr(
@@ -23,6 +24,18 @@ const _: () = assert!(matches!(
     nervix_models::EmitterEntityKind::Kafka(nervix_models::KafkaEmitterEntity::Topic)
 ));
 
+impl KafkaTopicEmitterPlan {
+    /// The plan its connector opens with.
+    fn connector_config(&self) -> KafkaTopicEmitterConfig {
+        KafkaTopicEmitterConfig {
+            config: self.client.config.entries.clone(),
+            topic: self.topic.clone(),
+            mode: self.publication.connector_mode(),
+            partition_from_branch: self.partition_from_branch,
+        }
+    }
+}
+
 impl EmitterComposition for KafkaTopicEmitterPlan {
     type Connector = KafkaTopicEmitter;
     type Input = EncodedRecords;
@@ -32,11 +45,14 @@ impl EmitterComposition for KafkaTopicEmitterPlan {
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
     ) -> EmitterStartResult<KafkaTopicEmitterConfig> {
-        Ok(KafkaTopicEmitterConfig {
-            config: self.client.config.entries.clone(),
-            topic: self.topic.clone(),
-            mode: self.mode,
-            partition_from_branch: self.partition_from_branch,
-        })
+        Ok(self.connector_config())
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "kafka_properties.rs"]
+mod properties;

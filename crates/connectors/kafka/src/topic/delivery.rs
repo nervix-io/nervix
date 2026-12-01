@@ -5,9 +5,10 @@
 //!
 //! - **Owns.** The producer context through which librdkafka's polling thread serves the delivery
 //!   report of every record the producer took, the count of records whose report has not been
-//!   served yet, and the delivery opaque that carries each record's retention and awaited report.
+//!   served yet, the wait for that count to reach zero, and the delivery opaque that carries each
+//!   record's retention and awaited report.
 //! - **Depends on.** `rust-rdkafka`'s client and producer contexts and its delivery opaque, and the
-//!   boundary's shared ownership, atomics and oneshot channel.
+//!   boundary's shared ownership, atomics, waker registration and oneshot channel.
 //! - **Must not know.** The emitter contract, how a report becomes a broker verdict, the host, or any
 //!   other connector implementation.
 
@@ -19,9 +20,15 @@
     )
 )]
 
+use std::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
 use meticulous::OptionExt as _;
 use nervix_primitives::sync::{
-    Arc,
+    Arc, AtomicWaker,
     atomic::{AtomicU64, Ordering},
     oneshot,
 };
@@ -59,6 +66,7 @@ impl KafkaProducerContext {
         Self {
             retained: Arc::new(RetainedRecords {
                 count: AtomicU64::new(0),
+                drained: AtomicWaker::new(),
             }),
         }
     }
@@ -78,6 +86,13 @@ impl KafkaProducerContext {
     /// How many records the producer took whose delivery report librdkafka has not served yet.
     pub(crate) fn retained_records(&self) -> u64 {
         self.retained.count()
+    }
+
+    /// Waits until the producer retains no record, as its one finish does.
+    pub(crate) fn drained(&self) -> Drained<'_> {
+        Drained {
+            records: &self.retained,
+        }
     }
 }
 
@@ -134,6 +149,9 @@ impl HandedOverRecord {
 /// the producer's `queue.buffering.max.messages` bounds the count.
 struct RetainedRecords {
     count: AtomicU64,
+    /// The task waiting in [`Drained`] for the last record's retention to end. One task waits at
+    /// most, since an emitter's finish has the emitter to itself.
+    drained: AtomicWaker,
 }
 
 impl RetainedRecords {
@@ -170,9 +188,40 @@ impl RetainedRecord {
 impl Drop for RetainedRecord {
     fn drop(&mut self) {
         let previous = self.records.count.fetch_sub(1, Ordering::Relaxed);
-        previous.checked_sub(1).assured(
+        let remaining = previous.checked_sub(1).assured(
             "this record's own retention counted it, and only dropping that retention uncounts it",
         );
+        if remaining == 0 {
+            self.records.drained.wake();
+        }
+    }
+}
+
+/// Resolves once the producer retains no record.
+///
+/// Each poll registers before it reads the count. Registering acquires what an earlier wake
+/// released, and a later wake reaches the registration, so the wait either reads the last
+/// retention's end or is woken by it.
+pub(crate) struct Drained<'a> {
+    records: &'a RetainedRecords,
+}
+
+impl Future for Drained<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        self.records.drained.register(context.waker());
+        if self.records.count() == 0 {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for Drained<'_> {
+    /// A wait that ended no longer keeps the waker of the task that waited.
+    fn drop(&mut self) {
+        drop(self.records.drained.take());
     }
 }
 

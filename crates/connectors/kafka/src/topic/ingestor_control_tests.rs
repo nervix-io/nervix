@@ -113,7 +113,7 @@ async fn rejecting_a_delivered_record_admits_its_seek_and_reads_that_offset_agai
     let executor = Executor::default();
     let plan = group_plan(&broker, KafkaGroupCommit::EachAcknowledgedBatch);
     let host = host_on(&executor);
-    let mut ingestor = KafkaTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = KafkaTopicIngestor::open(plan, &host, 0)
         .await
         .assured("the ingestor accepts its group and broker configuration");
     assert!(matches!(
@@ -281,7 +281,7 @@ async fn domain_ingestor(
             group_id: "metadata-worker-yield".to_string(),
         },
     };
-    KafkaTopicIngestor::open(&plan, host, 0)
+    KafkaTopicIngestor::open(plan, host, 0)
         .await
         .assured("the ingestor accepts the test broker's configuration")
 }

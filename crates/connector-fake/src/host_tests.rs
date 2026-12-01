@@ -122,7 +122,7 @@ async fn opened_ingestor(host: &FakeIngestorHost) -> FakeIngestor {
         0,
         Ok(FakeIngestor::empty(observed)),
     )]));
-    FakeIngestor::open(&plan, &host.host(), 0)
+    FakeIngestor::open(plan, &host.host(), 0)
         .await
         .assured("the configured instance opens")
 }

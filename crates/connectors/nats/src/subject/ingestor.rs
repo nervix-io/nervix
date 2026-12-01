@@ -311,16 +311,22 @@ impl IngestorConnector for NatsSubjectIngestor {
 
     type Plan = NatsSubjectIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        Ok(Self {
-            plan: plan.clone(),
-            executor: host.executor(),
-            subscription: None,
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            Ok(Self {
+                plan,
+                executor: host.executor(),
+                subscription: None,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -487,7 +493,7 @@ mod tests {
             max_messages: NonZeroUsize::MIN,
             batch_timeout: None,
         };
-        let mut ingestor = NatsSubjectIngestor::open(&plan, &host, 0)
+        let mut ingestor = NatsSubjectIngestor::open(plan, &host, 0)
             .await
             .expect("opening a NATS ingestor does not connect");
         ingestor
@@ -560,7 +566,7 @@ mod tests {
             max_messages: NonZeroUsize::MIN,
             batch_timeout: None,
         };
-        let mut ingestor = NatsSubjectIngestor::open(&plan, &host, 0)
+        let mut ingestor = NatsSubjectIngestor::open(plan, &host, 0)
             .await
             .expect("opening a NATS ingestor does not connect");
         assert!(
@@ -716,7 +722,7 @@ mod tests {
             NatsQueueGroupName::try_from("members".to_string()).expect("a valid queue group"),
         );
         let host = FakeIngestorHost::on(executor.clone()).host();
-        let mut ingestor = NatsSubjectIngestor::open(&plan, &host, 0)
+        let mut ingestor = NatsSubjectIngestor::open(plan, &host, 0)
             .await
             .expect("opening a NATS ingestor does not connect");
 

@@ -215,18 +215,24 @@ impl IngestorConnector for FakeIngestor {
 
     type Plan = FakeIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         instance_index: u64,
-    ) -> IngestorResult<Self> {
-        let opened = match plan.instances.lock().remove(&instance_index) {
-            Some(result) => result,
-            None => Err(Report::new(IngestorError::Open { connector: "fake" })),
-        };
-        let mut instance = opened?;
-        instance.host = Some(host.clone());
-        Ok(instance)
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let opened = match plan.instances.lock().remove(&instance_index) {
+                Some(result) => result,
+                None => Err(Report::new(IngestorError::Open { connector: "fake" })),
+            };
+            let mut instance = opened?;
+            instance.host = Some(host.clone());
+            Ok(instance)
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -454,14 +460,15 @@ pub enum IngestorInput {
 }
 
 /// Each configured instance is opened exactly once, including a scripted open refusal.
+#[derive(Clone)]
 pub struct FakeIngestorPlan {
-    instances: Mutex<BTreeMap<u64, IngestorResult<FakeIngestor>>>,
+    instances: Arc<Mutex<BTreeMap<u64, IngestorResult<FakeIngestor>>>>,
 }
 
 impl FakeIngestorPlan {
     pub fn new(instances: BTreeMap<u64, IngestorResult<FakeIngestor>>) -> Self {
         Self {
-            instances: Mutex::new(instances),
+            instances: Arc::new(Mutex::new(instances)),
         }
     }
 }
