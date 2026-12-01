@@ -1797,6 +1797,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/rabbitmq/src/answer/__fuzz__/answer__tests__bolero_broker_closes_keep_their_reply_and_the_outcome_declared_for_it/corpus"
+domain_version = 1
+features = []
+id = "rabbitmq-broker-answers"
+invariant = "Every channel or connection close the AMQP codec writes reads back with its reply code, its external code and its reply text, has exactly the outcome an emitter and an ingestor declare for it, by its code and otherwise by its text, and names a message-size limit if and only if it is a 406 whose text is the broker's size refusal."
+manifest = "Cargo.toml"
+max_input_bytes = 48
+package = "nervix-connector-rabbitmq"
+random_iterations = 256
+source = "crates/connectors/rabbitmq/src/answer/tests.rs"
+test = "answer::tests::bolero_broker_closes_keep_their_reply_and_the_outcome_declared_for_it"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime_schema/__fuzz__/runtime_schema__syslog__encoding_tests__properties__bolero_syslog_messages_preserve_complete_fields_and_wire_bytes/corpus"
 domain_version = 1
 features = []

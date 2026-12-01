@@ -87,6 +87,13 @@ macro_rules! connector_ingestor_kinds {
                         <$Model as $crate::IngestorDeclaration>::ALTERNATIVE_LOCATORS,)+
                 }
             }
+
+            fn external_outcomes(&self) -> &'static [$crate::ExternalOutcomeDeclaration] {
+                match self {
+                    $(Self::$Variant =>
+                        <$Model as $crate::IngestorDeclaration>::EXTERNAL_OUTCOMES,)+
+                }
+            }
         }
 
         $(
