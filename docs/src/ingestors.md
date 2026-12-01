@@ -1523,10 +1523,11 @@ it runs at that instant, and its `metadata.polled_at` stays the instant it was d
 instant falls at or after the due instant after it is dropped, and the poll due then runs. With
 `EVERY 10s`, a poll at 12:00:00 answered `429` with `Retry-After: 15` moves the 12:00:10 poll to
 12:00:15, and 12:00:20 polls as usual; with `Retry-After: 3600`, 12:00:10 is dropped and 12:00:20
-polls. While the wait lasts, `DESCRIBE INGESTOR` shows it on its `server back-off:` line, such as
-`server back-off: Retry-After 1h`, until a poll succeeds. Any other failing status, and a
-`Retry-After` read the one way [the connector contract](connector-contract.md#back-off-hints)
-states that reads as none, defers nothing.
+polls. `DESCRIBE INGESTOR` shows the wait on its `server back-off:` line, such as
+`server back-off: Retry-After 1h`, beside the failure whose answer stated it: the two clear
+together, and a later failure replaces both. Any other failing status, and a `Retry-After` read the
+one way [the connector contract](connector-contract.md#back-off-hints) states that reads as none,
+defers nothing.
 
 | What the poll met | `<failure>` |
 | --- | --- |
@@ -3373,10 +3374,11 @@ out as text.
 
 - `metric` holds the series' labels in ascending name order, its `__name__` among them where the
   series has one. A label named `value` or `timestamp` stays under `metric`, beside the sample's own.
-- `value` is a JSON number: an integer the API writes as an integer stays that integer, and any other
-  value is the shortest text of the same float. JSON has no number for `NaN`, `+Inf` or `-Inf`, so
-  each travels as the string the API writes it as, for the codec to judge per record. A `string`
-  wire field reads it, and a `number` wire field refuses that record as a
+- `value` is a JSON number: an integer the API writes stays that integer where it fits 64 bits, and
+  any other value is the shortest text of the same float, so `18446744073709551616` arrives as
+  `1.8446744073709552e+19`. JSON has no number for `NaN`, `+Inf` or `-Inf`, so each travels as the
+  string the API writes it as, for the codec to judge per record. A `string` wire field reads it,
+  and a `number` wire field refuses that record as a
   [decode rejection](#when-the-codec-refuses-a-payload), while the samples beside it are delivered.
 - `timestamp` is the sample's own instant as RFC 3339 text in UTC, read from the digits of the API's
   decimal seconds so that no float rounds them. Prometheus reports it to the millisecond.
@@ -3431,8 +3433,9 @@ the poll met decides how `DESCRIBE INGESTOR` shows it and when the next query ru
 A `429 Too Many Requests` or `503 Service Unavailable` with one valid `Retry-After` defers the query
 after a transient failure to the instant it names, by at most one `EVERY` interval, as for
 [an HTTP poll](#when-an-http-poll-fails): a deferred query keeps the instant it was due as its
-evaluation instant, so the series stays on its grid, and `DESCRIBE INGESTOR` shows the wait on its
-`server back-off:` line until a query succeeds.
+evaluation instant, so the series stays on its grid. `DESCRIBE INGESTOR` shows the wait on its
+`server back-off:` line beside the failure whose answer stated it: the two clear together, and a
+later failure replaces both.
 
 | What the poll met | Shown as | `<failure>` |
 | --- | --- | --- |
@@ -3440,13 +3443,13 @@ evaluation instant, so the series stays on its grid, and `DESCRIBE INGESTOR` sho
 | A `401` or `403` whose body is the API's error | misconfigured | `Prometheus rejected query 'up' with HTTP status 403 Forbidden: forbidden: this tenant may not read it` |
 | A `401` or `403` with any other body, or one the poll cannot read | misconfigured | `Prometheus query failed with HTTP status 401 Unauthorized` |
 | A query the API refuses for any other reason: `timeout`, `canceled`, `unavailable`, `internal`, `execution`, or a word only another server that answers the same API writes | transient error | `Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: invalid regular expression in label_replace(): (` |
-| Any other status whose body is not the API's error, such as a proxy's page or a redirect | transient error | `Prometheus query failed with HTTP status 503 Service Unavailable` |
+| Any other failing status whose body is not the API's error, such as a proxy's page or a redirect, or whose body the poll cannot read | transient error | `Prometheus query failed with HTTP status 503 Service Unavailable`, then what stopped the read of a body it cannot read, such as `Prometheus query response exceeds MAX BODY SIZE 16MiB` |
 | A `matrix`, `scalar` or `string` result, which a query ingestor does not read | transient error | `Prometheus query returned unsupported result type 'matrix'` |
 | A `vector` that holds a native histogram | transient error | `Prometheus query returned unsupported result type 'native histogram'` |
-| A response above `MAX BODY SIZE` | transient error | `Prometheus query response exceeds MAX BODY SIZE 16MiB` |
+| A successful response above `MAX BODY SIZE` | transient error | `Prometheus query response exceeds MAX BODY SIZE 16MiB` |
 | A successful status whose body is not the API's answer | transient error | `failed to decode Prometheus query response` |
 | A request that could not be sent, or had no answer within `timeout_ms` | transient error | `failed to send Prometheus query`, then the transport's cause |
-| A response body that ended early or outlasted `timeout_ms` | transient error | `failed to read Prometheus query response`, then the transport's cause |
+| A successful response whose body ended early or outlasted `timeout_ms` | transient error | `failed to read Prometheus query response`, then the transport's cause |
 
 A rejection quotes the API's own `errorType` and message, and one that is misconfigured names the
 query as the statement writes it. The status decides ahead of the `errorType`: a server that refuses
@@ -3455,10 +3458,10 @@ access refuses it whatever else it says.
 No failure names the request's URL, which carries the instant and any credentials `addr` holds beside
 the PromQL.
 
-One sample can also fail alone, when its value is neither a number nor one of the API's non-finite
-strings, or its instant does not fit a timestamp. Prometheus writes neither, though another server
-that answers the same API can. That sample is left out and reported to every attached session as a
-server error, and the samples beside it are delivered.
+A sample the ingestor cannot turn into its object fails no poll. The ingestor consumes it as a
+[decode rejection](#when-the-codec-refuses-a-payload) of its connector, as
+[Prometheus Samples](#prometheus-samples) describes, and the samples beside it are delivered. The
+poll that read it succeeds, so it clears the failure of an earlier one.
 
 #### Prometheus Response Bound
 
@@ -3489,7 +3492,8 @@ cadence and delivers retained results in order after resume. It retains each int
 payload: `MAX SIZE` counts the bytes of its samples' JSON, `ON OVERFLOW` drops whole batches, and
 `nervix_ingestor_quiesce_buffered_records` and `nervix_ingestor_quiesce_dropped_total` count batches
 rather than samples. On resume, each retained batch enters the graph as an ingest group of its own,
-oldest first.
+oldest first. Memory-pressure quiesce skips queries under either mode; see
+[Quiesce Modes](#quiesce-modes).
 
 A quiesce change or a stop that meets a query in flight abandons that query and keeps nothing of its
 answer. A hold that begins or ends during a query therefore leaves a gap of one occurrence, under
@@ -3518,8 +3522,8 @@ rendered address into the checked API root the ingestor uses for its queries.
 
 #### Prometheus Client Transport
 
-A query travels through the HTTP client Nervix shares with Sentry and OTEL over HTTP, and inherits
-its [transport contract](connector-contract.md#http-client-transport):
+A query travels through the HTTP client Nervix shares with HTTP polling, Sentry and OTEL over HTTP,
+and inherits its [transport contract](connector-contract.md#http-client-transport):
 
 - Each query is one `GET` to `api/v1/query` beneath `addr`, with the PromQL in its `query` parameter
   and the due instant, in decimal seconds, in its `time` parameter. The PromQL travels in the URL, so
