@@ -3801,7 +3801,7 @@ update. Every log guard ends before a callback awaits input, cancellation or a s
 These contracts retain the fixture's synchronization under compiler review; production
 connector and host synchronization keeps its own protocol contracts.
 
-#Canonical Kafka start selection is ingestor initialization. The connector host's `reset` contract
+Canonical Kafka start selection is ingestor initialization. The connector host's `reset` contract
 marks that admission before recurring polls; normal acknowledgements use the retained originator
 and `commit`. Each offered-body or pending-seed bulk admission resolves its native state and
 layout before retaining charged bytes; streaming those chunks performs no concurrent-map lookup.
