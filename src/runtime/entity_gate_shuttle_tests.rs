@@ -985,50 +985,105 @@ fn shuttle_an_ownership_handoff_freezes_only_after_admitted_route_flush_complete
     explore(handoff_freeze_follows_admitted_route_flush);
 }
 
-fn a_renewal_racing_the_end_of_its_lease_either_keeps_the_hold_or_is_refused(anchor: Instant) {
+fn taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor: Instant) {
     shuttle::future::block_on(async {
         let domain = DomainName::parse("default").assured("the check names a valid domain");
         let relay = RelayName::parse("events").assured("the check names a valid relay");
-        // Every later comparison finds this end reached, so only a renewal keeps the lease.
+        // Every comparison finds this deadline reached, so only taking the hold up keeps it.
         let operation = Arc::new(EntityGateOperation::new(scope(&domain, &relay), anchor));
         let expiry = nervix_primitives::task::spawn({
             let operation = operation.clone();
             async move { operation.run_lease_to_its_end().await }
         });
-        let renewed_until = far_future_deadline(anchor);
-        let renewal = nervix_primitives::task::spawn({
+        let take_up = nervix_primitives::task::spawn({
             let operation = operation.clone();
-            async move { operation.renew_lease(renewed_until) }
+            async move { operation.take_up() }
         });
 
-        let renewed = renewal.await.assured("the renewal finishes");
-        if renewed {
+        let taken_up = take_up.await.assured(CHECK_TASK_JOINS);
+        if taken_up {
             assert!(
                 operation.lease_runs_at(anchor),
-                "a renewal the lease took keeps the hold until the renewed end"
+                "a hold its coordinator took up outlasts its deadline"
             );
-            // The coordinator stops renewing and the node stops, which ends the renewed lease.
+            // Its coordinator releases it, which ends the task that waits for its end as well.
             operation.end_lease();
         }
-        expiry.await.assured("the lease runs to its end");
+        expiry.await.assured(CHECK_TASK_JOINS);
         assert!(
             !operation.lease_runs_at(anchor),
-            "a lease that reached its end no longer holds"
+            "a hold that reached its end keeps nothing any more"
         );
         assert!(
-            !operation.renew_lease(renewed_until),
-            "a lease that ended is never renewed again"
+            !operation.take_up(),
+            "a hold that ended is never taken up again"
         );
     });
 }
 
-/// A renewal racing the end of a hold's lease either moves the end before the expiry reaches it,
-/// and the hold lasts, or finds the lease ended and is refused, never both: its coordinator never
-/// believes in a hold that has already let traffic through.
+/// Taking up a hold as its deadline ends it either keeps the hold past the deadline or finds it
+/// ended and is refused, never both: the coordinator of a planned move never believes in a hold
+/// that has already let traffic through. The release of a kept hold always ends the task that waits
+/// for the hold's end.
 #[test]
-fn shuttle_a_renewal_racing_the_end_of_its_lease_either_keeps_the_hold_or_is_refused() {
+fn shuttle_taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused() {
     let anchor = Instant::now();
     explore(move || {
-        a_renewal_racing_the_end_of_its_lease_either_keeps_the_hold_or_is_refused(anchor)
+        taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor)
     });
+}
+
+fn an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release(anchor: Instant) {
+    shuttle::future::block_on(async {
+        let domain = DomainName::parse("default").assured("the check names a valid domain");
+        let relay = RelayName::parse("events").assured("the check names a valid relay");
+        let operation = Arc::new(EntityGateOperation::new(
+            scope(&domain, &relay),
+            far_future_deadline(anchor),
+        ));
+        let lease = nervix_primitives::task::spawn({
+            let operation = operation.clone();
+            async move { operation.run_lease_to_its_end().await }
+        });
+        let take_up = nervix_primitives::task::spawn({
+            let operation = operation.clone();
+            async move { operation.take_up() }
+        });
+        let ends = [operation.clone(), operation.clone()].map(|operation| {
+            nervix_primitives::task::spawn(async move { operation.begin_end() })
+        });
+
+        let mut asked = 0_usize;
+        for end in ends {
+            if end.await.assured(CHECK_TASK_JOINS) {
+                asked = asked
+                    .checked_add(1)
+                    .assured("two tasks ask for the end at most twice");
+            }
+        }
+        assert_eq!(asked, 1, "exactly one task waits for the end it asked for");
+        take_up.await.assured(CHECK_TASK_JOINS);
+        assert!(
+            operation.lease_runs_at(anchor),
+            "a hold whose end was asked for lasts until it is released"
+        );
+        assert!(
+            !operation.take_up(),
+            "a hold whose end was asked for is never taken up again"
+        );
+
+        operation.end_lease();
+        lease.await.assured(CHECK_TASK_JOINS);
+        assert!(!operation.lease_runs_at(anchor));
+        assert!(!operation.begin_end(), "a hold that ended has no end to ask for");
+    });
+}
+
+/// The end of a hold is asked for once, however many releases and reconciliations ask for it and
+/// whether or not its coordinator took it up meanwhile, and the hold lasts until it is released,
+/// which always ends the task that waits for its end.
+#[test]
+fn shuttle_an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release() {
+    let anchor = Instant::now();
+    explore(move || an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release(anchor));
 }

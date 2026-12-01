@@ -700,8 +700,8 @@ Feature: Relocating runtime nodes onto a named cluster node
     And within "60s" node "node-1" eventually describes the current run of node "node-2" as recorded
     When the command finalization pause on node "node-1" is released
     Then the background Plexus execution either fails with "ownership state activation did not complete" or succeeds with "relocated 0 of 1 execution unit(s) onto node 'node-2'"
-    # The refused activation leaves the move's hold to end at its lease, so fresh transactions
-    # show when records reach the moved deduplicator again before repeats are checked.
+    # The refused activation releases the move's hold once each node runs the move, so fresh
+    # transactions show when records reach the moved deduplicator again before repeats are checked.
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/relocate"
       """
       {"tenant":"acme","transaction_id":"txn-probe","amount":3}
@@ -886,12 +886,12 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
 
   # The coordinator stalls after the destination confirmed its copy of the deduplicator's state and
-  # before it commits the move, for longer than the move's hold lasts. The hold ends at its lease,
-  # twice the entity gate deadline after the move began, so the deduplicator on its owner takes in
-  # new records again and remembers their keys. The move must not then install the copy taken
-  # before: the deduplicator keeps every key its owner saw.
+  # before it commits the move, for longer than twice the entity gate deadline. No deadline ends the
+  # move's hold while the coordinator still leads: the records that arrive meanwhile wait at it, so
+  # the deduplicator on its owner never moves past the copy the move installs. Once the move is
+  # committed they reach the deduplicator on its new owner, which knows every key the old one saw.
   @ownership-state-handoff @shutdown_qualification
-  Scenario: A relocation whose hold ends before its commit keeps every key the deduplicator saw meanwhile
+  Scenario: A relocation that commits long after the entity gate deadline keeps its hold and every key the deduplicator saw
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And entity gate deadline is configured as "5s"
     And the production sticky scheduler is configured
@@ -919,20 +919,20 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
-      CREATE HTTP ENDPOINT ingress ON edge PATH '/lease-ended';
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/late-commit';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -944,7 +944,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       CREATE SUBSCRIPTION deduped_seen TO deduped;
       """
-    Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/lease-ended"
+    Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/late-commit"
       """
       {"tenant":"acme","transaction_id":"txn-warmup","amount":1}
       """
@@ -952,11 +952,11 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       "transaction_id":"txn-warmup"
       """
-    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/lease-ended"
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
       """
       {"tenant":"acme","transaction_id":"txn-1","amount":10}
       """
-    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/lease-ended"
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
       """
       {"tenant":"beta","transaction_id":"txn-1","amount":20}
       """
@@ -971,46 +971,183 @@ Feature: Relocating runtime nodes onto a named cluster node
       RELOCATE DEDUPLICATOR dedup_txns ONTO NODE node-2 IGNORE PREFERENCES;
       """
     Then the ownership handoff commit pause for domain "{{domain}}" is reached
-    # The new records wait at the move's hold until it ends at its lease, and then reach the
-    # deduplicator on node-1, which remembers their keys while the commit is still held back.
-    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/lease-ended"
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
       """
       {"tenant":"beta","transaction_id":"txn-2","amount":21}
       """
-    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/lease-ended"
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
       """
       {"tenant":"acme","transaction_id":"txn-2","amount":11}
       """
+    Then the relay subscription does not receive a payload within "15s"
+    When the ownership handoff commit pause for domain "{{domain}}" is released
+    Then the background Plexus execution succeeds
+    And the last command output contains
+      """
+      relocated 1 of 1 execution unit(s) onto node 'node-2'
+      """
+    And within "30s" node "node-1" eventually reports status containing "- domain={{domain}} kind=deduplicator name=dedup_txns owner=node-2"
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      {"amount":21,"tenant":"beta","transaction_id":"txn-2"} | key={"tenant":"beta"}
+      {"amount":11,"tenant":"acme","transaction_id":"txn-2"} | key={"tenant":"acme"}
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"acme","transaction_id":"txn-2","amount":11}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":20}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"beta","transaction_id":"txn-2","amount":21}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
+      """
+    Then the relay subscription does not receive a payload within "5s"
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"acme","transaction_id":"txn-3","amount":12}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/late-commit"
+      """
+      {"tenant":"beta","transaction_id":"txn-3","amount":22}
+      """
+    Then within "15s" the relay subscription receives payloads
+      """
+      {"amount":12,"tenant":"acme","transaction_id":"txn-3"}
+      {"amount":22,"tenant":"beta","transaction_id":"txn-3"}
+      """
+
+  # Leadership moves after the destination confirmed its copy of the deduplicator's state and before
+  # the coordinator commits the move. The new leader ends the hold that the former leader's move
+  # left, and runs the relocation again itself. The former leader's commit, released only afterwards,
+  # must not install its copy: the deduplicator keeps every key it saw, wherever it ran.
+  @ownership-state-handoff @shutdown_qualification @slots_4
+  Scenario: A relocation whose leader loses its leadership before the commit loses no key the deduplicator saw
+    Given runtime replication is configured with replica count 0 and snapshot interval "10m"
+    And entity gate deadline is configured as "5s"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually observes a stable leader
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA transaction ( tenant STRING, transaction_id STRING, amount I64 );
+      CREATE WIRE JSON SCHEMA transaction_wire MODE STRICT (
+        tenant string,
+        transaction_id string,
+        amount integer
+      );
+      CREATE WIRE JSON CODEC transaction_codec
+        FROM WIRE SCHEMA transaction_wire
+        TO SCHEMA transaction;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/moved-leadership';
+      CREATE HTTP ENDPOINT INGESTOR ingestor_txns
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE DEDUPLICATOR dedup_txns FROM inbound
+        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION deduped_seen TO deduped;
+      """
+    Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"acme","transaction_id":"txn-warmup","amount":1}
+      """
+    And within "20s" the relay subscription receives a payload
+      """
+      "transaction_id":"txn-warmup"
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":20}
+      """
+    Then within "10s" the relay subscription receives payloads containing all fragments
+      """
+      {"amount":10,"tenant":"acme","transaction_id":"txn-1"} | key={"tenant":"acme"}
+      {"amount":20,"tenant":"beta","transaction_id":"txn-1"} | key={"tenant":"beta"}
+      """
+    Given ownership handoff for domain "{{domain}}" pauses before its schedule commit
+    When these Plexus commands begin executing in the background
+      """
+      RELOCATE DEDUPLICATOR dedup_txns ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then the ownership handoff commit pause for domain "{{domain}}" is reached
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"beta","transaction_id":"txn-2","amount":21}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
+      """
+      {"tenant":"acme","transaction_id":"txn-2","amount":11}
+      """
+    And leadership is transferred from node "node-1" to node "node-3"
     Then within "60s" the relay subscription receives payloads containing all fragments
       """
       {"amount":21,"tenant":"beta","transaction_id":"txn-2"} | key={"tenant":"beta"}
       {"amount":11,"tenant":"acme","transaction_id":"txn-2"} | key={"tenant":"acme"}
       """
+    And within "60s" node "node-1" eventually reports status containing "- domain={{domain}} kind=deduplicator name=dedup_txns owner=node-2"
     When the ownership handoff commit pause for domain "{{domain}}" is released
-    Then within "30s" node "node-1" eventually reports status containing "- domain={{domain}} kind=deduplicator name=dedup_txns owner=node-2"
-    And the background Plexus execution either fails with "ownership state activation did not complete" or succeeds with "relocated 1 of 1 execution unit(s) onto node 'node-2'"
-    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/lease-ended"
+    Then within "60s" the background Plexus execution reaches a terminal outcome
+    And within "30s" node "node-1" eventually reports status containing "- domain={{domain}} kind=deduplicator name=dedup_txns owner=node-2"
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
       """
       {"tenant":"acme","transaction_id":"txn-2","amount":11}
       """
-    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/lease-ended"
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
       """
       {"tenant":"beta","transaction_id":"txn-1","amount":20}
       """
-    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/lease-ended"
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
       """
       {"tenant":"beta","transaction_id":"txn-2","amount":21}
       """
-    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/lease-ended"
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
       """
       {"tenant":"acme","transaction_id":"txn-1","amount":10}
       """
     Then the relay subscription does not receive a payload within "5s"
-    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/lease-ended"
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
       """
       {"tenant":"acme","transaction_id":"txn-3","amount":12}
       """
-    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/lease-ended"
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/moved-leadership"
       """
       {"tenant":"beta","transaction_id":"txn-3","amount":22}
       """

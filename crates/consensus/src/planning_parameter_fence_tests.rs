@@ -88,6 +88,7 @@ fn schedule_commands(inputs: &DomainPlanningInputs) -> Vec<ConsensusCommand> {
     let schedule = DomainSchedule::new(inputs.domain().clone(), [], Vec::new());
     vec![
         ConsensusCommand::ReplaceDomainSchedule {
+            tenure: None,
             inputs: Box::new(inputs.clone()),
             schedule: Some(Box::new(schedule.clone())),
             mutation: None,

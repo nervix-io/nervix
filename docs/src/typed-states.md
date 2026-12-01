@@ -387,7 +387,7 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_99ff267ebd234a37_` keyspaces and `ClusterState`
+Consensus's `raft_5b01c1954612d929_` keyspaces and `ClusterState`
 metadata encoding 69 identify its stored shapes, including the verdicts that a recorded run is lost, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
@@ -925,7 +925,10 @@ owned by that exact coordination identity. The exact operation's drain-status qu
 only after observing no affected admitted work or flush obligations. The operation's registry guard
 keeps its hold alive through that observation and publication. Request cancellation leaves the
 receiver-owned engagement and its original lease intact; retries await the same operation and
-renew no lease. The preparation deadline separately bounds engagement, drain and capture.
+extend no lease. The preparation deadline separately bounds engagement, drain and capture. A held
+operation's lease runs until its deadline, was taken up by the coordinator of a planned move, is
+ending once this node runs what is committed of that move, or ended. Only a running lease has a
+deadline, only a running lease is taken up, and an ending or ended one never is again.
 
 A domain schedule's planning snapshot keeps its captured committed topology, its cordons and loss
 verdicts included, with two distinct identity sets: the current runs of the voters that are not lost,

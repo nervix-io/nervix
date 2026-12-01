@@ -2775,9 +2775,19 @@ reports `DomainAlterError::EntityQuiesceTimeout` and releases the held scope. In
 units remain available to continue, and a subsequent attempt can retry the stalled unit. A gate
 that expires during engagement reports `EntityGateOperationError::EngagementExpired` and releases
 its partial intake and relay holds. The preparation deadline bounds engagement, drain and capture
-independently of the activation lease. A typed reply timeout, or a transport failure that broke the request's
-stream, can retry the same engagement identity and scope within that budget; rejection and other
-request failures keep their classification.
+independently of how long the hold lasts. A drain query that finds the hold ended, because its
+deadline passed before its coordinator took it up, reports `EntityGateOperationError::LeaseEnded`. A
+participant that does not see the coordinator leading refuses both the engagement and the drain
+query, naming the coordination identity. A typed reply timeout, or a transport failure that broke the
+request's stream, can retry the same engagement identity and scope within that budget; rejection and
+other request failures keep their classification.
+
+A planned move's schedule write that applies under another leadership than the one that took the
+move's hold is a typed conflict naming that leadership's term; for a transaction step it is
+`TransactionMutationError::StepConflict`. What a coordinator does with the hold follows the write's
+typed cause. A conflict, a refusal before the log held the write and a lapsed lease release it at
+once. Every other failure leaves the outcome of the write unknown, and the hold stays until that is
+settled.
 
 A destination whose own process incarnation advertised that it is terminating refuses a
 planned-handoff preparation with `OwnershipHandoffError::DestinationTerminating`, which names the

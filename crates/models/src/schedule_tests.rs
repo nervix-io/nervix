@@ -448,6 +448,55 @@ fn a_domain_schedule_names_the_units_a_node_is_the_primary_of_in_schedule_order(
 }
 
 #[test]
+fn a_domain_schedule_names_where_it_places_the_owner_of_each_unit_a_gate_holds() {
+    let schedule = DomainSchedule::new(
+        domain("prod"),
+        [
+            placed_schema("owned", "node-a", &["node-a", "node-b"]),
+            placed_schema("other", "node-b", &["node-b"]),
+        ],
+        Vec::new(),
+    );
+    let member = |raw: &str| {
+        crate::NodeUnitRef::new(
+            crate::NodeRef::new(crate::ModelKind::Schema, named(raw)),
+            Unit::SINGLE,
+        )
+    };
+    let owner = |raw: &str| Some(named::<ClusterNodeName>(raw));
+
+    assert_eq!(
+        schedule.unit_owners(&crate::EntityGateTargets::Units(vec![
+            member("owned"),
+            member("unscheduled"),
+        ])),
+        std::collections::BTreeMap::from([(member("owned"), owner("node-a"))]),
+        "a unit the schedule does not schedule has no entry"
+    );
+    assert_eq!(
+        schedule.unit_owners(&crate::EntityGateTargets::Entities(vec![
+            member("owned").node,
+            member("other").node,
+            member("unscheduled").node,
+        ])),
+        std::collections::BTreeMap::from([
+            (member("other"), owner("node-b")),
+            (member("owned"), owner("node-a")),
+        ]),
+        "an entity stands for every unit it is scheduled as"
+    );
+    let mut unplaced = schedule;
+    for node in unplaced.nodes.values_mut() {
+        assert!(node.place_unit(Unit::SINGLE, None, Vec::new()));
+    }
+    assert_eq!(
+        unplaced.unit_owners(&crate::EntityGateTargets::Units(vec![member("owned")])),
+        std::collections::BTreeMap::from([(member("owned"), None)]),
+        "a unit without an owner keeps its entry"
+    );
+}
+
+#[test]
 fn every_ownership_component_but_branch_aggregated_metrics_is_archived() {
     assert!(!OwnershipStateComponent::BranchAggregated.is_archived());
     for component in [

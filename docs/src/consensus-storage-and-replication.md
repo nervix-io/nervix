@@ -594,6 +594,13 @@ recorded its start applies nothing, so a resumed execution never starts the doma
 planning-input conflict is a typed refusal the execution answers by placing and proposing again.
 Transaction commit plans and step effects hold no lifecycle step.
 
+A domain schedule's replacement, and the transaction step that publishes one, carry the leadership a
+planned move's hold was taken under when they commit such a move. One applied revision refuses the
+entry as a typed conflict unless that leadership's term wrote it, whatever the planning inputs say,
+so a leader that was replaced and elected again commits no move [it held
+before](./control-plane.md#the-hold-of-a-planned-move). A transaction step recorded before is answered
+as recorded. A replacement that commits no planned move carries no leadership.
+
 Two commands record and withdraw the verdict that a member's recorded run is lost, which the leader
 [judges from its own probes](./interconnect.md#judging-a-run-lost). Each names the run and the
 tenure that judged it, and one applied revision checks both: an entry the tenure's term did not
@@ -605,8 +612,8 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_99ff267ebd234a37_logs`, `raft_99ff267ebd234a37_meta`, `raft_99ff267ebd234a37_state` and
-`raft_99ff267ebd234a37_snapshots`, named by the stored-shape marker `99ff267ebd234a37` ([Keyspace
+`raft_5b01c1954612d929_logs`, `raft_5b01c1954612d929_meta`, `raft_5b01c1954612d929_state` and
+`raft_5b01c1954612d929_snapshots`, named by the stored-shape marker `5b01c1954612d929` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery

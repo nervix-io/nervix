@@ -899,6 +899,10 @@ pub struct EntityDrainStatusResponse {
 pub struct EntityGateReleaseRequest {
     pub coordination: CoordinationIdentity,
     pub domain: DomainName,
+    /// The revision by which what became of the hold's planned move is settled. The hold lasts
+    /// until this node has applied it and runs the held units where the committed schedule places
+    /// them. Absent for a hold nothing was proposed under, which ends at once.
+    pub settled_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

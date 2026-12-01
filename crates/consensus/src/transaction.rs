@@ -22,7 +22,7 @@ use strum::IntoStaticStr;
 use thiserror::Error;
 
 use crate::{
-    DiagnosticSpan, DomainMutationLease, DomainMutationOwner, DomainPlanningInputs,
+    DiagnosticSpan, DomainMutationLease, DomainMutationOwner, DomainPlanningInputs, LeaderTenure,
     TransactionReportArchive,
 };
 
@@ -340,6 +340,9 @@ pub struct TransactionCommitAdvance {
     pub result: TransactionStepResult,
     pub effect: Option<TransactionStepEffect>,
     pub completion: Option<TransactionOutcome>,
+    /// The leadership that took the hold of the planned move the step commits, when it commits
+    /// one; see [`crate::ConsensusCommand::AdvanceTransactionCommit`].
+    pub tenure: Option<LeaderTenure>,
 }
 
 #[derive(

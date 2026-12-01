@@ -29,7 +29,9 @@ use super::{
     },
     domain_lifecycle::DomainAlterError,
     model_mutation::{command_error, command_ok, quiesce_level_message},
-    ownership_handoff::mark_complete_ownership_transitions,
+    ownership_handoff::{
+        PlannedMoveCommit, PlannedOwnershipHandoff, mark_complete_ownership_transitions,
+    },
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
 };
@@ -273,12 +275,21 @@ impl SessionServiceImpl {
             None
         };
         if let Err(error) = self
-            .commit_relocated_schedule(plan.inputs.clone(), planned_schedule, mutation)
+            .commit_relocated_schedule(
+                handoff.as_ref(),
+                plan.inputs.clone(),
+                planned_schedule,
+                mutation,
+            )
             .await
         {
             if let Some(handoff) = handoff.take() {
-                self.abort_planned_ownership_handoff(domain, handoff, None)
-                    .await;
+                self.abort_planned_ownership_handoff(
+                    handoff,
+                    None,
+                    PlannedMoveCommit::of_failed_write(&error),
+                )
+                .await;
             }
             return self
                 .refused_relocation_commit(&plan.destination, domain, &error)
@@ -336,6 +347,7 @@ impl SessionServiceImpl {
     /// mutation the command holds.
     async fn commit_relocated_schedule(
         &self,
+        handoff: Option<&PlannedOwnershipHandoff>,
         inputs: DomainPlanningInputs,
         schedule: DomainSchedule,
         mutation: Option<&DomainMutationLease>,
@@ -350,9 +362,7 @@ impl SessionServiceImpl {
         {
             return Err(Report::new(self.inner.consensus.lapsed_lease_refusal()));
         }
-        self.inner
-            .consensus
-            .replace_domain_schedule(inputs, Some(schedule), mutation)
+        self.replace_schedule_of_planned_move(handoff, inputs, Some(schedule), mutation)
             .await
     }
 

@@ -297,6 +297,41 @@ impl DomainSchedule {
         })
     }
 
+    /// Where this schedule places the owner of each unit `targets` name that it schedules, if it
+    /// names one owner.
+    pub fn unit_owners(
+        &self,
+        targets: &EntityGateTargets,
+    ) -> BTreeMap<NodeUnitRef, Option<ClusterNodeName>> {
+        let mut owners = BTreeMap::new();
+        match targets {
+            EntityGateTargets::Entities(entities) => {
+                for entity in entities {
+                    let Some(node) = self.nodes.get(entity) else {
+                        continue;
+                    };
+                    for (unit, placement) in &node.units {
+                        owners.insert(
+                            NodeUnitRef::new(entity.clone(), *unit),
+                            placement.execution_node().cloned(),
+                        );
+                    }
+                }
+            }
+            EntityGateTargets::Units(units) => {
+                for member in units {
+                    let Some(node) = self.nodes.get(&member.node) else {
+                        continue;
+                    };
+                    if let Some(placement) = node.units.get(&member.unit) {
+                        owners.insert(member.clone(), placement.execution_node().cloned());
+                    }
+                }
+            }
+        }
+        owners
+    }
+
     /// The units whose state this cluster node is responsible for archiving.
     pub fn primary_units_on(&self, node: &ClusterNodeName) -> Vec<NodeUnitRef> {
         self.nodes

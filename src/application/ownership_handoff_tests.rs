@@ -4,8 +4,9 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Coverage of a destination's refusal to become a new placement destination while its
-//!   own process incarnation is terminating, at preparation and at confirmation, and of its refusal
-//!   to activate a move prepared for an earlier run of itself.
+//!   own process incarnation is terminating, at preparation and at confirmation, of its refusal to
+//!   activate a move prepared for an earlier run of itself, and of what a failed schedule write says
+//!   about the move it commits.
 //! - **Depends on.** The ownership handoff control plane and the server test fixture.
 //! - **Must not know.** Connector implementations or runtime execution details.
 
@@ -16,7 +17,12 @@
 
 use std::time::Duration;
 
+use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_consensus::{
+    ConsensusConflict, ConsensusError, ConsensusTransactionError, LeadershipObservation,
+    TransactionMutationError,
+};
 use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest as RemoteActivateOwnershipHandoffStateRequest,
     ConfirmOwnershipHandoffStateRequest as RemoteConfirmOwnershipHandoffStateRequest,
@@ -27,8 +33,133 @@ use nervix_models::{
 };
 use nervix_recovery::Discarded as _;
 
-use super::super::test_fixtures::{TestService, build_test_service};
+use super::{
+    super::{
+        domain_lifecycle::DomainAlterError,
+        test_fixtures::{TestService, build_test_service, named},
+        transaction::TransactionCommitError,
+    },
+    PlannedMoveCommit,
+};
 use crate::runtime::OwnershipHandoffError;
+
+fn conflict() -> ConsensusError {
+    ConsensusError::Conflict(ConsensusConflict::Reason(
+        "the planning inputs changed".to_string(),
+    ))
+}
+
+/// The refusals of a schedule write that the state machine decided, or that Raft gave before its
+/// log held the entry.
+fn known_refusals() -> Vec<ConsensusError> {
+    vec![
+        conflict(),
+        ConsensusError::LogRetentionSaturated {
+            retained: 2,
+            cap: 1,
+            waited: Duration::from_secs(1),
+        },
+        ConsensusError::LeadershipLost {
+            observed: LeadershipObservation::UnconfirmedLease { term: 3 },
+        },
+    ]
+}
+
+/// The failures of a schedule write whose entry may be in the log.
+fn unknown_outcomes() -> Vec<ConsensusError> {
+    vec![
+        ConsensusError::LeadershipLost {
+            observed: LeadershipObservation::NoLeader,
+        },
+        ConsensusError::LeadershipLost {
+            observed: LeadershipObservation::Leader(named("node-2")),
+        },
+        ConsensusError::RaftWrite,
+        ConsensusError::RaftStorage,
+        ConsensusError::UnexpectedResponse,
+    ]
+}
+
+#[test]
+fn only_a_write_known_to_be_refused_lets_the_move_s_hold_go_at_once() {
+    for refusal in known_refusals() {
+        let message = refusal.to_string();
+        assert_eq!(
+            PlannedMoveCommit::of_failed_write(&Report::new(refusal)),
+            PlannedMoveCommit::NotRecorded,
+            "{message}"
+        );
+    }
+    for failure in unknown_outcomes() {
+        let message = failure.to_string();
+        assert_eq!(
+            PlannedMoveCommit::of_failed_write(&Report::new(failure)),
+            PlannedMoveCommit::MayBeRecorded,
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_commit_is_judged_by_the_write_beneath_its_report() {
+    let context = || DomainAlterError::EntityGate {
+        domain: named("default"),
+        operation: "ownership handoff",
+        reason: "the schedule could not be published".to_string(),
+    };
+    for refusal in known_refusals() {
+        assert_eq!(
+            PlannedMoveCommit::of_failed_commit(&Report::new(refusal).change_context(context())),
+            PlannedMoveCommit::NotRecorded
+        );
+    }
+    for failure in unknown_outcomes() {
+        assert_eq!(
+            PlannedMoveCommit::of_failed_commit(&Report::new(failure).change_context(context())),
+            PlannedMoveCommit::MayBeRecorded
+        );
+    }
+    assert_eq!(
+        PlannedMoveCommit::of_failed_commit(&Report::new(context())),
+        PlannedMoveCommit::NotRecorded,
+        "a commit that failed before its write proposed nothing"
+    );
+}
+
+#[test]
+fn a_failed_transaction_step_is_judged_by_its_proposal() {
+    let of_step = |cause: Report<ConsensusTransactionError>| {
+        PlannedMoveCommit::of_failed_transaction_step(
+            &cause.change_context(TransactionCommitError::Proposal),
+        )
+    };
+    for refusal in known_refusals() {
+        assert_eq!(
+            of_step(Report::new(refusal).change_context(ConsensusTransactionError::Consensus)),
+            PlannedMoveCommit::NotRecorded
+        );
+    }
+    for failure in unknown_outcomes() {
+        assert_eq!(
+            of_step(Report::new(failure).change_context(ConsensusTransactionError::Consensus)),
+            PlannedMoveCommit::MayBeRecorded
+        );
+    }
+    assert_eq!(
+        of_step(Report::new(ConsensusTransactionError::Mutation(
+            TransactionMutationError::StepConflict {
+                id: "transaction".to_string(),
+                reason: "the planning inputs changed".to_string(),
+            },
+        ))),
+        PlannedMoveCommit::NotRecorded,
+        "the state machine applied the proposal and refused it"
+    );
+    assert_eq!(
+        of_step(Report::new(ConsensusTransactionError::InvalidResponse)),
+        PlannedMoveCommit::MayBeRecorded
+    );
+}
 
 #[nervix_primitives::test]
 async fn a_terminating_destination_refuses_to_prepare_a_planned_handoff() {

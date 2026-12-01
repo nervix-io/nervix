@@ -16,9 +16,9 @@ use error_stack::{Report, ResultExt as _};
 use indexmap::IndexMap;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, DomainName, DomainSchedule, DynamicModelUpdate, FlushPolicy,
-    ModelKind, ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent,
-    OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
+    ClusterNodeName, ClusterSchedule, DomainName, DomainSchedule, DynamicModelUpdate,
+    EntityGateTargets, FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef,
+    OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
     ParametrizerPartitionEpoch, ResolvedParametrization, ScheduledNode, SchemaFingerprint,
     StatePurge, Unit, WasmStateGenerations, WasmStateReset,
 };
@@ -343,6 +343,41 @@ pub(crate) struct ExecutionRevision {
 }
 
 impl ExecutionRevision {
+    /// Where this revision runs the owner of each unit `targets` name that it executes, if it names
+    /// one owner.
+    pub(crate) fn unit_owners(
+        &self,
+        targets: &EntityGateTargets,
+    ) -> BTreeMap<NodeUnitRef, Option<ClusterNodeName>> {
+        let mut owners = BTreeMap::new();
+        match targets {
+            EntityGateTargets::Entities(entities) => {
+                for entity in entities {
+                    let Some(node) = self.nodes.get(entity) else {
+                        continue;
+                    };
+                    for (unit, placement) in &node.units {
+                        owners.insert(
+                            NodeUnitRef::new(entity.clone(), *unit),
+                            placement.execution_node().cloned(),
+                        );
+                    }
+                }
+            }
+            EntityGateTargets::Units(units) => {
+                for member in units {
+                    let Some(node) = self.nodes.get(&member.node) else {
+                        continue;
+                    };
+                    if let Some(placement) = node.units.get(&member.unit) {
+                        owners.insert(member.clone(), placement.execution_node().cloned());
+                    }
+                }
+            }
+        }
+        owners
+    }
+
     #[cfg(test)]
     pub(crate) fn from_graph(
         domain: &DomainName,

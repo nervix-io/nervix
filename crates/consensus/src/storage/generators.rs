@@ -160,6 +160,15 @@ fn leader_tenure(arbitrary: &mut Arbitrary<'_>) -> LeaderTenure {
     LeaderTenure { leader_id, term }
 }
 
+/// The leadership a planned move's hold was taken under, when the command commits such a move.
+fn optional_tenure(arbitrary: &mut Arbitrary<'_>) -> Option<LeaderTenure> {
+    if arbitrary.entropy().flag() {
+        Some(leader_tenure(arbitrary))
+    } else {
+        None
+    }
+}
+
 /// A user and the password hash it signs in with.
 fn user_credentials(arbitrary: &mut Arbitrary<'_>) -> UserRecord {
     let name = arbitrary.rule_name::<UserName>();
@@ -1900,6 +1909,7 @@ fn advance_commit_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
         result: Box::new(step.result),
         effect: step.effect.map(Box::new),
         completion: step.completion,
+        tenure: optional_tenure(arbitrary),
     }
 }
 
@@ -2203,6 +2213,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
                 inputs: Box::new(inputs),
                 schedule,
                 mutation: optional_lease(arbitrary),
+                tenure: optional_tenure(arbitrary),
             }
         }
         CommandVariant::UpdatePartitionTopology => {
