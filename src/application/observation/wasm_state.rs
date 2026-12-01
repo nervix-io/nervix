@@ -30,7 +30,7 @@ use nervix_consensus::ConsensusRuntimeState;
 use nervix_interconnect::{DuplexResponses, ReadWasmStatePage, WasmStatePageFrame};
 use nervix_models::{
     ClusterNodeIdentity, CreateWasmProcessor, DomainName, DomainNodeRef, InspectionFormat,
-    ModelKind, ModelName, ResolvedParametrization, ResolvedStateBranchSelection, ScheduledNode,
+    ModelKind, ModelName, NodeSchedule, ResolvedParametrization, ResolvedStateBranchSelection,
     ShowWasmProcessorState, StateInspectionBranchSelection, StateInspectionCounts,
     StateInspectionOrigin, StateInspectionRejection, StateInspectionStage, Unit,
     WasmBranchStateInspection, WasmCheckpointInspection, WasmProcessorName, WasmStateBinding,
@@ -57,7 +57,7 @@ use crate::{
 struct WasmInspectionPlan {
     domain: DomainName,
     processor: WasmProcessorName,
-    node: ScheduledNode,
+    scheduled: NodeSchedule,
     binding: WasmStateBinding,
     parametrized: bool,
     control_revision: u64,
@@ -280,11 +280,12 @@ fn wasm_origin(
 /// The summary of every unit of a scheduled WASM processor, from the checkpoints its owners
 /// sampled, without branch entries.
 pub(in crate::application) fn wasm_unit_summaries(
-    node: &ScheduledNode,
+    node: &NodeSchedule,
     mut by_unit: BTreeMap<Unit, Vec<WasmCheckpointInspection>>,
 ) -> Result<Vec<(Unit, WasmUnitStateInspection)>, WasmStateInspectionError> {
-    let mut summaries = Vec::with_capacity(node.units.len());
-    for (unit, scheduled) in &node.units {
+    let units = &node.placement.units;
+    let mut summaries = Vec::with_capacity(units.len());
+    for (unit, scheduled) in units {
         let sampled = by_unit.remove(unit).unwrap_or_default();
         let selection = WasmUnitStateSelection::of_unit(
             scheduled,
@@ -322,14 +323,14 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         processor: &nervix_models::ModelName,
-        node: &ScheduledNode,
+        node: &NodeSchedule,
     ) -> error_stack::Result<
         std::collections::BTreeMap<Unit, Vec<nervix_models::WasmCheckpointInspection>>,
         super::ObservationError,
     > {
         let mut checkpoints =
             std::collections::BTreeMap::<Unit, Vec<nervix_models::WasmCheckpointInspection>>::new();
-        for owner in node.execution_nodes() {
+        for owner in node.placed().execution_nodes() {
             let reported = if &owner == self.inner.consensus.local_node_id() {
                 self.inner
                     .runtime
@@ -412,9 +413,10 @@ impl SessionServiceImpl {
         let processor = domain_schedule
             .scheduled::<CreateWasmProcessor>(&show.processor)
             .ok_or(StateInspectionRejection::UnknownEntity)?;
-        let binding = WasmStateBinding::of_scheduled(processor.node)
+        let binding = WasmStateBinding::of_scheduled(processor.placed.node)
             .ok_or(StateInspectionRejection::NotReady)?;
         let parametrization = processor
+            .placed
             .node
             .resolved_parametrization
             .as_ref()
@@ -467,7 +469,7 @@ impl SessionServiceImpl {
                 || cursor.processor != show.processor
                 || cursor.control_revision != state.revision
                 || cursor.selection != selection
-                || !processor.node.units.contains_key(&cursor.unit))
+                || processor.placed.placement.unit(cursor.unit).is_none())
         {
             return Err(StateInspectionRejection::StaleContinuation);
         }
@@ -479,7 +481,7 @@ impl SessionServiceImpl {
         Ok(WasmInspectionPlan {
             domain: domain.clone(),
             processor: show.processor.clone(),
-            node: processor.node.clone(),
+            scheduled: processor.placed.cloned(),
             binding,
             parametrized: matches!(
                 parametrization,
@@ -504,8 +506,7 @@ impl SessionServiceImpl {
         let plan = self.wasm_inspection_plan(&entity.domain, show).await?;
         let incarnations = self.live_node_incarnations().await;
         let local = self.inner.consensus.local_node_id();
-        let mut units = plan.node.units.iter().collect::<Vec<_>>();
-        units.sort_by_key(|(unit, _)| **unit);
+        let units = &plan.scheduled.placement.units;
         output(
             WasmStateRecord::Started {
                 entity: entity.clone(),
@@ -526,7 +527,7 @@ impl SessionServiceImpl {
         let mut more = false;
         let mut position = None;
         for (&unit, placement) in units {
-            let owner = inspection_owner(&plan.node, unit, local)?;
+            let owner = inspection_owner(&plan.scheduled, unit, local)?;
             let incarnation = incarnations
                 .get(&owner)
                 .copied()
@@ -702,18 +703,19 @@ impl SessionServiceImpl {
         let scheduled_processor = domain_schedule
             .scheduled::<CreateWasmProcessor>(&request.processor)
             .ok_or(StateInspectionRejection::UnknownEntity)?;
-        let node = scheduled_processor.node;
-        if !node.unit_executes_on(request.unit, local.node_id()) {
+        let placed = scheduled_processor.placed;
+        if !placed.unit_executes_on(request.unit, local.node_id()) {
             return Err(StateInspectionRejection::OwnerUnavailable);
         }
-        let scheduled = node
-            .units
-            .get(&request.unit)
+        let scheduled = placed
+            .placement
+            .unit(request.unit)
             .ok_or(StateInspectionRejection::StaleContinuation)?;
-        let epoch = node
+        let epoch = placed
+            .node
             .partition_parametrizer()
-            .and_then(|branch| domain_schedule.partition_epochs.get(branch));
-        let inherited = node.has_inherited_partition_state(epoch);
+            .and_then(|branch| domain_schedule.schedule.partition_epochs.get(branch));
+        let inherited = placed.node.has_inherited_partition_state(epoch);
         let processor = ModelName::from(&request.processor);
         let mut checkpoints = Vec::new();
         let mut sources = Vec::new();
@@ -727,7 +729,7 @@ impl SessionServiceImpl {
             let belongs = if inherited {
                 sample.unit == request.unit
             } else {
-                node.unit_of_branch(sample.checkpoint.branch.as_ref()) == Some(request.unit)
+                placed.unit_of_branch(sample.checkpoint.branch.as_ref()) == Some(request.unit)
             };
             if belongs {
                 checkpoints.push(sample.checkpoint);

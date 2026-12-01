@@ -222,10 +222,10 @@ impl SessionServiceImpl {
         let max_bytes =
             u64::try_from(plan.limits.transfer_bytes()).assured("session byte limits fit u64");
         let mut inspection = PartitionInspection::new(partitions, charge, max_bytes);
-        for unit in plan.layout.node.units.keys() {
+        for unit in plan.layout.scheduled.placement.units.keys() {
             nervix_primitives::task::consume_budget().await;
             let owner = inspection_owner(
-                &plan.layout.node,
+                &plan.layout.scheduled,
                 *unit,
                 self.inner.consensus.local_node_id(),
             )?;
@@ -241,7 +241,7 @@ impl SessionServiceImpl {
                         processor: plan.processor.clone(),
                         unit: *unit,
                         control_revision: plan.control_revision,
-                        schema: plan.layout.node.schema_fingerprint,
+                        schema: plan.layout.scheduled.node.schema_fingerprint,
                         selection: plan.selection,
                         partition_exclusions: Some(BTreeSet::new()),
                         after: None,

@@ -567,9 +567,11 @@ The capacity claim is one of three parts of the record Raft commits for every no
 One announcement commits all three under the claim's incarnation rules: an identical announcement
 changes nothing, a newer incarnation replaces the whole record, a different record for an
 incarnation that already has one is refused, departure keeps the last record, and `DROP NODE`
-removes it. Raft records the revision, its log index, that committed each record. The records are
-schedule planning inputs beside members, voters and cordons, so a changed record invalidates a
-captured plan. A record travels in neither gossip nor the join handshake, and its change publishes
+removes it. Raft records the revision, its log index, that committed each record. A change that
+places a unit on a node or moves one from it depends on the node's record, beside its membership, its
+vote, its cordon and the verdict about its run, so a changed record refuses a captured change that
+uses the node, and [no other change](consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on).
+A record travels in neither gossip nor the join handshake, and its change publishes
 no notice.
 
 ### Detected Properties

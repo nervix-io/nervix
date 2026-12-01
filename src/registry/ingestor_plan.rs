@@ -32,10 +32,10 @@ use nervix_models::{
     IngestTimestampSource, IngestorEntity, IngestorEntityKind, IngestorInput, IngestorName,
     KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, MessageErrorOperation,
     Model, ModelName, MqttIngestMode, MqttIngestor, MqttTopicIngestor, NatsIngestor,
-    NatsStreamIngestor, NatsSubjectIngestor, PrometheusIngestor, PulsarIngestMode, PulsarIngestor,
-    PulsarTopicIngestor, RabbitMqIngestMode, RabbitMqIngestor, RabbitMqQueueIngestor,
-    RedisIngestor, RedisPubSubIngestor, ResolvedParametrization, ScheduledNode, SchemaField,
-    SchemaName, SqsIngestMode, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
+    NatsStreamIngestor, NatsSubjectIngestor, NodePlacement, PrometheusIngestor, PulsarIngestMode,
+    PulsarIngestor, PulsarTopicIngestor, RabbitMqIngestMode, RabbitMqIngestor,
+    RabbitMqQueueIngestor, RedisIngestor, RedisPubSubIngestor, ResolvedParametrization,
+    SchemaField, SchemaName, SqsIngestMode, SqsIngestor, SqsQueueIngestor, SyslogIngestor,
     SyslogListenerIngestor, Unit, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor,
     WebsocketsIngestor, ZeroMqIngestor, ZeroMqPullIngestor, parse_duration_text,
 };
@@ -526,7 +526,7 @@ pub(crate) enum IngestorConnectorPlan {
 }
 
 impl IngestorStartPlan {
-    pub(in crate::registry) fn for_unit(&self, unit: Unit, scheduled: &ScheduledNode) -> Self {
+    pub(in crate::registry) fn for_unit(&self, unit: Unit, placement: &NodePlacement) -> Self {
         let mut plan = self.clone();
         plan.ingestor.unit = unit;
         if let IngestorInputPlan::Transport(transport) = &mut plan.input
@@ -534,9 +534,9 @@ impl IngestorStartPlan {
                 &mut transport.source
             && let KafkaOffsetPlan::Domain(offsets) = &mut source.offsets
         {
-            offsets.primary_node = scheduled
+            offsets.primary_node = placement
                 .unit(unit)
-                .and_then(|placement| placement.primary_node.clone());
+                .and_then(|placed| placed.primary_node.clone());
         }
         plan
     }
@@ -601,18 +601,18 @@ impl IngestorStartPlan {
     /// carry.
     pub(in crate::registry) fn decide(
         domain: &DomainName,
-        scheduled: &ScheduledNode,
+        placement: &NodePlacement,
         unit: Unit,
         ingestor: &CreateIngestor,
         source_model: &Model,
         routes: &EntrypointRouteContext<'_>,
     ) -> Result<Self, Report<EntrypointPlanError>> {
         let valid_units = match ingestor.input.instances() {
-            None => scheduled.units.len() == 1 && scheduled.units.contains_key(&Unit::SINGLE),
+            None => placement.units.len() == 1 && placement.units.contains_key(&Unit::SINGLE),
             Some(nervix_models::IngestorInstances::Count(count)) => {
-                u64::try_from(scheduled.units.len()).ok() == Some(count.get())
+                u64::try_from(placement.units.len()).ok() == Some(count.get())
                     && (0..count.get()).all(|index| {
-                        scheduled.units.contains_key(
+                        placement.units.contains_key(
                             &Unit::try_instance(index).assured(
                                 "the validated allocation layout bounds the instance index",
                             ),
@@ -620,10 +620,10 @@ impl IngestorStartPlan {
                     })
             }
             Some(nervix_models::IngestorInstances::PerTransportPartition) => {
-                !scheduled.units.is_empty()
-                    && scheduled.units.len() <= usize::from(u16::MAX)
-                    && (0..scheduled.units.len()).all(|index| {
-                        scheduled.units.contains_key(
+                !placement.units.is_empty()
+                    && placement.units.len() <= usize::from(u16::MAX)
+                    && (0..placement.units.len()).all(|index| {
+                        placement.units.contains_key(
                             &Unit::try_instance(
                                 u64::try_from(index).assured("an allocated unit count fits u64"),
                             )
@@ -632,7 +632,7 @@ impl IngestorStartPlan {
                     })
             }
         };
-        if !valid_units || !scheduled.units.contains_key(&unit) {
+        if !valid_units || !placement.units.contains_key(&unit) {
             return Err(Report::new(EntrypointPlanError::InvalidUnitDeclaration {
                 ingestor: ingestor.name.clone(),
             }));
@@ -643,7 +643,7 @@ impl IngestorStartPlan {
         } = IngestorInputPlan::decide(
             ingestor,
             source_model,
-            scheduled,
+            placement,
             unit,
             routes.activation(),
         )?;
@@ -778,7 +778,7 @@ impl IngestorInputPlan {
     fn decide(
         ingestor: &CreateIngestor,
         source_model: &Model,
-        scheduled: &ScheduledNode,
+        placement: &NodePlacement,
         unit: Unit,
         activation: &DomainActivationPlan,
     ) -> Result<DecidedInput, Report<EntrypointPlanError>> {
@@ -788,7 +788,7 @@ impl IngestorInputPlan {
                     &ingestor.name,
                     &transport.source,
                     source_model,
-                    scheduled,
+                    placement,
                     unit,
                     activation,
                 )?;
@@ -1048,11 +1048,11 @@ impl IngestorConnectorPlan {
         name: &IngestorName,
         source: &IngestorEntity,
         source_model: &Model,
-        scheduled: &ScheduledNode,
+        placement: &NodePlacement,
         unit: Unit,
         activation: &DomainActivationPlan,
     ) -> Result<Self, Report<EntrypointPlanError>> {
-        let instance_count = NonZeroU64::new(scheduled.units.len().arch_into())
+        let instance_count = NonZeroU64::new(placement.units.len().arch_into())
             .assured("a scheduled ingestor has at least one unit");
         match (source, source_model) {
             (
@@ -1093,9 +1093,9 @@ impl IngestorConnectorPlan {
             ) => {
                 let offsets = KafkaOffsetPlan::decide(
                     offset_mode,
-                    scheduled
+                    placement
                         .unit(unit)
-                        .and_then(|unit| unit.primary_node.as_ref()),
+                        .and_then(|placed| placed.primary_node.as_ref()),
                 );
                 Ok(Self::Kafka(KafkaIngestorStartPlan::Topic(
                     KafkaTopicIngestorStartPlan {
@@ -1339,8 +1339,8 @@ mod tests {
         CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
         CreateClientSqs, CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq,
         CreateEndpoint, FlushPolicy, GeneralErrorPolicy, IngestorName, MqttQos, MqttSession,
-        NodeRef, ProcessorOutputs, PrometheusQueryIngestor, PulsarSubscriptionOwnership,
-        RouteParametrization,
+        NodeRef, NodeUnitRef, ProcessorOutputs, PrometheusQueryIngestor,
+        PulsarSubscriptionOwnership, RouteParametrization, ScheduledDomain,
     };
     use nonzero_ext::nonzero;
     use rstest::rstest;
@@ -2030,16 +2030,20 @@ mod tests {
     #[test]
     fn inherited_intake_suspension_belongs_to_its_decided_revision() {
         let case = kafka_case();
-        let nodes = unplaced_schedule(domain_models(case.source, case.source_model));
+        let ScheduledDomain {
+            schedule,
+            placement,
+        } = unplaced_schedule(domain_models(case.source, case.source_model));
         let domain = named::<DomainName>("sales");
         let activation =
-            crate::registry::DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
+            crate::registry::DomainActivationPlan::from_scheduled_nodes(&domain, &schedule.nodes)
                 .assured("the fixture surfaces resolve");
         let mut topology = nervix_models::PartitionTopology::default();
         topology.suspended.insert(named("source"));
         let waiting = EntrypointPlans::from_scheduled_nodes(
             &domain,
-            &nodes,
+            &schedule.nodes,
+            &placement,
             &activation,
             &topology,
             &std::collections::BTreeMap::new(),
@@ -2048,7 +2052,8 @@ mod tests {
         topology.suspended.clear();
         let ready = EntrypointPlans::from_scheduled_nodes(
             &domain,
-            &nodes,
+            &schedule.nodes,
+            &placement,
             &activation,
             &topology,
             &std::collections::BTreeMap::new(),
@@ -2072,23 +2077,25 @@ mod tests {
             quiesce: IngestQuiesceMode::Suspend,
         }));
         let domain = named::<DomainName>("sales");
-        let mut nodes = unplaced_schedule(domain_models(source, kafka_case().source_model));
-        nodes
-            .get_mut(&NodeRef::new(
-                nervix_models::ModelKind::Ingestor,
-                named::<ModelName>("source"),
-            ))
-            .assured("the fixture schedules the ingestor")
-            .units
-            .get_mut(&Unit::FIRST_INSTANCE)
+        let ScheduledDomain {
+            schedule,
+            mut placement,
+        } = unplaced_schedule(domain_models(source, kafka_case().source_model));
+        let ingestor = NodeRef::new(
+            nervix_models::ModelKind::Ingestor,
+            named::<ModelName>("source"),
+        );
+        placement
+            .unit_mut(&NodeUnitRef::new(ingestor, Unit::FIRST_INSTANCE))
             .assured("the first declared instance exists")
             .primary_node = Some(named("node-a"));
         let activation =
-            crate::registry::DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
+            crate::registry::DomainActivationPlan::from_scheduled_nodes(&domain, &schedule.nodes)
                 .assured("the fixture surfaces resolve");
         let plans = EntrypointPlans::from_scheduled_nodes(
             &domain,
-            &nodes,
+            &schedule.nodes,
+            &placement,
             &activation,
             &nervix_models::PartitionTopology::default(),
             &std::collections::BTreeMap::new(),
@@ -2242,10 +2249,11 @@ mod tests {
             &named("source"),
             &case.source,
             &different,
-            &nervix_models::ScheduledNode::new(
+            &nervix_models::NodeSchedule::new(
                 ingestor_model(case.source.clone()),
                 nervix_models::SchemaFingerprint::from_digest([1; 32]),
-            ),
+            )
+            .placement,
             Unit::SINGLE,
             &DomainActivationPlan::default(),
         )

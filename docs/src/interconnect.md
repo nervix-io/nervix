@@ -614,7 +614,10 @@ operation with the outcome its own record keeps.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
-`WIRE_CONTRACT` fingerprint identifies that archived Model layout, including the `parametrizer`
+`WIRE_CONTRACT` fingerprint identifies the replicated changes of a domain's schedule, each with
+[what it depends on and the Models and unit records it
+writes](./consensus-storage-and-replication.md#domain-schedule-records), and that archived Model
+layout, including the `parametrizer`
 Model kind, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
 inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
 codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
@@ -2186,15 +2189,20 @@ Checkpoint descriptions, replication requests and acknowledgements carry that un
 placement envelope. Ownership-handoff and forced-recovery requests carry the unit separately as
 part of their transition identity; a destination may prepare and activate one unit without
 replacing a sibling unit's checkpoints.
-The schedule fingerprint an ownership handoff or forced recovery is bound to covers those schema
-fingerprints and generations, so a preparation staged against an earlier schema or generation cannot
-activate after a later one is committed. The control plane computes the exact fingerprint of the
-committed schedule before runtime installation and carries it in the complete typed execution
-revision used for activation and reconciliation; a node does not reconstruct it from a second
+A handoff or forced recovery of one unit is bound to two fingerprints of the unit's ownership. The
+base fingerprint covers the domain's Models with those schema fingerprints, and that unit's committed
+placement and generations, so nothing is prepared against another schedule than the move was planned
+from. The target fingerprint covers the definition of the unit's node with its schema fingerprint,
+and the unit's placement and generations as the move commits them, so a preparation staged against an
+earlier schema or generation cannot activate after a later one is committed, and a committed change
+of another unit or of another node's definition leaves it valid. An ingestor's units hand over one
+state, so each carries the fingerprints of all of them. The control plane computes the fingerprints
+of the committed Models before runtime installation and carries them in the complete typed execution
+revision used for activation and reconciliation; a node does not reconstruct them from a second
 schedule view.
 Before forced-recovery checkpoint selection, the destination waits for its local execution schedule
 to finish installing within the recovery's budget. It still validates the request's base
-fingerprint and entity against that installed revision. A startup installation wait does not
+ownership fingerprint and unit against that installed revision. A startup installation wait does not
 classify the replica's checkpoints as absent; expiry is an installation deadline failure carrying
 the domain and entity. The required request carries the coordinator's captured
 `forced-recovery-budget`; the destination validates it and uses that budget while waiting for
@@ -2271,7 +2279,7 @@ describing the target slice. Receivers fetch the slice through the same bounded 
 
 Kafka start coordination uses a Commands request that waits for the coordinator's answer for as
 long as the coordinator lives. It carries the
-source's node incarnation, lifecycle generation and complete ownership fingerprint, with a
+source's node incarnation, lifecycle generation and the ingestor's ownership fingerprint, with a
 descriptor for a retained candidate. The handler binds the source node to the authenticated
 connection before admitting any read, proposal or acknowledgement; runtime admission separately
 checks its live membership incarnation. The current local run is checked against its installed
@@ -2412,8 +2420,8 @@ the destination's total held bytes still grow with the number and size of the en
 
 The forced-recovery prepare and discard requests use the Replication class. Both carry the
 leader's term and a coordination identity bound to the authenticated peer process. A discard
-also names the exact preparation, including its destination incarnation and target-schedule
-fingerprint. The destination checks the declared term against its observed leadership. An
+also names the exact preparation, including its destination incarnation and the fingerprint of the
+unit's target ownership. The destination checks the declared term against its observed leadership. An
 accepted discard fences delayed prepares from that round before it removes the named staged
 state. See [Planned Ownership Handoffs And Failover](control-plane.md#planned-ownership-handoffs-and-failover)
 for the publication and rejection rules.

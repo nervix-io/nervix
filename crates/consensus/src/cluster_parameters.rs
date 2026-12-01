@@ -12,7 +12,8 @@
 
 use super::*;
 
-/// The complete policy and model snapshot a parameter transition was validated against.
+/// The complete policy and model snapshot a parameter transition was validated against. Where the
+/// models' units run decides no parameter, so no placement is part of it.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -29,7 +30,11 @@ fn inputs(state: &StateMachineData) -> Option<ClusterParameterPlanningInputs> {
         .parameters
         .map(|current| ClusterParameterPlanningInputs {
             current,
-            schedule: ClusterSchedule::from(&state.schedule).domains,
+            schedule: state
+                .schedule
+                .schedules()
+                .map(|(domain, schedule)| (domain.clone(), schedule.clone()))
+                .collect(),
             domains: (&state.domains).into(),
             resources: state.resources.versions.values().cloned().collect(),
             capabilities: state
@@ -393,10 +398,8 @@ mod tests {
         let captured = inputs(&state).assured("the cluster is seeded");
         let before = state.parameters;
         let domain = DomainName::parse("orders").assured("the fixture domain is valid");
-        state
-            .schedule
-            .domains
-            .insert(domain.clone(), DomainSchedule::new(domain, [], Vec::new()));
+        let scheduled = nervix_models::ScheduledDomain::new(domain.clone(), [], Vec::new());
+        state.schedule_domain(&domain, Some(&scheduled));
         assert_eq!(
             apply(&mut state, &reference, &captured).response,
             ConsensusResponse::Conflict(ConsensusConflict::ClusterParameterInputsChanged)

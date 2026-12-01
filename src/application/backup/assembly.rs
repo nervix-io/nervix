@@ -33,9 +33,9 @@ use nervix_backup::{
 };
 use nervix_consensus::ConfigurationCapture;
 use nervix_models::{
-    BackupResources, DomainName, DomainSchedule, DomainState, DomainStatus, Model,
-    RequestedResourceVersion, ResourceId, ResourceName, ResourceUploadState, ResourceVersion,
-    ResourceVersionStatus, Statement, Timestamp, canonical_plexus_document,
+    BackupResources, DomainName, DomainState, DomainStatus, Model, RequestedResourceVersion,
+    ResourceId, ResourceName, ResourceUploadState, ResourceVersion, ResourceVersionStatus,
+    ScheduledDomain, Statement, Timestamp, canonical_plexus_document,
 };
 use nervix_plexus::client_statement::{ClientStatement, parse_client_statements};
 
@@ -145,8 +145,8 @@ fn plan_domain(
         .as_ref()
         .ok_or_else(|| Report::new(BackupError::ClusterParametersUnseeded))?;
     let limits = nervix_models::EntityLabelLimits::from(&parameters.values);
-    if let Some(schedule) = capture.schedule.domain(domain) {
-        for node in schedule.nodes.values() {
+    if let Some(scheduled) = capture.schedule.domain(domain) {
+        for node in scheduled.schedule.nodes.values() {
             node.config
                 .labels()
                 .validate(&limits)
@@ -156,18 +156,19 @@ fn plan_domain(
         }
     }
 
-    if let Some(schedule) = capture.schedule.domain(domain)
-        && (schedule.nodes.values().any(|node| {
+    if let Some(scheduled) = capture.schedule.domain(domain)
+        && (scheduled.schedule.nodes.values().any(|node| {
             matches!(node.config.as_ref(), Model::Parametrizer(parametrizer) if parametrizer.partitions.is_inherited())
-        }) || schedule.partition_epochs.values().any(|epoch| epoch.partitions.is_inherited()
+        }) || scheduled.schedule.partition_epochs.values().any(|epoch| epoch.partitions.is_inherited()
             || epoch.transition.as_ref().is_some_and(|transition| transition.previous.is_inherited())))
     {
+        let schedule = &scheduled.schedule;
         let mut holding_units = std::collections::BTreeMap::new();
         for parametrizer in schedule.partition_epochs.keys() {
             let mut units = std::collections::BTreeSet::new();
-            for node in schedule.nodes.values() {
-                if node.partition_parametrizer() == Some(parametrizer) {
-                    units.extend(schedule.holding_units_of(node));
+            for placed in scheduled.nodes() {
+                if placed.node.partition_parametrizer() == Some(parametrizer) {
+                    units.extend(scheduled.holding_units_of(placed));
                 }
             }
             if !units.is_empty() {
@@ -184,12 +185,12 @@ fn plan_domain(
             }
         }
         let mut intake_units = std::collections::BTreeMap::new();
-        for node in schedule.nodes.values() {
-            let Model::Ingestor(ingestor) = node.config.as_ref() else { continue; };
+        for placed in scheduled.nodes() {
+            let Model::Ingestor(ingestor) = placed.node.config.as_ref() else { continue; };
             if ingestor.input.instances() != Some(nervix_models::IngestorInstances::PerTransportPartition) {
                 continue;
             }
-            let count = u16::try_from(node.units.len()).verified("PER TRANSPORT PARTITION intake counts are u16");
+            let count = u16::try_from(placed.placement.units.len()).verified("PER TRANSPORT PARTITION intake counts are u16");
             if let Some(count) = std::num::NonZeroU16::new(count) {
                 intake_units.insert(ingestor.name.clone(), count);
             }
@@ -356,24 +357,24 @@ fn logical_frontier(
 /// back to exactly those Models.
 fn models_document(
     domain: &DomainName,
-    schedule: Option<&DomainSchedule>,
+    scheduled: Option<&ScheduledDomain>,
 ) -> Result<String, Report<BackupError>> {
-    let Some(schedule) = schedule else {
+    let Some(scheduled) = scheduled else {
         return Ok(String::new());
     };
-    let order = creation_order(schedule).map_err(|error| {
+    let order = creation_order(scheduled).map_err(|error| {
         error.change_context(BackupError::InvalidModels {
             domain: domain.clone(),
         })
     })?;
     let mut models = Vec::with_capacity(order.len());
     for node in &order {
-        let Some(scheduled) = schedule.nodes.get(node) else {
+        let Some(node) = scheduled.schedule.nodes.get(node) else {
             return Err(Report::new(BackupError::InvalidModels {
                 domain: domain.clone(),
             }));
         };
-        models.push(scheduled.config.as_ref());
+        models.push(node.config.as_ref());
     }
     let document = canonical_plexus_document(models.iter().copied()).map_err(|error| {
         error.change_context(BackupError::Rendering {
@@ -482,9 +483,9 @@ mod tests {
 
     use nervix_consensus::{AppliedLogPosition, UserRecord as ConsensusUserRecord};
     use nervix_models::{
-        ClusterNodeName, ClusterSchedule, DomainConfig, DomainPace, DomainStartPoint,
+        ClusterNodeName, ClusterSchedule, DomainConfig, DomainPace, DomainStartPoint, NodeSchedule,
         ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploads,
-        ResourceVersionCounter, ScheduledNode, SchemaFingerprint, UserName,
+        ResourceVersionCounter, SchemaFingerprint, UserName,
     };
     use sorted_vec::SortedVec;
 
@@ -543,11 +544,11 @@ mod tests {
 
     fn capture() -> ConfigurationCapture {
         let prod = domain("prod");
-        let schedule = DomainSchedule::new(
+        let schedule = ScheduledDomain::new(
             prod.clone(),
             models(PROD_MODELS)
                 .into_iter()
-                .map(|model| ScheduledNode::new(model, SchemaFingerprint::from_digest([0; 32]))),
+                .map(|model| NodeSchedule::new(model, SchemaFingerprint::from_digest([0; 32]))),
             Vec::new(),
         );
         let upload = |version: u64, state: ResourceUploadState| ResourceUpload {

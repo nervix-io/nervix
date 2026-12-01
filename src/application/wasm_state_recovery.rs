@@ -23,9 +23,9 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     CommandExecutionReference, DomainName, DomainStatus, ModelKind, ModelName, NodeRef,
-    WasmRejectedStatePolicy, WasmSavedStateRejection, WasmStateGeneration,
-    WasmStateRecoveryAdmission, WasmStateRecoveryOutcome, WasmStateResetReason,
-    WasmStateResetScope,
+    NodeUnitRef, ScheduledDomain, Unit, WasmRejectedStatePolicy, WasmSavedStateRejection,
+    WasmStateGeneration, WasmStateRecoveryAdmission, WasmStateRecoveryOutcome,
+    WasmStateResetReason, WasmStateResetScope,
 };
 use tracing::info;
 
@@ -78,7 +78,7 @@ enum WasmStateRecoveryPlan {
         entity: NodeRef,
         scope: WasmStateResetScope,
         generation: WasmStateGeneration,
-        unit: Option<nervix_models::Unit>,
+        unit: Option<Unit>,
     },
     /// The branch has already left the lifetime that was refused, so there is nothing to discard.
     /// A report that raced a transition lands here rather than discarding the lifetime that
@@ -311,13 +311,14 @@ impl SessionServiceImpl {
             }));
         }
         let entity = NodeRef::new(ModelKind::WasmProcessor, processor.clone());
-        let Some(schedule) = inputs.schedule() else {
+        let Some(scheduled) = inputs.scheduled() else {
             return Err(Report::new(unavailable()));
         };
-        let Some(node) = schedule.nodes.get(&entity) else {
+        let Some(placed) = scheduled.node(&entity) else {
             return Err(Report::new(unavailable()));
         };
-        let wasm = node
+        let wasm = placed
+            .node
             .wasm_processor()
             .ok_or_else(|| Report::new(unavailable()))?;
         if wasm.rejected_state_policy != WasmRejectedStatePolicy::Reset {
@@ -331,7 +332,7 @@ impl SessionServiceImpl {
             _ => None,
         };
         let scope = Self::resolve_wasm_state_recovery_scope(processor, target)?;
-        let generations = node
+        let generations = placed
             .wasm_state_generations_of_key(
                 match &scope {
                     WasmStateResetScope::Branch(branch) => Some(branch),
@@ -383,6 +384,20 @@ impl SessionServiceImpl {
         })
     }
 
+    /// The unit whose lifetime was refused: the one the refusal names, or the one that owns the
+    /// branch of `scope`.
+    fn refused_unit(
+        scheduled: &ScheduledDomain,
+        entity: &NodeRef,
+        scope: &WasmStateResetScope,
+        unit: Option<Unit>,
+    ) -> Option<Unit> {
+        match unit {
+            Some(unit) => Some(unit),
+            None => scheduled.node(entity)?.unit_of_wasm_state_scope(scope),
+        }
+    }
+
     /// Record that this refused lifetime is spending its attempt, before anything is reset.
     ///
     /// Recording first is what makes a failure that happens before the new generation is published
@@ -395,30 +410,35 @@ impl SessionServiceImpl {
         scope: WasmStateResetScope,
         generation: WasmStateGeneration,
         rejection: WasmSavedStateRejection,
-        unit: Option<nervix_models::Unit>,
+        unit: Option<Unit>,
     ) -> error_stack::Result<WasmStateRecoveryAdmission, WasmStateRecoveryError> {
         let processor = &entity.identifier;
         let record = || WasmStateRecoveryError::Record {
             processor: processor.clone(),
         };
         let inputs = self.inner.consensus.domain_planning_inputs(domain).await;
-        let mut schedule = inputs
-            .schedule()
+        let mut scheduled = inputs
+            .scheduled()
             .cloned()
             .ok_or_else(|| Report::new(record()))?;
-        let node = schedule
-            .nodes
-            .get_mut(entity)
+        let unit = Self::refused_unit(&scheduled, entity, &scope, unit)
             .ok_or_else(|| Report::new(record()))?;
-        let admission = node
+        let placement = scheduled
+            .placement
+            .of_mut(entity)
+            .ok_or_else(|| Report::new(record()))?;
+        let admission = placement
             .admit_wasm_state_recovery(scope, generation, rejection, unit)
             .ok_or_else(|| Report::new(record()))?;
         let WasmStateRecoveryAdmission::Admitted(_) = &admission else {
             return Ok(admission);
         };
+        // The owner whose run refused its saved state asked for this recovery.
+        let asked = inputs.answered_by([NodeUnitRef::new(entity.clone(), unit)]);
+        let recovery = inputs.guest_state_change(&scheduled);
         self.inner
             .consensus
-            .replace_domain_schedule(inputs, Some(schedule), None)
+            .change_domain_schedule(inputs.depending_on(recovery, &asked), None)
             .await
             .change_context_lazy(record)?;
         info!(
@@ -441,29 +461,31 @@ impl SessionServiceImpl {
         scope: &WasmStateResetScope,
         request: &CommandExecutionReference,
         outcome: WasmStateRecoveryOutcome,
-        unit: Option<nervix_models::Unit>,
+        unit: Option<Unit>,
     ) -> error_stack::Result<(), WasmStateRecoveryError> {
         let processor = &entity.identifier;
         let record = || WasmStateRecoveryError::Record {
             processor: processor.clone(),
         };
         let inputs = self.inner.consensus.domain_planning_inputs(domain).await;
-        let mut schedule = inputs
-            .schedule()
+        let mut scheduled = inputs
+            .scheduled()
             .cloned()
             .ok_or_else(|| Report::new(record()))?;
-        let node = schedule
-            .nodes
-            .get_mut(entity)
+        let unit = Self::refused_unit(&scheduled, entity, scope, unit)
             .ok_or_else(|| Report::new(record()))?;
-        if !node.settle_wasm_state_recovery(scope, request, outcome, unit) {
+        let placement = scheduled
+            .placement
+            .of_mut(entity)
+            .ok_or_else(|| Report::new(record()))?;
+        if !placement.settle_wasm_state_recovery(scope, request, outcome, unit) {
             // Another coordinator settled the same attempt first, and it settled it with the same
             // reset's outcome. There is nothing left to publish.
             return Ok(());
         }
         self.inner
             .consensus
-            .replace_domain_schedule(inputs, Some(schedule), None)
+            .change_domain_schedule(inputs.guest_state_change(&scheduled), None)
             .await
             .change_context_lazy(record)?;
         info!(

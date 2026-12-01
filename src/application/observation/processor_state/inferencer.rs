@@ -50,7 +50,7 @@ pub(super) async fn prepare(
         .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?
 }
 
-/// The metadata a layout admitted before it takes the processor's node out of its schedule.
+/// The metadata a layout admitted before it takes the processor out of its domain.
 struct MeasuredLayout {
     moving_partitions: Option<nervix_models::ResolvedParametrizerPartitions>,
     sections: Vec<SectionLayout>,
@@ -63,30 +63,30 @@ enum Measured {
     Short { needed: u64 },
 }
 
-/// One attempt at a layout. Only the last step takes the node out of `schedule`, so an attempt
-/// short of room hands the schedule back whole.
+/// One attempt at a layout. Only the last step takes the processor out of `domain`, so an attempt
+/// short of room hands the domain back whole.
 fn layout(
-    mut schedule: DomainSchedule,
+    mut domain: ScheduledDomain,
     processor: &NodeRef,
     memory: Reservation,
     cancellation: &Cancellation,
-) -> Attempt<Result<ProcessorLayout, StateInspectionRejection>, DomainSchedule> {
-    let measured = match measure(&schedule, processor, memory, cancellation) {
+) -> Attempt<Result<ProcessorLayout, StateInspectionRejection>, ScheduledDomain> {
+    let measured = match measure(&domain.schedule, processor, memory, cancellation) {
         Ok(Measured::Admitted(measured)) => measured,
         Ok(Measured::Short { needed }) => {
             return Attempt::Short {
-                input: schedule,
+                input: domain,
                 needed,
             };
         }
         Err(rejection) => return Attempt::Finished(Err(rejection)),
     };
     // Move the node from the owned snapshot instead of copying its model and INITIAL expressions.
-    let Some(node) = schedule.nodes.swap_remove(processor) else {
+    let Some(scheduled) = domain.take_node(processor) else {
         return Attempt::Finished(Err(StateInspectionRejection::UnknownEntity));
     };
     Attempt::Finished(Ok(ProcessorLayout {
-        node,
+        scheduled,
         moving_partitions: measured.moving_partitions,
         sections: measured.sections,
         _metadata: Some(measured.memory),

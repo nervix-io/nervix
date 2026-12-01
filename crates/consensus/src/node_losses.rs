@@ -425,32 +425,38 @@ mod tests {
     }
 
     #[test]
-    fn a_verdict_recorded_or_withdrawn_after_a_plan_read_its_inputs_refuses_the_plan() {
+    fn a_verdict_recorded_or_withdrawn_after_a_plan_read_its_node_refuses_the_plan() {
         let domain = DomainName::parse("orders").expect("domain name");
+        let worker = run(7).node_id().clone();
+        let used = |state: &StateMachineData| {
+            state
+                .domain_planning_inputs(&domain)
+                .start_reads(Some(&worker))
+        };
+        let ineligible = DomainReadConflict::Eligibility {
+            domain: domain.clone(),
+            node: worker.clone(),
+        };
         let mut state = state();
-        let before = state.domain_planning_inputs(&domain);
-        assert!(validate_domain_planning_inputs(&state, &before).is_ok());
+        let before = used(&state);
+        assert!(state.validate_domain_reads(&before).is_ok());
         record_loss(&mut state, run(7), at(100), TERM);
-        let refusal = validate_domain_planning_inputs(&state, &before)
+        let refusal = state
+            .validate_domain_reads(&before)
             .expect_err("the plan counted on the run");
-        assert_eq!(
-            refusal.current_context(),
-            &DomainPlanningInputConflict::Eligibility(domain.clone())
-        );
+        assert_eq!(refusal.current_context(), &ineligible);
 
-        let while_lost = state.domain_planning_inputs(&domain);
-        assert!(validate_domain_planning_inputs(&state, &while_lost).is_ok());
+        let while_lost = used(&state);
+        assert!(state.validate_domain_reads(&while_lost).is_ok());
         let withdrawal = ConsensusCommand::WithdrawNodeLoss {
             run: run(7),
             tenure: tenure(TERM),
         };
         apply(&mut state, withdrawal, TERM);
-        let refusal = validate_domain_planning_inputs(&state, &while_lost)
+        let refusal = state
+            .validate_domain_reads(&while_lost)
             .expect_err("the plan moved work off a run that answers again");
-        assert_eq!(
-            refusal.current_context(),
-            &DomainPlanningInputConflict::Eligibility(domain)
-        );
+        assert_eq!(refusal.current_context(), &ineligible);
     }
 
     #[test]

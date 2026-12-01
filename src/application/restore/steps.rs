@@ -62,7 +62,7 @@ struct RegroupedState<'a> {
     domain: &'a PlannedDomain,
     archive: &'a VerifiedArchive,
     authority: &'a RestoreStateAuthority,
-    scheduled: &'a nervix_models::DomainSchedule,
+    scheduled: &'a nervix_models::ScheduledDomain,
     partitions: &'a RestoredPartitions<'a>,
 }
 
@@ -391,8 +391,7 @@ impl SessionServiceImpl {
                         revision: descriptor.revision,
                     },
                 };
-                let Some(node) = scheduled.and_then(|scheduled| scheduled.nodes.get(&reference))
-                else {
+                let Some(node) = scheduled.and_then(|scheduled| scheduled.node(&reference)) else {
                     tracing::warn!(domain = %domain.target, entity = %reference.identifier, "skipped state for an entity absent from the restored schedule");
                     continue;
                 };
@@ -420,11 +419,11 @@ impl SessionServiceImpl {
                     }
                     None => unit,
                 };
-                let Some(placed_unit) = node.units.get(&unit) else {
+                let Some(placed_unit) = node.placement.unit(unit) else {
                     tracing::warn!(domain = %domain.target, entity = %reference.identifier, "skipped state for a unit absent from the restored schedule");
                     continue;
                 };
-                if schema != node.schema_fingerprint {
+                if schema != node.node.schema_fingerprint {
                     tracing::warn!(domain = %domain.target, entity = %reference.identifier, "skipped state with a mismatched schema fingerprint");
                     continue;
                 }
@@ -484,8 +483,9 @@ impl SessionServiceImpl {
                         let Some(scheduled) = scheduled else {
                             continue;
                         };
-                        let declarations = RestoredParametrizations::of(scheduled, &reference)
-                            .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
+                        let declarations =
+                            RestoredParametrizations::of(&scheduled.schedule, &reference)
+                                .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
                         let artifact = Arc::new(
                             super::materialized::convert_materialized_checkpoint(
                                 &self.inner.runtime,
@@ -693,7 +693,7 @@ impl SessionServiceImpl {
             let Some(node) = regrouped.partitions.divided(&reference) else {
                 continue;
             };
-            if lifecycle.schema != node.schema_fingerprint {
+            if lifecycle.schema != node.node.schema_fingerprint {
                 tracing::warn!(domain = %regrouped.domain.target, entity = %reference.identifier, "skipped state with a mismatched schema fingerprint");
                 continue;
             }
@@ -725,7 +725,7 @@ impl SessionServiceImpl {
                     .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
             for lifecycle in units {
                 nervix_primitives::task::consume_budget().await;
-                let Some(placed_unit) = node.units.get(&lifecycle.unit) else {
+                let Some(placed_unit) = node.placement.unit(lifecycle.unit) else {
                     continue;
                 };
                 let artifact = lifecycle
@@ -788,7 +788,7 @@ impl SessionServiceImpl {
                 continue;
             };
             let declarations = Arc::new(
-                RestoredParametrizations::of(regrouped.scheduled, &reference)
+                RestoredParametrizations::of(&regrouped.scheduled.schedule, &reference)
                     .map_err(|error| StepFailure::Failed(format!("{error:#}")))?,
             );
             let mut revision = 0_u64;
@@ -800,7 +800,7 @@ impl SessionServiceImpl {
             let Some(stored_schema) = stored_schema else {
                 continue;
             };
-            for (unit, placed_unit) in &node.units {
+            for (unit, placed_unit) in &node.placement.units {
                 nervix_primitives::task::consume_budget().await;
                 // The unit's own archived rows come first, so a key archived twice keeps them.
                 archived.sort_by_key(|source| source.descriptor.unit != *unit);

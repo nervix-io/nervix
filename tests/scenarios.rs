@@ -291,6 +291,7 @@ mod redis_tls;
 mod relay_partitions;
 mod restarted_voter;
 mod runtime_settings;
+mod schedule_records;
 mod session_protocol;
 mod session_settings;
 mod session_tls;
@@ -731,6 +732,8 @@ struct ScenarioWorld {
     health_fault_started_at: Option<Instant>,
     /// The verdict a step first saw about each node reported lost, by node name.
     reported_losses: BTreeMap<String, node_loss::ReportedLoss>,
+    /// The schedule records of the active domain every node held when a step captured them.
+    captured_schedule_records: Option<schedule_records::AppliedScheduleRecords>,
     /// When the scenario last released a held application progress path: progress reports or
     /// revision replies.
     progress_hold_released_at: Option<Instant>,
@@ -9318,13 +9321,15 @@ async fn completed_guest_wasm_state_reset(world: &ScenarioWorld, processor: &str
         nervix_models::ModelKind::WasmProcessor,
         nervix_models::ModelName::try_from(processor).expect("the processor name must be valid"),
     );
-    let Some(domain_schedule) = schedule.domains.get(&domain) else {
+    let Some(scheduled) = schedule.domains.get(&domain) else {
         return false;
     };
-    let Some(node) = domain_schedule.nodes.get(&entity) else {
+    let Some(processor) = scheduled.node(&entity) else {
         return false;
     };
-    node.units
+    processor
+        .placement
+        .units
         .values()
         .filter_map(|unit| unit.wasm_state_reset.as_ref())
         .any(|reset| {

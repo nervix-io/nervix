@@ -866,8 +866,9 @@ ingestor redelivers the record to the new owner rather than committing it; see
 [Consumers That Leave The Receiver](interconnect.md#consumers-that-leave-the-receiver).
 
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
-the destination's checkpoint inventory under the destination's process incarnation and the complete
-target-schedule fingerprint, and applying staged checkpoints accepts only that exact preparation. A
+the destination's checkpoint inventory under the destination's process incarnation and the
+fingerprint of the unit's target ownership, and applying staged checkpoints accepts only that exact
+preparation. A
 relay that only forwards records owns zero durable checkpoints. The destination can install its
 committed move with an empty inventory after restarting. A stateful move with missing or mismatched
 preparation fails and leaves every saved checkpoint unchanged unless the schedule authorizes a
@@ -1484,8 +1485,8 @@ succeeds.
 
 After admission, the control plane converts the committed schedule into a complete typed execution
 revision before runtime installation. Running and stopped domains use that same revision for local
-placement, state identities, passive recovery, and ownership handoff. The handoff fingerprint keeps
-the committed schedule's exact bytes. If an installation fails, the failed revision is not recorded
+placement, state identities, passive recovery, and ownership handoff. The ownership fingerprints it
+carries are those of the committed Models and unit records. If an installation fails, the failed revision is not recorded
 as applied, and the next attempt plans each domain's change from the schedule that domain's
 execution runs, including a domain the failed attempt had already brought to the revision.
 

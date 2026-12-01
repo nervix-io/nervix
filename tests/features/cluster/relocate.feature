@@ -1279,7 +1279,8 @@ Feature: Relocating runtime nodes onto a named cluster node
       {"amount":10,"tenant":"acme","transaction_id":"txn-1"} | key={"tenant":"acme"}
       {"amount":20,"tenant":"beta","transaction_id":"txn-1"} | key={"tenant":"beta"}
       """
-    When these Plexus commands are executed on the active session
+    When within "20s" every node applies the same schedule records of the active domain, which are captured
+    And these Plexus commands are executed on the active session
       """
       RELOCATE DEDUPLICATOR dedup_txns ONTO NODE node-2 FOLLOW PREFERENCES;
       """
@@ -1301,6 +1302,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       hold duration:
       """
+    And within "20s" every node applies a later record of "deduplicator" "dedup_txns" and no other change of the active domain's schedule records
     When these Plexus commands are executed on the active session
       """
       SHOW CLUSTER STATUS;

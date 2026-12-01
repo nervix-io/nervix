@@ -14,7 +14,7 @@
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{AutomaticScheduleInput, ConsensusError};
 use nervix_interconnect::ForcedOwnershipRecoveryRound;
-use nervix_models::DomainSchedule;
+use nervix_models::ScheduledDomain;
 use tracing::{info, warn};
 
 use super::{
@@ -34,11 +34,11 @@ impl SessionServiceImpl {
     pub(super) async fn publish_automatic_schedule(
         &self,
         inputs: &AutomaticSchedulePublication<'_>,
-        current: Option<&DomainSchedule>,
-        mut schedule: DomainSchedule,
+        current: Option<&ScheduledDomain>,
+        mut schedule: ScheduledDomain,
         trigger: &'static str,
     ) -> bool {
-        let domain = schedule.domain.clone();
+        let domain = schedule.domain().clone();
         let fence = inputs.committed.fence();
         let node_incarnations = inputs.member_runs.incarnations();
         let mut preparations = None;
@@ -71,6 +71,10 @@ impl SessionServiceImpl {
             .await;
         }
 
+        let planning = inputs.committed.planning_inputs(&domain).verified(
+            "the automatic runtime snapshot and planning inputs contain the same domains",
+        );
+        let change = planning.placement_change(Some(&schedule));
         let unpublished_reason = if readiness == ForcedRecoveryReadiness::BudgetPassed {
             Some("a forced recovery reached its budget while the replicas it waited for lived")
         } else if self.inner.consensus.current_leader_tenure().as_ref()
@@ -78,13 +82,17 @@ impl SessionServiceImpl {
         {
             Some("the automatic decision's leader tenure changed")
         } else {
-            // The committed topology is fenced where the schedule applies. This node's own evidence
-            // is not committed, so it is read again here: a run recorded lost that answers again
-            // while its work was being prepared elsewhere keeps that work.
+            // What the change read is fenced where it applies. This node's own evidence is not
+            // committed, so it is read again here: a run recorded lost that answers again while its
+            // work was being prepared elsewhere keeps that work.
             let evidence = self.inner.cluster.run_evidence().await;
             let current = MemberRuns::of(inputs.committed.topology(), &evidence);
-            (!current.has_the_eligibility_of(inputs.member_runs))
-                .then_some("the member runs placement counts on changed")
+            let counted = change.reads.counted_nodes();
+            let planned = inputs
+                .member_runs
+                .eligibility(domain.clone(), counted.clone());
+            let found = current.eligibility(domain.clone(), counted);
+            (found != planned).then_some("the member runs placement counts on changed")
         };
         if let Some(reason) = unpublished_reason {
             info!(
@@ -94,16 +102,13 @@ impl SessionServiceImpl {
             return false;
         }
 
-        let planning = inputs.committed.planning_inputs(&domain).cloned().verified(
-            "the automatic runtime snapshot and planning inputs contain the same domains",
-        );
         if let Some(attempts) = preparations.as_mut() {
             attempts.begin_publication();
         }
         match self
             .inner
             .consensus
-            .apply_automatic_domain_schedule(fence, planning, Some(schedule))
+            .apply_automatic_domain_schedule(fence, change)
             .await
         {
             Ok(()) => true,

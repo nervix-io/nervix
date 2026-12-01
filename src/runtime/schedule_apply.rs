@@ -491,7 +491,6 @@ impl Runtime {
             }
         };
         let mut relay_states_moved = false;
-        let schedule_fingerprint = revision.ownership_handoff_fingerprint;
         for entity in reassignments {
             nervix_primitives::task::consume_budget().await;
             let Some(desired_node) = Self::scheduled_node(revision, entity) else {
@@ -580,10 +579,9 @@ impl Runtime {
             }
 
             self.activate_prepared_forced_ownership_recovery_state(
-                domain,
+                revision,
                 desired_node,
                 local_node_id,
-                schedule_fingerprint,
                 true,
             )
             .change_context_lazy(|| ExecutionBuildError::ActivateForcedRecoveryState {
@@ -591,10 +589,9 @@ impl Runtime {
             })
             .change_context_lazy(build)?;
             self.activate_prepared_ownership_handoff_state(
-                domain,
+                revision,
                 desired_node,
                 local_node_id,
-                schedule_fingerprint,
                 true,
             )
             .change_context_lazy(|| ExecutionBuildError::ActivateHandoffState {

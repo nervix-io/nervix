@@ -4,8 +4,9 @@
 
 An execution plan is the in-memory boundary between a committed domain schedule and the tasks
 that run it. Plexus becomes a semantic Model, registry validation establishes its contracts, and
-scheduling commits the graph and its placement. The decision layer then converts the committed
-schedule into one complete typed execution revision. The runtime binds node-local resources and
+scheduling commits the graph and, [in records of their own](./consensus-storage-and-replication.md#domain-schedule-records),
+the placement of its units. The decision layer then converts both into one complete typed execution
+revision. The runtime binds node-local resources and
 executes that revision. No production data-plane task reads a semantic Model, a scheduled node's
 Model configuration, or the active registry graph.
 
@@ -44,11 +45,13 @@ apply anything. The revision holds:
   unit-keyed placement, ownership transitions, and applicable state generations;
 - activation, resource, entrypoint, emitter, processor, and message-error plans from that same
   schedule; and
-- the ownership-handoff fingerprint computed from the committed schedule's unit placements.
+- the fingerprints of the domain's Models as owners execute them, whole and of each node's
+  definition, from which the fingerprints of each unit's ownership are computed.
 
-Each scheduled node owns a map of `Unit` identities with `Single`, `Partition(p)`, or `Instance(i)`
-placements. The unit carries its primary, assigned nodes, ownership transition, and WASM guest
-generations. The revision and planned resource assignments preserve those unit keys, and schedule
+The placement of each scheduled node maps its `Unit` identities, `Single`, `Partition(p)` or
+`Instance(i)`, to where they run. Planning takes the Models and that placement as two separate
+inputs, so a plan sees nothing of a unit but where it is now. The unit carries its primary, assigned
+nodes, ownership transition, and WASM guest generations. The revision and planned resource assignments preserve those unit keys, and schedule
 reassignments name the node and unit together. Relays, processors and generators parametrized by a
 branch of several partitions emit one `Partition` unit per partition. An instance-capable ingestor
 emits one `Instance` unit per resolved intake index; other nodes emit one `Single` unit.
@@ -87,10 +90,11 @@ also carries its predecessor digest, so an incremental application is attempted 
 currently installed revision is the predecessor it was planned against. Application plans each
 domain's change from the schedule that domain's execution runs ([Installation And
 Publication](#installation-and-publication)), and schedule application installs every domain
-execution a node runs, so the two match. The handoff fingerprint
-has a separate purpose: ownership preparation and activation must agree on the exact committed
-schedule, including its assignments and state generations. Planning preserves its established
-encoding and does not substitute the source digest for it.
+execution a node runs, so the two match. The ownership fingerprints
+have a separate purpose: the preparation of a unit's move must be planned against the exact
+committed Models and the unit's exact record, and its activation must find the unit's record and its
+node's definition exactly as the move committed them. Planning does not substitute the source digest
+for either.
 
 Entity labels remain in the authoritative Model index and committed schedule. Execution planning
 projects configuration without labels before constructing typed plans or computing source,
@@ -322,8 +326,9 @@ successful application. Shutdown ends a pending retry wait.
 Forced-recovery preparation subscribes to domain installation before checking for its execution,
 and takes the runtime's application sequence while selecting that execution. This waits for a
 startup installation whose lifecycle is already visible but whose graph is still being built.
-The same preparation deadline bounds the wait. A completed installation must match the requested
-schedule fingerprint; the sequence is released before transferring checkpoints or restoring guests.
+The same preparation deadline bounds the wait. A completed installation must match the unit's
+requested ownership fingerprint; the sequence is released before transferring checkpoints or
+restoring guests.
 
 A full running build binds the domain clock, pinned resources, codecs, relay boundaries, state
 placements, processor and error plans, connectors, and node tasks from the revision. Its
@@ -664,7 +669,13 @@ checkpoint on restart. A spread ingestor instead captures the metrics of its exa
 including the physical-node contributions retained through ownership handoff.
 Remote relay-consumer edges are derived from the same planned nodes and inputs as local tasks.
 
-Planned handoff prepares state against the exact committed-schedule fingerprint. Reassignment
+Planned handoff prepares a unit's state between two fingerprints of that unit's ownership. Its base,
+which the move is planned against, covers the domain's Models and the unit's committed placement and
+guest-state generations. Its target, which the move commits, covers the definition of the unit's
+node, with the external partitions an ingestor's units deal among themselves, and the same of the
+unit. A committed change of another unit therefore leaves the preparation valid, and so does a
+definition of another node that commits behind the move before the destination installs either. An
+ingestor's units hand over one state, so each carries the fingerprints of all of them. Reassignment
 then activates prepared state under the desired plan, fences the previous owner, and starts or
 retains only the tasks that should execute here. A crash or disconnected owner follows the
 control plane's failover and state-recovery rules; in-flight batches and ACKs do not survive it.

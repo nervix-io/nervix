@@ -514,7 +514,9 @@ fn a_leader_that_left_while_asked_is_departed_and_logged_once() {
 fn a_drain_plans_again_after_an_eligibility_change_at_most_once_per_member() {
     let domain = || "orders".parse().assured("the test names a valid domain");
     let eligibility = Report::new(SchedulePlanningStale::Eligibility { domain: domain() });
-    let schedule = Report::new(SchedulePlanningStale::Schedule { domain: domain() });
+    let schedule = Report::new(SchedulePlanningStale::Read(
+        nervix_consensus::DomainReadConflict::Schedule(domain()),
+    ));
     let mut replans = DrainEligibilityReplans::for_members(2);
 
     // Only a change of the eligible nodes is planned again; any other staleness fails the move.

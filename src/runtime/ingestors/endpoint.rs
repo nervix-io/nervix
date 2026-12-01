@@ -469,7 +469,7 @@ pub(super) mod tests {
         runtime
             .apply_cluster_schedule(
                 &ClusterNodeName::parse("node-1").expect("valid name"),
-                &ClusterSchedule::from_iter([DomainSchedule::new(
+                &ClusterSchedule::from_iter([ScheduledDomain::new(
                     domain.clone(),
                     models,
                     Vec::new(),

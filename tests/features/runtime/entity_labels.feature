@@ -182,6 +182,46 @@ Feature: Domain entity labels
       | 1            |
       | 3            |
 
+  Scenario Outline: A label edit writes the Models alone and no record of a unit
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( id STRING, tenant STRING );
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+      CREATE RELAY received SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE DEDUPLICATOR dedup FROM received
+        DEDUPLICATE ON input.id MAX TIME 10m
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    When within "20s" every node applies the same schedule records of the active domain, which are captured
+    And these Plexus commands are executed on the leader node
+      """
+      SET LABELS ON DEDUPLICATOR dedup { 'owner' = 'Platform' };
+      """
+    Then within "20s" every node applies changed Models of the active domain and no later unit record
+    When within "20s" every node applies the same schedule records of the active domain, which are captured
+    And these Plexus commands are executed on the leader node
+      """
+      BEGIN;
+      SET LABELS ON SCHEMA event { 'owner' = 'Platform' };
+      SET LABELS ON PARAMETRIZER by_tenant { 'owner' = 'Platform' };
+      SET LABELS ON RELAY received { 'owner' = 'Platform' };
+      SET LABELS ON DEDUPLICATOR dedup { 'owner' DROP };
+      COMMIT;
+      """
+    Then within "20s" every node applies changed Models of the active domain and no later unit record
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: Concurrent metadata edits invalidate an earlier commit preview
     Given a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"

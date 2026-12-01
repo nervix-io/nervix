@@ -35,7 +35,7 @@ use nervix_backup::{
 };
 use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_interconnect::{RemoteOperationFailure, RuntimeState};
-use nervix_models::{DomainName, DomainSchedule, ModelKind, ModelName, SchemaFingerprint};
+use nervix_models::{DomainName, ModelKind, ModelName, ScheduledDomain, SchemaFingerprint};
 use nervix_primitives::sync::{
     StdArc,
     atomic::{AtomicBool, Ordering},
@@ -126,20 +126,20 @@ impl SessionServiceImpl {
         &self,
         executor: &Executor,
         captured: Vec<CapturedNativeMetadata>,
-        schedule: Option<&DomainSchedule>,
+        scheduled: Option<&ScheduledDomain>,
         request: &CaptureDomainStateRequest,
     ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
         let local_node = self.inner.consensus.local_node_id();
         let mut staged = Vec::new();
         for captured in captured {
             nervix_primitives::task::consume_budget().await;
-            let Some(node) = archived_node(&captured.placement, schedule, local_node) else {
+            let Some(node) = archived_node(&captured.placement, scheduled, local_node) else {
                 continue;
             };
             let placement = &captured.placement;
             let record = match placement.state {
                 RuntimeState::KafkaOffset => NativeRecord::KafkaOffsets {
-                    schema: node.schema_fingerprint,
+                    schema: node.node.schema_fingerprint,
                 },
                 RuntimeState::BranchLru { schema } => NativeRecord::BranchLifecycle {
                     owner_kind: placement.kind,

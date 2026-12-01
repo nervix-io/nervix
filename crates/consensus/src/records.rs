@@ -19,10 +19,9 @@ use error_stack::{Report, ResultExt as _};
 use imbl::{OrdMap, ordmap::DiffItem};
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterSchedule, DomainName, DomainSchedule, EntityLabels, ResourceCatalogKey, ResourceId,
-    ResourceName, ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey, ResourceUpload,
-    ResourceUploadKey, ResourceUploadState, ResourceUploads, ResourceVersion,
-    ResourceVersionCounter, ResourceVersionStatus,
+    DomainName, EntityLabels, ResourceCatalogKey, ResourceId, ResourceName, ResourceNodeState,
+    ResourceNodeStatus, ResourceReplicaKey, ResourceUpload, ResourceUploadKey, ResourceUploadState,
+    ResourceUploads, ResourceVersion, ResourceVersionCounter, ResourceVersionStatus,
 };
 use nervix_primitives::sync::Arc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -164,18 +163,6 @@ stored_under_any_key!(
     crate::restore::DomainRestoreInstallation,
 );
 
-impl StoredUnder<DomainName> for DomainSchedule {
-    /// A schedule names its domain, and keys each entry by the node its configuration places,
-    /// which every reader resolving an entry by kind relies on.
-    fn is_stored_under(&self, domain: &DomainName) -> bool {
-        self.domain == *domain
-            && self
-                .nodes
-                .iter()
-                .all(|(node, scheduled)| *node == scheduled.identity())
-    }
-}
-
 impl StoredUnder<nervix_models::ClusterNodeName> for nervix_models::CommittedNodeRecord {
     fn is_stored_under(&self, node: &nervix_models::ClusterNodeName) -> bool {
         self.record.identity().node_id() == node
@@ -230,9 +217,9 @@ where
                 | DiffItem::Update {
                     new: (key, value), ..
                 } => {
-                    batch.insert(keyspace, &Self::key(tag, key)?, value.as_ref())?;
+                    batch.insert(keyspace, &encode_key(tag, key)?, value.as_ref())?;
                 }
-                DiffItem::Remove(key, _) => batch.remove(keyspace, &Self::key(tag, key)?)?,
+                DiffItem::Remove(key, _) => batch.remove(keyspace, &encode_key(tag, key)?)?,
             }
         }
         Ok(())
@@ -265,44 +252,63 @@ where
         let key: K = storekey::deserialize(encoded)
             .change_context(StorageFailure::InvalidState)
             .map_err(crate::durable_batch::storage_report_io)?;
-        if Self::key(tag, &key)? != stored {
+        if encode_key(tag, &key)? != stored {
             return Err(io::Error::other(StorageFailure::InvalidState));
         }
         Ok(key)
     }
-
-    fn key(tag: u8, key: &K) -> io::Result<Vec<u8>> {
-        let mut encoded = vec![tag];
-        encoded.extend(storekey::serialize(key).map_err(io::Error::other)?);
-        Ok(encoded)
-    }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ScheduleRecords {
-    pub(crate) domains: Records<DomainName, DomainSchedule>,
-}
-
-impl ScheduleRecords {
-    pub(crate) fn domain(&self, domain: &DomainName) -> Option<&DomainSchedule> {
-        self.domains.get(domain)
-    }
-}
-
-impl From<ClusterSchedule> for ScheduleRecords {
-    fn from(schedule: ClusterSchedule) -> Self {
-        Self {
-            domains: schedule.domains.into_iter().collect(),
+impl<O: Ord + Clone, K: Ord + Clone, V> Records<O, Records<K, V>>
+where
+    V: Clone + PartialEq + StorageEncode + StorageDecode,
+{
+    /// Persists the members that changed of every owner's records, each under the key `stored`
+    /// gives a member of an owner.
+    pub(crate) fn write_member_changes<S: Serialize>(
+        &self,
+        preceding: &Self,
+        tag: u8,
+        stored: impl Fn(&O, &K) -> S,
+        batch: &mut DurableBatch,
+        keyspace: &fjall::Keyspace,
+    ) -> io::Result<()> {
+        let none = Records::default();
+        for change in preceding.entries.diff(&self.entries) {
+            let (owner, before, after) = match change {
+                DiffItem::Add(owner, members) => (owner, &none, members.as_ref()),
+                DiffItem::Update {
+                    old: (owner, before),
+                    new: (_, after),
+                } => (owner, before.as_ref(), after.as_ref()),
+                DiffItem::Remove(owner, members) => (owner, members.as_ref(), &none),
+            };
+            for change in before.entries.diff(&after.entries) {
+                match change {
+                    DiffItem::Add(member, value)
+                    | DiffItem::Update {
+                        new: (member, value),
+                        ..
+                    } => {
+                        let key = encode_key(tag, &stored(owner, member))?;
+                        batch.insert(keyspace, &key, value.as_ref())?;
+                    }
+                    DiffItem::Remove(member, _) => {
+                        let key = encode_key(tag, &stored(owner, member))?;
+                        batch.remove(keyspace, &key)?;
+                    }
+                }
+            }
         }
+        Ok(())
     }
 }
 
-impl From<&ScheduleRecords> for ClusterSchedule {
-    fn from(schedule: &ScheduleRecords) -> Self {
-        Self {
-            domains: (&schedule.domains).into(),
-        }
-    }
+/// The bytes a record of the family `tag` is stored under for `key`.
+fn encode_key<K: Serialize>(tag: u8, key: &K) -> io::Result<Vec<u8>> {
+    let mut encoded = vec![tag];
+    encoded.extend(storekey::serialize(key).map_err(io::Error::other)?);
+    Ok(encoded)
 }
 
 #[derive(
