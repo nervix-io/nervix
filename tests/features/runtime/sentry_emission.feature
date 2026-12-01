@@ -174,7 +174,7 @@ Feature: Sentry emission
     Given HTTP receiver "sentry" is running
     And HTTP receiver "sentry" answers with
       """
-      respond 400
+      respond <status>; header Retry-After: 3600
       """
     And HTTP receiver "sentry" answers unscripted requests with "respond 200"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -224,14 +224,18 @@ Feature: Sentry emission
       """
     Then within "20s" the relay subscription receives payloads containing all fragments
       """
-      "message":"refused event" | "error_code":"refused" | "operation":"publish" | "external_code":"400"
+      "message":"refused event" | "error_code":"<class>" | "operation":"publish" | "external_code":"<status>"
       """
     And HTTP receiver "sentry" has captured exactly 1 requests
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | status | class             |
+      | 1            | 400    | refused           |
+      | 3            | 400    | refused           |
+      | 1            | 413    | destination_limit |
+      | 3            | 413    | destination_limit |
+      | 1            | 422    | refused           |
+      | 3            | 422    | refused           |
 
   @sentry_retry_envelope
   Scenario Outline: Sentry retries send the same prepared envelope and distinct payloads get distinct ids
@@ -414,6 +418,199 @@ Feature: Sentry emission
       {"message":"refused once","environment":"{{test_id}}","platform":"other"}
       """
     And emitter "sentry_errors" has been constructed exactly 1 time
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # Sentry answers every envelope of a project it refuses with the status that names why. The second
+  # attempt is held unanswered, so what the first answer left is still shown. The answer asks for an
+  # hour's wait by both of Sentry's headers, which only a temporary failure's answer can ask for.
+  @sentry_outcomes
+  Scenario Outline: A Sentry emitter answered <status> keeps its event, shows the answer as <status_line> and sends the event again
+    Given HTTP receiver "sentry" is running
+    And HTTP receiver "sentry" answers with
+      """
+      respond <status>; header Retry-After: 3600; header X-Sentry-Rate-Limits: 3600:error:organization
+      hold response until released
+      """
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA declared_event (message STRING);
+      CREATE JAQ JSON CODEC declared_codec TO SCHEMA declared_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '.';
+      CREATE RELAY errors SCHEMA declared_event UNPARAMETRIZED;
+      CREATE VHOST edge sentry-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT error_ingress ON edge PATH '/errors';
+      CREATE HTTP ENDPOINT INGESTOR error_ingestor
+        FROM error_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE SENTRY CLIENT sentry_main CONFIG {
+        'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
+        'timeout_ms' = 60000
+      };
+      CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
+        TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s
+        ENCODE USING declared_codec INHERIT ALL
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    When http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"
+      """
+      {"message":"kept"}
+      """
+    Then HTTP receiver "sentry" eventually receives at least 2 requests
+    And HTTP receiver "sentry" request 2 arrived at least "3s" after request 1
+    And within "30s" DESCRIBE EMITTER "sentry_errors" on the leader node contains
+      """
+      <status_line>: Sentry envelope request returned HTTP status <answer>
+      """
+    And the last command output owner is saved as placeholder "sentry_owner"
+    And the last command output contains
+      """
+      reconnect backoff: 3s
+      """
+    And the last command output contains
+      """
+      server back-off: <server_backoff>
+      """
+    And node "{{sentry_owner}}" observability metric "nervix_emitter_publish_attempts_total" with labels eventually equals 1
+      """
+      emitter="sentry_errors"
+      connector="SENTRY"
+      entity="EVENT"
+      operation="publish"
+      outcome="<attempt_outcome>"
+      """
+    When HTTP receiver "sentry" releases its held responses with "respond 200"
+    Then within "30s" DESCRIBE EMITTER "sentry_errors" on the leader node contains
+      """
+      <status_line>: -
+      """
+    And HTTP receiver "sentry" request 2 repeats request 1
+    And Sentry receiver "sentry" recorded 1 distinct event across 2 attempts
+      """
+      {"message":"kept"}
+      """
+
+    Examples:
+      | cluster_size | status | status_line     | answer                    | server_backoff | attempt_outcome |
+      | 1            | 401    | misconfigured   | 401 Unauthorized          | -              | misconfigured   |
+      | 3            | 401    | misconfigured   | 401 Unauthorized          | -              | misconfigured   |
+      | 1            | 403    | misconfigured   | 403 Forbidden             | -              | misconfigured   |
+      | 3            | 403    | misconfigured   | 403 Forbidden             | -              | misconfigured   |
+      | 1            | 404    | misconfigured   | 404 Not Found             | -              | misconfigured   |
+      | 3            | 404    | misconfigured   | 404 Not Found             | -              | misconfigured   |
+      | 1            | 302    | transient error | 302 Found                 | Retry-After 1h | transient       |
+      | 3            | 302    | transient error | 302 Found                 | Retry-After 1h | transient       |
+      | 1            | 429    | transient error | 429 Too Many Requests     | Retry-After 1h | transient       |
+      | 3            | 429    | transient error | 429 Too Many Requests     | Retry-After 1h | transient       |
+      | 1            | 500    | transient error | 500 Internal Server Error | Retry-After 1h | transient       |
+      | 3            | 500    | transient error | 500 Internal Server Error | Retry-After 1h | transient       |
+
+  # An alteration first drains what the emitter holds, which an emitter whose project refuses it cannot
+  # do. Once GIVE UP AFTER failed the refused event, the client is replaced in a transaction, the way
+  # any part of a client is changed.
+  @sentry_outcomes
+  Scenario Outline: A Sentry emitter whose key is refused gives its event up with the status and sends the next one once its client names an accepted key
+    Given HTTP receiver "refusing" is running
+    And HTTP receiver "refusing" answers unscripted requests with "respond 401"
+    And HTTP receiver "accepting" is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA declared_event (message STRING);
+      CREATE SCHEMA failed_event (
+        message STRING, error_code STRING, operation STRING, cause STRING,
+        external_code STRING OPTIONAL
+      );
+      CREATE JAQ JSON CODEC declared_codec TO SCHEMA declared_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '.';
+      CREATE RELAY errors SCHEMA declared_event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
+      CREATE VHOST edge sentry-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT error_ingress ON edge PATH '/errors';
+      CREATE HTTP ENDPOINT INGESTOR error_ingestor
+        FROM error_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE SENTRY CLIENT sentry_main CONFIG {
+        'dsn' = 'http://revoked@127.0.0.1:{{http_receiver_port.refusing}}/1',
+        'timeout_ms' = 5000
+      };
+      CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
+        TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 2s
+        ENCODE USING declared_codec INHERIT ALL
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO failed_events
+          SET message = input.message,
+              error_code = error.class,
+              operation = error.operation,
+              cause = error.message,
+              external_code = error.external_code
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
+      START;
+      """
+    When http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"
+      """
+      {"message":"refused"}
+      """
+    Then within "60s" the relay subscription receives payloads containing all fragments
+      """
+      "message":"refused" | "error_code":"unavailable" | "operation":"publish" | Sentry envelope request returned HTTP status 401 Unauthorized | "external_code":"401"
+      """
+    And within "30s" DESCRIBE EMITTER "sentry_errors" on the leader node contains
+      """
+      owner:
+      """
+    And the last command output owner is saved as placeholder "sentry_owner"
+    And node "{{sentry_owner}}" observability metric "nervix_emitter_publish_attempts_total" with labels eventually reaches at least 1
+      """
+      emitter="sentry_errors"
+      connector="SENTRY"
+      entity="EVENT"
+      operation="publish"
+      outcome="misconfigured"
+      """
+    Given client "operator" is connected to the leader node
+    When client "operator" executes these Plexus commands
+      """
+      BEGIN;
+      DROP CLIENT sentry_main;
+      CREATE SENTRY CLIENT sentry_main CONFIG {
+        'dsn' = 'http://accepted@127.0.0.1:{{http_receiver_port.accepting}}/1',
+        'timeout_ms' = 5000
+      };
+      """
+    And client "operator" executes these Plexus commands
+      """
+      COMMIT;
+      """
+    And http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"
+      """
+      {"message":"accepted"}
+      """
+    Then HTTP receiver "accepting" eventually receives at least 1 request
+    And Sentry receiver "accepting" recorded 1 distinct event across 1 attempt
+      """
+      {"message":"accepted"}
+      """
+    And within "30s" DESCRIBE EMITTER "sentry_errors" on the leader node contains
+      """
+      transient error: -
+      """
+    And the last command output contains
+      """
+      misconfigured: -
+      """
 
     Examples:
       | cluster_size |

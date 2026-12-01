@@ -469,9 +469,9 @@ async fn registration_refuses_a_duplicate_and_every_request_beyond_the_limit() {
     };
 
     shared
-        .register(request_id(1), InFlightKind::Request, None)
+        .register(request_id(1), InFlightKind::Request, None, None)
         .assured("the first request registers");
-    let Err(duplicate) = shared.register(request_id(1), InFlightKind::Request, None) else {
+    let Err(duplicate) = shared.register(request_id(1), InFlightKind::Request, None, None) else {
         panic!("a request identity already in flight is refused");
     };
     assert_eq!(duplicate.rejection, RequestRejection::DuplicateRequestId);
@@ -479,14 +479,15 @@ async fn registration_refuses_a_duplicate_and_every_request_beyond_the_limit() {
     for id in 2..=MAX_IN_FLIGHT_REQUESTS {
         let id = u64::try_from(id).assured("the in-flight limit fits in u64");
         shared
-            .register(request_id(id), InFlightKind::Request, None)
+            .register(request_id(id), InFlightKind::Request, None, None)
             .assured("requests up to the limit register");
     }
     let beyond = u64::try_from(MAX_IN_FLIGHT_REQUESTS)
         .assured("the in-flight limit fits in u64")
         .checked_add(1)
         .assured("one past the limit fits in u64");
-    let Err(refused) = shared.register(request_id(beyond), InFlightKind::Request, None) else {
+    let Err(refused) = shared.register(request_id(beyond), InFlightKind::Request, None, None)
+    else {
         panic!("a request beyond the in-flight limit is refused");
     };
     assert_eq!(refused.rejection, RequestRejection::TooManyRequestsInFlight);
@@ -497,22 +498,24 @@ async fn registration_refuses_a_duplicate_and_every_request_beyond_the_limit() {
         .checked_add(1)
         .assured("two past the limit fits in u64");
     shared
-        .register(request_id(submission), InFlightKind::Submission, None)
+        .register(request_id(submission), InFlightKind::Submission, None, None)
         .assured("a submission registers while requests fill the limit");
-    let Err(duplicate) = shared.register(request_id(submission), InFlightKind::Submission, None)
+    let Err(duplicate) =
+        shared.register(request_id(submission), InFlightKind::Submission, None, None)
     else {
         panic!("a submission identity already in flight is refused");
     };
     assert_eq!(duplicate.rejection, RequestRejection::DuplicateRequestId);
     assert!(shared.finish(request_id(submission)));
-    let Err(refused) = shared.register(request_id(beyond), InFlightKind::Request, None) else {
+    let Err(refused) = shared.register(request_id(beyond), InFlightKind::Request, None, None)
+    else {
         panic!("an answered submission frees no place a request counts");
     };
     assert_eq!(refused.rejection, RequestRejection::TooManyRequestsInFlight);
 
     assert!(shared.finish(request_id(1)));
     shared
-        .register(request_id(beyond), InFlightKind::Request, None)
+        .register(request_id(beyond), InFlightKind::Request, None, None)
         .assured("an answered request frees its place");
 
     std::fs::remove_dir_all(&path).assured("the test database directory is removable");
@@ -1322,10 +1325,10 @@ async fn a_request_that_asked_for_progress_is_reported_until_its_terminal_reply(
     let progress =
         nervix_primitives::task::spawn(super::progress::run_request_progress(shared.clone()));
     shared
-        .register(request_id(1), InFlightKind::Request, Some(interval))
+        .register(request_id(1), InFlightKind::Request, Some(interval), None)
         .assured("a request asking for progress registers");
     shared
-        .register(request_id(2), InFlightKind::Request, None)
+        .register(request_id(2), InFlightKind::Request, None, None)
         .assured("a request asking for none registers");
 
     let mut reported = Vec::new();

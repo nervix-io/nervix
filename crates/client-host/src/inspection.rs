@@ -12,8 +12,8 @@
 
 use arch_into::ArchInto as _;
 use nervix_client_core::wire::{
-    StateInspection, StateInspectionCounts, StateInspectionResult, StateInspectionSection,
-    StateInspectionUnit, StateRowFrame,
+    StateInspection, StateInspectionCounts, StateInspectionEntity, StateInspectionResult,
+    StateInspectionSection, StateInspectionUnit, StateRowFrame,
 };
 pub use nervix_client_core::wire::{
     StateInspectionRejection as InspectionRejection, StateInspectionStage as InspectionStage,
@@ -63,9 +63,10 @@ impl Inspection {
             .map(|entity| entity.domain.as_str())
     }
     pub fn entity_kind(&self) -> &str {
-        match self.state.entity.domain_node() {
-            Some(entity) => entity.node.kind.keyword_phrase(),
-            None => "LICENSE",
+        match &self.state.entity {
+            StateInspectionEntity::DomainNode(entity) => entity.node.kind.keyword_phrase(),
+            StateInspectionEntity::ClusterLicense => "LICENSE",
+            StateInspectionEntity::ClusterOperations => "OPERATIONS",
         }
     }
     pub fn entity_name(&self) -> Option<&str> {

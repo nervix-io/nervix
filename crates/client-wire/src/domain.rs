@@ -11,6 +11,7 @@ use nervix_models::{
 };
 
 use crate::{
+    WaitingOperation,
     codec::{Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError, wire_enum},
     common::{decode_node_ref, encode_node_ref},
     frame::{EncodedFrame, ServerFrame, VerifiedFrame},
@@ -28,6 +29,8 @@ pub struct DomainInfo {
     pub status: DomainStatus,
     pub pace: DomainPace,
     pub start_version: u64,
+    /// Every request for an operation on the domain that still waits.
+    pub waiting: Vec<WaitingOperation>,
 }
 
 impl DomainInfo {
@@ -52,6 +55,11 @@ impl DomainInfo {
                 ),
             ),
         };
+        let waiting = encoder.table_vector(
+            "DomainInfo.waiting",
+            &self.waiting,
+            WaitingOperation::encode,
+        )?;
         Ok(wire::DomainInfo::create(
             encoder.fbb(),
             &wire::DomainInfoArgs {
@@ -60,6 +68,7 @@ impl DomainInfo {
                 pace_type: pace.discriminant,
                 pace: Some(pace.value),
                 start_version: Some(self.start_version),
+                waiting: Some(waiting),
             },
         ))
     }
@@ -86,6 +95,9 @@ impl DomainInfo {
             status,
             pace,
             start_version: decoder.required("DomainInfo.start_version", info.start_version())?,
+            waiting: decoder.table_vector("DomainInfo.waiting", info.waiting(), |operation| {
+                WaitingOperation::decode(decoder, operation)
+            })?,
         })
     }
 

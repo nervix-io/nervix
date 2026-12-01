@@ -55,9 +55,8 @@ use async_trait::async_trait;
 use delivery::{HandedOverRecord, KafkaDeliveryReport, KafkaProducerContext};
 use error_stack::{Report, ResultExt as _};
 pub use ingestor::{
-    KafkaGroupCommit, KafkaGroupPartitionRead, KafkaTopicIngestor, KafkaTopicIngestorError,
-    KafkaTopicIngestorMessage, KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan,
-    TopicPartitionInspector,
+    KafkaGroupCommit, KafkaTopicIngestor, KafkaTopicIngestorError, KafkaTopicIngestorMessage,
+    KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan, TopicPartitionInspector,
 };
 // Criterion measures the per-partition folds an acknowledgement and a rejection run.
 #[cfg(feature = "benchmarks")]

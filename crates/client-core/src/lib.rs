@@ -75,7 +75,7 @@ pub use nervix_client_wire::{
     StatementDisposition, StatementOutcome, SubscriptionDeliveryLost, SubscriptionEnded,
     SubscriptionHandle, SubscriptionOpened, SubscriptionRefusal, SubscriptionRows,
     SubscriptionRowsSkipped, SuggestionKind, SuggestionStatus, TextEdit, UnknownOutcomeCause,
-    UploadFailure,
+    UploadFailure, WaitingOperation,
 };
 pub use nervix_models::{
     AckWindow, ArchiveDigest, BackupArchiveSummary, BackupDomainSummary, BackupResources,

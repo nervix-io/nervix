@@ -252,6 +252,7 @@ fn a_start_refuses_what_is_no_start_command_of_its_domain() {
         CommandExecutionEffect::StopDomain {
             source: "STOP".to_owned(),
             stop: nervix_models::StopDomain::default(),
+            withdrawn: None,
             start_version: 3,
         },
     );

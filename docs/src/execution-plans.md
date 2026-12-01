@@ -525,10 +525,13 @@ change keeps its task; a moved owner rebinds only its affected runtime and state
 partition a node keeps owning keeps its owner task, while its relay-state task restarts around the
 rebinding with the originator the new assignment issued, as
 [Materialized relay entries](data-plane-concurrency.md#materialized-relay-entries) describes. A
-reassignment rebinds the replicated state of every node it names, so a Kafka ingestor kept this way
-takes the originator its domain offsets' new binding issued: a change that only replaces a replica
-of those offsets never refuses the ingestor's commits. An ingestor instance the schedule stopped
-keeps the originator it last held, which every later binding refuses. An ingestor whose instance layout
+reassignment rebinds the replicated state of every node it names. Rebinding an ingestor's domain
+offsets hands the unit that keeps running on them the originator the new binding issues, inside the
+critical section that supersedes the one the unit held, so a commit the rebinding overtook is
+recorded under its successor. A change that only replaces a replica of those offsets therefore never
+refuses the unit's commits, and neither does one that fails afterwards: the restore of the previous
+placement rebinds them the same way. A unit the schedule stopped keeps the originator it last held,
+which every later binding refuses. An ingestor whose instance layout
 changes, such as an `INSTANCES` alteration of a domain-offset Kafka ingestor, retires the placement
 tasks of every unit it had, those a shrink removes included, and rebinds every unit it has, those
 whose owner stays included: the planned handoff captured each unit's offsets, and only a new binding
