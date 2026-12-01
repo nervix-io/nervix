@@ -1,4 +1,4 @@
-//! RabbitMQ ingestor transport.
+//! RabbitMQ queue ingestor.
 //!
 //! Layer: engines and infrastructure.
 //!
@@ -10,7 +10,7 @@
 //! - **Depends on.** The connector contract and the host handle through which an instance takes
 //!   the node resolver each time it connects, typed client configuration entries, the crate's
 //!   broker connection and answer owners, the outcomes the RabbitMQ vocabulary declares,
-//!   `error-stack`, Tokio and `lapin`.
+//!   `error-stack` and `lapin`, and the primitives boundary's cooperative budget.
 //! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
 
 #![cfg_attr(
@@ -450,16 +450,22 @@ impl IngestorConnector for RabbitMqQueueIngestor {
 
     type Plan = RabbitMqQueueIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         _host: &IngestorHost,
         instance_index: u64,
-    ) -> IngestorResult<Self> {
-        Ok(Self {
-            plan: plan.clone(),
-            instance_index,
-            consumer: None,
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            Ok(Self {
+                plan,
+                instance_index,
+                consumer: None,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -775,7 +781,7 @@ mod tests {
                 prefetch: NonZeroU16::MIN,
             },
         );
-        RabbitMqQueueIngestor::open(&plan, host, 0)
+        RabbitMqQueueIngestor::open(plan, host, 0)
             .await
             .assured("opening a RabbitMQ ingestor connects nothing")
     }
@@ -1004,7 +1010,7 @@ mod tests {
             },
         );
         let host = nervix_connector_fake::FakeIngestorHost::default().host();
-        let mut ingestor = RabbitMqQueueIngestor::open(&plan, &host, 0)
+        let mut ingestor = RabbitMqQueueIngestor::open(plan, &host, 0)
             .await
             .expect("opening a RabbitMQ ingestor connects nothing and takes nothing from its node");
 
@@ -1041,7 +1047,7 @@ mod tests {
         );
         // Opening, acknowledging and rejecting take nothing from the node.
         let host = nervix_connector_fake::FakeIngestorHost::default().host();
-        let mut ingestor = RabbitMqQueueIngestor::open(&plan, &host, 0)
+        let mut ingestor = RabbitMqQueueIngestor::open(plan, &host, 0)
             .await
             .expect("opening connects nothing");
         let delivery = Delivery::mock(1, "".into(), "orders".into(), false, vec![1]);

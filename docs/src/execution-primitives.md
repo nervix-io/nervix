@@ -431,7 +431,6 @@ a file whose owners block in different ways, such as the CLI's, has a permission
 | Owner | Blocks through | Why it stays outside the executor | What bounds it |
 | --- | --- | --- | --- |
 | The resolver's configuration load in `nervix-dns` | `task::spawn_blocking` | The Rust client and the CLI build the same resolver without an executor, and a node loads it through the same function in its startup preflight | Two small files, read once for each resolver built |
-| The Kafka emitter's final producer-queue drain | `task::spawn_blocking` | librdkafka's flush waits on the network, independently of the ingestor control-call class | The host's physical flush deadline |
 | The Rust client's backup download and restore upload, and the CLI's event printer | `task::spawn_blocking` | A client tool is not a node and has no executor | One rename of a written archive, one sequential read of an archive, and one printer thread for the life of the command |
 | The CLI's completion prompt | `task::block_in_place` | A client tool is not a node and has no executor; its line editor asks for completions synchronously on the thread that runs the CLI's main task, so the prompt waits there for the completion while the runtime's workers keep the session running | One completion at a time, only while the operator waits at the prompt; each page of suggestions ends by the client's retry deadline, and a repeated continuation ends the completion |
 | The benchmark driver and the scenario harness | `task::spawn_blocking` | A harness is not a node; it waits on brokers, databases, probe threads and the C binding from its own process | Each call's own timeout, or the probe or thread it joins |
@@ -475,10 +474,25 @@ a charge of no bytes that is granted at once. A job whose memory its caller cann
 such as a compilation whose library keeps the code it generates or a storage job that streams what
 its caller already holds, takes the admission token instead (`Executor::reserve_admission`, one byte,
 `ADMISSION_TOKEN_BYTES`): the least charge that still waits in its class's order, which a charge of
-no bytes never does. An operation that holds several classes takes them in
-one order: state-read and restore metadata before bulk. Work an operation waits for on another
-task, such as a processor's checkpoint a backup cut asks for, runs before the operation takes its
-shares, so the operation never holds a share while that task waits for room of its own.
+no bytes never does.
+
+An operation that holds several classes takes them in one order: state-read and restore metadata
+before bulk, and before a bulk stream's receive window (`BulkWindow`) and stream slot, which an open
+stream holds until it ends. Two operations that took them in opposite orders could each hold what
+the other waits for. So no operation waits for state-read or restore metadata room while it holds
+bulk memory or an open bulk stream:
+
+- An operation that knows what it keeps of the earlier classes takes it first. A transferred
+  snapshot's install reads its state-read share from the container in place and takes it before it
+  charges the container, and a checkpoint fetch admits its payload before it opens the stream.
+- An operation that keeps memory across steps that take classes of their own keeps it in the class
+  it takes first. A state inspection keeps the census of a moving partition in state-read memory,
+  and admits it together with one share of that class for the steps that may need it
+  (`Executor::allowance_of`), so no step waits for the class while the operation holds part of it.
+
+Work an operation waits for on another task, such as a processor's checkpoint a backup cut asks for,
+runs before the operation takes its shares, so the operation never holds a share while that task
+waits for room of its own.
 
 ## Executor Admission And Draining
 

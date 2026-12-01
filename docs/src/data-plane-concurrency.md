@@ -538,16 +538,21 @@ remain outside the detector and have their own Turmoil and Cucumber evidence.
 
 Materialized capture shares row carriers under the existing assignment barrier, together with the
 revision, ownership fence and branch generation. Membership insertion and eviction use that same
-barrier; ordinary updates of existing branches keep their existing admission protocol. Fresh
-backup capture admits its bounded row-view metadata before allocation. Archive conversion stages
-one identity/Arrow group at a time. Native loading bounds row-view metadata by the resolved relay
-memory budget. Its row metadata and the decoded columns it retains through installation are drawn
-from one State Read share, which it waits for while it holds nothing of that class; a load that
-outgrows its share gives everything back and reads the container again within the share it
-needed, so it never waits for more while retaining earlier groups. Each section's bytes and its
-decoding scratch are one bulk charge, taken while the load holds nothing else of the bulk class. A pinned database reader retains one
-snapshot and one stored chunk through all section reads. Replica installation checks monotonic
-revision under the existing exclusive assignment barrier before replacing any entry.
+barrier; ordinary updates of existing branches keep their existing admission protocol. Fresh backup
+capture admits its bounded row-view metadata before allocation. Archive conversion stages one
+identity/Arrow group at a time. Native loading bounds row-view metadata by the resolved relay memory
+budget. Its row metadata and the decoded columns it retains through installation are drawn from one
+State Read share, which it waits for while it holds nothing of that class; a load that outgrows its
+share gives everything back and reads the container again within the share it needed, so it never
+waits for more while retaining earlier groups. Each section's bytes and its decoding scratch are one
+bulk charge, taken while the load holds nothing else of the bulk class. A container another node
+transferred lies whole in memory, and its frames state exactly what its opened rows keep. Its load
+reads that in place, takes it as one State Read share, and only then takes the container with its
+decoding scratch as one bulk charge, so it holds no bulk memory while it waits for State Read. Work
+that holds State Read and waits for the bulk class therefore never waits for the load. A pinned
+database reader retains one snapshot and one stored chunk through all section reads. Replica
+installation checks monotonic revision under the existing exclusive assignment barrier before
+replacing any entry.
 
 The interconnect's outer and nested rkyv receive decoders acquire overlapping memory only through
 immediate admission. A queued reservation that needs the retained input therefore cannot form a
@@ -1176,12 +1181,15 @@ refuses the record, or on rust-rdkafka's polling thread once that thread serves 
 delivery report, before the report reaches a confirmed publish awaiting it. The count is one
 standalone atomic counter changed by read-modify-write, and a finish reads it by read-modify-write
 too, so it reads the latest count. No other location is published through it, so it carries no
-memory-ordering claim and has no Loom model. Nothing waits on it: a finish waits only inside
-librdkafka's flush, until its own deadline. A record is retained no longer than librdkafka holds
-it, so the producer's `queue.buffering.max.messages` bounds the count and the opaques behind it.
-The Shuttle checks listed under [Protocols and their checks](#protocols-and-their-checks) race
-hand-overs and counts against a task that serves reports, and the delivery callback's own order
-against the publish that reads its report.
+memory-ordering claim and has no Loom model. One task waits on it at most, the emitter's finish, for
+the count to reach zero and no longer than the finish's deadline. The wait registers its waker
+before it reads the count, and the retention that takes the count to zero wakes it: registering
+acquires what an earlier wake released, and a later wake reaches the registration, which is the
+atomic waker's own contract. A record is retained no longer than librdkafka holds it, so the
+producer's `queue.buffering.max.messages` bounds the count and the opaques behind it. The Shuttle
+checks listed under [Protocols and their checks](#protocols-and-their-checks) race hand-overs and
+counts against a task that serves reports, the delivery callback's own order against the publish
+that reads its report, and a finish's wait against the last report.
 
 ### Branch processor state
 
@@ -3916,6 +3924,7 @@ A family of names means each member runs independently through the recipe.
 | Relay owner fan-out (`src/runtime/relay_boundary_shuttle_tests.rs`) | `shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged` races an owner's fan-out against a swap that moves one of two attached consumers: the fan-out completes before the fence and reaches both, or waits for the swap and reaches the staying sibling, and the ingestor ACK completes either way; the batch is never refused. `shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_delivery` races a batch another node routed here against an attached consumer registering here: every consumer the batch reaches holds a share of its own, so one that fails the batch fails the ingestor ACK. `shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buffer` races three producers into a relay whose owner buffer holds one batch, its owner handing batches on one at a time, and a swap that holds producers and hand-on: the swap's fence always completes, because a producer waits for room outside the gates, and every batch then reaches the consumer exactly once and is acknowledged. |
 | Local drain observation (`src/runtime/local_drain_shuttle_tests.rs`) | `shuttle_a_batch_published_while_a_drain_observes_is_never_missing_from_it`, `shuttle_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it`, and `shuttle_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it` race a batch moving from a node into a relay, from a relay into a consumer's node, and from a relay's transit into its consumer's queue against one drain observation of the production read order: the observation shows the batch, or the relay's admission when the move went against the order of its reads. `shuttle_a_message_a_flush_resumed_is_seen_by_a_drain_that_sees_the_flush_complete` races a force flush that resumes a parked message and completes its obligation against the observation: one that sees the obligation complete sees the message as admitted work. |
 | Relay subscription definitions (`src/runtime/relay_subscription.rs`) | `shuttle_an_attachment_racing_a_redefinition_is_refused_or_closed_by_it` races a subscriber's attachment against a redeclaration of the relay with a field that became sensitive: the attachment is refused, or the redeclaration closes the receiver it attached, so no subscriber describes rows by a replaced definition. |
+| Memory class order (`src/runtime/materialized_snapshot_tests.rs` and `src/application/observation/inspection_pages_tests.rs`) | `shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end` opens a container another node transferred beside work that holds the whole state-read class and then needs the whole bulk class, and `shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end` runs a state read that keeps a census beside the same work. Whichever takes room first, both end with every charge returned: neither holds bulk memory while it waits for state-read room, and the read never waits for room of a class while it holds part of it. |
 | Materialized dependency waits (`src/runtime/materialized_read.rs`) | `shuttle_a_parked_message_is_woken_by_the_materialized_state_it_waits_for` races the arrival of the state a `REQUIRED WAIT` message is parked on against the processor branch reading it and parking: the wait registers before the read, and again before every retry, so the arrival always wakes it. |
 | Domain routing waits (`src/runtime/domain_execution.rs`, `domain_routing_shuttle_tests.rs`) | `shuttle_a_routing_published_between_a_waiters_check_and_its_wait_is_never_missed` races a held delivery's wait for its domain's routing against installation publishing another domain's routing and then its own: the wait registers before it reads, so the publication wakes it, and it ends with exactly its own domain's routing. |
 | Client emitter budget (`src/runtime/client_emitter_shuttle_tests.rs`) | `shuttle_competing_consumer_grants_never_exceed_the_node_budget`, `shuttle_consumer_loss_and_ack_race_release_one_retained_delivery` and `shuttle_publish_cancellation_and_ack_race_release_one_reservation` keep grants within the node budget and release each retained delivery and reservation once. `shuttle_a_reservation_waiting_for_a_full_budget_takes_the_bytes_a_release_returns` races a release against a reservation that finds the budget full: the reservation registers for the change before it reads the budget, so the release wakes it and it takes the bytes. |
@@ -3927,7 +3936,7 @@ A family of names means each member runs independently through the recipe.
 | Peer runs (`crates/interconnect/src/connection/relay_owner.rs`, `relay_owner_tests.rs`) | `shuttle_a_wait_for_a_runs_end_is_never_missed_when_its_next_run_binds` and `shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_peer` race a delivery's wait for the end of the receiver run that admitted it against the transport republishing the peer runs twice, as it does: once for another connection to the same run, which wakes the wait without ending it, and once for the run's end, a connection binding the receiver's next run or membership retiring the receiver. The wait registers before it reads the published runs, so the republication that ends its run always wakes it, and it never ends while that run is still bound. |
 | Shutdown (`src/application/shutdown.rs`) | `shuttle_racing_stop_requests_accept_exactly_one` retains the first stop request. `shuttle_phases_only_advance_and_every_completion_waiter_observes_the_one_outcome` keeps the order of the phases and of terminal teardown's steps, and one completion. `shuttle_what_the_runtime_stop_relies_on_ends_only_after_it_and_every_step_wait_ends` moves terminal teardown through its steps beside a task that waits for the signal that ends what the runtime's stop relies on and one that waits for the end of each step: the signal is never observed before the runtime's step has ended, and no wait for a step misses its end. |
 | Brokered emitter confirmation window (`crates/connector/src/confirmation_window_shuttle_tests.rs`) | Each check hands records to the production `ConfirmationWindow` while broker tasks answer them concurrently through channels of their own, each recording when its answer could be read, and the check notes which answers were given before the publish began to end. `shuttle_a_failure_settles_every_answer_its_broker_gave_before_it` ends the publish with the driver's failure: every record whose answer was given before it is delivered or rejected as answered, and a failed answer leaves its record unresolved. `shuttle_answers_racing_a_full_window_settle_each_record_exactly_once` hands five records through a window of two whose answers arrive in any order: the window holds fewer than two answers after each hand-over, and every record is settled exactly once as its answer says. `shuttle_an_expired_oldest_settles_the_answers_given_before_it` lets a check-triggered timeout expire the publish's deadlines at any point among the answers, which a Shuttle timeout does before it polls the answer: a missed deadline still settles every answer given before it, the oldest's own included. `shuttle_a_failed_oldest_answer_settles_the_younger_answers_given_before_it` ends the publish with the oldest's failed answer and still settles a younger answer given before the end. `shuttle_driver_backpressure_settles_below_max_in_flight` hands five records through MAX eight with a driver capacity of two, requests the oldest answer on demand as that capacity fills, and checks exact complete settlement and the driver-capacity bound while broker answers race those waits. `shuttle_a_give_up_settles_every_answer_its_driver_gives` ends the publish with the driver's failure through `fail_once_given_up`, with no deadline passing, while each broker task answers before or after the give-up: every record is settled exactly once as its answer says, and both confirmed records are delivered. `shuttle_an_expired_give_up_settles_the_answers_given_before_it` lets a check-triggered timeout expire the give-up's bound at any point among the answers: every answer given before the give-up began is still settled, and none twice. |
-| Kafka producer retention (`crates/connectors/kafka/src/topic/delivery_shuttle_tests.rs`) | `shuttle_the_count_holds_every_record_until_its_report_is_served` hands three records to a task that serves their delivery reports as librdkafka's polling thread does, counting after each hand-over: no count exceeds the records handed over or misses a record whose report was not yet being served, and the count returns to zero once every report was served. `shuttle_a_publish_that_reads_a_report_finds_its_record_no_longer_retained` serves a confirmed record's report while the publish awaits it: a publish that reads the report never finds the record still counted. |
+| Kafka producer retention (`crates/connectors/kafka/src/topic/delivery_shuttle_tests.rs`) | `shuttle_the_count_holds_every_record_until_its_report_is_served` hands three records to a task that serves their delivery reports as librdkafka's polling thread does, counting after each hand-over: no count exceeds the records handed over or misses a record whose report was not yet being served, and the count returns to zero once every report was served. `shuttle_a_publish_that_reads_a_report_finds_its_record_no_longer_retained` serves a confirmed record's report while the publish awaits it: a publish that reads the report never finds the record still counted. `shuttle_a_finish_waits_for_the_last_report_and_no_longer` starts a finish's wait before, while or after a task serves the reports of three records: the wait ends, and only once every report was being served and the count is zero. `shuttle_a_finish_after_one_that_stopped_waiting_is_woken_by_the_last_report` drops a wait it polled once before it starts the next, which still ends with the last report. |
 | MQTT read cancellation (`crates/connectors/mqtt/src/topic/ingestor_shuttle_tests.rs`; `crates/connectors/mqtt/src/topic/ingestor.rs`) | `shuttle_a_cancelled_read_hands_over_every_publish_the_broker_delivered` lets the host cancel an MQTT read at any point while a broker task delivers two publishes, or three that fill the batch, into the connection through the ingestor's publish seam, which keeps a publish it read for the next read as the connection's read-ahead does. Every publish the broker delivered reaches the host exactly once and in order, from the read or from the connection's next read, and a batch that is not full ends only because the host cancelled it. `shuttle_a_read_whose_batch_timeout_races_the_cancellation_hands_over_every_publish` also lets a clock expire the batch timeout at any point: every publish still reaches the host exactly once. The first check fails under a gathering that ignores the host's cancellation until its batch timeout passes. |
 | MQTT ingestor connection (`crates/connectors/mqtt/src/topic/ingestor/driver_shuttle_tests.rs`; `crates/connectors/mqtt/src/topic/ingestor/driver.rs`) | Each check drives the production connection and driver over a fake event loop that writes requested acknowledgements ahead of broker deliveries. `shuttle_an_acknowledgement_returns_once_the_loop_wrote_every_acknowledgement_it_requested` acknowledges three publishes while two more arrive: writes are confirmed and every admitted packet is preserved. `shuttle_an_acknowledgement_stays_writable_during_qos_zero_overflow` holds one QoS 1 acknowledgement while 66 QoS 0 publishes and another QoS 1 publish arrive; the driver reaches the following packet without an ingestor read, retains all 64 admitted QoS 0 publishes and both QoS 1 publishes in order, and writes both acknowledgements. The progress witness cannot make room in the queue. `shuttle_admitted_publishes_keep_order_while_the_first_acknowledgement_is_written` overlaps reads of an admitted prefix with its acknowledgement. `shuttle_an_acknowledgement_whose_connection_ends_fails_with_the_loss` retains the typed connection failure or confirms a write completed before the ending. `shuttle_a_cancelled_discard_preserves_acknowledgement_and_batch_order` races cancellation with an ordinary prefix and an oversized discard, requiring ACKs in receive order, one size outcome and the following publish. Semaphore and channel operations are modeled; the metric library's atomic implementation is outside the model, with exact exported overflow counts checked by the owner tests and public broker scenario. |
 | SQS receive cancellation (`crates/connectors/sqs/src/queue/ingestor_shuttle_tests.rs`; `crates/connectors/sqs/src/queue/ingestor.rs`) | `shuttle_a_cancelled_read_hands_over_every_message_its_receives_took` lets the host cancel an SQS read at any point while a service task answers its receives through the ingestor's receive seam: a receive that brings a message, or one that brings nothing and a second that brings a message. Every message the service took off the queue for a receive reaches the host, and a cancelled read sends at most the one receive it had already decided to send. `shuttle_a_cancelled_read_waits_for_an_unanswered_receive_only_until_its_budget` lets a service take the read's receive and never answer it while the host cancels the read and a clock expires its deadlines at any point: the read ends only after the host cancelled it, with the typed unanswered-receive failure, or interrupted before it sent a receive. The first check fails under a read that abandons the receive it has in flight when the host cancels it. |
@@ -4337,14 +4346,16 @@ cancellation checked for every route and memory admission before retaining each 
 generation. It sorts selected concrete keys once, counts the entire selected cut, and sizes Arrow
 builders for the tensors, offsets, shapes, port text and headers the page will return. It charges
 the native payload and shape footprint of one publication and reuses that charge as each branch's
-handle is released. The run vector has room for the admitted header and tensor runs before the
-first row is copied. A bounded synchronous read of the
-existing checkpoint-replication progress owner supplies header progress; no guard crosses a wait.
-Progress may advance while tensor revisions stay fixed and does not fence a tensor continuation.
-The new public inspection outline and direct native-owner tests check branch separation, exact
-float bits, paging and bounds. These reads add no publication or wakeup protocol and make no new
-memory-ordering claim. The existing replication progress lock is tracked by Deloxide; its campaigns
-remain subject to the live task execution policy.
+handle is released. The coordinator keeps its layout of the declared sections from one page to the
+next, charged to State Read, the class an operation takes first; an owner page's layout is part of
+the page's Bulk share. The run vector has room for the admitted header and tensor runs before the
+first row is copied. A bounded synchronous read of the existing checkpoint-replication progress
+owner supplies header progress; no guard crosses a wait. Progress may advance while tensor revisions
+stay fixed and does not fence a tensor continuation. The new public inspection outline and direct
+native-owner tests check branch separation, exact float bits, paging and bounds. These reads add no
+publication or wakeup protocol and make no new memory-ordering claim. The existing replication
+progress lock is tracked by Deloxide; its campaigns remain subject to the live task execution
+policy.
 
 Deduplicator and window inspections capture one immutable published generation per selected
 branch. A cold Bulk job scans the installed state registries, releases each map guard
@@ -4362,9 +4373,18 @@ row limits. Each page also names its complete catalog before exclusion; a member
 the census returns `not_ready`, so installation and forget cannot produce a successful page with
 duplicate or missing copies. Two holders without an installed claimant likewise refuse the read.
 
-The census and keyed selection retain Bulk memory admission, bounded by one session transfer-byte
-budget; transport descriptors keep their existing Bulk bound, and the frontend's existing read
-deadline covers the census and pages together. Reads outside a transition request no catalogs.
+The census is charged to State Read, bounded by one session transfer-byte budget, and the keyed
+selection of a page to the page's own Bulk share; transport descriptors keep their existing Bulk
+bound, and the frontend's existing read deadline covers the census and pages together. State Read is
+the class an operation takes first, so the read keeps its census while its pages wait for restore
+metadata and for Bulk, and it keeps no Bulk memory from one page to the next. A page this node
+serves may need State Read of its own, which it must not wait for while the read holds part of that
+class. The read therefore admits its census together with one share of the class for those pages,
+holding nothing while it waits. The share starts empty and the census grows without waiting: a page
+the share has no room for, or a census the class has no room for now, ends the attempt, and the read
+gives everything back and runs again once it was granted what the attempt needed. The count lines of
+a materialized relay's description are read the same way. Reads outside a transition request no
+catalogs, keep no census and run once, each page taking its own shares.
 The release, checkpoint fetch, installation and forget protocol is unchanged, and passive snapshots
 use the same retained publications. This adds no publication, lock or recurring-path lookup.
 

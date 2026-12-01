@@ -52,6 +52,82 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
 
   @ownership-state-handoff
+  Scenario: A relocated materialized relay's install waits for state-read memory while it holds no bulk memory
+    Given runtime replication is configured with replica count 0 and snapshot interval "1h"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually observes a stable leader
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA state_event ( tenant STRING, id I64 );
+      CREATE WIRE JSON SCHEMA state_event_wire MODE STRICT (
+        tenant string,
+        id integer
+      );
+      CREATE WIRE JSON CODEC state_event_codec
+        FROM WIRE SCHEMA state_event_wire
+        TO SCHEMA state_event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge install-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/state';
+      CREATE HTTP ENDPOINT INGESTOR state_ingestor
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING state_event_codec
+        TO moving_state INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    And http payload is posted to node "node-1" with host "install-{{test_id}}.example.com" path "/state"
+      """
+      {"tenant":"acme","id":1}
+      """
+    And http payload is posted to node "node-1" with host "install-{{test_id}}.example.com" path "/state"
+      """
+      {"tenant":"beta","id":2}
+      """
+    Then within "30s" node "node-1" eventually reports materialized state for relay "moving_state" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"id":1,"tenant":"acme"}}
+      {"branch":{"tenant":"beta"},"fields":{"id":2,"tenant":"beta"}}
+      """
+    # The scenario stands for an operation that holds the destination's state-read memory and needs
+    # its whole bulk memory to finish. The install of the rows the owner hands over waits for
+    # state-read memory meanwhile. It must hold no bulk memory while it waits, or neither of the two
+    # could ever go on.
+    When state-read memory on node "node-2" keeps only "1" bytes free
+    And these Plexus commands begin executing in the background
+      """
+      RELOCATE RELAY moving_state ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then within "60s" a charge waits for state-read memory on node "node-2"
+    And within "30s" node "node-2" grants its whole bulk memory
+    When state-read memory on node "node-2" is released
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And within "30s" node "node-2" eventually reports materialized state for relay "moving_state" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"id":1,"tenant":"acme"}}
+      {"branch":{"tenant":"beta"},"fields":{"id":2,"tenant":"beta"}}
+      """
+
+  @ownership-state-handoff
   Scenario: A persisted owner checkpoint promptly wakes its replica
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And runtime state replica polling is paused

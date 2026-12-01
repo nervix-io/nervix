@@ -14,6 +14,12 @@
 )]
 
 mod broker_publication;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod broker_publication_properties;
 mod clickhouse;
 mod client;
 mod composition;

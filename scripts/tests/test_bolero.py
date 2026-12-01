@@ -484,6 +484,7 @@ class InventoryTests(unittest.TestCase):
             "pulsar-unconfirmed-receipts",
             "pulsar-message-times",
             "pulsar-record-destinations",
+            "kafka-emitter-plan",
             "pulsar-emitter-plan",
             "emitter-batch-subdivision",
             "emitter-batch-packing",

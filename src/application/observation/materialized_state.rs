@@ -32,14 +32,18 @@ use nervix_models::{
     StateInspectionOrigin, StateInspectionPageRequest, StateInspectionPosition,
     StateInspectionRejection, Unit, UnitKind,
 };
-use nervix_primitives::time::{Instant, timeout, timeout_at};
+use nervix_primitives::{
+    sync::Mutex,
+    time::{Instant, timeout, timeout_at},
+};
 
 use super::{
     inspection_pages::{
-        add_counts, distinct_field, inspection_owner, inspection_refusal, owner_page_refusal,
-        rendered_inspection, resume_position, within_owner_page_shares,
+        ReadAttempt, ReadMemory, add_counts, distinct_field, inspection_owner, inspection_refusal,
+        owner_page_refusal, rendered_inspection, resume_position, within_owner_page_shares,
+        within_read_memory,
     },
-    processor_state::partition::PartitionInspection,
+    processor_state::partition::{CensusCapture, PartitionInspection, RecordedCensus},
 };
 use crate::{
     application::{
@@ -148,84 +152,99 @@ impl InspectionUnitRows {
     }
 }
 
+/// What one unit answered a count read.
+enum UnitAnswer {
+    /// The read has not asked the unit.
+    Unasked,
+    Counted(StateInspectionCounts),
+    Refused(StateInspectionRejection),
+}
+
+impl From<Result<StateInspectionCounts, StateInspectionRejection>> for UnitAnswer {
+    fn from(answer: Result<StateInspectionCounts, StateInspectionRejection>) -> Self {
+        match answer {
+            Ok(counts) => Self::Counted(counts),
+            Err(reason) => Self::Refused(reason),
+        }
+    }
+}
+
+impl UnitAnswer {
+    /// The unit's counts, or why the description has none. Only its deadline keeps a read from
+    /// asking a unit.
+    fn counts(self) -> Result<StateInspectionCounts, StateInspectionRejection> {
+        match self {
+            Self::Unasked => Err(StateInspectionRejection::Deadline),
+            Self::Counted(counts) => Ok(counts),
+            Self::Refused(reason) => Err(reason),
+        }
+    }
+}
+
+type UnitAnswers = BTreeMap<Unit, UnitAnswer>;
+
+/// The answers of a count read that has asked none of `units` yet.
+fn unanswered(units: &[Unit]) -> UnitAnswers {
+    units
+        .iter()
+        .map(|unit| (*unit, UnitAnswer::Unasked))
+        .collect()
+}
+
 impl SessionServiceImpl {
+    /// Which unit holds each key of a relay whose partitions are moving, grown from `memory`. The
+    /// pages it is built from on this node take their charges through `pages`.
     async fn capture_materialized_partition_inspection(
         &self,
+        pages: &nervix_execution::Executor,
+        memory: Option<nervix_execution::Reservation>,
         plan: &InspectionPlan,
         incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
-    ) -> Result<Option<PartitionInspection>, StateInspectionRejection> {
+    ) -> Result<CensusCapture, StateInspectionRejection> {
         let Some(partitions) = plan.moving_partitions else {
-            return Ok(None);
+            return Ok(CensusCapture::Captured(None));
         };
-        let executor = self.inner.runtime.inspection_executor();
+        let Some(charge) = memory else {
+            return Ok(CensusCapture::NOT_ADMITTED);
+        };
         let maximum =
             u64::try_from(plan.limits.transfer_bytes()).assured("session byte limits fit u64");
-        // A census that outgrows what its class has room for gives back everything it holds and
-        // starts again under the charge it needs, so it never waits while holding part of it.
-        let mut charge = 1;
-        'census: loop {
+        let mut inspection = PartitionInspection::new(partitions, charge, maximum);
+        for unit in plan.scheduled.placement.units.keys() {
             nervix_primitives::task::consume_budget().await;
-            let memory = executor
-                .reserve(nervix_execution::MemoryClass::Bulk, charge)
-                .await
-                .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
-            let mut inspection = PartitionInspection::new(partitions, memory, maximum);
-            for unit in plan.scheduled.placement.units.keys() {
-                nervix_primitives::task::consume_budget().await;
-                let local = self.inner.consensus.local_node_id();
-                let owner = inspection_owner(&plan.scheduled, *unit, local)?;
-                let incarnation = incarnations
-                    .get(&owner)
-                    .copied()
-                    .ok_or(StateInspectionRejection::OwnerUnavailable)?;
-                let request = nervix_interconnect::ReadMaterializedKeyCatalog {
-                    read: plan.zero_row_read(
-                        *unit,
-                        ClusterNodeIdentity::new(owner.clone(), incarnation),
-                        maximum,
-                    ),
-                };
-                let response = if &owner == self.inner.consensus.local_node_id() {
-                    self.handle_materialized_key_catalog(request).await
-                } else {
-                    self.inner
-                        .interconnect
-                        .request(&owner, request)
-                        .await
-                        .map_err(|error| {
-                            inspection_refusal(error, StateInspectionRejection::OwnerUnavailable)
-                        })?
-                };
-                let catalog = response.result?;
-                let unit = *unit;
-                let recorded = executor
-                    .run_cpu(
-                        nervix_execution::CpuClass::Bulk,
-                        executor.charge_nothing(nervix_execution::MemoryClass::Bulk),
-                        move |_charge, cancellation| {
-                            let growth = inspection.record(unit, catalog, cancellation)?;
-                            Ok::<_, StateInspectionRejection>(
-                                super::processor_state::partition::RecordedCensus {
-                                    inspection,
-                                    growth,
-                                },
-                            )
-                        },
+            let local = self.inner.consensus.local_node_id();
+            let owner = inspection_owner(&plan.scheduled, *unit, local)?;
+            let incarnation = incarnations
+                .get(&owner)
+                .copied()
+                .ok_or(StateInspectionRejection::OwnerUnavailable)?;
+            let read = plan.zero_row_read(
+                *unit,
+                ClusterNodeIdentity::new(owner.clone(), incarnation),
+                maximum,
+            );
+            let catalog = if &owner == self.inner.consensus.local_node_id() {
+                self.materialized_key_catalog(pages, read).await?
+            } else {
+                let response = self
+                    .inner
+                    .interconnect
+                    .request(
+                        &owner,
+                        nervix_interconnect::ReadMaterializedKeyCatalog { read },
                     )
                     .await
                     .map_err(|error| {
-                        inspection_refusal(error, StateInspectionRejection::NotReady)
-                    })??;
-                inspection = recorded.inspection;
-                if let super::inspection_pages::InspectionGrowth::Short { needed } = recorded.growth
-                {
-                    drop(inspection);
-                    charge = needed;
-                    continue 'census;
-                }
+                        inspection_refusal(error, StateInspectionRejection::OwnerUnavailable)
+                    })?;
+                response.result?
+            };
+            match inspection.recorded(pages, *unit, catalog).await? {
+                RecordedCensus::Grown(grown) => inspection = grown,
+                RecordedCensus::Short { needed } => return Ok(CensusCapture::Short { needed }),
             }
-            return Ok(Some(inspection));
         }
+        Ok(CensusCapture::Captured(Some(inspection)))
     }
 
     pub(in crate::application) async fn show_stream_materialized_state(
@@ -302,7 +321,8 @@ impl SessionServiceImpl {
     }
 
     /// Reads each unit's count descriptor with a zero-row limit. During a repartition, the
-    /// existing owner census keeps counts from including both copies of a moving branch.
+    /// existing owner census keeps counts from including both copies of a moving branch. A unit that
+    /// answered before `deadline` keeps its answer when the deadline passes.
     async fn materialized_state_count_lines(
         &self,
         state: &ConsensusRuntimeState,
@@ -311,48 +331,27 @@ impl SessionServiceImpl {
         node: &NodeSchedule,
         deadline: Instant,
     ) -> Vec<String> {
-        struct CountRead {
-            plan: InspectionPlan,
-            incarnations: BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
-            census: Option<PartitionInspection>,
+        let units = node.placement.units.keys().copied().collect::<Vec<_>>();
+        let answers = Mutex::new(unanswered(&units));
+        let read = timeout_at(
+            deadline,
+            self.read_materialized_unit_counts(state, domain, relay, &units, &answers),
+        )
+        .await;
+        let mut answers = answers.into_inner();
+        if let Ok(Err(reason)) = read {
+            // The read could not begin, or could not take its census.
+            for answer in answers.values_mut() {
+                *answer = UnitAnswer::Refused(reason);
+            }
         }
-
-        let inspection = timeout_at(deadline, async {
-            let plan = self.inspection_plan(state, domain, relay, None, None)?;
-            let incarnations = self.live_node_incarnations().await;
-            let census = self
-                .capture_materialized_partition_inspection(&plan, &incarnations)
-                .await?;
-            Ok(CountRead {
-                plan,
-                incarnations,
-                census,
-            })
-        })
-        .await
-        .unwrap_or(Err(StateInspectionRejection::Deadline));
         let mut lines = Vec::new();
-        for &unit in node.placement.units.keys() {
-            nervix_primitives::task::consume_budget().await;
+        for (unit, answer) in answers {
             let prefix = match unit.kind() {
                 UnitKind::Partition(partition) => format!("partition {partition}: "),
                 UnitKind::Single | UnitKind::Instance(_) => String::new(),
             };
-            let counts = match &inspection {
-                Ok(read) => timeout_at(
-                    deadline,
-                    self.materialized_unit_counts(
-                        &read.plan,
-                        &read.incarnations,
-                        read.census.as_ref(),
-                        unit,
-                    ),
-                )
-                .await
-                .unwrap_or(Err(StateInspectionRejection::Deadline)),
-                Err(reason) => Err(*reason),
-            };
-            match counts {
+            match answer.counts() {
                 Ok(counts) => lines.extend([
                     format!("{prefix}branches: {}", counts.branches),
                     format!("{prefix}rows: {}", counts.rows),
@@ -367,8 +366,49 @@ impl SessionServiceImpl {
         lines
     }
 
+    /// Asks each of `units` for its counts and records what it answers, starting over whenever the
+    /// read runs again. It fails when it cannot begin or cannot take its census.
+    async fn read_materialized_unit_counts(
+        &self,
+        state: &ConsensusRuntimeState,
+        domain: &DomainName,
+        relay: &RelayName,
+        units: &[Unit],
+        answers: &Mutex<UnitAnswers>,
+    ) -> Result<(), StateInspectionRejection> {
+        let plan = &self.inspection_plan(state, domain, relay, None, None)?;
+        let incarnations = &self.live_node_incarnations().await;
+        let executor = self.inner.runtime.inspection_executor();
+        within_read_memory(executor, |memory| async move {
+            let ReadMemory { pages, census } = memory;
+            *answers.lock().await = unanswered(units);
+            let captured = self
+                .capture_materialized_partition_inspection(&pages, census, plan, incarnations)
+                .await?;
+            let census = match captured {
+                CensusCapture::Captured(census) => census,
+                CensusCapture::Short { needed } => {
+                    return Ok(ReadAttempt::CensusShort { needed });
+                }
+            };
+            for unit in units {
+                nervix_primitives::task::consume_budget().await;
+                let counts = self
+                    .materialized_unit_counts(&pages, plan, incarnations, census.as_ref(), *unit)
+                    .await;
+                if ReadMemory::ran_short(&pages) {
+                    break;
+                }
+                answers.lock().await.insert(*unit, counts.into());
+            }
+            Ok(ReadAttempt::Finished(()))
+        })
+        .await
+    }
+
     async fn materialized_unit_counts(
         &self,
+        pages: &nervix_execution::Executor,
         plan: &InspectionPlan,
         incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
         census: Option<&PartitionInspection>,
@@ -392,7 +432,9 @@ impl SessionServiceImpl {
             ClusterNodeIdentity::new(owner, incarnation),
             max_bytes,
         );
-        let (descriptor, _) = self.inspection_unit_page(&request, plan, filter).await?;
+        let (descriptor, _) = self
+            .inspection_unit_page(pages, &request, plan, filter)
+            .await?;
         Ok(descriptor.counts)
     }
 
@@ -530,17 +572,36 @@ impl SessionServiceImpl {
         show: &ShowRelayMaterializedState,
     ) -> Result<StateInspectionPage, StateInspectionRejection> {
         let state = self.inner.consensus.current_runtime_state().await;
-        let plan = self.inspection_plan(
+        let plan = &self.inspection_plan(
             &state,
             domain,
             &show.relay,
             show.selection.as_ref(),
             show.page.as_ref(),
         )?;
-        let incarnations = self.live_node_incarnations().await;
-        let partition_inspection = self
-            .capture_materialized_partition_inspection(&plan, &incarnations)
+        let incarnations = &self.live_node_incarnations().await;
+        let executor = self.inner.runtime.inspection_executor();
+        within_read_memory(executor, |memory| {
+            self.read_materialized_state(memory, plan, incarnations)
+        })
+        .await
+    }
+
+    /// One attempt at the whole read `plan` describes, within `memory`.
+    async fn read_materialized_state(
+        &self,
+        memory: ReadMemory,
+        plan: &InspectionPlan,
+        incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+    ) -> Result<ReadAttempt<StateInspectionPage>, StateInspectionRejection> {
+        let ReadMemory { pages, census } = memory;
+        let captured = self
+            .capture_materialized_partition_inspection(&pages, census, plan, incarnations)
             .await?;
+        let partition_inspection = match captured {
+            CensusCapture::Captured(census) => census,
+            CensusCapture::Short { needed } => return Ok(ReadAttempt::CensusShort { needed }),
+        };
         let local = self.inner.consensus.local_node_id();
         let units = &plan.scheduled.placement.units;
         let mut output = Vec::new();
@@ -566,8 +627,8 @@ impl SessionServiceImpl {
             let (skip, after) = resume_position(plan.cursor.as_ref(), unit);
             let allowed = budget.allowed_rows(closed, skip);
             let request = ReadMaterializedStatePage {
-                domain: domain.clone(),
-                relay: show.relay.clone(),
+                domain: plan.domain.clone(),
+                relay: plan.relay.clone(),
                 unit,
                 schema: plan.scheduled.node.schema_fingerprint,
                 control_revision: plan.control_revision,
@@ -581,7 +642,9 @@ impl SessionServiceImpl {
                 .as_ref()
                 .map(|inspection| inspection.filter(unit))
                 .transpose()?;
-            let (descriptor, records) = self.inspection_unit_page(&request, &plan, filter).await?;
+            let (descriptor, records) = self
+                .inspection_unit_page(&pages, &request, plan, filter)
+                .await?;
             let replicas = if plan.scheduled.node.executes_on_every_cluster_node() {
                 Vec::new()
             } else {
@@ -709,8 +772,8 @@ impl SessionServiceImpl {
         let continuation = if more {
             Some(
                 StateInspectionCursor {
-                    domain: plan.domain,
-                    entity: NodeRef::new(ModelKind::Relay, plan.relay),
+                    domain: plan.domain.clone(),
+                    entity: NodeRef::new(ModelKind::Relay, plan.relay.clone()),
                     schema: plan.scheduled.node.schema_fingerprint,
                     control_revision: plan.control_revision,
                     generations,
@@ -725,44 +788,37 @@ impl SessionServiceImpl {
         } else {
             None
         };
-        Ok(StateInspectionPage {
+        Ok(ReadAttempt::Finished(StateInspectionPage {
             counts,
             unit_count: u64::try_from(units.len()).assured("a bounded unit count fits u64"),
             units: output,
             continuation,
             wasm_binding: None,
-        })
+        }))
     }
 
+    /// One unit's owner page: read here when this node owns the unit, its charges taken through
+    /// `pages`, otherwise received from its owner.
     async fn inspection_unit_page(
         &self,
+        pages: &nervix_execution::Executor,
         request: &ReadMaterializedStatePage,
         plan: &InspectionPlan,
         filter: Option<nervix_interconnect::MaterializedPartitionFilter>,
     ) -> Result<(MaterializedStatePageDescriptor, InspectionUnitRows), StateInspectionRejection>
     {
         if request.target.node_id() == self.inner.consensus.local_node_id() {
-            let (descriptor, page) = match filter {
-                Some(filter) => {
-                    let capture = self
-                        .native_materialized_capture(
-                            request.clone(),
-                            true,
-                            Some(filter),
-                            MaterializedPageReply::Local,
-                        )
-                        .await?;
-                    (capture.descriptor, capture.state.page)
-                }
-                None => {
-                    self.native_materialized_inspection_page(
-                        request.clone(),
-                        MaterializedPageReply::Local,
-                    )
-                    .await?
-                }
-            };
-            return Ok((descriptor, InspectionUnitRows::Local(page)));
+            let capture = self
+                .native_materialized_capture(
+                    pages,
+                    request.clone(),
+                    filter.is_some(),
+                    filter,
+                    MaterializedPageReply::Local,
+                )
+                .await?;
+            let rows = InspectionUnitRows::Local(capture.state.page);
+            return Ok((capture.descriptor, rows));
         }
         let deadline = *self
             .inner
@@ -835,23 +891,11 @@ impl SessionServiceImpl {
         Ok((page.descriptor.clone(), InspectionUnitRows::Remote(page)))
     }
 
-    pub(in crate::application) async fn native_materialized_inspection_page(
-        &self,
-        request: ReadMaterializedStatePage,
-        reply: MaterializedPageReply,
-    ) -> Result<
-        (MaterializedStatePageDescriptor, MaterializedInspectionPage),
-        StateInspectionRejection,
-    > {
-        self.native_materialized_capture(request, false, None, reply)
-            .await
-            .map(|capture| (capture.descriptor, capture.state.page))
-    }
-
     /// Captures this node's page of a materialized relay's state within the allowances it draws
-    /// every charge from ([`within_owner_page_shares`]).
+    /// every charge from ([`within_owner_page_shares`]), taken through `executor`.
     async fn native_materialized_capture(
         &self,
+        executor: &nervix_execution::Executor,
         request: ReadMaterializedStatePage,
         catalog: bool,
         filter: Option<nervix_interconnect::MaterializedPartitionFilter>,
@@ -859,7 +903,6 @@ impl SessionServiceImpl {
     ) -> Result<NativeMaterializedCapture, StateInspectionRejection> {
         let request = &request;
         let filter = &filter;
-        let executor = self.inner.runtime.inspection_executor();
         let share = reply.initial_share(executor, request.max_rows, request.max_bytes);
         let captured = within_owner_page_shares(executor, share, |page_executor| async move {
             self.native_materialized_capture_with(&page_executor, request, catalog, filter, reply)
@@ -1015,11 +1058,21 @@ impl SessionServiceImpl {
         &self,
         request: nervix_interconnect::ReadMaterializedKeyCatalog,
     ) -> nervix_interconnect::MaterializedKeyCatalogResponse {
-        let result = self
-            .native_materialized_capture(request.read, true, None, MaterializedPageReply::Local)
-            .await
-            .map(|capture| capture.state.catalog);
+        let executor = self.inner.runtime.inspection_executor();
+        let result = self.materialized_key_catalog(executor, request.read).await;
         nervix_interconnect::MaterializedKeyCatalogResponse { result }
+    }
+
+    /// The keys a unit this node executes holds of a relay whose partitions are moving.
+    async fn materialized_key_catalog(
+        &self,
+        executor: &nervix_execution::Executor,
+        read: ReadMaterializedStatePage,
+    ) -> Result<nervix_models::StateInspectionKeyCatalog, StateInspectionRejection> {
+        let capture = self
+            .native_materialized_capture(executor, read, true, None, MaterializedPageReply::Local)
+            .await?;
+        Ok(capture.state.catalog)
     }
 
     pub(in crate::application) async fn stream_partitioned_materialized_inspection_page(

@@ -1327,7 +1327,12 @@ and peer protocol owners. An ending peer owner cancels unadmitted records and re
 terminal-outcome permits even if the runtime retains an intake already admitted; that intake's
 verdict remains admitted. A batch the runtime holds back for room for its acknowledgement watches
 is unadmitted, so that cancellation ends its hold, and so does the end of the relay intake lane
-when the node stops; it is never admitted afterwards. Decoded metadata stays charged while a borrower keeps it. Runtime
+when the node stops; it is never admitted afterwards. The relay intake ends with the background
+tasks, before the interconnect. Until the interconnect stops, the node refuses every new relay grant
+for capacity instead of taking a batch that nothing would admit, so its peers hold their batches
+back, as [Held Deliveries](./interconnect.md#held-deliveries) describes, and a node that returns
+before membership removes it takes them as a new run. Decoded metadata stays charged while a
+borrower keeps it. Runtime
 teardown cancels and joins its charged ACK watcher tasks, closes delivery and admission routing
 queues, and negatively resolves remaining volatile correlations exactly once. The once-a-second
 acknowledgement sweep is one of the joined tasks. A sweep is synchronous, so its task cannot observe the

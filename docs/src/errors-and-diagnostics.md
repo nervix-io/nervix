@@ -314,16 +314,17 @@ is transient and keeps the emitter instance for its next policy attempt. Readine
 clear pending-work failures; only a successful publish or commit clears the host's task failure.
 
 A materialized snapshot's open takes each section's bytes and its decoder's scratch as one bulk
-charge, which it waits for while it holds nothing else of the class. A container already held in
-memory under a bulk charge carries its decoders' scratch, taken with it as one charge. The decoded
-columns and row metadata the snapshot keeps are drawn from one state-read share, which the open
-waits for while it holds nothing of that class; an open that outgrows its share gives everything
-back and opens the container again within the share it needed. Memory pressure therefore delays a
-snapshot's read and never fails it or becomes absent or corrupt state. The admission failure left is
-a share larger than its whole class, `AdmissionError::ExceedsBudget` beneath
-`MaterializedSnapshotError::Admission`. A decoder that draws from the share of an operation such as
-a backup's capture or a restore's conversion reports a shortfall, which that operation gives
-everything back for and waits on.
+charge, which it waits for while it holds nothing else of the class. The decoded columns and row
+metadata the snapshot keeps are drawn from one state-read share, which the open waits for while it
+holds nothing of that class; an open that outgrows its share gives everything back and opens the
+container again within the share it needed. A container another node transferred, whole in memory,
+declares exactly that share, which its open takes first; it then takes the container and its
+decoders' scratch as one bulk charge, so it never holds bulk memory while it waits for state-read
+memory. Memory pressure therefore delays a snapshot's read and never fails it or becomes absent or
+corrupt state. The admission failure left is a share larger than its whole class,
+`AdmissionError::ExceedsBudget` beneath `MaterializedSnapshotError::Admission`. A decoder that draws
+from the share of an operation such as a backup's capture or a restore's conversion reports a
+shortfall, which that operation gives everything back for and waits on.
 
 Interconnect rkyv decoders take the room their decoding needs together with the encoded input,
 as one charge waited for while the decoder holds nothing else of the class. Their local reports
@@ -1324,12 +1325,10 @@ producer takes it, rendered from `KafkaCreateTimeError::BeforeFirstMillisecond` 
 A producer that librdkafka cannot create keeps its `KafkaError` beneath
 `EmitterOpenError::Initialize`, and an `ACK TIMEOUT` longer than librdkafka's `delivery.timeout.ms` can
 hold is `KafkaMessageTimeoutError::TooLong` beneath `EmitterOpenError::InvalidConfiguration`. A
-finish whose producer queue does not empty before its deadline keeps librdkafka's `KafkaError`
-beneath `EmitterFinishError::Unsent`, which counts the records whose delivery report has not been
-served and never the errors, statistics or other events waiting in the producer's queue; a flush
-that gives up only after every record's report was served is no failure. A flush that fails
-otherwise, or whose blocking task does not complete, keeps that cause beneath
-`EmitterFinishError::Flush`.
+finish whose deadline passes is `EmitterFinishError::Unsent`, which counts the records whose
+delivery report has not been served and never the errors, statistics or other events waiting in the
+producer's queue. The deadline is its whole cause: librdkafka keeps trying until then and reports no
+failure of its own, so a Kafka finish has no `EmitterFinishError::Flush`.
 
 A Kafka ingestor classifies an unknown topic from a subscription or topic metadata as
 `KafkaTopicIngestorError::MissingTopic`, retaining the driver's typed `KafkaError` as an attachment.
@@ -3104,11 +3103,13 @@ schema or resolved branch metadata as `not_ready`; it never substitutes an empty
 Local and remote report failures retain their complete cause chain in that `debug` record.
 
 Processor state inspection reports `not_ready` when installation or forget changes a branch catalog
-between its partition census and owner page, or when two holders identify no installed claimant.
-It returns no partial page or inflated counts. A census that exceeds the session byte budget is
-`reply_too_large`. A full Bulk class holds an inspection back until it has room, within the read
-deadline, and is never a refusal; unavailable owners and expired read deadlines retain their
-existing typed outcomes. These refusals contain no branch field values.
+between its partition census and owner page, or when two holders identify no installed claimant. It
+returns no partial page or inflated counts. A census that exceeds the session byte budget is
+`reply_too_large`. A full memory class holds an inspection back until it has room, within the read
+deadline, and is never a refusal. A page that runs short of the share of a read that keeps a census
+is reported at `debug` as `not_ready` and never reaches the reader: the whole read runs again within
+a larger share. Unavailable owners and expired read deadlines retain their existing typed outcomes.
+These refusals contain no branch field values.
 
 ### Domain Clock Attachment
 

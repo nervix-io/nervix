@@ -596,34 +596,35 @@ pub(crate) async fn nonowner(world: &mut ScenarioWorld, name: String) {
     world.inspection_observations.reader_node = Some(node);
 }
 
+/// Connects inspection client `name` to the node that owns partition `partition` of the entity the
+/// last read inspected, so its next read serves that partition itself.
+#[when(
+    expr = "inspection client {string} connects to the owner of partition {int} of the last read"
+)]
+async fn partition_owner(world: &mut ScenarioWorld, name: String, partition: u32) {
+    let StateInspectionResult::Page(page) = &last_state(world).result else {
+        panic!("the last read answered a page");
+    };
+    let partition = nervix_models::Unit::partition(partition);
+    let unit = page
+        .units
+        .iter()
+        .find(|unit| unit.unit == partition)
+        .assured("the last read lists every partition of the entity");
+    let owner = unit.owner.as_str().to_owned();
+    let client = client(world, &owner).await;
+    world.transaction_clients.insert(name, client);
+    world.inspection_observations.reader_node = Some(owner);
+}
+
 /// The node the inspection client reads through, as the last step that connected it chose.
-fn reading_node(world: &ScenarioWorld) -> nervix_models::ClusterNodeName {
+pub(crate) fn reading_node(world: &ScenarioWorld) -> nervix_models::ClusterNodeName {
     let node = world
         .inspection_observations
         .reader_node
         .as_deref()
-        .assured("a preceding step connected the inspection client away from the owner");
+        .assured("a preceding step chose the node the inspection client reads through");
     crate::common::cluster::node_name(node)
-}
-
-/// Holds every byte of bulk memory but `room` on the node the inspection client reads through, so
-/// a page it receives from another node finds no room there until the scenario releases it.
-#[when(expr = "bulk memory on the reading node keeps only {string} bytes free")]
-async fn reader_keeps_only_bytes_free(world: &mut ScenarioWorld, room: String) {
-    let room = expand_placeholders(world, &room)
-        .parse::<u64>()
-        .assured("the scenario names the free bulk memory in bytes");
-    let node = reading_node(world);
-    world
-        .fault_injection
-        .hold_bulk_memory_leaving_room_on(&node, room);
-}
-
-/// Returns the bulk memory the scenario held on the node the inspection client reads through.
-#[when("bulk memory on the reading node is released")]
-async fn reader_memory_released(world: &mut ScenarioWorld) {
-    let node = reading_node(world);
-    world.fault_injection.release_bulk_memory_on(&node);
 }
 
 /// The background read answered a JSON page that another node's unit owner served, returning
@@ -726,9 +727,11 @@ async fn relay_owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: Stri
         .parse::<u64>()
         .assured("the scenario names the free bulk memory in bytes");
     let owner = last_relay_owner(world);
-    world
-        .fault_injection
-        .hold_bulk_memory_leaving_room_on(&owner, room);
+    world.fault_injection.hold_memory_leaving_room_on(
+        &owner,
+        nervix_execution::MemoryClass::Bulk,
+        room,
+    );
 }
 
 /// Reads every page of `relay`'s materialized state from a client of each node that does not own

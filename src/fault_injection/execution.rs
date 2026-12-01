@@ -1,15 +1,16 @@
-//! The executor each node registers with the fault harness, and the workers and bulk memory a
-//! scenario takes from it.
+//! The executor each node registers with the fault harness, and the workers and memory a scenario
+//! takes from it.
 //!
 //! Layer: test harness, outside the product layer order.
 //!
 //! - **Owns.** Each node's registered executor and what a scenario holds in it: occupied CPU and
-//!   storage workers and held bulk memory.
+//!   storage workers and held memory of any class.
 //! - **Depends on.** The bounded executor's admission and snapshot API, typed node names, and the
 //!   primitive boundary's tasks, atomics and blocking channels.
 //! - **Must not know.** Which product work runs on the executor, how a node sizes its classes, or
 //!   connector and runtime behavior.
 
+use ahash::HashMap;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
@@ -38,8 +39,9 @@ pub(super) struct NodeExecution {
     executor: Executor,
     /// Occupying jobs outlive the map guard while they run, so their release senders are shared.
     holders: Arc<Mutex<Vec<HeldWorker>>>,
-    /// The bulk memory a scenario holds on the node, absent while it holds none.
-    bulk_memory: Option<Reservation>,
+    /// The memory a scenario holds on the node, by its class: the classes it holds none of are
+    /// absent.
+    held_memory: HashMap<MemoryClass, Reservation>,
 }
 
 impl FaultInjection {
@@ -58,7 +60,7 @@ impl FaultInjection {
             NodeExecution {
                 executor,
                 holders: Arc::default(),
-                bulk_memory: None,
+                held_memory: HashMap::default(),
             },
         );
     }
@@ -161,67 +163,74 @@ impl FaultInjection {
         node.holders.lock().retain(|held| held.class != class);
     }
 
-    /// Release every worker a scenario occupied on any node, of every class. Scenario cleanup
-    /// calls this before it stops nodes, so a step that failed while a class was held never leaves
-    /// a node's workers parked behind its shutdown.
+    /// Release every worker a scenario occupied on any node, of every class, and all the memory it
+    /// held there. Scenario cleanup calls this before it stops nodes, so a step that failed while a
+    /// class was held never leaves a node's work parked behind its shutdown.
     pub fn release_all_execution(&self) {
-        for node in self.inner.executions.iter() {
+        for mut node in self.inner.executions.iter_mut() {
             node.holders.lock().clear();
+            node.held_memory.clear();
         }
     }
 
-    /// Hold every byte of `node_id`'s bulk memory but `room`, so that a charge needing more room
-    /// than that waits until the scenario releases the hold. A node that already holds bulk
-    /// memory for the scenario adds what is free beyond `room` to its hold.
-    pub fn hold_bulk_memory_leaving_room_on(&self, node_id: &ClusterNodeName, room: u64) {
+    /// Hold every byte of `node_id`'s memory of `class` but `room`, so that a charge needing more
+    /// room than that waits until the scenario releases the hold. A node that already holds memory
+    /// of the class for the scenario adds what is free beyond `room` to its hold.
+    pub fn hold_memory_leaving_room_on(
+        &self,
+        node_id: &ClusterNodeName,
+        class: MemoryClass,
+        room: u64,
+    ) {
         let Some(mut node) = self.inner.executions.get_mut(node_id) else {
             panic!("node '{node_id}' has not registered its executor");
         };
         let executor = node.executor.clone();
         loop {
-            let memory = executor.memory(MemoryClass::Bulk);
+            let memory = executor.memory(class);
             let free = memory
                 .capacity_bytes
                 .checked_sub(memory.reserved_bytes)
                 .assured("a budget never reserves more than its capacity");
             let Some(excess) = free.checked_sub(room) else {
                 panic!(
-                    "bulk memory on '{node_id}' has {free} bytes free, fewer than the {room} the \
-                     scenario leaves"
+                    "{} memory on '{node_id}' has {free} bytes free, fewer than the {room} the \
+                     scenario leaves",
+                    class.as_str()
                 );
             };
             if excess == 0 {
                 return;
             }
-            // Other bulk work can take memory between the read and the charge, so a charge the
-            // class refuses reads what is free again.
-            let Ok(taken) = executor.try_reserve(MemoryClass::Bulk, excess) else {
+            // Other work of the class can take memory between the read and the charge, so a charge
+            // the class refuses reads what is free again.
+            let Ok(taken) = executor.try_reserve(class, excess) else {
                 continue;
             };
-            let held = match node.bulk_memory.take() {
+            let held = match node.held_memory.remove(&class) {
                 Some(held) => held
                     .merge(taken)
-                    .assured("both charges come from the same node's bulk class"),
+                    .assured("both charges come from the same class of the same node"),
                 None => taken,
             };
-            node.bulk_memory = Some(held);
+            node.held_memory.insert(class, held);
         }
     }
 
-    /// Return all the bulk memory a scenario held on `node_id`.
-    pub fn release_bulk_memory_on(&self, node_id: &ClusterNodeName) {
+    /// Return all the memory of `class` a scenario held on `node_id`.
+    pub fn release_memory_on(&self, node_id: &ClusterNodeName, class: MemoryClass) {
         let Some(mut node) = self.inner.executions.get_mut(node_id) else {
             panic!("node '{node_id}' has not registered its executor");
         };
-        node.bulk_memory = None;
+        node.held_memory.remove(&class);
     }
 
-    /// How many bytes of `node_id`'s bulk memory the scenario holds.
-    pub fn held_bulk_memory_on(&self, node_id: &ClusterNodeName) -> u64 {
+    /// How many bytes of `node_id`'s memory of `class` the scenario holds.
+    pub fn held_memory_on(&self, node_id: &ClusterNodeName, class: MemoryClass) -> u64 {
         let Some(node) = self.inner.executions.get(node_id) else {
             panic!("node '{node_id}' has not registered its executor");
         };
-        match &node.bulk_memory {
+        match node.held_memory.get(&class) {
             Some(held) => held.bytes(),
             None => 0,
         }

@@ -785,9 +785,11 @@ async fn owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: String) {
         panic!("the inspected processor runs one unit");
     };
     let owner = unit.owner.clone();
-    world
-        .fault_injection
-        .hold_bulk_memory_leaving_room_on(&owner, room);
+    world.fault_injection.hold_memory_leaving_room_on(
+        &owner,
+        nervix_execution::MemoryClass::Bulk,
+        room,
+    );
 }
 
 #[when(expr = "client {string} saves a one row page of {word} {string} state")]

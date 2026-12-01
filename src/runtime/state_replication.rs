@@ -2619,34 +2619,9 @@ impl Runtime {
             return Ok(());
         }
         let source = match self.take_transferred_runtime_state_snapshot(placement) {
-            Some(snapshot) => {
-                // The transferred container and the scratch its decoders draw from are one bulk
-                // charge, taken while this restore holds nothing of the class, so no decoder waits
-                // for bulk room behind the container it reads.
-                let length: u64 = snapshot.payload.len().arch_into();
-                let working = RestoredMaterializedSnapshot::decode_scratch_bound(
-                    &self.inner.executor,
-                    length,
-                );
-                let held = self
-                    .inner
-                    .executor
-                    .reserve(
-                        nervix_execution::MemoryClass::Bulk,
-                        length.checked_add(working).ok_or_else(|| {
-                            Report::new(RuntimePersistenceError::StorageAdmission)
-                        })?,
-                    )
-                    .await
-                    .change_context(RuntimePersistenceError::StorageAdmission)?;
-                let (container, working) = held
-                    .split(length)
-                    .change_context(RuntimePersistenceError::StorageAdmission)?;
-                SealedSource::memory_with_working(
-                    nervix_execution::ChargedBytes::from_owned(snapshot.payload, container),
-                    working,
-                )
-            }
+            // The opening takes the container's state-read share before it charges the container
+            // to the bulk class, and it waits for both.
+            Some(snapshot) => RelayContainerSource::Transferred(snapshot.payload),
             None => {
                 if self
                     .inner
@@ -2687,15 +2662,14 @@ impl Runtime {
                 let Some(reader) = reader else {
                     return Ok(());
                 };
-                SealedSource::stored(self.inner.executor.clone(), reader)
+                RelayContainerSource::Sealed(SealedSource::stored(
+                    self.inner.executor.clone(),
+                    reader,
+                ))
             }
         };
-        let opened = RestoredMaterializedSnapshot::open_relay(
-            &self.inner.executor,
-            schema,
-            RelayContainerSource::Sealed(source),
-        )
-        .await;
+        let opened =
+            RestoredMaterializedSnapshot::open_relay(&self.inner.executor, schema, source).await;
         let restored = match opened {
             Ok(restored) => restored,
             Err(error) => {
@@ -2966,3 +2940,10 @@ mod inferencer_handoff_tests;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod transferred_install_tests;

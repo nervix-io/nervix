@@ -3256,7 +3256,7 @@ corpus = "crates/interconnect/src/connection/__fuzz__/connection__relay_owner__t
 domain_version = 5
 features = []
 id = "relay-channel-watermark-turnover"
-invariant = "Channel openings and continuations whose deliveries capture a short or the default total admission budget, decided outcomes whose deliveries return at once or later, continuations asked for in the receiver's grant order, delayed repeats carrying the budget their delivery captured, sweeps past either retention and late outcome returns through a peer owner never admit one delivery identity twice, always admit a channel opened after every forgotten one, give a channel whose latest outcome is decided its next position before that outcome's delivery returns and answer one it forgot as retired or unopened, keep its watermarks and retired-channel floors charged exactly what they hold, and return all relay memory once the peer ends."
+invariant = "Channel openings and continuations whose deliveries capture a short or the default total admission budget, decided outcomes whose deliveries return at once or later, continuations asked for in the receiver's grant order, delayed repeats carrying the budget their delivery captured, sweeps past either retention and late outcome returns through a peer owner never admit one delivery identity twice, always admit a channel opened after every forgotten one, give a channel whose latest outcome is decided its next position before that outcome's delivery returns, answer one it forgot as retired or unopened and the query and cancellation of that continuation as retired or indeterminate without recording anything, keep its watermarks and retired-channel floors charged exactly what they hold, and return all relay memory once the peer ends."
 manifest = "Cargo.toml"
 max_input_bytes = 96
 package = "nervix-interconnect"
@@ -4058,6 +4058,21 @@ package = "nervix-connector-pulsar"
 random_iterations = 256
 source = "crates/connectors/pulsar/src/topic/message_times_tests.rs"
 test = "topic::message_times_tests::bolero_message_times_are_the_milliseconds_containing_what_their_record_sets"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__kafka__properties__bolero_the_plan_a_kafka_connector_opens_with_reads_back_as_its_declaration/corpus"
+domain_version = 1
+features = []
+id = "kafka-emitter-plan"
+invariant = "The plan a Kafka emitter's connector opens with, read back, is what its statement declares: the client's entries in their order, the topic, PARTITION FROM BRANCH, and either NO ACK or the exact acknowledgement window and timeout, where ACK SEQUENTIAL and ACK PARALLEL MAX 1 declare the same window."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/kafka_properties.rs"
+test = "runtime::emitter_connectors::kafka::properties::bolero_the_plan_a_kafka_connector_opens_with_reads_back_as_its_declaration"
 test_target = "lib"
 
 [[target]]

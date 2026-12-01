@@ -14,7 +14,10 @@ use nervix_interconnect::{
     StreamHandlerError, StreamingResponse,
 };
 use nervix_models::NodeEndpoint;
-use nervix_primitives::time::sleep;
+use nervix_primitives::{
+    sync::atomic::AtomicUsize,
+    time::{sleep, timeout},
+};
 
 use super::*;
 use crate::runtime::test_fixtures::{
@@ -37,6 +40,15 @@ enum CheckpointStreamCase {
 async fn remote_owner(
     answer_delay: Duration,
     stream_case: CheckpointStreamCase,
+) -> (RemoteStateOwner, RuntimeStatePlacement) {
+    observed_remote_owner(answer_delay, stream_case, Arc::default()).await
+}
+
+/// The same owner, counting in `opened_streams` the checkpoint streams a replica opened to it.
+async fn observed_remote_owner(
+    answer_delay: Duration,
+    stream_case: CheckpointStreamCase,
+    opened_streams: Arc<AtomicUsize>,
 ) -> (RemoteStateOwner, RuntimeStatePlacement) {
     let runtime = Runtime::default();
     let node = named::<ClusterNodeName>("node-1");
@@ -72,6 +84,7 @@ async fn remote_owner(
     transport
         .register_stream_handler::<FetchStateCheckpoint, _, _>(move |_context, request| {
             let executor = executor.clone();
+            opened_streams.fetch_add(1, Ordering::AcqRel);
             async move {
                 assert_eq!(request.lsm, 7);
                 assert_eq!(request.read, StateCheckpointRead::Published);
@@ -145,6 +158,70 @@ async fn checkpoint_answer_after_the_poll_interval_uses_its_operation_deadline()
         .load_full()
         .expect("attached dispatcher")
         .interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
+/// A checkpoint's fetch waits for its payload's restore metadata before it opens the stream, so it
+/// holds no bulk stream's slot or receive window meanwhile. Other fetches hold restore metadata
+/// while they open theirs, and a stream that waited for that class could keep them from ever opening
+/// one. The fetch opens its stream once room frees.
+#[nervix_primitives::test]
+async fn a_checkpoint_fetch_waits_for_restore_metadata_before_it_opens_its_stream() {
+    let opened_streams = Arc::new(AtomicUsize::new(0));
+    let (owner, placement) = observed_remote_owner(
+        Duration::ZERO,
+        CheckpointStreamCase::Complete,
+        opened_streams.clone(),
+    )
+    .await;
+    let executor = owner.runtime.inner.executor.clone();
+    let class = nervix_execution::MemoryClass::RestoreMetadata;
+    let capacity = executor.memory(class).capacity_bytes;
+    // One byte free, and a charge that waits for room takes every byte its class has.
+    let held = executor
+        .try_reserve(
+            class,
+            capacity
+                .checked_sub(1)
+                .assured("the restore metadata class holds more than one byte"),
+        )
+        .assured("the test holds the restore metadata class but one byte");
+    let transport = owner
+        .runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .assured("joining the loopback cluster attached the dispatcher")
+        .interconnect
+        .clone();
+    let fetch =
+        nervix_primitives::task::spawn(
+            async move { owner.checkpoint_after(&placement, Some(6)).await },
+        );
+    timeout(Duration::from_secs(30), async {
+        while executor.memory(class).available_bytes() != 0 {
+            nervix_primitives::task::consume_budget().await;
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .assured("the fetch waits for restore metadata room");
+    assert_eq!(
+        opened_streams.load(Ordering::Acquire),
+        0,
+        "a fetch that waits for restore metadata holds no open stream"
+    );
+    drop(held);
+    let checkpoint = timeout(Duration::from_secs(30), fetch)
+        .await
+        .assured("the fetch ends once room frees")
+        .assured("the fetch joins")
+        .assured("the owner's checkpoint is fetched")
+        .assured("the owner holds a newer checkpoint");
+    assert_eq!(checkpoint.payload, [1, 2, 3]);
+    assert_eq!(opened_streams.load(Ordering::Acquire), 1);
+    transport
         .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
         .await;
 }

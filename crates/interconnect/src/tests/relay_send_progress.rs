@@ -3,7 +3,9 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Assertions that a relay send records the start of an exchange only once its
-//!   delivery can have reached the receiver, whether the send succeeds, fails or is abandoned.
+//!   delivery can have reached the receiver, and the run that may hold its body undecided from the
+//!   moment the body leaves until that run refuses it, whether the send succeeds, fails or is
+//!   abandoned.
 //! - **Depends on.** The authenticated interconnect test fixture and the public relay send.
 //! - **Must not know.** What a relay payload carries or what the runtime does with it.
 
@@ -98,4 +100,248 @@ async fn a_relay_send_that_reached_its_receiver_records_the_exchange() {
     pair.transport_b
         .shutdown(crate::test_teardown_ceiling())
         .await;
+}
+
+/// A pair whose application queues hold one item each, connected both ways.
+async fn one_item_pair() -> ConnectedTransports {
+    let pair = connected_transports_with_options(TransportOptions {
+        incoming_queue_capacity: 1,
+        ..TransportOptions::default()
+    })
+    .await;
+    pair.transport_b.register_outbound_target(
+        pair.node_a.clone(),
+        NodeEndpoint::new("localhost", pair.transport_a.local_addr().port()),
+    );
+    pair
+}
+
+/// The process epoch of `transport`'s run.
+fn run_of(transport: &Transport) -> u64 {
+    transport
+        .next_coordination_identity()
+        .expect("a transport allocates an identity of its own run")
+        .process_epoch()
+}
+
+/// Opens the fixture channel: its first batch is admitted and its outcome reaches the sender.
+async fn open_channel(pair: &mut ConnectedTransports) {
+    let progress = RelaySendProgress::default();
+    pair.transport_a
+        .send_relay(&pair.node_b, progress_payload(&pair.node_a, 0), &progress)
+        .await
+        .expect("the connected peer receives the opening body");
+    let received = timeout(Duration::from_secs(10), pair.incoming_b.recv())
+        .await
+        .expect("the body arrives within the fixture deadline")
+        .expect("the receiver remains connected");
+    assert_eq!(
+        received
+            .relay_admission
+            .expect("a relay body carries its reserved admission")
+            .admit(),
+        RelayAdmissionDecision::Admitted
+    );
+    // The sender's one-item queue also takes the receiver's progress reports, so the terminal
+    // outcome is sent while the sender drains them.
+    let resolution = registration(0, &pair.node_a).resolution(RemoteAckOutcome::Ack);
+    let sending = pair
+        .transport_b
+        .send(&pair.node_a, Envelope::Ack(resolution.clone()));
+    let incoming_a = &mut pair._incoming_a;
+    let draining = timeout(Duration::from_secs(10), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let received = incoming_a
+                .recv()
+                .await
+                .expect("the sender remains connected");
+            if let Envelope::Ack(ack) = received.envelope
+                && ack == resolution
+            {
+                break;
+            }
+        }
+    });
+    let (sent, drained) = futures_util::future::join(sending, draining).await;
+    sent.expect("the admission outcome crosses the authenticated connection");
+    drained.expect("the admission outcome returns within the fixture deadline");
+}
+
+/// Sends the channel's second batch while the receiver's one-item application queue is full, so the
+/// receiver takes the body and refuses it, and the send fails without learning that.
+async fn send_into_a_full_queue(pair: &ConnectedTransports, progress: &RelaySendProgress) {
+    pair.transport_a
+        .send(&pair.node_b, Envelope::Control(ControlEnvelope::Terminate))
+        .await
+        .expect("the general message fills the receiver's application queue");
+    let error = pair
+        .transport_a
+        .send_relay(&pair.node_b, progress_payload(&pair.node_a, 1), progress)
+        .await
+        .expect_err("a full application queue takes no body");
+    assert!(
+        matches!(
+            error.current_context(),
+            TransportError::Http2(_) | TransportError::Closed(_)
+        ),
+        "the refusal resets the body's stream: {error:?}"
+    );
+}
+
+/// A body handed over leaves the delivery undecided with the run it was handed to until that run
+/// answers that it refused the batch. The refusal decides it: the run never admitted the batch.
+#[nervix_primitives::test]
+async fn a_body_its_receiver_refused_is_undecided_until_the_refusal_is_answered() {
+    let mut pair = one_item_pair().await;
+    open_channel(&mut pair).await;
+    let progress = RelaySendProgress::default();
+    assert_eq!(progress.undecided_run(), None);
+
+    send_into_a_full_queue(&pair, &progress).await;
+    assert_eq!(
+        progress.undecided_run(),
+        Some(run_of(&pair.transport_b)),
+        "the run that took the body may have admitted it"
+    );
+    let error = pair
+        .transport_a
+        .send_relay(&pair.node_b, progress_payload(&pair.node_a, 1), &progress)
+        .await
+        .expect_err("a refused delivery stays refused");
+    assert!(
+        matches!(error.current_context(), TransportError::RelayRejected(_)),
+        "{error:?}"
+    );
+    assert_eq!(
+        progress.undecided_run(),
+        None,
+        "the run's refusal proves that it never admitted the batch"
+    );
+
+    pair.transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    pair.transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+}
+
+/// The run that replaces one whose body outcome its sender never learned cannot decide the delivery:
+/// it never opened the channel, so it refuses the delivery's grant and answers its cancellation as
+/// indeterminate, and the delivery stays undecided with the run that took its body.
+#[nervix_primitives::test]
+async fn a_body_whose_run_ended_stays_undecided_with_that_run() {
+    let mut pair = one_item_pair().await;
+    open_channel(&mut pair).await;
+    let progress = RelaySendProgress::default();
+    send_into_a_full_queue(&pair, &progress).await;
+    let ended = run_of(&pair.transport_b);
+    pair.transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+
+    let (replacement, _incoming) = Transport::bind(
+        "127.0.0.1:0".parse().expect("test address should be valid"),
+        localhost_identity("test-cluster", pair.node_b.clone()),
+        pair._authority.issue("test-cluster", &pair.node_b),
+        TransportOptions::default(),
+        Executor::default(),
+        test_resolver().await,
+    )
+    .await
+    .expect("the receiver's next run binds");
+    replacement.replace_live_nodes(&BTreeSet::from([pair.node_a.clone(), pair.node_b.clone()]));
+    pair.transport_a.register_outbound_target(
+        pair.node_b.clone(),
+        NodeEndpoint::new("localhost", replacement.local_addr().port()),
+    );
+    let refused = timeout(Duration::from_secs(30), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let error = pair
+                .transport_a
+                .send_relay(&pair.node_b, progress_payload(&pair.node_a, 1), &progress)
+                .await
+                .expect_err("the next run never opened the channel");
+            // The sender's correlation with the ended run answers first.
+            if matches!(
+                error.current_context(),
+                TransportError::RelayGrantRefused(_)
+            ) {
+                return error;
+            }
+        }
+    })
+    .await
+    .expect("the sender reaches the receiver's next run");
+    assert!(
+        matches!(
+            refused.current_context(),
+            TransportError::RelayGrantRefused(RelayGrantRefusal::ChannelUnopened)
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(progress.receiver_run(), Some(run_of(&replacement)));
+    assert_eq!(
+        progress.undecided_run(),
+        Some(ended),
+        "only the run that took the body can decide the delivery"
+    );
+    let delivery = progress_payload(&pair.node_a, 1).delivery;
+    let timing = nervix_models::RemoteAckTiming::default();
+    assert_eq!(
+        pair.transport_a
+            .cancel_relay(&pair.node_b, delivery, timing)
+            .await
+            .expect("the next run answers the cancellation"),
+        RelayAdmissionStatus::Indeterminate
+    );
+    assert_eq!(
+        pair.transport_a
+            .relay_admission_status(&pair.node_b, delivery, timing)
+            .await
+            .expect("the next run answers the query"),
+        RelayAdmissionStatus::Indeterminate
+    );
+
+    pair.transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    replacement.shutdown(crate::test_teardown_ceiling()).await;
+}
+
+/// A node's application ends before its transport when it stops. Its transport then issues no grant
+/// whose body it could only refuse: it refuses the grant for capacity, so the sender holds the
+/// delivery back with the body still its own, and no run ever holds the delivery undecided.
+#[nervix_primitives::test]
+async fn a_receiver_whose_application_ended_refuses_grants_for_capacity() {
+    let pair = connected_transports().await;
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_a,
+        node_b,
+        incoming_b,
+        ..
+    } = pair;
+    drop(incoming_b);
+    let progress = RelaySendProgress::default();
+    let error = transport_a
+        .send_relay(&node_b, progress_payload(&node_a, 0), &progress)
+        .await
+        .expect_err("an ended application takes no batch");
+    assert!(
+        matches!(
+            error.current_context(),
+            TransportError::RelayGrantRefused(RelayGrantRefusal::QueueItem)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(progress.receiver_run(), Some(run_of(&transport_b)));
+    assert_eq!(progress.undecided_run(), None);
+    assert_eq!(transport_b.snapshot().relay_attempts, 0);
+
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }

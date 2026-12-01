@@ -999,6 +999,162 @@ async fn an_operation_growing_step_by_step_runs_again_a_logarithmic_number_of_ti
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
 
+/// A charge of no bytes takes nothing of its class, however full the class is, and grows, splits and
+/// joins like any other.
+#[nervix_primitives::test]
+async fn a_charge_of_no_bytes_takes_nothing_and_grows_splits_and_joins_like_any_other() {
+    let executor = small_executor();
+    let reserved = || executor.memory(MemoryClass::Bulk).reserved_bytes;
+    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let whole = executor
+        .reserve(MemoryClass::Bulk, capacity)
+        .await
+        .expect("an idle class grants its whole capacity");
+    let nothing = executor.charge_nothing(MemoryClass::Bulk);
+    let required = executor
+        .reserve(MemoryClass::Bulk, 0)
+        .await
+        .expect("a full class grants no bytes at once");
+    let optional = executor
+        .try_reserve(MemoryClass::Bulk, 0)
+        .expect("a full class grants no bytes at once");
+    assert_eq!(reserved(), capacity);
+    drop(whole);
+    assert_eq!(
+        reserved(),
+        0,
+        "the charges of no bytes hold none of the class"
+    );
+
+    let (first, second) = nothing
+        .split(0)
+        .expect("a charge of no bytes splits into two");
+    let mut joined = first
+        .merge(second)
+        .expect("both parts come from one budget")
+        .merge(required)
+        .expect("both charges come from one budget")
+        .merge(optional)
+        .expect("both charges come from one budget");
+    assert_eq!(joined.bytes(), 0);
+    joined
+        .grow_to(4096)
+        .expect("an idle class has room for the growth");
+    assert_eq!(reserved(), 4096);
+    let joined = executor
+        .charge_nothing(MemoryClass::Bulk)
+        .merge(joined)
+        .expect("both charges come from one budget");
+    let (none, all) = joined.split(0).expect("no bytes are part of any charge");
+    drop(none);
+    assert_eq!(all.bytes(), 4096);
+    assert_eq!(reserved(), 4096);
+    drop(all);
+    assert_eq!(reserved(), 0);
+}
+
+/// An allowance within an allowance of its class is a part of the outer one's share. A charge that
+/// share has no room for, taken or grown within the inner allowance, is the outer operation's
+/// shortfall, so the outer operation runs again within the share it needed. It is never mistaken for
+/// a charge larger than the class.
+#[nervix_primitives::test]
+async fn an_operation_runs_again_within_the_share_an_allowance_within_its_own_needs() {
+    const FIRST: u64 = 4096;
+    const GROWN: u64 = 8192;
+    let executor = small_executor();
+    let mut shares = Vec::new();
+    executor
+        .within_allowance(MemoryClass::Bulk, 0, |outer| {
+            shares.push(outer.memory(MemoryClass::Bulk).reserved_bytes);
+            async move {
+                outer
+                    .within_allowance(MemoryClass::Bulk, 0, |inner| async move {
+                        let mut charge = inner.reserve(MemoryClass::Bulk, FIRST).await?;
+                        charge.grow_to(GROWN)
+                    })
+                    .await?
+            }
+        })
+        .await
+        .expect("the class holds the share the inner allowance needs")
+        .expect("the operation finishes within the share it needs");
+    assert_eq!(
+        shares,
+        vec![0, FIRST, GROWN],
+        "the outer operation runs again within the share its inner allowance needed"
+    );
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+}
+
+/// A charge within an allowance that is itself within one is refused at once when the whole class
+/// could never hold it.
+#[nervix_primitives::test]
+async fn a_charge_larger_than_its_class_is_refused_within_an_allowance_within_an_allowance() {
+    let executor = small_executor();
+    let beyond = executor
+        .memory(MemoryClass::Bulk)
+        .capacity_bytes
+        .checked_add(1)
+        .expect("a class's capacity fits u32");
+    let mut attempts = 0_u32;
+    let refused = executor
+        .within_allowance(MemoryClass::Bulk, 0, |outer| {
+            attempts += 1;
+            async move {
+                outer
+                    .within_allowance(MemoryClass::Bulk, 0, |inner| async move {
+                        inner.reserve(MemoryClass::Bulk, beyond).await.map(drop)
+                    })
+                    .await?
+            }
+        })
+        .await
+        .expect("the outer share is granted")
+        .expect_err("no class grants more than its capacity");
+    assert!(matches!(
+        refused.current_context(),
+        AdmissionError::ExceedsBudget { .. }
+    ));
+    assert_eq!(
+        attempts, 1,
+        "a charge no share could hold runs nothing again"
+    );
+}
+
+/// An operation that took its share together with another charge of the class draws from the share
+/// alone, and both go back to the class.
+#[nervix_primitives::test]
+async fn an_allowance_of_a_part_of_one_charge_draws_from_that_part_alone() {
+    let executor = small_executor();
+    let held = executor
+        .reserve(MemoryClass::Bulk, 12_288)
+        .await
+        .expect("the empty bulk class grants the charge");
+    let (kept, share) = held.split(4096).expect("the charge holds both parts");
+    let allowance = executor.allowance_of(share);
+    let drawn = allowance
+        .reserve(MemoryClass::Bulk, 8192)
+        .await
+        .expect("the share has room");
+    let refused = allowance
+        .reserve(MemoryClass::Bulk, 1)
+        .await
+        .expect_err("the share has no room for another byte");
+    assert_eq!(crate::Shortfall::of(&refused), Some(8193));
+    assert_eq!(allowance.allowance_shortfall(MemoryClass::Bulk), Some(8193));
+    assert_eq!(
+        executor.next_share(MemoryClass::Bulk, 8192, 8193),
+        16_384,
+        "the operation runs again within at least twice what it had"
+    );
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 12_288);
+    drop(drawn);
+    drop(allowance);
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 4096);
+    drop(kept);
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+}
+
 /// A charge drawn from an allowance keeps the allowance's share of the class held for as long as
 /// it lives, and growing it past the share reports the share the operation needs.
 #[nervix_primitives::test]
