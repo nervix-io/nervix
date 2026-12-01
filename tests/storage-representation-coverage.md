@@ -72,7 +72,7 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`.
-The `NERVIX ERROR ARM` registry signature and `raft_c005a812851a880c_`
+The `NERVIX ERROR ARM` registry signature and `raft_f2544ac82725677d_`
 consensus namespace identify the current Model layout before decoding, including the `parametrizer` kind text of the
 declared entity that defines a parametrization, the ordered `RATE LIMIT` clauses an
 ingestor body writes, the `SET RATE LIMIT` and `DROP RATE LIMIT` alterations, the required
@@ -94,7 +94,7 @@ Kafka's and Pulsar's `SET START AT`, a declared quiesce mode and `SET CLIENT` wh
 or writes through a client. They mix them with the shared operations, the in-place construction
 changes of a route or an emitter, and an emitter's envelope clauses and properties. The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_c005a812851a880c_` consensus namespace identifies the
+and the `raft_f2544ac82725677d_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -102,8 +102,9 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_c005a812851a880c_` namespace and `ClusterState` encoding 70
-identify the current layout, which includes the verdicts that a recorded run is lost, the
+`raft_f2544ac82725677d_` namespace and `ClusterState` encoding 71
+identify the current layout, which includes each domain's Models apart from the record of each of its
+units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
 each completed drop step, the drop report and the stop report a command's stored result keeps,
 labels on domains, logical resources and users and
@@ -119,7 +120,7 @@ acknowledgement timing of the alive interval, sweep interval and total relay tim
 `RESET WASM PROCESSOR ... STATE` statement generators draw a processor and an unparametrized,
 all-branches or branch scope; the statement takes its domain from the transaction that
 keeps it. Consensus generators keep the same reset in a transaction's step effect and commit plan
-step, beside the planning inputs that name the domain.
+step, beside what the step reads of the domain.
 
 Ingestor count declarations retain their full positive 64-bit range. Compact execution-unit ranks
 retain every instance ordinal a supported target can materialize, including ordinals above `u32::MAX`.

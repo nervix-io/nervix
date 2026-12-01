@@ -388,8 +388,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_c005a812851a880c_` keyspaces and `ClusterState`
-metadata encoding 70 identify its stored shapes, including the verdicts that a recorded run is lost, the publication revision and targets
+Consensus's `raft_f2544ac82725677d_` keyspaces and `ClusterState`
+metadata encoding 71 identify its stored shapes, including a domain's Models apart from the record of each of its units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
