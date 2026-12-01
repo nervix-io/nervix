@@ -999,26 +999,39 @@ its client does not follow.
 HTTP request-field compilation retains the VM report beneath the emitter's request-field context
 and attaches its safe message for diagnostics; an invalid request program never starts the emitter.
 
-A Prometheus query that fails is a `PrometheusQueryIngestorError` beneath `IngestorError::Read`: a request
-that could not be sent, a response whose announced length or body exceeds the ingestor's
-`MAX BODY SIZE`, a body that could not be read, a payload that does not decode, a query the API
-refuses, a status with nothing of the API's in its body, or a result a query ingestor does not read.
+A Prometheus query that fails is a `PrometheusQueryIngestorError` beneath `IngestorError::Read`, or
+beneath `IngestorError::Misconfigured` where only an operator repairs it: a request that could not be
+sent, a response whose announced length or body exceeds the ingestor's `MAX BODY SIZE`, a body that
+could not be read, a payload that does not decode, a query the API refuses, a status with nothing of
+the API's in its body, or a result a query ingestor does not read.
 The oversized response is `ResponseTooLarge`, which names the bound and never the body, such as
-`Prometheus query response exceeds MAX BODY SIZE 16MiB`. A refused query is `QueryRejected`, whose
-HTTP status, `errorType` and `error` are typed fields read from the answer, and whose `error` is as
+`Prometheus query response exceeds MAX BODY SIZE 16MiB`. A refused query is a `PrometheusRejection`,
+whose HTTP status, `errorType` and `error` are typed fields read from the answer: the `errorType` is
+the vocabulary's `PrometheusErrorType` or another word as the server wrote it, and the `error` is as
 long as the API wrote it within that bound. A status whose body holds neither, such as a proxy's page
 in front of the API, is `QueryStatus`, and a body that could not be read stays beneath it. A
 result that is not a vector of float samples is `UnsupportedResultType`, which carries the
 vocabulary's `PrometheusUnsupportedResult`: a `matrix`, `scalar` or `string` result, or a native
 histogram among the samples, which fails the whole poll.
 
+The crate classifies a refusal once, where its status and its `errorType` still have their types,
+against the [outcomes](connector-contract.md#failure-and-observation) the query entity declares: by
+the status, or else by the `errorType`. A `401` or `403` and a `bad_data` are misconfigurations, and
+everything else is transient, an answer the entity declares neither way included. A rejection that is
+transient is `QueryRejected`, and one that is a misconfiguration `QueryMisconfigured`, which names the
+query as the statement writes it. A status that is a misconfiguration is the whole failure: a body
+that could not be read is no cause of it, so `DESCRIBE INGESTOR` shows the status. Only a transient
+failure keeps the back-off hint its answer stated.
+
 The request URL carries the PromQL and the evaluation instant, and an API root can carry
 credentials, so a request that could not be sent keeps Reqwest's error stripped of its URL beneath
-`QueryRequest`, and no report holds that URL in any rendering. The host shows the chain as the
-ingestor's transient error, which `DESCRIBE INGESTOR` prints, and the next poll queries again. A
-sample whose value or instant cannot be read fails only its own record, reported beside the poll's
-other messages. A value of `NaN`, `+Inf` or `-Inf` is not such a failure: it reaches the codec as the
-API's string, and a codec that refuses it reports a decode rejection.
+`QueryRequest`, and no report holds that URL in any rendering. The host shows the chain of a transient
+failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints, and the next poll queries
+again at its beat. It shows a misconfiguration's specific cause on the `misconfigured:` line and polls
+again after the node's longest reconnect wait. A sample whose value or instant cannot be read fails
+only its own record, reported beside the poll's other messages. A value of `NaN`, `+Inf` or `-Inf` is
+not such a failure: it reaches the codec as the API's string, and a codec that refuses it reports a
+decode rejection.
 
 Iceberg object storage retains the Iceberg storage error contract when it installs the node's
 HTTP resolver. Invalid object URLs are `DataInvalid`, and an unsupported Azure connection string

@@ -4392,6 +4392,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/prometheus/src/query/rejection/__fuzz__/query__rejection__tests__bolero_refusals_keep_their_words_and_the_outcome_declared_for_them/corpus"
+domain_version = 1
+features = []
+id = "prometheus-refused-queries"
+invariant = "Every answer that refuses a query, read through the production answer reader and the classification of a failed poll, keeps exactly the status, errorType and error it states, is a misconfiguration if and only if its status is 401 or 403 or its errorType is bad_data, names its query as the statement writes it if and only if it is a misconfiguration in the API's own words, and keeps the back-off hint it states if and only if it is transient."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-connector-prometheus"
+random_iterations = 256
+source = "crates/connectors/prometheus/src/query/rejection/tests.rs"
+test = "query::rejection::tests::bolero_refusals_keep_their_words_and_the_outcome_declared_for_them"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/postgres/src/table/__fuzz__/table__tests__bolero_measured_inserts_are_the_statement_and_arrays_the_driver_encodes/corpus"
 domain_version = 1
 features = []

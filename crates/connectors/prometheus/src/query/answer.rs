@@ -3,12 +3,13 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Reading one answer: whether it holds samples at all, what the API refused, with the
-//!   back-off hint a refusal asking to slow down carries, or what it held instead of a vector, and
-//!   each float sample as the object the vocabulary declares, including the exact instant the
-//!   API's decimal seconds name.
+//!   query a refusal only an operator repairs names and the back-off hint a transient one keeps, or
+//!   what it held instead of a vector, and each float sample as the object the vocabulary declares,
+//!   including the exact instant the API's decimal seconds name.
 //! - **Depends on.** The vocabulary's sample contract and timestamps, the connector contract's
-//!   back-off hint, the failures of the query module above, `reqwest`'s status code, `serde` and
-//!   `serde_json` for the API's JSON, `error-stack` and `meticulous`.
+//!   back-off hint, the failures of the query module above with what a refusal means there,
+//!   `reqwest`'s status code, `serde` and `serde_json` for the API's JSON, `error-stack` and
+//!   `meticulous`.
 //! - **Must not know.** How a query is sent or a response is read, the domain cadence, or the codec
 //!   that judges a delivered sample.
 
@@ -26,14 +27,16 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_connector::BackoffHint;
 use nervix_models::{
-    PROMETHEUS_VECTOR_RESULT, PrometheusSample, PrometheusSampleValue, PrometheusUnsupportedResult,
-    Timestamp,
+    ConnectorOutcome, PROMETHEUS_VECTOR_RESULT, PrometheusSample, PrometheusSampleValue,
+    PrometheusUnsupportedResult, Timestamp,
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
-use super::PrometheusQueryIngestorError;
+use super::{
+    PrometheusQueryIngestor, PrometheusQueryIngestorError, PrometheusRejection, RejectionErrorType,
+};
 
 #[cfg_attr(
     nervix_lint,
@@ -97,13 +100,14 @@ pub(super) struct PrometheusQueryResponse {
 }
 
 impl PrometheusQueryResponse {
-    /// The float samples this response holds, or why it holds none.
+    /// The float samples this response to `query` holds, or why it holds none.
     pub(super) fn samples(
         &self,
+        query: &str,
     ) -> Result<Vec<PrometheusFloatSample<'_>>, Report<PrometheusQueryIngestorError>> {
         let decoded = serde_json::from_slice::<PrometheusQueryAnswer<'_>>(&self.body);
         if !self.status.is_success() {
-            return Err(self.refusal(decoded.ok()));
+            return Err(self.refusal(query, decoded.ok()));
         }
         // The decoder's own message can quote the payload, so it stays an attachment and out of
         // the transient error the ingestor reports.
@@ -112,7 +116,7 @@ impl PrometheusQueryResponse {
                 .attach_printable(source.to_string())
         })?;
         if let PrometheusAnswerStatus::Error = answer.status {
-            return Err(self.refusal(Some(answer)));
+            return Err(self.refusal(query, Some(answer)));
         }
         let Some(data) = answer.data else {
             return Err(Report::new(PrometheusQueryIngestorError::DecodeResponse));
@@ -124,24 +128,25 @@ impl PrometheusQueryResponse {
     }
 
     /// What this response says instead of samples, with the back-off hint it states when it asks
-    /// to slow down.
+    /// to slow down and a later poll can get another answer.
     fn refusal(
         &self,
+        query: &str,
         answer: Option<PrometheusQueryAnswer<'_>>,
     ) -> Report<PrometheusQueryIngestorError> {
-        let refusal = self.refusal_cause(answer);
-        match self.backoff_hint {
-            Some(hint) => refusal.attach(hint),
-            None => refusal,
-        }
+        let refusal = Report::new(self.refusal_cause(query, answer));
+        PrometheusQueryIngestorError::hinted(refusal, self.backoff_hint)
     }
 
     /// What this response says instead of samples: the API's own `errorType` and `error` where it
-    /// holds them. A proxy's page in front of the API holds neither, and has only its status.
+    /// holds them, which name the query where only an operator repairs what they say. A proxy's page
+    /// in front of the API holds neither, and has only its status.
     fn refusal_cause(
         &self,
+        query: &str,
         answer: Option<PrometheusQueryAnswer<'_>>,
-    ) -> Report<PrometheusQueryIngestorError> {
+    ) -> PrometheusQueryIngestorError {
+        let status = self.status;
         if let Some(PrometheusQueryAnswer {
             status: PrometheusAnswerStatus::Error,
             error_type: Some(error_type),
@@ -149,18 +154,25 @@ impl PrometheusQueryResponse {
             ..
         }) = answer
         {
-            return Report::new(PrometheusQueryIngestorError::QueryRejected {
-                status: self.status,
+            let error_type = RejectionErrorType::from(error_type);
+            let outcome = PrometheusQueryIngestor::refusal_outcome(status, Some(&error_type));
+            let rejection = PrometheusRejection {
+                status,
                 error_type,
                 error,
-            });
+            };
+            if let ConnectorOutcome::Misconfiguration = outcome {
+                return PrometheusQueryIngestorError::QueryMisconfigured {
+                    query: query.to_string(),
+                    rejection,
+                };
+            }
+            return PrometheusQueryIngestorError::QueryRejected { rejection };
         }
-        if self.status.is_success() {
-            return Report::new(PrometheusQueryIngestorError::DecodeResponse);
+        if status.is_success() {
+            return PrometheusQueryIngestorError::DecodeResponse;
         }
-        Report::new(PrometheusQueryIngestorError::QueryStatus {
-            status: self.status,
-        })
+        PrometheusQueryIngestorError::QueryStatus { status }
     }
 
     /// A result of `result_type` is either one the vocabulary declares unsupported or none the API
@@ -281,14 +293,19 @@ impl<'a> PrometheusFloatSample<'a> {
 mod tests {
     use meticulous::OptionExt as _;
     use nervix_connector::{RetainedIngestMetadata, RetainedIngestMetadataValue};
-    use nervix_models::{IngestorEntityKind, PrometheusIngestorEntity};
+    use nervix_models::{IngestorEntityKind, PrometheusErrorType, PrometheusIngestorEntity};
 
     use super::*;
-    use crate::query::PrometheusQueryIngestor;
+
+    const QUERY: &str = "up";
 
     fn answered(body: &str) -> PrometheusQueryResponse {
+        answered_with(StatusCode::OK, body)
+    }
+
+    fn answered_with(status: StatusCode, body: &str) -> PrometheusQueryResponse {
         PrometheusQueryResponse {
-            status: StatusCode::OK,
+            status,
             body: body.as_bytes().to_vec(),
             backoff_hint: None,
         }
@@ -301,7 +318,7 @@ mod tests {
     fn payload(element: &str) -> String {
         let response = answered(&vector(element));
         let mut samples = response
-            .samples()
+            .samples(QUERY)
             .assured("the test element is a float sample");
         let sample = samples
             .pop()
@@ -313,7 +330,14 @@ mod tests {
     }
 
     fn failure_of(response: &PrometheusQueryResponse) -> Report<PrometheusQueryIngestorError> {
-        match response.samples() {
+        failure_to_read(response, QUERY)
+    }
+
+    fn failure_to_read(
+        response: &PrometheusQueryResponse,
+        query: &str,
+    ) -> Report<PrometheusQueryIngestorError> {
+        match response.samples(query) {
             Ok(samples) => panic!("the response must fail, but it read {samples:?}"),
             Err(failure) => failure,
         }
@@ -363,7 +387,9 @@ mod tests {
     fn an_answer_reads_the_same_in_any_member_order() {
         let body = r#"{"data":{"result":[{"value":[1775520000,"1"],"metric":{"a":"b"}}],"resultType":"vector"},"status":"success"}"#;
         let response = answered(body);
-        let samples = response.samples().assured("the test answer is a vector");
+        let samples = response
+            .samples(QUERY)
+            .assured("the test answer is a vector");
         assert_eq!(samples.len(), 1);
     }
 
@@ -430,42 +456,91 @@ mod tests {
         }
     }
 
-    /// The answer is what the pinned Prometheus image answers `sum(` with.
+    /// Each answer is what the pinned Prometheus image answers for that query.
     #[test]
-    fn a_refused_query_reports_the_apis_own_words() {
-        let refused = PrometheusQueryResponse {
-            status: StatusCode::BAD_REQUEST,
-            body: br#"{"status":"error","errorType":"bad_data","error":"invalid parameter \"query\": 1:5: parse error: unclosed left parenthesis"}"#.to_vec(),
-            backoff_hint: None,
-        };
-        let failure = failure_of(&refused);
-        assert!(
-            matches!(
+    fn a_query_the_api_finds_invalid_is_named_with_the_apis_own_words() {
+        for (query, named, error) in [
+            (
+                "sum(",
+                "'sum('",
+                r#"invalid parameter "query": 1:5: parse error: unclosed left parenthesis"#,
+            ),
+            (
+                r#"up{job="node"} +"#,
+                r#"'up{job="node"} +'"#,
+                r#"invalid parameter "query": 1:17: parse error: unexpected end of input"#,
+            ),
+            (
+                "up{job='node'",
+                r#""up{job='node'""#,
+                r#"invalid parameter "query": 1:14: parse error: unexpected end of input inside braces"#,
+            ),
+        ] {
+            let body = serde_json::json!({
+                "status": "error",
+                "errorType": "bad_data",
+                "error": error,
+            });
+            let refused = answered_with(StatusCode::BAD_REQUEST, &body.to_string());
+            let failure = failure_to_read(&refused, query);
+            assert_eq!(
                 failure.current_context(),
-                PrometheusQueryIngestorError::QueryRejected { status, error_type, error }
-                    if *status == StatusCode::BAD_REQUEST
-                        && error_type == "bad_data"
-                        && error.ends_with("unclosed left parenthesis")
-            ),
-            "{failure:?}"
-        );
-        assert_eq!(
-            format!("{failure:#}"),
-            "Prometheus rejected the query with HTTP status 400 Bad Request: bad_data: invalid \
-             parameter \"query\": 1:5: parse error: unclosed left parenthesis"
-        );
+                &PrometheusQueryIngestorError::QueryMisconfigured {
+                    query: query.to_string(),
+                    rejection: PrometheusRejection {
+                        status: StatusCode::BAD_REQUEST,
+                        error_type: RejectionErrorType::Declared(PrometheusErrorType::BadData),
+                        error: error.to_string(),
+                    },
+                }
+            );
+            assert_eq!(
+                format!("{failure:#}"),
+                format!(
+                    "Prometheus rejected query {named} with HTTP status 400 Bad Request: \
+                     bad_data: {error}"
+                )
+            );
+        }
+    }
 
-        let in_a_success = failure_of(&answered(
-            r#"{"status":"error","errorType":"timeout","error":"too slow"}"#,
-        ));
-        assert!(
-            matches!(
-                in_a_success.current_context(),
-                PrometheusQueryIngestorError::QueryRejected { error_type, .. }
-                    if error_type == "timeout"
+    /// The first answer is what the pinned Prometheus image answers a query whose evaluation fails.
+    #[test]
+    fn a_query_a_later_poll_can_get_past_reports_the_apis_own_words() {
+        for (status, body, error_type, rendered) in [
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                r#"{"status":"error","errorType":"execution","error":"invalid regular expression in label_replace(): ("}"#,
+                RejectionErrorType::Declared(PrometheusErrorType::Execution),
+                "HTTP status 422 Unprocessable Entity: execution: invalid regular expression in \
+                 label_replace(): (",
             ),
-            "{in_a_success:?}"
-        );
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                r#"{"status":"error","errorType":"422","error":"too slow"}"#,
+                RejectionErrorType::Other("422".to_string()),
+                "HTTP status 422 Unprocessable Entity: 422: too slow",
+            ),
+            (
+                StatusCode::OK,
+                r#"{"status":"error","errorType":"timeout","error":"too slow"}"#,
+                RejectionErrorType::Declared(PrometheusErrorType::Timeout),
+                "HTTP status 200 OK: timeout: too slow",
+            ),
+        ] {
+            let failure = failure_of(&answered_with(status, body));
+            let PrometheusQueryIngestorError::QueryRejected { rejection } =
+                failure.current_context()
+            else {
+                panic!("{body}: {failure:?}");
+            };
+            assert_eq!(rejection.status, status);
+            assert_eq!(rejection.error_type, error_type);
+            assert_eq!(
+                format!("{failure:#}"),
+                format!("Prometheus rejected the query with {rendered}")
+            );
+        }
     }
 
     /// A status with nothing of the API's in its body, such as a proxy's page, reports that status.
@@ -478,12 +553,7 @@ mod tests {
             r#"{"status":"error"}"#,
             r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#,
         ] {
-            let page = PrometheusQueryResponse {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                body: body.as_bytes().to_vec(),
-                backoff_hint: None,
-            };
-            let failure = failure_of(&page);
+            let failure = failure_of(&answered_with(StatusCode::SERVICE_UNAVAILABLE, body));
             assert!(
                 matches!(
                     failure.current_context(),
@@ -496,9 +566,9 @@ mod tests {
     }
 
     /// A refusal asking to slow down keeps the hint its answer stated, whether the API or a proxy
-    /// in front of it answered.
+    /// in front of it answered, unless only an operator repairs what it says.
     #[test]
-    fn a_refusal_carries_the_back_off_hint_its_answer_stated() {
+    fn a_transient_refusal_carries_the_back_off_hint_its_answer_stated() {
         let hint = BackoffHint::new(
             std::time::Duration::from_secs(30),
             nervix_connector::BackoffHintSource::RetryAfter,
@@ -508,9 +578,8 @@ mod tests {
             "<html><body>upstream unavailable</body></html>",
         ] {
             let limited = PrometheusQueryResponse {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                body: body.as_bytes().to_vec(),
                 backoff_hint: hint,
+                ..answered_with(StatusCode::SERVICE_UNAVAILABLE, body)
             };
             let failure = failure_of(&limited);
             assert_eq!(
@@ -519,16 +588,21 @@ mod tests {
                 "{body}"
             );
         }
-        let unhinted = PrometheusQueryResponse {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            body: b"{}".to_vec(),
-            backoff_hint: None,
+        let unhinted = answered_with(StatusCode::SERVICE_UNAVAILABLE, "{}");
+        let invalid = PrometheusQueryResponse {
+            backoff_hint: hint,
+            ..answered_with(
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"status":"error","errorType":"bad_data","error":"no such function"}"#,
+            )
         };
-        assert!(
-            failure_of(&unhinted)
-                .downcast_ref::<BackoffHint>()
-                .is_none()
-        );
+        for response in [unhinted, invalid] {
+            let failure = failure_of(&response);
+            assert!(
+                failure.downcast_ref::<BackoffHint>().is_none(),
+                "{failure:?}"
+            );
+        }
     }
 
     /// Nanosecond Unix time passed the `f64` mantissa in 1970, so these rows hold only if the
@@ -569,7 +643,7 @@ mod tests {
     fn a_sample_that_cannot_be_read_names_what_is_wrong_with_it() {
         let response = answered(&vector(r#"{"metric":{},"value":[1,"not-a-number"]}"#));
         let mut samples = response
-            .samples()
+            .samples(QUERY)
             .assured("the test element is a float sample");
         let sample = samples.pop().assured("the test vector holds one sample");
         let failure = sample.payload().expect_err("the value is not a number");
@@ -580,7 +654,7 @@ mod tests {
 
         let response = answered(&vector(r#"{"metric":{},"value":[1e30,"1"]}"#));
         let mut samples = response
-            .samples()
+            .samples(QUERY)
             .assured("the test element is a float sample");
         let sample = samples.pop().assured("the test vector holds one sample");
         let failure = sample
@@ -690,7 +764,7 @@ mod tests {
                 let elements: Vec<String> = samples.iter().map(|sample| sample.element()).collect();
                 let response = answered(&vector(&elements.join(",")));
                 let decoded = response
-                    .samples()
+                    .samples(QUERY)
                     .assured("every generated element is a sample");
                 assert_eq!(decoded.len(), samples.len());
                 for (read, sample) in decoded.into_iter().zip(&samples) {
