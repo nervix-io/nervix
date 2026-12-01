@@ -268,6 +268,7 @@ mod nats_delivery;
 mod nats_stream_consumers;
 mod node_capabilities;
 mod node_loss;
+mod node_memory;
 mod node_record;
 mod outward_tls_policy;
 mod paced_replication;
@@ -23377,23 +23378,6 @@ async fn when_held_window_processor_partition_install_is_released(
         .release_processor_partition_install(&processor);
 }
 
-/// Leave room for transport on the selected node while refusing larger decoding reservations.
-#[when(expr = "bulk memory on node {string} keeps only {string} bytes free")]
-async fn when_bulk_memory_on_node_keeps_only_bytes_free(
-    world: &mut ScenarioWorld,
-    node_id: String,
-    room: String,
-) {
-    let node_id = expand_placeholders(world, &node_id);
-    let room = expand_placeholders(world, &room);
-    let room = room
-        .parse::<u64>()
-        .unwrap_or_else(|error| panic!("the free bulk memory '{room}' must be bytes: {error}"));
-    world
-        .fault_injection
-        .hold_bulk_memory_leaving_room_on(&crate::common::cluster::node_name(&node_id), room);
-}
-
 /// Hold every byte of bulk memory on every node but `room`, so a charge that needs more room than
 /// that waits until the scenario releases the hold.
 #[when(expr = "bulk memory on every node keeps only {string} bytes free")]
@@ -23406,9 +23390,11 @@ async fn when_bulk_memory_on_every_node_keeps_only_bytes_free(
         .parse::<u64>()
         .unwrap_or_else(|error| panic!("the free bulk memory '{room}' must be bytes: {error}"));
     for node_id in world.cluster().node_ids() {
-        world
-            .fault_injection
-            .hold_bulk_memory_leaving_room_on(&crate::common::cluster::node_name(&node_id), room);
+        world.fault_injection.hold_memory_leaving_room_on(
+            &crate::common::cluster::node_name(&node_id),
+            nervix_execution::MemoryClass::Bulk,
+            room,
+        );
     }
 }
 
@@ -23416,9 +23402,10 @@ async fn when_bulk_memory_on_every_node_keeps_only_bytes_free(
 #[when("bulk memory on every node is released")]
 async fn when_bulk_memory_on_every_node_is_released(world: &mut ScenarioWorld) {
     for node_id in world.cluster().node_ids() {
-        world
-            .fault_injection
-            .release_bulk_memory_on(&crate::common::cluster::node_name(&node_id));
+        world.fault_injection.release_memory_on(
+            &crate::common::cluster::node_name(&node_id),
+            nervix_execution::MemoryClass::Bulk,
+        );
     }
 }
 
@@ -23438,9 +23425,10 @@ async fn then_every_node_reserves_only_held_bulk_memory(
         let mut outstanding = Vec::new();
         let mut remaining = Vec::new();
         for node_id in unchecked {
-            let held = world
-                .fault_injection
-                .held_bulk_memory_on(&crate::common::cluster::node_name(&node_id));
+            let held = world.fault_injection.held_memory_on(
+                &crate::common::cluster::node_name(&node_id),
+                nervix_execution::MemoryClass::Bulk,
+            );
             let reserved = world
                 .cluster()
                 .read_observability_metric(

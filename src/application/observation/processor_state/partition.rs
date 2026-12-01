@@ -3,7 +3,8 @@
 //! Layer: control plane.
 //! - **Owns.** A bounded census of selected branch fingerprints, choosing the current partition's
 //!   installed copy or its holder, and fencing pages against changes to that census.
-//! - **Depends on.** Committed partition counts, process-targeted owner pages and Bulk admission.
+//! - **Depends on.** Committed partition counts, process-targeted owner pages and the state-read
+//!   memory the whole read was admitted.
 //! - **Must not know.** Checkpoint transfer, branch tasks or how publications are mutated.
 
 #![cfg_attr(
@@ -13,7 +14,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nervix_execution::{Cancellation, CpuClass, GrowingCharge, MemoryClass, Reservation};
+use nervix_execution::{
+    ADMISSION_TOKEN_BYTES, Cancellation, CpuClass, Executor, GrowingCharge, MemoryClass,
+    Reservation,
+};
 use nervix_models::{ClusterNodeIncarnation, ClusterNodeName, ResolvedParametrizerPartitions};
 
 use super::*;
@@ -101,8 +105,8 @@ impl PartitionInspection {
         grow_inspection(&mut self.memory, bytes)
     }
 
-    /// Record one unit's catalog. A bulk class without room for it records nothing and reports
-    /// the charge the census needs, which its owner starts again under.
+    /// Record one unit's catalog. A class without room for it records nothing and reports the
+    /// charge the census needs, which the whole read starts again under.
     pub(in crate::application::observation) fn record(
         &mut self,
         unit: Unit,
@@ -200,98 +204,117 @@ impl PartitionInspection {
 }
 
 impl SessionServiceImpl {
+    /// Which unit holds each key of a processor whose partitions are moving, grown from `memory`.
+    /// The pages it is built from on this node take their charges through `pages`.
     pub(super) async fn capture_partition_inspection(
         &self,
+        pages: &Executor,
+        memory: Option<Reservation>,
         plan: &ProcessorInspectionPlan,
         incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
-    ) -> Result<Option<PartitionInspection>, StateInspectionRejection> {
+    ) -> Result<CensusCapture, StateInspectionRejection> {
         let Some(partitions) = plan.layout.moving_partitions else {
-            return Ok(None);
+            return Ok(CensusCapture::Captured(None));
         };
-        let executor = self.inner.runtime.inspection_executor();
+        let Some(charge) = memory else {
+            return Ok(CensusCapture::NOT_ADMITTED);
+        };
         let max_bytes =
             u64::try_from(plan.limits.transfer_bytes()).assured("session byte limits fit u64");
-        // A census that outgrows what its class has room for gives back everything it holds and
-        // starts again under the charge it needs, so it never waits while holding part of it.
-        let mut charge = 1;
-        'census: loop {
+        let mut inspection = PartitionInspection::new(partitions, charge, max_bytes);
+        for unit in plan.layout.node.units.keys() {
             nervix_primitives::task::consume_budget().await;
-            let memory = executor
-                .reserve(MemoryClass::Bulk, charge)
-                .await
-                .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
-            let mut inspection = PartitionInspection::new(partitions, memory, max_bytes);
-            for unit in plan.layout.node.units.keys() {
-                nervix_primitives::task::consume_budget().await;
-                let owner = inspection_owner(
-                    &plan.layout.node,
-                    *unit,
-                    self.inner.consensus.local_node_id(),
-                )?;
-                let incarnation = incarnations
-                    .get(&owner)
-                    .copied()
-                    .ok_or(StateInspectionRejection::OwnerUnavailable)?;
-                let page = self
-                    .processor_unit_page(
-                        ReadProcessorStatePage {
-                            domain: plan.domain.clone(),
-                            processor: plan.processor.clone(),
-                            unit: *unit,
-                            control_revision: plan.control_revision,
-                            schema: plan.layout.node.schema_fingerprint,
-                            selection: plan.selection,
-                            partition_exclusions: Some(BTreeSet::new()),
-                            after: None,
-                            max_rows: 0,
-                            max_bytes: 0,
-                            preferred_body_bytes: 0,
-                            target: ClusterNodeIdentity::new(owner, incarnation),
-                        },
-                        plan,
-                    )
-                    .await?;
-                let catalog = page.descriptor.partition_catalog;
-                if !catalog.is_requested() {
-                    return Err(StateInspectionRejection::NotReady);
-                }
-                let count = u64::try_from(catalog.len()).assured("an admitted catalog fits u64");
-                if count != page.descriptor.counts.branches {
-                    return Err(StateInspectionRejection::NotReady);
-                }
-                let unit = *unit;
-                let recorded = executor
-                    .run_cpu(
-                        CpuClass::Bulk,
-                        executor.charge_nothing(MemoryClass::Bulk),
-                        move |_charge, cancellation| {
-                            let growth = inspection.record(unit, catalog, cancellation)?;
-                            Ok::<_, StateInspectionRejection>(RecordedCensus { inspection, growth })
-                        },
-                    )
-                    .await
-                    .map_err(|error| {
-                        inspection_refusal(error, StateInspectionRejection::NotReady)
-                    })??;
-                inspection = recorded.inspection;
-                if let InspectionGrowth::Short { needed } = recorded.growth {
-                    drop(inspection);
-                    charge = needed;
-                    continue 'census;
-                }
-            }
-            if inspection.owners.values().any(|owner| owner.ambiguous) {
+            let owner = inspection_owner(
+                &plan.layout.node,
+                *unit,
+                self.inner.consensus.local_node_id(),
+            )?;
+            let incarnation = incarnations
+                .get(&owner)
+                .copied()
+                .ok_or(StateInspectionRejection::OwnerUnavailable)?;
+            let page = self
+                .processor_unit_page(
+                    pages,
+                    ReadProcessorStatePage {
+                        domain: plan.domain.clone(),
+                        processor: plan.processor.clone(),
+                        unit: *unit,
+                        control_revision: plan.control_revision,
+                        schema: plan.layout.node.schema_fingerprint,
+                        selection: plan.selection,
+                        partition_exclusions: Some(BTreeSet::new()),
+                        after: None,
+                        max_rows: 0,
+                        max_bytes: 0,
+                        preferred_body_bytes: 0,
+                        target: ClusterNodeIdentity::new(owner, incarnation),
+                    },
+                    plan,
+                )
+                .await?;
+            let catalog = page.descriptor.partition_catalog;
+            if !catalog.is_requested() {
                 return Err(StateInspectionRejection::NotReady);
             }
-            return Ok(Some(inspection));
+            let count = u64::try_from(catalog.len()).assured("an admitted catalog fits u64");
+            if count != page.descriptor.counts.branches {
+                return Err(StateInspectionRejection::NotReady);
+            }
+            match inspection.recorded(pages, *unit, catalog).await? {
+                RecordedCensus::Grown(grown) => inspection = grown,
+                RecordedCensus::Short { needed } => return Ok(CensusCapture::Short { needed }),
+            }
         }
+        if inspection.owners.values().any(|owner| owner.ambiguous) {
+            return Err(StateInspectionRejection::NotReady);
+        }
+        Ok(CensusCapture::Captured(Some(inspection)))
     }
 }
 
-/// A census after one unit's catalog: grown to hold it, or short of the room it needs.
-pub(in crate::application::observation) struct RecordedCensus {
-    pub(in crate::application::observation) inspection: PartitionInspection,
-    pub(in crate::application::observation) growth: InspectionGrowth,
+/// What capturing the census of a whole read came to.
+pub(in crate::application::observation) enum CensusCapture {
+    /// The census, of an entity whose partitions are moving.
+    Captured(Option<PartitionInspection>),
+    /// The read runs again with `needed` bytes admitted for its census.
+    Short { needed: u64 },
+}
+
+impl CensusCapture {
+    /// The read was admitted no census yet and keeps one, which grows from the least charge.
+    pub(in crate::application::observation) const NOT_ADMITTED: Self = Self::Short {
+        needed: ADMISSION_TOKEN_BYTES,
+    };
+}
+
+/// A census after one unit's catalog: grown to hold it, or short of the room it needs, in which
+/// case the census and its charge are gone.
+pub(in crate::application::observation) enum RecordedCensus {
+    Grown(PartitionInspection),
+    Short { needed: u64 },
+}
+
+impl PartitionInspection {
+    /// Record one unit's catalog on the bulk workers.
+    pub(in crate::application::observation) async fn recorded(
+        mut self,
+        executor: &Executor,
+        unit: Unit,
+        catalog: nervix_models::StateInspectionKeyCatalog,
+    ) -> Result<RecordedCensus, StateInspectionRejection> {
+        executor
+            .run_cpu(
+                CpuClass::Bulk,
+                executor.charge_nothing(MemoryClass::Bulk),
+                move |_charge, cancellation| match self.record(unit, catalog, cancellation)? {
+                    InspectionGrowth::Grown => Ok(RecordedCensus::Grown(self)),
+                    InspectionGrowth::Short { needed } => Ok(RecordedCensus::Short { needed }),
+                },
+            )
+            .await
+            .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?
+    }
 }
 
 #[cfg(test)]
@@ -317,7 +340,7 @@ mod tests {
             owners: BTreeMap::new(),
             memory: GrowingCharge::new(
                 executor
-                    .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
+                    .try_reserve(MemoryClass::StateRead, ADMISSION_TOKEN_BYTES)
                     .assured("bounded fixture admission"),
             ),
             max_bytes,
@@ -446,8 +469,8 @@ mod tests {
                     NonZeroU16::new(4).assured("four is positive"),
                 ),
                 executor
-                    .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
-                    .assured("the empty bulk class admits the census"),
+                    .try_reserve(MemoryClass::StateRead, ADMISSION_TOKEN_BYTES)
+                    .assured("the empty state-read class admits the census"),
                 1_048_576,
             );
             let origins = [(7, 1, 3), (13, 2, 1), (10, 3, 2)].map(|(partition, epoch, unit)| {

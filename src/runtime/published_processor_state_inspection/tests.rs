@@ -18,7 +18,9 @@ use super::*;
 use crate::{
     runtime::{
         DeduplicatorKey, WindowProcessorState, test_schema, window_plan,
-        window_state::{WindowEntrySnapshot, encode_window_processor_snapshot},
+        window_state::{
+            WindowEntrySnapshot, WindowSnapshotError, encode_window_processor_snapshot,
+        },
     },
     runtime_schema::{
         RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow, RuntimeValue, test_runtime_row,
@@ -345,6 +347,41 @@ async fn sealed_window_rows_and_metadata_use_the_same_page_contract_as_resident_
     assert!(
         page.memory.is_some(),
         "decoded storage remains charged through reporting"
+    );
+}
+
+/// A read opens every sealed window of a unit and keeps each open. What one needs beside the ones
+/// before it is room the read's share lacks, which runs the read again within a larger one.
+#[nervix_primitives::test]
+async fn a_read_of_several_sealed_windows_runs_again_within_the_share_they_need_together() {
+    let (_, snapshot, _) = window();
+    let executor = Executor::default();
+    let sealed = encode_window_processor_snapshot(&snapshot, 9, &executor)
+        .await
+        .expect("current native window encodes");
+    let sealed = &sealed;
+    let opened = executor
+        .within_allowance(MemoryClass::RestoreMetadata, 0, |share| async move {
+            let mut opened = Vec::new();
+            for _ in 0..3 {
+                let (_, admitted) = WindowCheckpointLayout::open_owned(
+                    &share,
+                    sealed.clone(),
+                    |sealed| Some(sealed.as_slice()),
+                    WindowSnapshotLifetime::Recorded,
+                )
+                .await?;
+                opened.push(admitted.expect("recorded branch lifetime"));
+            }
+            Ok::<_, Report<WindowSnapshotError>>(opened.len())
+        })
+        .await
+        .expect("the class holds the share three windows need")
+        .expect("the read finishes within the share they need");
+    assert_eq!(opened, 3);
+    assert_eq!(
+        executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
+        0
     );
 }
 

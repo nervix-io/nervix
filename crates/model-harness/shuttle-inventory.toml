@@ -158,6 +158,7 @@ name = "nervix-connector-rabbitmq"
 checks = [
   "application::client_producers::link::shuttle_tests::shuttle_the_link_opening_precedes_a_heartbeat_racing_receiver_close",
   "application::listener_input::shuttle_checks::shuttle_read_allocation_racing_input_cancellation_returns_its_entire_charge",
+  "application::observation::inspection_pages::tests::shuttle_checks::shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end",
   "application::licensing::request_turn::shuttle_tests::shuttle_a_release_holding_the_turn_always_gives_it_back_to_a_waiting_operator",
   "application::licensing::request_turn::shuttle_tests::shuttle_a_refresh_retry_holding_the_turn_is_always_hurried_for_a_waiting_operator",
   "application::licensing::request_turn::shuttle_tests::shuttle_an_uncontended_operator_request_leaves_no_wakeup_for_the_next_attempt",
@@ -292,6 +293,7 @@ checks = [
   "runtime::local_drain::shuttle_tests::shuttle_a_message_a_flush_resumed_is_seen_by_a_drain_that_sees_the_flush_complete",
   "runtime::local_drain::shuttle_tests::shuttle_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion",
   "runtime::materialized_read::shuttle_tests::shuttle_a_parked_message_is_woken_by_the_materialized_state_it_waits_for",
+  "runtime::materialized_snapshot::tests::shuttle_checks::shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end",
   "runtime::materialized_state::tests::shuttle_checks::shuttle_an_originator_update_proceeds_while_the_assignment_barrier_is_held",
   "runtime::materialized_state::publication_tests::shuttle_checks::shuttle_materialized_captures_and_eviction_preserve_complete_row_lifetimes",
   "runtime::materialized_state::publication_tests::shuttle_checks::shuttle_materialized_rebinding_fences_the_previous_writer",

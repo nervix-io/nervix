@@ -538,16 +538,21 @@ remain outside the detector and have their own Turmoil and Cucumber evidence.
 
 Materialized capture shares row carriers under the existing assignment barrier, together with the
 revision, ownership fence and branch generation. Membership insertion and eviction use that same
-barrier; ordinary updates of existing branches keep their existing admission protocol. Fresh
-backup capture admits its bounded row-view metadata before allocation. Archive conversion stages
-one identity/Arrow group at a time. Native loading bounds row-view metadata by the resolved relay
-memory budget. Its row metadata and the decoded columns it retains through installation are drawn
-from one State Read share, which it waits for while it holds nothing of that class; a load that
-outgrows its share gives everything back and reads the container again within the share it
-needed, so it never waits for more while retaining earlier groups. Each section's bytes and its
-decoding scratch are one bulk charge, taken while the load holds nothing else of the bulk class. A pinned database reader retains one
-snapshot and one stored chunk through all section reads. Replica installation checks monotonic
-revision under the existing exclusive assignment barrier before replacing any entry.
+barrier; ordinary updates of existing branches keep their existing admission protocol. Fresh backup
+capture admits its bounded row-view metadata before allocation. Archive conversion stages one
+identity/Arrow group at a time. Native loading bounds row-view metadata by the resolved relay memory
+budget. Its row metadata and the decoded columns it retains through installation are drawn from one
+State Read share, which it waits for while it holds nothing of that class; a load that outgrows its
+share gives everything back and reads the container again within the share it needed, so it never
+waits for more while retaining earlier groups. Each section's bytes and its decoding scratch are one
+bulk charge, taken while the load holds nothing else of the bulk class. A container another node
+transferred lies whole in memory, and its frames state exactly what its opened rows keep. Its load
+reads that in place, takes it as one State Read share, and only then takes the container with its
+decoding scratch as one bulk charge, so it holds no bulk memory while it waits for State Read. Work
+that holds State Read and waits for the bulk class therefore never waits for the load. A pinned
+database reader retains one snapshot and one stored chunk through all section reads. Replica
+installation checks monotonic revision under the existing exclusive assignment barrier before
+replacing any entry.
 
 The interconnect's outer and nested rkyv receive decoders acquire overlapping memory only through
 immediate admission. A queued reservation that needs the retained input therefore cannot form a
@@ -3919,6 +3924,7 @@ A family of names means each member runs independently through the recipe.
 | Relay owner fan-out (`src/runtime/relay_boundary_shuttle_tests.rs`) | `shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged` races an owner's fan-out against a swap that moves one of two attached consumers: the fan-out completes before the fence and reaches both, or waits for the swap and reaches the staying sibling, and the ingestor ACK completes either way; the batch is never refused. `shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_delivery` races a batch another node routed here against an attached consumer registering here: every consumer the batch reaches holds a share of its own, so one that fails the batch fails the ingestor ACK. `shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buffer` races three producers into a relay whose owner buffer holds one batch, its owner handing batches on one at a time, and a swap that holds producers and hand-on: the swap's fence always completes, because a producer waits for room outside the gates, and every batch then reaches the consumer exactly once and is acknowledged. |
 | Local drain observation (`src/runtime/local_drain_shuttle_tests.rs`) | `shuttle_a_batch_published_while_a_drain_observes_is_never_missing_from_it`, `shuttle_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it`, and `shuttle_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it` race a batch moving from a node into a relay, from a relay into a consumer's node, and from a relay's transit into its consumer's queue against one drain observation of the production read order: the observation shows the batch, or the relay's admission when the move went against the order of its reads. `shuttle_a_message_a_flush_resumed_is_seen_by_a_drain_that_sees_the_flush_complete` races a force flush that resumes a parked message and completes its obligation against the observation: one that sees the obligation complete sees the message as admitted work. |
 | Relay subscription definitions (`src/runtime/relay_subscription.rs`) | `shuttle_an_attachment_racing_a_redefinition_is_refused_or_closed_by_it` races a subscriber's attachment against a redeclaration of the relay with a field that became sensitive: the attachment is refused, or the redeclaration closes the receiver it attached, so no subscriber describes rows by a replaced definition. |
+| Memory class order (`src/runtime/materialized_snapshot_tests.rs` and `src/application/observation/inspection_pages_tests.rs`) | `shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end` opens a container another node transferred beside work that holds the whole state-read class and then needs the whole bulk class, and `shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end` runs a state read that keeps a census beside the same work. Whichever takes room first, both end with every charge returned: neither holds bulk memory while it waits for state-read room, and the read never waits for room of a class while it holds part of it. |
 | Materialized dependency waits (`src/runtime/materialized_read.rs`) | `shuttle_a_parked_message_is_woken_by_the_materialized_state_it_waits_for` races the arrival of the state a `REQUIRED WAIT` message is parked on against the processor branch reading it and parking: the wait registers before the read, and again before every retry, so the arrival always wakes it. |
 | Domain routing waits (`src/runtime/domain_execution.rs`, `domain_routing_shuttle_tests.rs`) | `shuttle_a_routing_published_between_a_waiters_check_and_its_wait_is_never_missed` races a held delivery's wait for its domain's routing against installation publishing another domain's routing and then its own: the wait registers before it reads, so the publication wakes it, and it ends with exactly its own domain's routing. |
 | Client emitter budget (`src/runtime/client_emitter_shuttle_tests.rs`) | `shuttle_competing_consumer_grants_never_exceed_the_node_budget`, `shuttle_consumer_loss_and_ack_race_release_one_retained_delivery` and `shuttle_publish_cancellation_and_ack_race_release_one_reservation` keep grants within the node budget and release each retained delivery and reservation once. `shuttle_a_reservation_waiting_for_a_full_budget_takes_the_bytes_a_release_returns` races a release against a reservation that finds the budget full: the reservation registers for the change before it reads the budget, so the release wakes it and it takes the bytes. |
@@ -4340,14 +4346,16 @@ cancellation checked for every route and memory admission before retaining each 
 generation. It sorts selected concrete keys once, counts the entire selected cut, and sizes Arrow
 builders for the tensors, offsets, shapes, port text and headers the page will return. It charges
 the native payload and shape footprint of one publication and reuses that charge as each branch's
-handle is released. The run vector has room for the admitted header and tensor runs before the
-first row is copied. A bounded synchronous read of the
-existing checkpoint-replication progress owner supplies header progress; no guard crosses a wait.
-Progress may advance while tensor revisions stay fixed and does not fence a tensor continuation.
-The new public inspection outline and direct native-owner tests check branch separation, exact
-float bits, paging and bounds. These reads add no publication or wakeup protocol and make no new
-memory-ordering claim. The existing replication progress lock is tracked by Deloxide; its campaigns
-remain subject to the live task execution policy.
+handle is released. The coordinator keeps its layout of the declared sections from one page to the
+next, charged to State Read, the class an operation takes first; an owner page's layout is part of
+the page's Bulk share. The run vector has room for the admitted header and tensor runs before the
+first row is copied. A bounded synchronous read of the existing checkpoint-replication progress
+owner supplies header progress; no guard crosses a wait. Progress may advance while tensor revisions
+stay fixed and does not fence a tensor continuation. The new public inspection outline and direct
+native-owner tests check branch separation, exact float bits, paging and bounds. These reads add no
+publication or wakeup protocol and make no new memory-ordering claim. The existing replication
+progress lock is tracked by Deloxide; its campaigns remain subject to the live task execution
+policy.
 
 Deduplicator and window inspections capture one immutable published generation per selected
 branch. A cold Bulk job scans the installed state registries, releases each map guard
@@ -4365,9 +4373,18 @@ row limits. Each page also names its complete catalog before exclusion; a member
 the census returns `not_ready`, so installation and forget cannot produce a successful page with
 duplicate or missing copies. Two holders without an installed claimant likewise refuse the read.
 
-The census and keyed selection retain Bulk memory admission, bounded by one session transfer-byte
-budget; transport descriptors keep their existing Bulk bound, and the frontend's existing read
-deadline covers the census and pages together. Reads outside a transition request no catalogs.
+The census is charged to State Read, bounded by one session transfer-byte budget, and the keyed
+selection of a page to the page's own Bulk share; transport descriptors keep their existing Bulk
+bound, and the frontend's existing read deadline covers the census and pages together. State Read is
+the class an operation takes first, so the read keeps its census while its pages wait for restore
+metadata and for Bulk, and it keeps no Bulk memory from one page to the next. A page this node
+serves may need State Read of its own, which it must not wait for while the read holds part of that
+class. The read therefore admits its census together with one share of the class for those pages,
+holding nothing while it waits. The share starts empty and the census grows without waiting: a page
+the share has no room for, or a census the class has no room for now, ends the attempt, and the read
+gives everything back and runs again once it was granted what the attempt needed. The count lines of
+a materialized relay's description are read the same way. Reads outside a transition request no
+catalogs, keep no census and run once, each page taking its own shares.
 The release, checkpoint fetch, installation and forget protocol is unchanged, and passive snapshots
 use the same retained publications. This adds no publication, lock or recurring-path lookup.
 
