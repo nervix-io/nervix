@@ -269,6 +269,10 @@ Operationally that means:
 - a delivery that reaches a node after its attached consumer moved away fails its attached
   acknowledgements, so the ingestor redelivers the record along the owner's current routes; see
   [Consumers That Leave The Receiver](interconnect.md#consumers-that-leave-the-receiver)
+- when a node returns as a new run before membership removes it, a batch on its way there that no run
+  of the node can have admitted is delivered to the new run once, and the relay goes on with its
+  other batches; see
+  [Bounded Correlation And Peer Owners](interconnect.md#bounded-correlation-and-peer-owners)
 - an owner batch that starts fan-out while a schedule swap fences its consumer routes waits for the
   swap and fans out along the routes it published; fan-out already holding a dispatch permit
   finishes before those routes change, and only an owner told to stop meanwhile fails the batch's

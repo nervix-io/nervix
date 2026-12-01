@@ -11,7 +11,7 @@
 
 pub(in crate::application) mod duplex_frame_checks;
 
-use std::{path::PathBuf, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use ahash::RandomState;
 use clap::Parser;
@@ -23,7 +23,10 @@ use nervix_consensus::ConsensusTestProbe;
 use nervix_consensus::{
     Consensus, ConsensusSettings, Proposer, RaftRetentionSettings, RaftTimings,
 };
-use nervix_interconnect::{TlsConfigBundle, Transport, TransportClock};
+use nervix_execution::Executor;
+use nervix_interconnect::{
+    ReceivedEnvelope, TlsConfigBundle, Transport, TransportClock, TransportOptions,
+};
 use nervix_models::{
     AckMode, ClusterNodeName, CommandExecutionReference, CreateDeduplicator, CreateEmitter,
     CreateIngestor, CreateJunction, CreateSchema, CreateWasmProcessor, DomainConfig, DomainName,
@@ -35,7 +38,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     collections::DashMap,
-    sync::{Arc, CancellationToken, StdArc},
+    sync::{Arc, CancellationToken, StdArc, mpsc},
     unmodeled::sync::atomic::{AtomicU64, Ordering},
 };
 use nonzero_ext::nonzero;
@@ -206,6 +209,31 @@ impl TestCertificateAuthority {
         cluster_id: &str,
         node_id: &ClusterNodeName,
     ) -> Transport {
+        let addr = "127.0.0.1:0"
+            .parse()
+            .expect("ephemeral interconnect address must parse");
+        let (transport, _incoming) = self
+            .interconnect_at(
+                cluster_id,
+                node_id,
+                addr,
+                TransportOptions::default(),
+                Executor::default(),
+            )
+            .await;
+        transport
+    }
+
+    /// A loopback interconnect as [`Self::interconnect`] binds one, listening on `addr` under
+    /// `options` and charging `executor`, with what it receives for its application.
+    pub(crate) async fn interconnect_at(
+        &self,
+        cluster_id: &str,
+        node_id: &ClusterNodeName,
+        addr: SocketAddr,
+        options: TransportOptions,
+        executor: Executor,
+    ) -> (Transport, mpsc::Receiver<ReceivedEnvelope>) {
         let files = self.issue(cluster_id, node_id);
         let tls = TlsConfigBundle::from_pem_files(
             &files.ca,
@@ -214,16 +242,13 @@ impl TestCertificateAuthority {
             TransportClock::system(),
         )
         .expect("test TLS bundle should load");
-        let addr = "127.0.0.1:0"
-            .parse()
-            .expect("ephemeral interconnect address must parse");
         let dns = nervix_dns::DnsResolver::load(
             nervix_dns::DnsConfiguration::system(),
             nervix_dns::DnsSettings::default(),
         )
         .await
         .expect("the host's resolver configuration should load");
-        let (transport, _rx) = Transport::bind(
+        Transport::bind(
             addr,
             nervix_interconnect::TransportIdentity {
                 cluster_id: cluster_id.to_string(),
@@ -232,13 +257,12 @@ impl TestCertificateAuthority {
                 join_terms: super::NodeSettings::default().join_terms(),
             },
             tls,
-            Default::default(),
-            nervix_execution::Executor::default(),
+            options,
+            executor,
             nervix_interconnect::PeerResolver::new(dns),
         )
         .await
-        .expect("test transport should bind");
-        transport
+        .expect("test transport should bind")
     }
 }
 
