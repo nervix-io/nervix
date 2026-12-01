@@ -77,9 +77,10 @@ impl fmt::Display for PulsarRefusal {
 }
 
 impl PulsarRefusal {
-    /// What the broker refused a join with, when `error` says it refused the subscribe or the
-    /// topic lookup before it, and did not fail in some other way.
-    pub(super) fn of_join(error: &PulsarError) -> Option<Self> {
+    /// What the broker refused a request with, when `error` says it answered one with a refusal: the
+    /// subscribe or the unsubscribe, or the topic lookup before the subscribe. Any other failure of
+    /// the request is not the broker's refusal.
+    pub(super) fn of_request(error: &PulsarError) -> Option<Self> {
         let (code, reason) = match error {
             PulsarError::Connection(PulsarConnectionError::PulsarError(code, reason))
             | PulsarError::Consumer(PulsarConsumerError::Connection(

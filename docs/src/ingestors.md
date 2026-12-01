@@ -2044,8 +2044,10 @@ connection timeout: a broker that cannot be reached, or one that refuses because
 is still connected to the subscription, is reported as a runtime error that attached sessions
 observe, and does not prevent the drop. A node removes owned subscriptions one at a time and
 applies the drop once its removals have ended, so a drop whose broker cannot be reached completes
-only after that timeout for each owned subscription it removes. The subscription then remains until
-the operator removes it or the broker expires it. `STOP`, a node restart, a relocation and a restore
+only after that timeout for each owned subscription it removes. A change that rebuilds the domain,
+such as a transaction that also creates a processor, removes all the subscriptions it replaces at
+once, so a broker that does not answer delays it by that timeout once. The subscription then remains
+until the operator removes it or the broker expires it. `STOP`, a node restart, a relocation and a restore
 keep the subscription. Replacing the ingestor with `ALTER PULSAR TOPIC INGESTOR`, by
 `SET FROM ...` or by an operation such as `SET TOPIC` or `SET SUBSCRIPTION`, removes the preceding
 owned subscription after its consumers stop and before the replacement starts, unless the
@@ -3476,8 +3478,8 @@ milliseconds, or one of `tls_cert_file` and `tls_key_file` without the other. Fo
 `client 'prom_main' configuration is invalid in domain 'shop': missing required client config key 'timeout_ms'`.
 Keys are lowercase and case-sensitive. A value can name a file
 of the client's `MOUNT`, as in `'tls_ca_file' = '{{ dev_tls }}/ca.pem'`. The rendered configuration
-must satisfy these rules before commitment, and an ingestor checks it again when opening, so the
-address it queries is the one the rules admit.
+must satisfy these rules before commitment. When Nervix prepares the ingestor's plan, it turns the
+rendered address into the checked API root the ingestor uses for its queries.
 
 #### Prometheus Client Transport
 
