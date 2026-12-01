@@ -609,6 +609,52 @@ async fn a_checkpoint_this_node_holds_is_fetched_within_the_share_its_caller_hol
     fixture.runtime.shutdown().await;
 }
 
+/// A checkpoint of another length than its descriptor names is refused before it is charged, so the
+/// fetch never asks its caller for a share that holds it.
+#[nervix_primitives::test]
+async fn a_checkpoint_of_another_length_than_its_descriptor_names_is_refused_uncharged() {
+    let fixture = fixture_with_a_pending_seed().await;
+    let placement = fixture.states[1].placement().clone();
+    let stored = fixture
+        .runtime
+        .stored_runtime_state_snapshot(&placement)
+        .assured("the native checkpoint reads")
+        .assured("the instance persisted its start");
+    let mut descriptor = fixture
+        .runtime
+        .describe_state_checkpoint(&placement, stored)
+        .await
+        .assured("a small checkpoint is described");
+    descriptor.length = 1;
+    let executor = fixture.runtime.inner.executor.clone();
+    let class = MemoryClass::RestoreMetadata;
+    let share = executor
+        .reserve_allowance(class, descriptor.length)
+        .await
+        .assured("an untouched class grants the fetch its share");
+
+    let failure = fixture
+        .runtime
+        .fetch_state_checkpoint_charged(
+            &share,
+            &local_node(),
+            &placement,
+            &descriptor,
+            StateCheckpointRead::HandoffCapture,
+        )
+        .await
+        .err()
+        .assured("the stored checkpoint is longer than its descriptor names");
+
+    assert!(
+        nervix_execution::Shortfall::beneath(&failure).is_none(),
+        "the checkpoint is refused for its length, not for room: {failure:?}"
+    );
+    drop(share);
+    assert_eq!(executor.memory(class).reserved_bytes, 0);
+    fixture.runtime.shutdown().await;
+}
+
 /// A seed this node keeps for one of its own instances is captured, like the checkpoint it becomes,
 /// within the share the instance holds for it.
 #[nervix_primitives::test]
