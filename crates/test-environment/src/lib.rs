@@ -669,12 +669,26 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
     }
 
     pub async fn start_redis(&mut self) -> io::Result<()> {
-        if !self.mark_starting("redis").await? {
+        self.start_redis_service("redis", &[]).await
+    }
+
+    /// A separate Redis instance for testing payloads above its one-MiB bulk limit.
+    pub async fn start_redis_with_small_bulk_limit(&mut self) -> io::Result<()> {
+        self.start_redis_service("redis-small-bulk-limit", &["--proto-max-bulk-len", "1mb"])
+            .await
+    }
+
+    async fn start_redis_service(
+        &mut self,
+        service: &'static str,
+        settings: &[&str],
+    ) -> io::Result<()> {
+        if !self.mark_starting(service).await? {
             return Ok(());
         }
         let tls = self.ensure_tls()?.clone();
         let container = self
-            .start_container("redis", 6379.tcp(), "Redis", || {
+            .start_container(service, 6379.tcp(), "Redis", || {
                 GenericImage::new("redis", "7")
                     .with_exposed_port(6379.tcp())
                     .with_exposed_port(6380.tcp())
@@ -691,7 +705,11 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
                         CopyTargetOptions::new("/etc/redis/certs/node-key.pem").with_mode(0o644),
                         tls.node_key_pem.clone(),
                     )
-                    .with_cmd(["redis-server", "/usr/local/etc/redis/redis.conf"])
+                    .with_cmd(
+                        ["redis-server", "/usr/local/etc/redis/redis.conf"]
+                            .into_iter()
+                            .chain(settings.iter().copied()),
+                    )
                     .with_startup_timeout(STARTUP_TIMEOUT)
             })
             .await?;
