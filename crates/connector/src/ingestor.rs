@@ -353,6 +353,23 @@ pub trait IngestorConnector: Send + Sized + 'static {
         instance_index: u64,
     ) -> IngestorResult<Self>;
 
+    /// Opens an instance from a plan prepared for it alone. A connector can move values it needs
+    /// for the life of the instance directly out of this plan.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the host opens the unit's prepared plan before admitting ingestor work"
+        )
+    )]
+    fn open_owned(
+        plan: Self::Plan,
+        host: &IngestorHost,
+        instance_index: u64,
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move { Self::open(&plan, host, instance_index).await }
+    }
+
     fn needs_resume(&mut self) -> bool {
         false
     }

@@ -3484,8 +3484,8 @@ milliseconds, or one of `tls_cert_file` and `tls_key_file` without the other. Fo
 `client 'prom_main' configuration is invalid in domain 'shop': missing required client config key 'timeout_ms'`.
 Keys are lowercase and case-sensitive. A value can name a file
 of the client's `MOUNT`, as in `'tls_ca_file' = '{{ dev_tls }}/ca.pem'`. The rendered configuration
-must satisfy these rules before commitment, and an ingestor checks it again when opening, so the
-address it queries is the one the rules admit.
+must satisfy these rules before commitment. When Nervix prepares the ingestor's plan, it turns the
+rendered address into the checked API root the ingestor uses for its queries.
 
 #### Prometheus Client Transport
 
