@@ -1036,11 +1036,13 @@ fn decides_a_broker_confirmation_window_timeout_and_retry_policy() {
         panic!("a Kafka emitter must be planned as Kafka");
     };
     assert_eq!(
-        connector.mode,
-        BrokerPublishingMode::Ack(AckConfirmation {
-            max_in_flight: nonzero!(17usize),
-            timeout: Duration::from_secs(3),
-        })
+        connector.publication,
+        BrokerPublication::Ack {
+            window: AckWindow::Parallel {
+                max: nonzero!(17u64),
+            },
+            ack_timeout: Duration::from_secs(3),
+        }
     );
 }
 

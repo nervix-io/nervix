@@ -252,6 +252,7 @@ mod ingestor_payload;
 mod ingestor_rate_limit;
 mod inherited_partitions;
 mod kafka_metadata;
+mod kafka_producers;
 mod licensing;
 mod listener_bounds;
 mod materialized_row_boundaries;
@@ -522,6 +523,7 @@ struct ScenarioWorld {
     rabbitmq_envelope_broker:
         Option<nervix_test_environment::restartable_rabbitmq::RestartableRabbitMq>,
     rabbitmq_publisher_connection: Option<String>,
+    kafka_producers: kafka_producers::KafkaProducers,
     pulsar_producers: pulsar_producers::PulsarProducers,
     mqtt_fixture_publication: Option<mqtt_fixtures::Publication>,
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
@@ -4604,6 +4606,30 @@ async fn when_nervix_server_process_is_started_with_written_option(
 ) {
     let option = ServerProcessOption::Written { option, value };
     start_server_process_without_waiting(world, ServerProcessLaunch::Direct, &[option]).await;
+}
+
+/// Starts the server process with every option of the table, each written exactly as its row gives
+/// it. The first row names the columns.
+#[given("a nervix-server process is started with these command-line options")]
+async fn given_nervix_server_process_is_started_with_these_options(
+    world: &mut ScenarioWorld,
+    #[step] step: &Step,
+) {
+    let table = step
+        .table
+        .as_ref()
+        .expect("the step lists each option with its value");
+    let mut options = Vec::with_capacity(table.rows.len());
+    for row in table.rows.iter().skip(1) {
+        let [option, value] = row.as_slice() else {
+            panic!("each row names an option and its value, got {row:?}");
+        };
+        options.push(ServerProcessOption::Written {
+            option: option.clone(),
+            value: value.clone(),
+        });
+    }
+    start_ready_server_process(world, &options).await;
 }
 
 #[when(
@@ -30353,6 +30379,28 @@ fn when_mock_kafka_broker_releases_answers(world: &mut ScenarioWorld) {
         .assured("the mock broker releases its answers");
 }
 
+#[when(expr = "mock Kafka topic {string} loses its leader")]
+fn when_mock_kafka_topic_loses_its_leader(world: &mut ScenarioWorld, topic: String) {
+    let topic = expand_placeholders(world, &topic);
+    world
+        .kafka_mock_broker
+        .as_ref()
+        .assured("the scenario starts its mock broker before a topic of it loses its leader")
+        .lose_leader(&topic)
+        .assured("the mock broker serves the topic the scenario names");
+}
+
+#[when(expr = "mock Kafka topic {string} regains its leader")]
+fn when_mock_kafka_topic_regains_its_leader(world: &mut ScenarioWorld, topic: String) {
+    let topic = expand_placeholders(world, &topic);
+    world
+        .kafka_mock_broker
+        .as_ref()
+        .assured("the scenario starts its mock broker before a topic of it regains its leader")
+        .regain_leader(&topic)
+        .assured("the mock broker serves the topic the scenario names");
+}
+
 #[given("the mock Kafka broker refuses every write")]
 fn given_mock_kafka_broker_refuses_every_write(world: &mut ScenarioWorld) {
     world
@@ -41155,6 +41203,12 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                         "scenario teardown failed: isolated RabbitMQ: {error}"
                     ));
                 }
+                let kafka_cleanup = world.kafka_producers.shutdown().await;
+                if let Some(Err(error)) = &kafka_cleanup {
+                    append_cucumber_log_line(&format!(
+                        "scenario teardown failed: isolated Kafka: {error}"
+                    ));
+                }
                 let pulsar_cleanup = world.pulsar_producers.shutdown().await;
                 if let Some(Err(error)) = &pulsar_cleanup {
                     append_cucumber_log_line(&format!(
@@ -41174,6 +41228,11 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 if let Some(cleanup) = rabbitmq_cleanup {
                     cleanup.assured(
                         "the scenario-owned RabbitMQ broker is removed after all other cleanup",
+                    );
+                }
+                if let Some(cleanup) = kafka_cleanup {
+                    cleanup.assured(
+                        "the scenario-owned Kafka broker is removed after all other cleanup",
                     );
                 }
                 if let Some(cleanup) = pulsar_cleanup {

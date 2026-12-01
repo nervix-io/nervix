@@ -1813,6 +1813,15 @@ flight, and a producer whose configuration disagrees fails to start.
 a time on each broker connection. `ACK SEQUENTIAL` has one record in flight per instance, so no
 resend reorders it. Which of these to use is the client's choice, and Nervix changes none of them.
 
+An emitter instance creates one producer and keeps it. librdkafka connects to its brokers again by
+itself, so after a broker restart or a lost connection the emitter goes on with the same producer,
+and an idempotent one keeps the producer id its broker gave it. While no broker answers, the emitter
+keeps its records under `ACK` and tries again on its `RETRY POLICY`; under `NO ACK` they wait in the
+producer for up to `delivery.timeout.ms`. librdkafka can also end an idempotent producer for good,
+for example when the broker grants it no idempotent writes or lost records it had confirmed. The
+emitter then keeps its records and reports librdkafka's fatal error on each attempt, until `STOP`
+and `START` open another producer.
+
 The producer keeps librdkafka's topic auto-creation default. A broker that permits it can create a
 missing topic during producer metadata discovery, before the first record is written. Nervix's
 consumers disable auto-creation, and `CREATE KAFKA CLIENT` refuses `allow.auto.create.topics`.
@@ -1828,9 +1837,11 @@ queue beside them, and a replacement that cannot flush fails and keeps the runni
 a record counts until its delivery report arrives, the producer always reports every record.
 `delivery.report.only.error` is reserved for Nervix and refused in the client's `CONFIG` at CREATE.
 A definitive record-specific
-rejection, such as an oversized message, follows the error arms. Once the emitter and its flush are
-done with the producer, the node destroys it on its connector control workers, never on the task
-that served the emitter. The destruction purges what the producer still holds and waits up to half a
+rejection, such as an oversized message, follows the error arms. The flush needs no thread of the
+node's: the producer's own thread makes it, so an emitter whose server does not answer holds up no
+other emitter's last records, and no ingestor. Once the emitter is done with the producer, the node
+destroys it on its connector control workers, never on the task that served the emitter. The
+destruction purges what the producer still holds and waits up to half a
 second for librdkafka to report it, so a record the flush could not send by its deadline is lost
 then. A node that cannot reserve the job that will destroy the producer when the emitter starts
 reports the emitter's transient error and starts the emitter again after its retry delay; see
