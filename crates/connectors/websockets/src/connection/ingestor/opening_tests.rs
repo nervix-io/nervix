@@ -14,6 +14,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use error_stack::FrameKind;
+use futures_util::future::join_all;
 use nervix_connector::{DeadlineElapsed, OutwardTlsPolicy};
 use nervix_primitives::{
     net::TcpListener,
@@ -188,21 +189,27 @@ async fn an_answer_an_operator_repairs_decides_an_opening_whatever_its_other_add
     });
     let _held = AbortOnDropHandle::new(held);
 
+    let mut openings = Vec::new();
     for (addresses, described) in [
         (vec![refusing, unreachable], "refused, then unreachable"),
         (vec![unreachable, refusing], "unreachable, then refused"),
         (vec![silent, refusing], "silent, then refused"),
         (vec![refusing, silent], "refused, then silent"),
     ] {
-        // The resolver keeps an answer for its time to live, so each order has its own.
-        let fixture = DnsFixture::start().await;
-        fixture.answer(addresses);
-        let mut config = endpoint(format!("ws://{SERVER_NAME}:{port}/socket"));
-        config.push(ClientConfigEntry {
-            key: "connect_timeout_ms".to_string(),
-            value: "2000".to_string(),
+        openings.push(async move {
+            // The resolver keeps an answer for its time to live, so each order has its own.
+            let fixture = DnsFixture::start().await;
+            fixture.answer(addresses);
+            let mut config = endpoint(format!("ws://{SERVER_NAME}:{port}/socket"));
+            // A silent address takes its whole share, and the refusing one needs a part of its own.
+            config.push(ClientConfigEntry {
+                key: "connect_timeout_ms".to_string(),
+                value: "6000".to_string(),
+            });
+            (described, opening_failure(&fixture, config).await)
         });
-        let failure = opening_failure(&fixture, config).await;
+    }
+    for (described, failure) in join_all(openings).await {
         assert_eq!(*failure.current_context(), setup(), "{described}");
         assert!(
             matches!(

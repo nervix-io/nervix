@@ -694,7 +694,7 @@ async fn an_unread_connections_peer_reports_what_the_client_wrote_on_every_conne
 /// Opens one connection to the ending peer at `address`, with the driver's outcome of its upgrade.
 async fn open_to_ending_peer(
     address: SocketAddr,
-) -> Result<WebSocketStream<TcpStream>, WebsocketError> {
+) -> Result<WebSocketStream<TcpStream>, Box<WebsocketError>> {
     let stream = TcpStream::connect(address)
         .await
         .assured("the client reaches the listening fixture");
@@ -703,7 +703,7 @@ async fn open_to_ending_peer(
         .assured("the bound fixture publishes a WebSocket endpoint");
     match tokio_tungstenite::client_async(request, stream).await {
         Ok((socket, _response)) => Ok(socket),
-        Err(error) => Err(error),
+        Err(error) => Err(Box::new(error)),
     }
 }
 
@@ -719,8 +719,11 @@ async fn an_ending_peer_refuses_every_upgrade_until_it_lets_the_client_in() {
             ScriptedEnding::RefuseUpgrade(StatusCode::FORBIDDEN),
         );
         for _ in 0..2 {
-            let refused = open_to_ending_peer(address).await;
-            let Err(WebsocketError::Http(response)) = refused else {
+            let refused = open_to_ending_peer(address)
+                .await
+                .err()
+                .assured("the fixture accepts no upgrade yet");
+            let WebsocketError::Http(response) = *refused else {
                 panic!("the fixture answers the upgrade with its status, not {refused:?}");
             };
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
