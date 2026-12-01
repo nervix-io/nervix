@@ -23,13 +23,12 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE SCHEMA event (event_id STRING);
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-lifecycle-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT first_api CONFIG {
         'endpoint' = '{{http_receiver.first}}', 'timeout_ms' = 60000
       };
@@ -40,7 +39,7 @@ Feature: HTTP REQUEST emitter lifecycle
         ATTACHED
         TO first_api METHOD 'POST' PATH concat('/first/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-lifecycle-{{test_id}}.example.com" path "/events"
@@ -102,13 +101,12 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE SCHEMA event (event_id STRING);
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-drain-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT first_api CONFIG {
         'endpoint' = '{{http_receiver.first}}', 'timeout_ms' = 60000
       };
@@ -119,7 +117,7 @@ Feature: HTTP REQUEST emitter lifecycle
         ATTACHED
         TO first_api METHOD 'POST' PATH concat('/first/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-drain-{{test_id}}.example.com" path "/events"
@@ -180,16 +178,15 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE SCHEMA optional_body (id STRING OPTIONAL);
       CREATE WIRE JSON SCHEMA optional_wire MODE STRICT (id string OPTIONAL);
       CREATE WIRE JSON CODEC optional_codec FROM WIRE SCHEMA optional_wire TO SCHEMA optional_body;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
-      CREATE RELAY spare SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY spare SCHEMA event UNPARAMETRIZED;
       CREATE SCHEMA rejected (attempted_id STRING OPTIONAL);
-      CREATE RELAY rejected_requests SCHEMA rejected UNBRANCHED;
+      CREATE RELAY rejected_requests SCHEMA rejected UNPARAMETRIZED;
       CREATE VHOST edge http-body-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api_client CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -198,17 +195,17 @@ Feature: HTTP REQUEST emitter lifecycle
         TO api_client METHOD 'POST' PATH '/coded'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING required_codec
         INHERIT id INVOKE write_header('X-Mode', 'coded')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER set_body FROM spare
         TO api_client METHOD 'POST' PATH '/set'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING required_codec
         SET id = input.id
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER scoped FROM spare
         TO api_client METHOD 'POST' PATH '/scoped'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING optional_codec
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET attempted_id = partial_output.id
         ON GENERAL ERROR LOG;
       START;
@@ -272,7 +269,7 @@ Feature: HTTP REQUEST emitter lifecycle
         TO api_client METHOD 'GET' PATH '/refused'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING required_codec
         INHERIT id
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then client "owner" transaction id is saved as placeholder "refused_request_transaction"
     When client "owner" attempts to commit its transaction
@@ -289,7 +286,7 @@ Feature: HTTP REQUEST emitter lifecycle
         ATTACHED
         TO api_client METHOD 'DELETE' PATH '/refused'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING required_codec
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then client "owner" transaction id is saved as placeholder "refused_construction_transaction"
     When client "owner" attempts to commit its transaction
@@ -319,7 +316,7 @@ Feature: HTTP REQUEST emitter lifecycle
         TO api_client METHOD 'DELETE' PATH '/empty'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING optional_codec
         INVOKE write_header('X-Mode', 'replacement')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then client "owner" transaction id is saved as placeholder "transaction_id"
     When client "owner" executes these Plexus commands
@@ -373,14 +370,13 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE SCHEMA event (id STRING);
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
-      CREATE RELAY backup SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY backup SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-impact-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT first_api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -390,8 +386,7 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO first_api METHOD 'POST' PATH '/first'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -483,7 +478,7 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE SCHEMA event (id STRING);
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -492,8 +487,7 @@ Feature: HTTP REQUEST emitter lifecycle
           OFFSET BY CONSUMER GROUP 'http_recovery_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api_client CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 3000
       };
@@ -501,7 +495,7 @@ Feature: HTTP REQUEST emitter lifecycle
         ATTACHED
         TO api_client METHOD 'POST' PATH concat('/events/', input.id)
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then Kafka consumer group "http_recovery_group_{{test_id}}" eventually has 1 consumers
@@ -547,13 +541,12 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE SCHEMA event (id STRING);
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-shutdown-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api_client CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -561,8 +554,7 @@ Feature: HTTP REQUEST emitter lifecycle
         ATTACHED
         TO api_client METHOD 'POST' PATH concat('/events/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-shutdown-{{test_id}}.example.com" path "/events"
@@ -603,7 +595,7 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE SCHEMA event (id STRING);
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -612,8 +604,7 @@ Feature: HTTP REQUEST emitter lifecycle
           OFFSET BY CONSUMER GROUP 'http_stop_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT first_api CONFIG {
         'endpoint' = '{{http_receiver.first}}', 'timeout_ms' = 60000
       };
@@ -624,7 +615,7 @@ Feature: HTTP REQUEST emitter lifecycle
         ATTACHED
         TO first_api METHOD 'POST' PATH concat('/first/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then Kafka consumer group "http_stop_group_{{test_id}}" eventually has 1 consumers

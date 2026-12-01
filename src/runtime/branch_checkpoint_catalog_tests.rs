@@ -298,7 +298,7 @@ fn a_page_interleaves_removals_and_revisions_in_the_order_they_happened() {
 }
 
 #[test]
-fn unbranched_work_is_catalogued_under_the_absent_branch() {
+fn unparametrized_work_is_catalogued_under_the_absent_branch() {
     let catalog = BranchCheckpointCatalog::with_epoch(EPOCH);
     let _entry = catalog.register(None, state(), 3);
 

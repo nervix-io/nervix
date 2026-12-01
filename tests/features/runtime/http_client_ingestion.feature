@@ -15,14 +15,14 @@ Feature: HTTP client ingestion
       CREATE SCHEMA routed_event ( user_id I64, city STRING OPTIONAL );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA routed_event UNBRANCHED;
+      CREATE RELAY events SCHEMA routed_event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL SET city = read_header('x-city') UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL SET city = read_header('x-city') UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -53,14 +53,14 @@ Feature: HTTP client ingestion
       CREATE SCHEMA routed_event ( user_id I64, city STRING OPTIONAL );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA routed_event UNBRANCHED;
+      CREATE RELAY events SCHEMA routed_event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL SET city = read_header('x-city') UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL SET city = read_header('x-city') UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -95,7 +95,7 @@ Feature: HTTP client ingestion
       CREATE SCHEMA routed_event ( user_id I64, status U16 OPTIONAL, polled_at DATETIME OPTIONAL );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA routed_event UNBRANCHED;
+      CREATE RELAY events SCHEMA routed_event UNPARAMETRIZED;
       """
     When these Plexus statements fail with "missing required client config key 'timeout_ms'"
       """
@@ -110,8 +110,8 @@ Feature: HTTP client ingestion
         METHOD 'GET' HEADERS { 'accept' = 'application/json' }
         MAX BODY SIZE 1MiB EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO events INHERIT ALL
-        SET status = metadata.status, polled_at = metadata.polled_at UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        SET status = metadata.status, polled_at = metadata.polled_at UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       SHOW CREATE INGESTOR polled;
@@ -141,7 +141,7 @@ Feature: HTTP client ingestion
       CREATE HTTP REQUEST EMITTER batched FROM events TO source
         METHOD 'POST' PATH '/events' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         WITHOUT BODY BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -165,7 +165,7 @@ Feature: HTTP client ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA user_id_branch (user_id I64);
       CREATE PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
       CREATE HTTP CLIENT http_main CONFIG {
         'endpoint' = '{{mock_http_dns_addr}}/http/{{test_id}}',
         'timeout_ms' = 5000
@@ -176,10 +176,9 @@ Feature: HTTP client ingestion
       FILTER WHERE payload.bytes > (0 AS U64)
       TO notifications
       INHERIT ALL
-      BRANCHED BY by_http_notifications
+      PARAMETRIZED BY by_http_notifications
       SET user_id = message.user_id
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -216,7 +215,7 @@ Feature: HTTP client ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE HTTP CLIENT http_main
         CONFIG {
           'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
@@ -227,10 +226,9 @@ Feature: HTTP client ingestion
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -269,7 +267,7 @@ Feature: HTTP client ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_http_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE HTTP CLIENT http_main
         CONFIG {
           'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
@@ -280,10 +278,9 @@ Feature: HTTP client ingestion
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -326,14 +323,14 @@ Feature: HTTP client ingestion
       CREATE SCHEMA event (user_id I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -379,7 +376,7 @@ Feature: HTTP client ingestion
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
@@ -389,7 +386,7 @@ Feature: HTTP client ingestion
       CREATE HTTP REQUEST INGESTOR polled FROM source
         METHOD 'POST' HEADERS { 'accept' = 'application/json', 'X-Tenant' = 'north' } EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -420,7 +417,7 @@ Feature: HTTP client ingestion
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
@@ -429,7 +426,7 @@ Feature: HTTP client ingestion
       """
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' MAX BODY SIZE 8B EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -463,7 +460,7 @@ Feature: HTTP client ingestion
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
@@ -473,7 +470,7 @@ Feature: HTTP client ingestion
       CREATE HTTP REQUEST INGESTOR polled FROM source
         METHOD 'GET' HEADERS { 'x-revision' = 'first' } EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -515,7 +512,7 @@ Feature: HTTP client ingestion
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000,
         'secret.api_token' = 'Bearer fixture-token'
@@ -527,7 +524,7 @@ Feature: HTTP client ingestion
         METHOD 'GET'
         HEADERS { 'accept' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       SHOW CREATE INGESTOR polled;
@@ -601,7 +598,7 @@ Feature: HTTP client ingestion
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = 'http://polling.nervix.test/poll', 'timeout_ms' = 5000,
         'secret.api_token' = 'Bearer fixture-token',
@@ -613,14 +610,14 @@ Feature: HTTP client ingestion
       CREATE HTTP REQUEST INGESTOR polled FROM source
         METHOD 'GET' HEADERS { <headers> } EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements are executed on the leader node
       """
       CREATE HTTP REQUEST INGESTOR polled FROM source
         METHOD 'GET' HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' } EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -648,7 +645,7 @@ Feature: HTTP client ingestion
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = 'http://polling.nervix.test/poll', 'timeout_ms' = 5000
       };
@@ -657,14 +654,14 @@ Feature: HTTP client ingestion
       """
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD '<method>' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error message contains "method is not a supported HTTP token" exactly once
     When these Plexus statements are executed on the leader node
       """
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "ingestor 'polled' in domain '{{domain}}' cannot use its METHOD: method is not a supported HTTP token"
       """
@@ -699,14 +696,14 @@ Feature: HTTP client ingestion
       CREATE SCHEMA polled_event ( user_id I64, polled_at DATETIME OPTIONAL );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA polled_event UNBRANCHED;
+      CREATE RELAY events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 3s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL SET polled_at = metadata.polled_at UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL SET polled_at = metadata.polled_at UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -739,14 +736,14 @@ Feature: HTTP client ingestion
       CREATE SCHEMA polled_event ( user_id I64, polled_at DATETIME OPTIONAL );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA polled_event UNBRANCHED;
+      CREATE RELAY events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 3s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL SET polled_at = metadata.polled_at UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL SET polled_at = metadata.polled_at UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """

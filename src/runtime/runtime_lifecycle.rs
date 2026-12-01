@@ -18,13 +18,13 @@ struct StoppingTask {
     task: JoinHandle<()>,
 }
 
-/// How a stop of every domain execution on this node ends their branched routes.
+/// How a stop of every domain execution on this node ends their parametrized routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum ExecutionsStop {
     /// The save of what the node holds: each domain's routes end as that domain's stop asks, so a
     /// planned stop finishes the delivery of every branch.
     Save,
-    /// Terminal teardown of the executions no save stopped: every branched route ends at once, as
+    /// Terminal teardown of the executions no save stopped: every parametrized route ends at once, as
     /// an enforced stop ends it. The save already let the work in motion finish, and what a peer
     /// still holds back here is what terminal teardown cuts, so the node never waits for a peer
     /// that is itself stopping.
@@ -153,7 +153,7 @@ impl Runtime {
                 );
             }
         }
-        let branch_instance_expiration_scan_interval = settings.data_plane.branch_expiration_scan();
+        let branch_expiration_scan_interval = settings.data_plane.branch_expiration_scan();
         let domain_drain_timeout = nervix_models::DomainDrainTimeout::DEFAULT;
         let entity_gate_deadline =
             <nervix_models::EntityGateDeadline as nervix_models::SettingDefinition>::default_value(
@@ -268,7 +268,7 @@ impl Runtime {
                 })
                 .change_context(RuntimePersistenceError::ConfigureWasmEngine)?,
                 guest_wasm_state_resets: PendingGuestWasmStateResets::default(),
-                branch_instance_expiration_scan_interval,
+                branch_expiration_scan_interval,
                 state_store,
                 snapshot_staging: SnapshotStaging::new(
                     temp_dir.join("snapshot-staging"),
@@ -941,7 +941,7 @@ impl Runtime {
 
     /// Stops `execution` and waits for its tasks. Every emitter task the stop ends finishes its
     /// emitter by `emitter_finish_deadline`, which it learns before the shutdown is signalled, and
-    /// every branched route of a reingestor ends as the domain's stop asks.
+    /// every parametrized route of a reingestor ends as the domain's stop asks.
     pub(in crate::runtime) async fn stop_domain_execution(
         &self,
         domain: &DomainName,
@@ -958,7 +958,7 @@ impl Runtime {
         .await;
     }
 
-    /// Stops `execution` as [`Self::stop_domain_execution`] does, with every branched route of a
+    /// Stops `execution` as [`Self::stop_domain_execution`] does, with every parametrized route of a
     /// reingestor ending as `route_stop` asks.
     async fn stop_domain_execution_ending_routes(
         &self,
@@ -1108,13 +1108,13 @@ impl Runtime {
         }
         // A reingestor's routes have no grace of their own: each finishes the delivery of every
         // branch, or ends them at once when the stop is enforced.
-        for (identifier, runtimes) in execution.branched_entrypoints {
+        for (identifier, runtimes) in execution.parametrized_entrypoints {
             for runtime in runtimes {
                 runtime.stop(route_stop).await;
                 info!(
                     domain = domain.as_str(),
                     entrypoint = identifier.as_str(),
-                    "stopped branched entrypoint runtime"
+                    "stopped parametrized entrypoint runtime"
                 );
             }
         }
@@ -1143,7 +1143,7 @@ impl Runtime {
         }
     }
 
-    /// Stops every unit of `domain`'s ingestors on this node, each unit's branched routes as
+    /// Stops every unit of `domain`'s ingestors on this node, each unit's parametrized routes as
     /// `route_stop` asks.
     pub(in crate::runtime) async fn stop_domain_ingestors(
         &self,
@@ -1181,7 +1181,7 @@ impl Runtime {
     /// Stops every domain execution this node still runs: it ends the client ingestor endpoints,
     /// stops each domain's ingestors and then each execution, whose emitters finish by
     /// `emitter_finish_deadline` and whose placements write their final checkpoints. Their
-    /// branched routes end as `stop` says.
+    /// parametrized routes end as `stop` says.
     pub(in crate::runtime) async fn stop_domain_executions(
         &self,
         emitter_finish_deadline: Instant,

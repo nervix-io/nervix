@@ -478,12 +478,11 @@ for clock progress, 50ms for backups, and a 30s restore conversion wait retried 
 `--control-plane-runtime-state-retry-interval` keeps runtime admission, installation and node
 capability publication retries at 500ms by default, independently of the Raft heartbeat. A node
 may tune that retry without changing the cluster's consensus prerequisite.
-Startup voter observation lasts twenty gossip rounds. Completion probes use one Raft heartbeat,
-authority reassignment retries four fifths of a heartbeat, cordon release keeps four heartbeats,
-and shutdown leader observation uses one tenth of a heartbeat. `--task-grace-period` controls
-cooperative listener and background-task stop grace, two seconds by default. `--shutdown-timeout`
-bounds only the moves of a stopping node's work to other nodes, ten minutes by default, counted
-from the end of its save, which has no limit of its own; [Shutdown And
+Completion probes use one Raft heartbeat, authority reassignment retries four fifths of a heartbeat,
+cordon release keeps four heartbeats, and shutdown leader observation uses one tenth of a heartbeat.
+`--task-grace-period` controls cooperative listener and background-task stop grace, two seconds by
+default. `--shutdown-timeout` bounds only the moves of a stopping node's work to other nodes, ten
+minutes by default, counted from the end of its save, which has no limit of its own; [Shutdown And
 Recovery](shutdown.md#the-shutdown-timeout) describes both.
 
 The complete parameter record stays allocation-free and `Copy`. Its validated parameter projection stores
@@ -706,6 +705,15 @@ cannot act as the leader, and the client repeats the statement there or on the n
 repeat asks the licensing service again. The service may have issued a decision the cluster never
 stored; the repeat reports the decision the cluster holds, and the next one the service issues
 supersedes both.
+
+A node that has just become the leader may not have applied yet what its predecessors committed.
+Before a licensing operation reads the state it decides from, the leader applies all of it. A
+statement its client repeats there, or a pending one the leader resumes, therefore finds what it
+already changed and completes once, and an automatic refresh asks for nothing its predecessor
+already stored. The wait is normally a few milliseconds and has no limit of its own. It ends once
+the leader caught up, once it no longer leads, and when the node stops. A leader that stops leading
+first answers that it cannot act as the leader. A client that cancels the statement or disconnects
+does not end the wait, as it does not end a request to the licensing service.
 
 ```plexus
 ROTATE LICENSE CLUSTER KEY;
@@ -1039,9 +1047,8 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-ingest-group-max-rows` | 1024 | Decoded rows that close an ingest group |
 | `--runtime-ingest-group-idle-flush` | 5ms | Idle deadline of a partial ingest group |
 | `--runtime-unacknowledged-poll-batch` | 1 | Messages requested per unacknowledged broker poll |
-| `--runtime-ingestor-error-retry` | 100ms | Delay after a transient ingestor error |
-| `--runtime-reconnect-initial` | 250ms | Initial reconnect delay for host-owned retry |
-| `--runtime-reconnect-max` | 30s | Maximum reconnect delay for host-owned retry |
+| `--runtime-reconnect-initial` | 250ms | First wait of host-owned retry: of an ingestor whose mode declares no `RETRY POLICY`, on its [retry cadence](ingestors.md#retry-cadence) |
+| `--runtime-reconnect-max` | 30s | Longest wait of host-owned retry, at least the first |
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
 | `--runtime-replication-poll` | 1s | Cadence of state replication polls |
 | `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
@@ -1501,7 +1508,7 @@ not alter a graph's stored execution contract. Each flag has an environment twin
 | `--wasm-memory-guard-bytes` | 32 MiB on 64-bit hosts; 64 KiB on 32-bit hosts | unmapped guard region on each side of every guest memory; compiled guest code skips the bounds check of an access whose static offset falls inside it |
 | `--wasm-memory-growth-reservation-bytes` | 2 GiB on 64-bit hosts; 1 MiB on 32-bit hosts | extra address space a guest memory reserves to grow into when it is larger than its reservation or moves to grow past it |
 | `--udf-watchdog` | 5 s | positive; each call of a compiled Roto UDF that returns later fails its whole batch |
-| `--connector-retry-multiplier` | 2 | positive multiplier applied between reconnect attempts |
+| `--connector-retry-multiplier` | 2 | positive multiplier applied to the wait of a retry cadence after each failure |
 | `--connector-retry-jitter-percent` | 0 | 0 through 100 percent added to the next multiplied delay, within the declared cap |
 | `--kafka-domain-assignment-retry` | 100 ms | positive retry cadence while a domain-offset assignment is unavailable |
 | `--partition-topology-poll-interval` | 1 s | positive Pulsar partition inspection and topology observer reconciliation cadence; Kafka inspection follows `--control-plane-kafka-partition-watch-interval` |
@@ -1921,7 +1928,7 @@ three-node cluster with such a setting, through the harness step that names a se
 node, before restarting it with a valid one. Converting and validating the options takes no lock
 and adds no lifecycle path, so the deadlock detector has nothing of it to observe.
 
-The relay-capability scenarios preserve both concrete branches, exactly-once output and confirmed
+The relay-capability scenarios preserve both branches, exactly-once output and confirmed
 acknowledgements across raised and lowered receive bounds. The oversized-row case observes both
 branch refusals before submitting its fitting batch. A producer's first negative acknowledgement
 does not establish that every branch buffer has flushed. Controlled examples stagger the branch

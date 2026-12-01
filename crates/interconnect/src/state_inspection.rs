@@ -184,11 +184,11 @@ pub struct ProcessorStatePageDescriptor {
     pub sections: Vec<ProcessorStateSectionTransfer>,
 }
 
-/// Consecutive returned rows of one section and one concrete branch, or of the unbranched state.
+/// Consecutive returned rows of one section and one branch, or of the unparametrized state.
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub struct ProcessorStateRunTransfer {
     pub section: ProcessorStateSection,
-    /// The branch key's typed fields; absent for unbranched state.
+    /// The branch key's typed fields; absent for unparametrized state.
     pub branch: nervix_models::RemoteBranchKey,
     pub rows: u64,
 }
@@ -317,7 +317,7 @@ mod tests {
                 } else {
                     match arbitrary.entropy().byte() % 3 {
                         0 => StateInspectionBranchSelection::All,
-                        1 => StateInspectionBranchSelection::Unbranched,
+                        1 => StateInspectionBranchSelection::Unparametrized,
                         _ => StateInspectionBranchSelection::Branch(branch),
                     }
                 };
@@ -470,7 +470,7 @@ mod tests {
                     })),
                     selection: match arbitrary.entropy().byte() % 3 {
                         0 => StateInspectionBranchSelection::All,
-                        1 => StateInspectionBranchSelection::Unbranched,
+                        1 => StateInspectionBranchSelection::Unparametrized,
                         _ => StateInspectionBranchSelection::Branch(branch),
                     },
                     after: arbitrary

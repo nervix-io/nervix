@@ -28,21 +28,19 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON SCHEMA event_body_wire MODE STRICT (event_id string, payload string);
       CREATE WIRE JSON CODEC event_body_codec FROM WIRE SCHEMA event_body_wire TO SCHEMA outbound_event;
-      CREATE RELAY first_events SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY later_events SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY first_events SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY later_events SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT first_ingress ON edge PATH '/first';
       CREATE HTTP ENDPOINT later_ingress ON edge PATH '/later';
       CREATE HTTP ENDPOINT INGESTOR first_ingestor
         FROM first_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO first_events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO first_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR later_ingestor
         FROM later_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO later_events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO later_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -55,7 +53,6 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         INHERIT ALL
         INVOKE write_header('X-Attempt-Key', uuid_v4())
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -123,21 +120,20 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -186,21 +182,20 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -250,21 +245,20 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 15s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -323,21 +317,20 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 300ms MAX 600ms WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -382,7 +375,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -393,9 +386,8 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         ON QUIESCE SUSPEND DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
@@ -406,7 +398,6 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 2s WITHOUT BODY
         INVOKE write_header('X-Attempt-Key', uuid_v4())
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -480,22 +471,20 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         state_prefix STRING,
         attempted_payload STRING OPTIONAL
       );
-      CREATE RELAY routes SCHEMA route UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY routes SCHEMA route UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT routes_ingress ON edge PATH '/routes';
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR routes_ingestor
         FROM routes_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routes_codec
-        TO routes INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO routes INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -510,7 +499,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         SET payload = upper(input.payload)
         INVOKE write_header('X-Tenant', input.tenant)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               tenant = input.tenant,
               error_code = error.class,
@@ -588,8 +577,8 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
       CREATE SCHEMA rejected_request (event_id STRING, error_message STRING);
-      CREATE RELAY outgoing SCHEMA outbound_event BRANCHED BY by_tenant;
-      CREATE RELAY rejected_requests SCHEMA rejected_request BRANCHED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA outbound_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY rejected_requests SCHEMA rejected_request PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -597,10 +586,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -612,7 +600,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               error_message = error.message
         ON GENERAL ERROR LOG;
@@ -676,15 +664,14 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TIMESTAMP NOW
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = <timeout_ms>
       };
@@ -692,8 +679,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         TO api METHOD 'POST' PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF <backoff> MAX <max> WITHOUT BODY
         INVOKE write_header('X-Domain-Year', format_datetime('%Y', now()))
-        FLUSH EACH 300s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 300s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 100.0;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -742,14 +728,13 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON SCHEMA event_body_wire MODE STRICT (event_id string, payload string);
       CREATE WIRE JSON CODEC event_body_codec FROM WIRE SCHEMA event_body_wire TO SCHEMA outbound_event;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -762,7 +747,6 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         INHERIT ALL
         INVOKE write_header('Idempotency-Key', input.event_id)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

@@ -58,7 +58,7 @@ public final class RecoveryTests {
             completed(watching, "DELETE SUBSCRIPTION " + name + ";");
             String doomed = cluster.unique("doomed");
             String ended = cluster.unique("ended");
-            completed(administration, "CREATE RELAY " + doomed + " SCHEMA suite_row BRANCHED BY by_tenant;");
+            completed(administration, "CREATE RELAY " + doomed + " SCHEMA suite_row PARAMETRIZED BY by_tenant;");
             completed(watching, "CREATE SUBSCRIPTION " + ended + " TO " + doomed + ";");
             relay.cut();
             try (var cancel = deadline(); var event = watching.nextEvent(cancel)) {
@@ -276,8 +276,8 @@ public final class RecoveryTests {
             + "RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND";
         try (var session = cluster.connect()) {
             completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " " + body.formatted("60s")
-                + " TIMESTAMP NOW TO typed_rows INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant "
-                + "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;");
+                + " TIMESTAMP NOW TO typed_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
+                + "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
             try (var producer = cluster.producer(session, ingestor); var consumer = cluster.consumer(session);
                     var schema = producer.schema(); var batch = build(schema, 1101); var cancel = deadline();
                     var workers = Executors.newSingleThreadExecutor()) {
@@ -316,7 +316,7 @@ public final class RecoveryTests {
         String relayName = cluster.unique("admitted");
         try (var administration = cluster.connect(); var relay = new Relay(cluster.leader);
                 var executing = cluster.connect(relay.uri(), cluster.domain);
-                var execution = executing.prepare("CREATE RELAY " + relayName + " SCHEMA suite_row BRANCHED BY by_tenant;", null);
+                var execution = executing.prepare("CREATE RELAY " + relayName + " SCHEMA suite_row PARAMETRIZED BY by_tenant;", null);
                 var cancellation = new Nervix.Cancel(); var workers = Executors.newSingleThreadExecutor()) {
             relay.pauseReplies();
             try {

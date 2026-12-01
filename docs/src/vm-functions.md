@@ -89,9 +89,9 @@ Registry validation refuses an undeclared bound through the same `WindowCollecti
 
 Registry planning converts the validated scheduled Models into typed processor specifications.
 Before a node revision is installed, runtime plan binding lowers every processor expression against
-the installed schemas, branch declarations, lookups and UDF catalog. The complete map of bound
-processor plans is published with the domain routing snapshot. Processor supervisors and concrete
-branch tasks consume those plans and never read the active graph or a semantic Model.
+the installed schemas, parametrizations, lookups and UDF catalog. The complete map of bound
+processor plans is published with the domain routing snapshot. Processor supervisors and branch
+tasks consume those plans and never read the active graph or a semantic Model.
 
 ## The Expression Pipeline
 
@@ -125,7 +125,7 @@ lowering fixes the scopes a bare field name reads and writes:
 | `lower_transforming_route` | Transforming routes, which begin empty and may `INHERIT` | read and write `output` |
 | `lower_set_only_route` | Set-only constructions, such as a set-only processor route or a materialized-state `DEFAULT` | write `output` only |
 | `lower_generated_route` | Generator routes | read `generated`, write `output` |
-| `lower_branch_construction` | `BRANCHED BY ... SET` | read and write `branch` |
+| `lower_branch_construction` | `PARAMETRIZED BY ... SET` | read and write `branch` |
 | `lower_finalized_output_filter` | A route `WHERE` over finalized output | read `output` only |
 | `lower_route_construction` | A construction under a scope policy its caller chooses, such as a correlator route, an emitter `VALUES` mapping, or an error record | set by the caller |
 | `lower_expression` | One standalone expression, such as a subscription `WHERE` | set by the caller |
@@ -380,15 +380,15 @@ revision and its publication.
 
 | Program | Compiled for execution |
 | --- | --- |
-| Routes of junctions, deduplicators, reorderers, inferencers, correlators, window processors and WASM processors, and processor `FROM ... WHERE` and `FILTER WHERE` | Once when the installed typed processor revision is bound, before its domain routing snapshot is published. Every concrete branch shares the plan's programs and prepared artifacts. A valid route that needs no VM program records that prepared absence and uses direct Arrow projection. |
-| `DEDUPLICATE ON`, reorderer `BY`, and `CORRELATE WHERE` | Once when the installed typed processor revision is bound, then shared by every concrete branch |
-| Ingestor `FILTER WHERE`, routes, and `BRANCHED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound when the ingestor starts, before its connector opens. Each ingestor unit binds its programs once; that unit's ingest groups share the bound programs. |
-| Reingestor `FROM ... WHERE`, `FILTER WHERE`, routes, and `BRANCHED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound for each input relay before that input's task starts |
+| Routes of junctions, deduplicators, reorderers, inferencers, correlators, window processors and WASM processors, and processor `FROM ... WHERE` and `FILTER WHERE` | Once when the installed typed processor revision is bound, before its domain routing snapshot is published. Every branch shares the plan's programs and prepared artifacts. A valid route that needs no VM program records that prepared absence and uses direct Arrow projection. |
+| `DEDUPLICATE ON`, reorderer `BY`, and `CORRELATE WHERE` | Once when the installed typed processor revision is bound, then shared by every branch |
+| Ingestor `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound when the ingestor starts, before its connector opens. Each ingestor unit binds its programs once; that unit's ingest groups share the bound programs. |
+| Reingestor `FROM ... WHERE`, `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound for each input relay before that input's task starts |
 | Emitter `FROM ... WHERE`, routes, computed envelope values, HTTP request fields, SQS `FIFO GROUP`, `VALUES`, and OpenTelemetry mappings | Lowered once into the domain's typed emitter execution plans, then bound against installed schemas and UDFs when the task starts or swaps. Reconnects reuse the bound programs. |
-| Window aggregate argument and output programs, inferencer `INPUTS`, and inferencer output routes | Once when the installed typed processor revision is bound, then shared by every concrete branch |
-| Generator routes | Lowered into typed ordered route plans from the committed schedule, then compiled once when the domain's execution is built or the generator is swapped; each concrete branch task retains those compiled programs and the exact materialized source branch. |
+| Window aggregate argument and output programs, inferencer `INPUTS`, and inferencer output routes | Once when the installed typed processor revision is bound, then shared by every branch |
+| Generator routes | Lowered into typed ordered route plans from the committed schedule, then compiled once when the domain's execution is built or the generator is swapped; each branch task retains those compiled programs and the exact materialized source branch. |
 | Materialized-state `DEFAULT` | Compiled and executed in one step when the default binds |
-| `ON MESSAGE ERROR SEND TO ... SET` | The registry lowers the ordered assignments before installation. The domain execution or its replacement binds the lowered program once. It reads the original eligible input, the exact captured state, the optional partial output and structured error fields for each failed record. A route update installs a new prepared program; delivery never compiles one. |
+| The `WHERE` and the `SEND TO ... SET` of an `ON ... ERROR` arm | The registry lowers the condition and the ordered assignments before installation. The domain execution or its replacement binds each lowered program once. It reads the original eligible input, the exact captured state, the optional partial output and structured error fields for each failed record. A change of the arms installs new prepared programs; handling an error never compiles one. |
 | Subscription `WHERE` | When the subscription is created |
 
 Emitter `KEY` programs and branch-dependent SQS `FIFO GROUP` programs bind separately for each
@@ -496,7 +496,7 @@ All paths are relative to the repository root.
 | `crates/nervix-roto/src/lib.rs` | The UDF injector and its watchdog |
 | `src/registry/validation/` | Apply-time compilation, including `window_route.rs` and the sketch budget in `processor/sketch.rs` |
 | `src/registry/entrypoint_plan.rs` | Lowering ingestor and reingestor filters, routes, and branch constructions before a node binds them |
-| `src/registry/message_error_plan.rs` | Resolving the schemas, branch contracts and flush policies of DLQ routes and lowering their ordered assignments from scheduled Models |
+| `src/registry/message_error_plan.rs` | Resolving the scopes error arms read and the schemas, branch contracts and flush policies of what they send, and lowering their conditions and ordered assignments from scheduled Models |
 | `src/runtime/entrypoint_routes.rs` | Binding lowered ingestor and reingestor programs to a node's schemas, state, lookups, and UDFs |
 | `src/runtime/message_error_plan.rs` | Binding each error-route VM program once to installed relay services and node-local capabilities |
 | `src/runtime/vm_compile.rs` | Runtime compilation and message-error sites |
@@ -526,8 +526,8 @@ group's input rows before its argument columns, keeping each archived Arrow sect
 rows' identities fit one identity record. A section whose sealing fails stages nothing and leaves
 the checkpoint as it was, so a restore the node refused only for room seals the same section again.
 
-Retained input keys may repeat, and argument rows are unbranched. The relay restore boundary
-applies one-record-per-concrete-branch validation after this shared decoder; that relay invariant
+Retained input keys may repeat, and argument rows are unparametrized. The relay restore boundary
+applies one-record-per-branch validation after this shared decoder; that relay invariant
 does not restrict retained window rows. A relay's restored row views stay within its 8 MiB metadata
 ceiling, while a branch reopening its window charges the row views of every retained row to the
 independent `state_read` memory class, whose capacity equals the relay pool's, so a window retaining more rows than that ceiling reopens after a restart or a
@@ -575,7 +575,7 @@ field.
    - **Errors.** It returns bitmaps of the rows whose bounds are invalid. The runtime builds a
      `SideError` with `InvalidClampBounds` only for the set bits of those bitmaps, so a clean batch
      allocates no error at all.
-7. **Report.** A failed row reaches the route's `ON MESSAGE ERROR` policy. Its error has the code
+7. **Report.** A failed row is offered to the route's error arms. Its error has the code
    `evaluation`, the kind `invalid_argument`, the operation `set`, and the operation index `0`. The
    runtime built its field set when it compiled the route: the assigned field and every field the
    expression reads, sorted as `input.budget_ms`, `input.latency_ms`, and `output.bounded`.
@@ -1287,7 +1287,7 @@ exposing accumulator values or sketch contents.
 
 ### Branch Ownership And Accumulation
 
-A window and every accumulator in it are fields of the live window of exactly one concrete branch.
+A window and every accumulator in it are fields of the live window of exactly one branch.
 Only that branch's task changes them, through `&mut self`, without a lock. What leaves the task is
 an immutable publication. See [Window and WASM
 state](./data-plane-concurrency.md#window-and-wasm-state).
@@ -1437,7 +1437,7 @@ When the processor is applied, `processor/sketch.rs` requires these declarations
 
 - `MAX STATE SIZE`
 - duration `WIDTH` and `STEP`
-- for a branched window, a branch that declares `MAX INSTANCES`
+- for a parametrized window, `MAX BRANCHES` on its parametrizer
 
 It rejects a route when `1024 + reservations * (maximum panes + 1)` bytes exceed that size. The
 extra pane is the merged sketch built at emission.
@@ -1451,8 +1451,8 @@ At run time, `check_admission` charges a branch before any state changes. The ch
 - the branch key
 - every sketch in every active pane, plus the merged sketch
 
-A run that does not fit is retried one row at a time. A single row that still does not fit is
-refused through the node's message-error policy, which logs it and leaves it unacknowledged. More
+A run that does not fit is retried one row at a time. A single row that still does not fit belongs
+to no route: it is reported as `LOG` reports an error and left unacknowledged. More
 active panes than the maximum is refused the same way. Restoring a snapshot passes the same check.
 Only a window that declares `MAX STATE SIZE` is charged, and every sketch window must declare it.
 Histogram buckets are not charged, as the reference
@@ -1707,10 +1707,10 @@ The complete user-facing limits are in [Limits](./filter-map-functions.md#limits
 
 - Validation compiles to reject invalid statements, while installation compiles the programs
   selected by the typed revision against local schemas and capabilities.
-- Branched processor routes compile before publication and share their prepared patterns and
-  sets across concrete branch tasks of the same installed node revision.
-- A message-error route binds once per installed revision; each failed record executes that bound
-  program with its captured inputs.
+- Parametrized processor routes compile before publication and share their prepared patterns and
+  sets across branch tasks of the same installed node revision.
+- The programs of an error arm bind once per installed revision; each failed record executes the
+  bound programs its error reaches with its captured inputs.
 - The text functions listed under [Allocation And Result Bounds](#allocation-and-result-bounds)
   build their columns without the size check.
 - A statement that makes a batch's program slow is bounded only by the input and the limits above.

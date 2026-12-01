@@ -28,7 +28,7 @@ curl http://127.0.0.1:<observability-port>/metrics
 
 Prometheus metrics are intentionally branch-aggregated. They aggregate across concrete relay
 branches and do not include a branch key label. This keeps Prometheus cardinality bounded when a
-relay is branched by high-cardinality values such as tenant, user, account, or device id. Branch
+relay is parametrized by high-cardinality values such as tenant, user, account, or device id. Branch
 lifecycle metrics identify the parametrizer, not the concrete key. A partitioned relay or processor's series
 carry its partition, whose cardinality is bounded by the partition count its parametrizer declares.
 
@@ -67,12 +67,13 @@ shared emitter pipeline with `relay="-"` because one flush may contain work from
 
 An emitter's sent metrics count the records its destination delivered, each once, however many
 attempts it took: a flush that completes after retries counts its delivered records once, and a
-record the destination refused follows `ON MESSAGE ERROR` and is not sent. When a flush fails for
-good, the records its emitter delivered before the failure are counted as its other records are routed
-to their error policy. An emitter that publishes on its own commit, such as Iceberg, counts what each
-commit publishes. Sent bytes measure a delivered record's payload as the emitter's buffer measures
-it; an HTTP request's method, target and headers are not payload, and a request without a body
-carries none. See [HTTP inspection and metrics](./emitters.md#http-inspection-and-metrics).
+record the destination refused is offered to the emitter's error arms and is not sent. When a flush
+fails for good, the records its emitter delivered before the failure are counted as its other
+records are offered to their error arms. An emitter that publishes on its own commit, such as
+Iceberg, counts what each commit publishes. Sent bytes measure a delivered record's payload as the
+emitter's buffer measures it; an HTTP request's method, target and headers are not payload, and a
+request without a body carries none. See [HTTP inspection and
+metrics](./emitters.md#http-inspection-and-metrics).
 
 `DESCRIBE` output uses the same concepts but renders `physical_node_id` as `physical_node` for readability.
 
@@ -91,7 +92,7 @@ withdrawn when that owner ends, as when the partition moves to another node.
 
 Processor input, output, latency and branch-aggregated series carry the processor unit's partition.
 `DESCRIBE` gathers those series from each unit's execution owner; state replicas do not repeat a
-sibling owner's series. Concrete branch keys remain outside the Prometheus label set.
+sibling owner's series. Branch keys remain outside the Prometheus label set.
 
 Example `DESCRIBE INGESTOR` edge metric section:
 
@@ -115,13 +116,12 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   `DESCRIBE` track batch sizes through 65,536 messages.
 - `nervix_delivery_latency_seconds`: histogram of delivery latency between graph nodes
 - `nervix_relay_buffer_len`: histogram of runtime relay buffer occupancy in queued batches
-- `nervix_branch_instances`: current concrete branch keys with at least one runtime instance on the
-  physical node
-- `nervix_branch_evictions_total`: total concrete branches evicted on the physical node, split by
+- `nervix_branches`: live branches with at least one runtime part on the physical node
+- `nervix_branch_evictions_total`: total branches evicted on the physical node, split by
   `reason="lru"` or `reason="ttl"`
 - `nervix_message_errors_total{domain,node_kind,node,class,operation}`: total message errors each
-  graph node handled, every record a route's `ON MESSAGE ERROR` received and every payload an
-  ingestor's codec, connector or `RATE LIMIT` rejected, whatever the policy did with them. A failure
+  graph node handled, every record offered to a route's error arms and every payload an ingestor's
+  codec, connector or `RATE LIMIT` rejected, whatever was done with them. A failure
   that ends a node's work without a record, which only `ON GENERAL ERROR` reports, is not counted
   here. `class` is one of the eleven [error
   classes](./errors-and-diagnostics.md#the-message-error-record) (`codec`, `validation`,
@@ -306,7 +306,8 @@ An invalid or unverifiable response increments `rejected_by_cluster`; typed serv
 `committed` after its verified decision applies. When an operator's release supersedes a refresh,
 before or after its answer arrives, that ending counts no outcome; its earlier failed attempts
 keep theirs. An answer the leader could not write, because leadership moved or it could not confirm
-its lease, counts no outcome either: the cluster decided nothing about it. The connectivity
+its lease, counts no outcome either, and neither does one the cluster refused after the tenure its
+request was decided in had ended: the cluster decided nothing about it. The connectivity
 observation still records that the service answered, and the repeated or resumed operation counts
 the outcome it reaches. Counters describe attempts on this process and supply no licensing authority.
 
@@ -952,9 +953,10 @@ emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) gives up the oldest unit it
 milliseconds, or `-` when no unit's clock runs.
 
 `DESCRIBE INGESTOR` reports transient transport errors and setup refusals on the corresponding
-`transient error:` and `misconfigured:` lines. It shows the active retry interval and remaining
-wait. A setup refusal uses the ingestor's retry maximum or, for a paced ingestor or a broker
-ingestor without its own retry policy, the node's `runtime-reconnect-max`.
+`transient error:` and `misconfigured:` lines. `reconnect backoff:` shows the length of the wait
+before the next attempt, which the ingestor's [retry cadence](ingestors.md#retry-cadence) gives, and
+`reconnect wait:` what remains of it. Both keep their last values while the next attempt runs, the
+remaining wait at `0s`, and read `-` once the failure clears.
 
 `DESCRIBE INGESTOR` also reports the declared `quiesce:` policy, current `quiesce state:`, all
 four quiesce values and the node's `nervix_ingestor_transport_redeliveries_total`,
@@ -983,7 +985,7 @@ Graph-edge histogram `DESCRIBE` lines do not include raw `count` / `sum` values 
 
 Relay buffer summaries use `relay_buffer_len`. The percentile values are queued batch slots
 observed in the single buffer on the relay owner, and `capacity=<n>` shows that buffer's declared
-bound. A branched relay can hold interleaved concrete branches in the same owner buffer, so
+bound. A parametrized relay can hold interleaved branches in the same owner buffer, so
 `DESCRIBE RELAY` reports observed lengths as percentiles instead of rendering a separate current
 depth per branch. The fixed one-batch producer and consumer-node dispatch slots are not additional
 relay-buffer metric series.
@@ -995,7 +997,7 @@ A `-` value means the derived value is not available. This is common for domain-
 Every inferencer execution unit registers its four state families at zero when it starts, including
 a stateless unit. They use the processor label set with `target_kind="INFERENCER"`,
 `direction="state"`, and `relay`, `peer_kind` and `peer` set to `-`. The unit supplies `partition`
-and `instance`; concrete branch keys are never labels. State replicas do not register another
+and `instance`; branch keys are never labels. State replicas do not register another
 execution owner's series. The series are withdrawn when their unit and retained reporting handles
 end.
 
@@ -1020,14 +1022,14 @@ is read to produce the summary.
 
 ## Branch Lifecycle Signals
 
-Prometheus exposes branch lifecycle state without a concrete branch-key label:
+Prometheus exposes branch lifecycle state without a branch-key label:
 
-- `nervix_branch_instances{domain,parametrizer,physical_node_id}` is a gauge of live concrete branch
+- `nervix_branches{domain,parametrizer,physical_node_id}` is a gauge of live branch
   keys on that physical node. A key is counted once even when multiple local graph nodes hold
   runtime state for it.
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
   once when branch eviction begins on that physical node, even if multiple local graph nodes hold
-  the key. `reason="lru"` is a `MAX INSTANCES ... EVICT LRU` capacity eviction; `reason="ttl"` is
+  the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction; `reason="ttl"` is
   idle expiration.
 - `nervix_branch_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch the
   parametrizer executes in on that physical node: `1` until its first partition count change, then one more for
@@ -1050,10 +1052,10 @@ state only for runtime nodes whose assignment changed; a drain, failover, or col
 consolidation leaves unaffected owners continuous. Lifecycle metrics are live process-local
 Prometheus state and are not persisted or replicated.
 
-Concrete branch-local inspection remains available through `DESCRIBE RELAY <relay> WHERE (...)`.
+Branch-local inspection remains available through `DESCRIBE RELAY <relay> WHERE (...)`.
 `DESCRIBE` does not provide a common branch inventory or eviction history. Prometheus deliberately
 has no branch-key label. See
-[Capacity Planning For Branched Graphs](capacity-planning.md) for the cost model.
+[Capacity Planning For Parametrized Graphs](capacity-planning.md) for the cost model.
 
 ## Wall Clock And Domain Clock
 
@@ -1083,7 +1085,7 @@ state. When a state-replica slot exists, a live former primary becomes the first
 after the move.
 
 Only moved runtime nodes cross that boundary. Internal `DESCRIBE` and edge metrics for unaffected
-nodes and concrete branches remain continuous during drain, graceful-shutdown drain, and placement
+nodes and branches remain continuous during drain, graceful-shutdown drain, and placement
 consolidation. There is no shutdown-specific metric family: a draining node is identified by its
 phase log records and by `terminating: true` in its status, as described in
 [Shutdown And Recovery](shutdown.md#observability). A timed-out precommit handoff leaves the schedule and metric authority unchanged.

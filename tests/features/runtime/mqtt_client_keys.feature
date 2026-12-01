@@ -18,7 +18,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_in CONFIG {
         'addr' = '{{mqtt_auth_addr}}',
         'client_id' = 'nervix-auth-in-{{test_id}}',
@@ -36,9 +36,8 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ON QUIESCE SUSPEND DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -46,7 +45,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -83,7 +81,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT anonymous CONFIG {
         'addr' = '{{mqtt_auth_addr}}'
       };
@@ -92,9 +90,8 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -102,7 +99,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -132,7 +128,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE SCHEMA padded (padding STRING);
       CREATE WIRE JSON SCHEMA padded_wire MODE STRICT (padding string);
       CREATE WIRE JSON CODEC padded_codec FROM WIRE SCHEMA padded_wire TO SCHEMA padded;
-      CREATE RELAY padded_records SCHEMA padded UNBRANCHED;
+      CREATE RELAY padded_records SCHEMA padded UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-packet-size-{{test_id}}',
@@ -143,9 +139,8 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ON QUIESCE DROP DECODE USING padded_codec
       TO padded_records
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION padded_subscription TO padded_records;
       START;
@@ -178,7 +173,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_in CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-identity-in-{{test_id}}-{{ instance }}'
@@ -192,9 +187,8 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -202,7 +196,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -235,7 +228,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG {
         'addr' = '{{mqtt_addr}}'
       };
@@ -244,9 +237,8 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -254,7 +246,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -279,7 +270,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_in CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-keep-alive-in-{{test_id}}',
@@ -294,9 +285,8 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
@@ -304,7 +294,6 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """

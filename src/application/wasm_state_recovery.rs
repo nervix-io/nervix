@@ -46,7 +46,7 @@ pub(in crate::application) enum WasmStateRecoveryError {
         .processor.as_str()
     )]
     PolicyPreservesState { processor: ModelName },
-    #[error("recovery target does not match WASM processor '{}' branching", .processor.as_str())]
+    #[error("recovery target does not match WASM processor '{}' parametrization", .processor.as_str())]
     InvalidTarget { processor: ModelName },
     #[error(
         "reported guest-state generation of WASM processor '{}' is not a generation number",
@@ -341,7 +341,7 @@ impl SessionServiceImpl {
             )
             .ok_or_else(|| Report::new(unavailable()))?;
         let generation = match &scope {
-            WasmStateResetScope::Unbranched => generations.of_branch(None),
+            WasmStateResetScope::Unparametrized => generations.of_branch(None),
             WasmStateResetScope::Branch(branch) => generations.of_branch(Some(branch)),
             WasmStateResetScope::AllBranches => {
                 return Err(Report::new(WasmStateRecoveryError::InvalidTarget {
@@ -367,7 +367,7 @@ impl SessionServiceImpl {
         target: WasmStateResetTarget,
     ) -> error_stack::Result<WasmStateResetScope, WasmStateRecoveryError> {
         let fields = match target {
-            WasmStateResetTarget::Unbranched => return Ok(WasmStateResetScope::Unbranched),
+            WasmStateResetTarget::Unparametrized => return Ok(WasmStateResetScope::Unparametrized),
             WasmStateResetTarget::Branch(fields) => fields,
             WasmStateResetTarget::BranchInUnit { key, .. } => *key,
             WasmStateResetTarget::AllBranches => {

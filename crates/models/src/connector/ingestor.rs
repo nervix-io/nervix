@@ -34,17 +34,18 @@ use strum::{AsRefStr, EnumIter};
 
 use super::{
     ChoiceRequirement, ClientIngestorAlteration, ClientIngestorEntity, DeclaredBounds, HeaderModel,
-    HttpIngestor, HttpIngestorEntity, HttpRequestIngestorAlteration, KafkaIngestor,
-    KafkaIngestorEntity, KafkaTopicIngestorAlteration, LocatorDeclaration, MqttIngestor,
-    MqttIngestorEntity, MqttTopicIngestorAlteration, NatsIngestor, NatsIngestorEntity,
-    NatsSubjectIngestorAlteration, OptionDeclaration, PrometheusIngestor, PrometheusIngestorEntity,
-    PrometheusQueryIngestorAlteration, PulsarIngestor, PulsarIngestorEntity,
-    PulsarTopicIngestorAlteration, RabbitMqIngestor, RabbitMqIngestorEntity,
-    RabbitMqQueueIngestorAlteration, RedisIngestor, RedisIngestorAlteration, RedisIngestorEntity,
-    RuntimeCapability, SqsIngestor, SqsIngestorEntity, SqsQueueIngestorAlteration, SyslogIngestor,
-    SyslogIngestorEntity, SyslogListenerIngestorAlteration, WebsocketsIngestor,
-    WebsocketsIngestorAlteration, WebsocketsIngestorEntity, WrittenChoice, ZeroMqIngestor,
-    ZeroMqIngestorEntity, ZeroMqPullIngestorAlteration,
+    HttpIngestor, HttpIngestorEntity, HttpRequestIngestorAlteration, IngestorHostPolicy,
+    KafkaIngestor, KafkaIngestorEntity, KafkaTopicIngestorAlteration, LocatorDeclaration,
+    MqttIngestor, MqttIngestorEntity, MqttTopicIngestorAlteration, NatsIngestor,
+    NatsIngestorEntity, NatsSubjectIngestorAlteration, OptionDeclaration, PrometheusIngestor,
+    PrometheusIngestorEntity, PrometheusQueryIngestorAlteration, PulsarIngestor,
+    PulsarIngestorEntity, PulsarTopicIngestorAlteration, QuiescedIntake, RabbitMqIngestor,
+    RabbitMqIngestorEntity, RabbitMqQueueIngestorAlteration, RedisIngestor,
+    RedisIngestorAlteration, RedisIngestorEntity, RuntimeCapability, SqsIngestor,
+    SqsIngestorEntity, SqsQueueIngestorAlteration, SyslogIngestor, SyslogIngestorEntity,
+    SyslogListenerIngestorAlteration, WebsocketsIngestor, WebsocketsIngestorAlteration,
+    WebsocketsIngestorEntity, WrittenChoice, ZeroMqIngestor, ZeroMqIngestorEntity,
+    ZeroMqPullIngestorAlteration,
     entity_union::{entity_union, ingestor_alteration_union},
 };
 use crate::{
@@ -636,8 +637,8 @@ pub struct IngestorEntityCapabilities {
     pub metadata: IngestorMetadataDeclaration,
     /// The required facts of its original transport payload or submitted batch.
     pub payload: crate::IngestorPayloadDeclaration,
-    /// Whether it executes on every live cluster node rather than on one scheduled owner.
-    pub executes_on_every_cluster_node: bool,
+    /// How the host runs its ingestors.
+    pub host: IngestorHostPolicy,
     /// What its body names to read from.
     pub reference: IngestorReferenceKind,
     /// What its message positions mean once the connection that delivered them is gone.
@@ -666,6 +667,11 @@ impl IngestorEntityCapabilities {
     /// read.
     pub const fn reads_headers(&self) -> bool {
         self.headers.is_some()
+    }
+
+    /// What becomes of input its ingestors take in while they are paused.
+    pub const fn quiesced_intake(&self) -> QuiescedIntake {
+        QuiescedIntake::of(self.host.drive, self.quiesce)
     }
 
     /// The declaration of the delivery mode `kind`, where the entity declares it.
@@ -962,8 +968,6 @@ pub trait IngestorEntityMetadata {
     /// The label a form shows for an ingestor of this entity.
     fn form_label(&self) -> &'static str;
 
-    fn capabilities(&self) -> IngestorEntityCapabilities;
-
     /// The names a body may locate what it reads by instead of the declared locator, none for an
     /// entity that declares no alternative.
     fn alternative_locators(&self) -> &'static [LocatorDeclaration];
@@ -979,6 +983,8 @@ entity_union! {
     /// The connector and entity of an ingestor, as capability decisions read them before an
     /// ingestor is fully parsed.
     pub enum IngestorEntityKind as IngestorEntityMetadata;
+    /// What every ingestor of this pair declares.
+    capabilities IngestorEntityCapabilities;
     kinds {
         Client(ClientIngestorEntity),
     }
@@ -1040,20 +1046,14 @@ impl IngestorEntityKind {
         self.entity().phrase()
     }
 
-    /// What every ingestor of this pair declares.
-    pub fn capabilities(self) -> IngestorEntityCapabilities {
-        self.entity().capabilities()
-    }
-
     /// Every name a body of this pair may locate what it reads by: the declared locator, then its
     /// alternatives. A body writes exactly one of them, and a pair whose body names none has none.
     pub fn locators(self) -> Vec<LocatorDeclaration> {
-        let entity = self.entity();
         let mut locators = Vec::new();
-        if let Some(locator) = entity.capabilities().locator {
+        if let Some(locator) = self.capabilities().locator {
             locators.push(locator);
         }
-        locators.extend_from_slice(entity.alternative_locators());
+        locators.extend_from_slice(self.entity().alternative_locators());
         locators
     }
 
@@ -1097,7 +1097,7 @@ impl IngestorEntity {
     }
 
     pub fn executes_on_every_cluster_node(&self) -> bool {
-        self.kind().capabilities().executes_on_every_cluster_node
+        self.kind().capabilities().host.execution.is_every_node()
     }
 
     /// The client or endpoint this ingestor's body names.

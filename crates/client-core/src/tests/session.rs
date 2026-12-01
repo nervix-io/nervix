@@ -2152,8 +2152,8 @@ fn subscription(generation: u64) -> SubscriptionHandle {
 }
 
 fn rows_frame(handle: SubscriptionHandle, rows: &[(u64, &str)]) -> EncodedFrame<ServerFrame> {
-    let mut batch = SubscriptionRowsEncoder::unbranched(handle, &limits())
-        .assured("an unbranched batch starts within the limits");
+    let mut batch = SubscriptionRowsEncoder::unparametrized(handle, &limits())
+        .assured("an unparametrized batch starts within the limits");
     for (id, name) in rows {
         batch
             .push_row(|cells| {
@@ -2172,8 +2172,8 @@ const WIDE_ROW_BYTES: usize = 32 * 1024;
 /// together with the number of rows it holds.
 fn full_rows_frame(handle: SubscriptionHandle) -> (EncodedFrame<ServerFrame>, usize) {
     let wide = "w".repeat(WIDE_ROW_BYTES);
-    let mut batch = SubscriptionRowsEncoder::unbranched(handle, &limits())
-        .assured("an unbranched batch starts within the limits");
+    let mut batch = SubscriptionRowsEncoder::unparametrized(handle, &limits())
+        .assured("an unparametrized batch starts within the limits");
     loop {
         let id = u64::try_from(batch.rows()).assured("a frame holds far fewer than u64::MAX rows");
         let pushed = batch.push_row(|cells| {

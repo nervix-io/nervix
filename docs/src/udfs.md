@@ -98,12 +98,11 @@ builtins, and other call sites:
 
 ```plexus
 CREATE JUNCTION scoring FROM raw_events
-  UNBRANCHED
+  UNPARAMETRIZED
   TO scored_events
     SET band = udf::risk_band(message.score)
     WHERE udf::risk_band(message.score) != 'normal'
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 The Plexus compiler validates exact arity and types when the consuming model is created. Use an
@@ -151,7 +150,7 @@ the budget is raised again.
 - A non-optional result may contain nulls only for strict-propagation rows or rows carrying a
   side error. Any other null is a batch error.
 - Checked column operations and `reject_where_s` add per-row errors to the same channel used by
-  builtins, so the owning route's `ON MESSAGE ERROR` policy applies.
+  builtins, so the owning route's error arms apply.
 - A Roto trap, invalid result type or row count, or watchdog expiry is a whole-batch error.
 
 Every call of a compiled UDF has a watchdog, the node capability `--udf-watchdog`
@@ -173,7 +172,7 @@ extension class runs one job per available CPU but one, shared with JAQ transfor
 inferencer model runs, and is not
 a Plexus setting. Limit concurrent UDF-bearing paths or isolate them onto separate Nervix processes
 when one workload could hold every extension worker. See
-[Capacity Planning For Branched Graphs](capacity-planning.md).
+[Capacity Planning For Parametrized Graphs](capacity-planning.md).
 
 Non-terminating or third-party code must stay on the isolated WASM processor path.
 

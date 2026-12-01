@@ -16,10 +16,10 @@
 use std::collections::BTreeMap;
 
 use nervix_models::{
-    BranchSelection, CreateDeduplicator, CreateGenerator, CreateReingestor, CreateRelay,
-    CreateSchema, DomainSchedule, MaterializedRelayState, MessageErrorPolicy, OutputBranch,
-    ParseAsType, ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayBranching, SchemaField,
-    StatePurge,
+    CreateDeduplicator, CreateGenerator, CreateReingestor, CreateRelay, CreateSchema,
+    DomainSchedule, ErrorArms, MaterializedRelayState, NodeParametrization, ParseAsType,
+    ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayParametrization, RouteParametrization,
+    SchemaField, StatePurge,
 };
 use nonzero_ext::nonzero;
 
@@ -35,7 +35,7 @@ fn relay(name: &str, materialized_state: Option<MaterializedRelayState>) -> Sche
         name: named(name),
         schema: named("payload"),
         buffer: nonzero!(4usize),
-        branching: RelayBranching::unbranched(),
+        parametrization: RelayParametrization::unparametrized(),
         materialized_state,
     }))
 }
@@ -68,7 +68,7 @@ fn mixed_schedule(domain: &DomainName) -> DomainSchedule {
             from: ProcessorInputs::single(named("incoming")),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("unique")))
                 .with_flush_policy(FlushPolicy::Immediate),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             deduplicate_on: vec![expression("input.tenant")],
             max_time: "10m".to_string(),
             mode: AckMode::Attached,
@@ -81,7 +81,7 @@ fn mixed_schedule(domain: &DomainName) -> DomainSchedule {
             from: ProcessorInputs::single(named("unique")),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("outgoing")))
                 .with_flush_policy(FlushPolicy::Immediate)
-                .with_branch(OutputBranch::Unbranched),
+                .with_parametrization(RouteParametrization::Unparametrized),
             mode: AckMode::Attached,
             materialized_state: Vec::new(),
             filter_where: None,
@@ -90,7 +90,7 @@ fn mixed_schedule(domain: &DomainName) -> DomainSchedule {
             labels: Default::default(),
             name: named("synth"),
             materialized_relay: named("notifications"),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             each: "1h".parse().assured("the fixture cadence is positive"),
             output_routes: ProcessorOutputs::new(vec![ProcessorOutput {
                 relay: named("generated"),
@@ -99,8 +99,8 @@ fn mixed_schedule(domain: &DomainName) -> DomainSchedule {
                 )
                 .assured("the fixture route is valid Plexus"),
                 flush_policy: Some(FlushPolicy::Immediate),
-                message_error_policy: MessageErrorPolicy::Log,
-                branch: None,
+                error_arms: ErrorArms::NONE,
+                parametrization: None,
             }]),
         })),
     ];
@@ -172,7 +172,7 @@ struct RunningParts {
     emitter_units: BTreeSet<NodeUnitRef>,
     generator_units: BTreeSet<NodeUnitRef>,
     reingestor_tasks: BTreeMap<NodeRef, usize>,
-    branched_entrypoints: BTreeMap<ModelName, usize>,
+    parametrized_entrypoints: BTreeMap<ModelName, usize>,
     placement_units: BTreeSet<NodeUnitRef>,
     relay_state_units: Vec<RelayUnitRef>,
     relay_owner_units: Vec<RelayUnitRef>,
@@ -189,9 +189,9 @@ fn running_parts(runtime: &Runtime, domain: &DomainName) -> RunningParts {
     for (node, tasks) in &execution.reingestor_tasks {
         reingestor_tasks.insert(node.clone(), tasks.len());
     }
-    let mut branched_entrypoints = BTreeMap::new();
-    for (name, runtimes) in &execution.branched_entrypoints {
-        branched_entrypoints.insert(name.clone(), runtimes.len());
+    let mut parametrized_entrypoints = BTreeMap::new();
+    for (name, runtimes) in &execution.parametrized_entrypoints {
+        parametrized_entrypoints.insert(name.clone(), runtimes.len());
     }
     let published = execution.routing.published_snapshot();
     let mut consumers = Vec::new();
@@ -218,7 +218,7 @@ fn running_parts(runtime: &Runtime, domain: &DomainName) -> RunningParts {
         emitter_units: execution.emitter_tasks.keys().cloned().collect(),
         generator_units: execution.generator_tasks.keys().cloned().collect(),
         reingestor_tasks,
-        branched_entrypoints,
+        parametrized_entrypoints,
         placement_units: execution.placement_tasks.keys().cloned().collect(),
         relay_state_units: execution.relay_state_tasks.keys().cloned().collect(),
         relay_owner_units: execution.relay_owner_tasks.keys().cloned().collect(),

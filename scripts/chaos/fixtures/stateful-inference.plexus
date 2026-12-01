@@ -14,7 +14,7 @@ CREATE WIRE JSON CODEC chaos_inferred_json
   FROM WIRE SCHEMA chaos_inferred_wire
   TO SCHEMA chaos_inferred_total;
 
-CREATE RELAY chaos_inferred SCHEMA chaos_inferred_total BRANCHED BY chaos_state_branch CAPACITY 1;
+CREATE RELAY chaos_inferred SCHEMA chaos_inferred_total PARAMETRIZED BY chaos_state_branch CAPACITY 1;
 
 CREATE INFERENCER chaos_running
   FROM chaos_state_records
@@ -31,12 +31,11 @@ CREATE INFERENCER chaos_running
   OUTPUT SCHEMA {
     'score' DENSE TENSOR<F32>[1]
   }
-  BRANCHED BY chaos_state_branch
+  PARAMETRIZED BY chaos_state_branch
   TO chaos_inferred
     SET branch_name = branch.branch_name,
         score = score
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC EMITTER chaos_inferred_emitter
   FROM chaos_inferred
@@ -46,7 +45,6 @@ CREATE KAFKA TOPIC EMITTER chaos_inferred_emitter
     ENCODE USING chaos_inferred_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

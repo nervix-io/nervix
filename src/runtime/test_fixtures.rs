@@ -25,12 +25,12 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
 use nervix_models::{
-    Assignment, AssignmentTarget, AssignmentTargetScope, BranchSelection, ClusterNodeIncarnation,
-    ClusterNodeName, CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace,
-    DomainState, DomainStatus, ErrorPolicies, Expression, FieldName, FieldReference, FieldScope,
-    IngestQuiesceMode, IngestorName, MessageErrorPolicy, ModelKind, ModelName, OutputBranch,
-    ParametrizerName, ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedBranching,
-    ScheduledNode, SchemaField, SchemaFingerprint, SchemaName, Timestamp,
+    Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIncarnation, ClusterNodeName,
+    CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace, DomainState,
+    DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, GeneralErrorPolicy,
+    IngestQuiesceMode, IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName,
+    ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization,
+    RouteParametrization, ScheduledNode, SchemaField, SchemaFingerprint, SchemaName, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -56,6 +56,22 @@ use crate::{
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
 /// a duration holds, and fractions of exactly one more second.
 pub(super) const TOO_LONG_DURATION_TEXT: &str = "18446744073709551615s 1000000000ns";
+
+/// A runtime with the host's resolver installed, as every node's runtime has one.
+pub(super) async fn runtime_with_dns() -> Runtime {
+    let dns = nervix_dns::DnsResolver::load(
+        nervix_dns::DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
+    .await
+    .expect("the host's resolver configuration should load");
+    let environment = RuntimeEnvironment {
+        dns: Some(dns),
+        ..RuntimeEnvironment::transient(nervix_execution::Executor::default())
+    };
+    Runtime::with_environment(environment, RuntimeSettings::default())
+        .expect("a runtime without persistence builds")
+}
 
 pub(super) fn named<N>(raw: &str) -> N
 where
@@ -182,8 +198,8 @@ pub(super) fn window_outputs(relay: &str, set: &str) -> ProcessorOutputs {
         relay: named(relay),
         construction: construction(set),
         flush_policy: None,
-        message_error_policy: MessageErrorPolicy::Log,
-        branch: None,
+        error_arms: ErrorArms::NONE,
+        parametrization: None,
     }])
 }
 
@@ -253,12 +269,6 @@ pub(super) fn branch_key(
         .into()
 }
 
-pub(super) fn concrete_branch_key(
-    fields: impl IntoIterator<Item = (FieldName, RuntimeValue)>,
-) -> BranchKey {
-    branch_key(fields).expect("test branch key must be concrete")
-}
-
 pub(super) fn string_branch_key(field: &str, value: &str) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::String(value.to_string()))])
 }
@@ -274,7 +284,7 @@ pub(super) fn branch_lifecycle_snapshot(
 ) -> PersistedRuntimeStateEntry {
     let mut entries = Vec::new();
     for key in branches {
-        entries.push(BranchInstanceSnapshotEntry {
+        entries.push(BranchSnapshotEntry {
             key: key.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1),
             incarnation: 1,
@@ -301,22 +311,22 @@ pub(super) fn nonzero_capacity(capacity: usize) -> NonZeroUsize {
     NonZeroUsize::new(capacity).expect("test relay capacity must be nonzero")
 }
 
-pub(super) fn branched_by(relay: &str, fields: &[&str]) -> OutputBranch {
+pub(super) fn parametrized_by(relay: &str, fields: &[&str]) -> RouteParametrization {
     if fields.is_empty() {
-        OutputBranch::Unbranched
+        RouteParametrization::Unparametrized
     } else {
-        OutputBranch::BranchedBy {
+        RouteParametrization::ParametrizedBy {
             parametrizer: named(&format!("by_{relay}")),
             assignments: branch_mappings(fields),
         }
     }
 }
 
-pub(super) fn processor_branched_by(relay: &str, fields: &[&str]) -> BranchSelection {
+pub(super) fn processor_parametrized_by(relay: &str, fields: &[&str]) -> NodeParametrization {
     if fields.is_empty() {
-        BranchSelection::unbranched()
+        NodeParametrization::unparametrized()
     } else {
-        BranchSelection::branched_by(named(&format!("by_{relay}")))
+        NodeParametrization::parametrized_by(named(&format!("by_{relay}")))
     }
 }
 
@@ -333,7 +343,7 @@ pub(super) fn branch_mappings(fields: &[&str]) -> Vec<Assignment> {
         .collect()
 }
 
-pub(super) fn branch_model(schema: &str, relay: &str, _fields: &[&str]) -> PlannedModel {
+pub(super) fn parametrizer_model(schema: &str, relay: &str, _fields: &[&str]) -> PlannedModel {
     let parametrizer = named::<ParametrizerName>(&format!("by_{relay}"));
     PlannedModel {
         kind: ModelKind::Parametrizer,
@@ -564,22 +574,25 @@ pub(super) fn test_schema(fields: &[(&str, ParseAsType)]) -> Arc<super::Compiled
     }))
 }
 
-pub(super) fn test_branching(fields: &[(&str, ParseAsType)]) -> ResolvedBranching {
-    test_named_branching("test_branch", fields)
+pub(super) fn test_parametrization(fields: &[(&str, ParseAsType)]) -> ResolvedParametrization {
+    test_named_parametrization("test_branch", fields)
 }
 
-/// The definition an unbranched relay of `fields` declares to its session subscribers.
-pub(super) fn unbranched_subscription_definition(
+/// The definition an unparametrized relay of `fields` declares to its session subscribers.
+pub(super) fn unparametrized_subscription_definition(
     fields: &[(&str, ParseAsType)],
 ) -> RelaySubscriptionDefinition {
-    RelaySubscriptionDefinition::new(test_schema(fields), ResolvedBranching::unbranched())
+    RelaySubscriptionDefinition::new(
+        test_schema(fields),
+        ResolvedParametrization::unparametrized(),
+    )
 }
 
-pub(super) fn test_named_branching(
+pub(super) fn test_named_parametrization(
     branch: &str,
     fields: &[(&str, ParseAsType)],
-) -> ResolvedBranching {
-    ResolvedBranching::branched(
+) -> ResolvedParametrization {
+    ResolvedParametrization::parametrized(
         named(branch),
         CreateSchema {
             labels: Default::default(),
@@ -871,7 +884,6 @@ pub(super) fn validate_wasm_test_output_groups(
                 relay: relay.clone(),
                 construction: nervix_models::RouteConstruction::default(),
                 flush_policy: None,
-                message_error_policy: MessageErrorPolicy::Log,
                 pending: Vec::new(),
                 flush_timer: BranchBufferTimer::default(),
                 compiled_program: None,
@@ -1011,8 +1023,8 @@ pub(super) fn planned_entrypoints_for_test(
 }
 
 /// The relays an entrypoint test plans over: every relay holds one schema of `fields`, decoded by
-/// the JSON codec `payload_codec`, and is branched by `by_<relay>` over `branch_fields` when those
-/// are given and unbranched otherwise.
+/// the JSON codec `payload_codec`, and is parametrized by `by_<relay>` over `branch_fields` when those
+/// are given and unparametrized otherwise.
 /// The decisions a domain build makes for one [`EntrypointTestDomain`].
 pub(super) struct EntrypointTestPlans {
     pub(super) entrypoints: EntrypointPlans,
@@ -1046,12 +1058,12 @@ impl EntrypointTestDomain<'_> {
         }
     }
 
-    /// The branch schema every branched relay of this domain resolves to.
-    pub(super) fn branching(&self, relay: &str) -> ResolvedBranching {
+    /// The branch schema every parametrized relay of this domain resolves to.
+    pub(super) fn parametrization(&self, relay: &str) -> ResolvedParametrization {
         if self.branch_fields.is_empty() {
-            return ResolvedBranching::unbranched();
+            return ResolvedParametrization::unparametrized();
         }
-        ResolvedBranching::branched(
+        ResolvedParametrization::parametrized(
             named(&format!("by_{relay}")),
             CreateSchema {
                 labels: Default::default(),
@@ -1126,8 +1138,8 @@ impl EntrypointTestDomain<'_> {
             ),
         ];
         for relay in self.relays {
-            let branching = if self.branch_fields.is_empty() {
-                nervix_models::RelayBranching::unbranched()
+            let parametrization = if self.branch_fields.is_empty() {
+                nervix_models::RelayParametrization::unparametrized()
             } else {
                 let parametrizer = named::<ParametrizerName>(&format!("by_{relay}"));
                 nodes.push(ScheduledNode::new(
@@ -1141,7 +1153,7 @@ impl EntrypointTestDomain<'_> {
                     }),
                     fingerprint,
                 ));
-                nervix_models::RelayBranching::branched_by(parametrizer)
+                nervix_models::RelayParametrization::parametrized_by(parametrizer)
             };
             nodes.push(
                 ScheduledNode::new(
@@ -1150,12 +1162,12 @@ impl EntrypointTestDomain<'_> {
                         name: named(relay),
                         schema: named("entrypoint_payload"),
                         buffer: nonzero_capacity(2),
-                        branching,
+                        parametrization,
                         materialized_state: None,
                     }),
                     fingerprint,
                 )
-                .with_resolved_branching(Some(self.branching(relay))),
+                .with_resolved_parametrization(Some(self.parametrization(relay))),
             );
         }
         for model in models {
@@ -1232,56 +1244,56 @@ impl EntrypointTestDomain<'_> {
 }
 
 pub(super) fn scheduled_model(model: nervix_models::Model) -> ScheduledNode {
-    let resolved_branching = match &model {
+    let resolved_parametrization = match &model {
         nervix_models::Model::Relay(model) => {
             assert!(
-                model.branching.is_unbranched(),
-                "branched schedule fixtures must provide their resolved branch and schema"
+                model.parametrization.is_unparametrized(),
+                "parametrized schedule fixtures must provide their resolved branch and schema"
             );
-            Some(ResolvedBranching::unbranched())
+            Some(ResolvedParametrization::unparametrized())
         }
         nervix_models::Model::Generator(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::Inferencer(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::WasmProcessor(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::Deduplicator(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::Correlator(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::Junction(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::Reorderer(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         nervix_models::Model::WindowProcessor(model) => {
-            assert_unbranched_schedule_fixture(&model.branched_by)
+            assert_unparametrized_schedule_fixture(&model.parametrized_by)
         }
         _ => None,
     };
     ScheduledNode::new(model, SchemaFingerprint::from_digest([1; 32]))
-        .with_resolved_branching(resolved_branching)
+        .with_resolved_parametrization(resolved_parametrization)
         .placed_on(
             Some(ClusterNodeName::parse("node-1").expect("valid name")),
             vec![ClusterNodeName::parse("node-1").expect("valid name")],
         )
 }
 
-fn assert_unbranched_schedule_fixture(
-    branching: &nervix_models::BranchSelection,
-) -> Option<ResolvedBranching> {
+fn assert_unparametrized_schedule_fixture(
+    parametrization: &nervix_models::NodeParametrization,
+) -> Option<ResolvedParametrization> {
     assert!(
-        branching.is_unbranched(),
-        "branched schedule fixtures must provide their resolved branch and schema"
+        parametrization.is_unparametrized(),
+        "parametrized schedule fixtures must provide their resolved branch and schema"
     );
-    Some(ResolvedBranching::unbranched())
+    Some(ResolvedParametrization::unparametrized())
 }
 
 pub(super) fn install_test_domain_execution(
@@ -1302,7 +1314,7 @@ pub(super) fn install_test_domain_execution(
             shutdown,
             routing: runtime.stage_domain_routing(domain, routing),
 
-            branched_entrypoints: HashMap::default(),
+            parametrized_entrypoints: HashMap::default(),
             endpoint_routes: HashMap::default(),
             node_tasks: HashMap::default(),
             emitter_tasks: HashMap::default(),
@@ -1327,10 +1339,10 @@ pub(super) fn test_execution_revision(
 pub(super) fn junction_branch_template(
     processor: &str,
     input_relay: &str,
-) -> super::BranchInstanceTemplate {
+) -> super::BranchTemplate {
     let processor = named::<ModelName>(processor);
     let input_relay = named::<RelayName>(input_relay);
-    super::BranchInstanceTemplate {
+    super::BranchTemplate {
         revision: super::ProcessorPlanRevision::new(),
         owner: NodeUnitRef::new(
             NodeRef::new(ModelKind::Junction, RelayName::from(&processor.clone())),
@@ -1339,8 +1351,8 @@ pub(super) fn junction_branch_template(
         root_relay: input_relay.clone(),
         parametrizer: None,
         branch_ttl: None,
-        branch_max_instances: None,
-        error_policies: ErrorPolicies::handled_by_log(),
+        branch_max_branches: None,
+        general_error_policy: GeneralErrorPolicy::Log,
         relays: HashMap::default(),
         processors: [(
             processor.clone(),
@@ -1349,7 +1361,7 @@ pub(super) fn junction_branch_template(
                 processor,
                 input_relays: vec![input_relay],
                 input_collect_policies: HashMap::default(),
-                error_policies: ErrorPolicies::handled_by_log(),
+                general_error_policy: GeneralErrorPolicy::Log,
                 from_where: HashMap::default(),
                 compiled_from_where: HashMap::default(),
                 filter_where: None,
@@ -1478,7 +1490,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         domain,
         emitter,
         unit: Unit::SINGLE,
-        error_policies: ErrorPolicies::handled_by_log(),
+        general_error_policy: GeneralErrorPolicy::Log,
         udfs: None,
     }
 }
@@ -1543,7 +1555,7 @@ pub(super) fn offloaded_route_program(
             settings: offloaded_vm_settings(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &ResolvedBranching::unbranched(),
+            current_parametrization: &ResolvedParametrization::unparametrized(),
             udfs: None,
         },
     )

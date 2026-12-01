@@ -22,7 +22,7 @@ Feature: RabbitMQ emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -33,10 +33,9 @@ Feature: RabbitMQ emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
@@ -45,7 +44,6 @@ Feature: RabbitMQ emission
         CREATE RABBITMQ QUEUE EMITTER rabbit_notifications FROM notifications TO rabbit_main QUEUE 'notifications_out_{{test_id}}' MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -96,7 +94,7 @@ Feature: RabbitMQ emission
         TO SCHEMA notification;
       CREATE SCHEMA user_id_branch ( user_id I64 );
       CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -108,10 +106,9 @@ Feature: RabbitMQ emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_kafka_notifications
+          PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT rabbitmq_sink CONFIG {
         'addr' = '{{rabbitmq_stallable_addr}}'
@@ -125,17 +122,30 @@ Feature: RabbitMQ emission
         INHERIT ALL
         <batch>
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
     Then Kafka consumer group "rabbitmq_boundary_group_{{test_id}}" eventually has 1 consumers
+    And within "30s" DESCRIBE EMITTER "rabbitmq_boundary" on the leader node contains
+      """
+      destination:
+      """
+    And the last command output owner is saved as placeholder "confirmation_owner"
+    And node "{{confirmation_owner}}" observability metric "nervix_emitter_opens_total" with labels eventually reaches at least 1
+      """
+      emitter="rabbitmq_boundary"
+      outcome="succeeded"
+      """
     When the stallable endpoint "rabbitmq" is paused
     And Kafka message is published to topic "rabbitmq_boundary_in_{{test_id}}"
       """
       {"user_id":42}
       """
-    Then within "2s" Kafka consumer group "rabbitmq_boundary_group_{{test_id}}" next offset for topic "rabbitmq_boundary_in_{{test_id}}" partition 0 is "below 1"
+    Then node "{{confirmation_owner}}" observability metric "nervix_emitter_confirmation_timeouts_total" with labels eventually reaches at least 1
+      """
+      emitter="rabbitmq_boundary"
+      """
+    And within "2s" Kafka consumer group "rabbitmq_boundary_group_{{test_id}}" next offset for topic "rabbitmq_boundary_in_{{test_id}}" partition 0 is "below 1"
     When the stallable endpoint "rabbitmq" is resumed
     Then the observed broker receives a payload
       """
@@ -150,6 +160,82 @@ Feature: RabbitMQ emission
       | 3            |                                    | {"user_id":42}   |
       | 1            | BATCH MAX MESSAGES 2 MAX SIZE 1KiB | [{"user_id":42}] |
       | 3            | BATCH MAX MESSAGES 2 MAX SIZE 1KiB | [{"user_id":42}] |
+
+  @rabbitmq_publisher_recovery @deloxide_stress
+  Scenario Outline: A RabbitMQ publisher resumes after the broker restarts and reuses its connection
+    Given a scenario-owned RabbitMQ broker is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And durable RabbitMQ queue "publisher_recovery_{{test_id}}" exists
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge publisher-recovery-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT incoming ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR incoming FROM incoming MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{envelope_broker_addr}}' };
+      CREATE RABBITMQ QUEUE EMITTER outgoing FROM events
+        TO broker QUEUE 'publisher_recovery_{{test_id}}'
+        MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
+        ENCODE USING event_codec PERSISTENT INHERIT ALL
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "publisher-recovery-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then RabbitMQ envelope queue "publisher_recovery_{{test_id}}" holds 1 ready messages
+    And within "30s" DESCRIBE EMITTER "outgoing" on the leader node contains
+      """
+      destination:
+      """
+    And the last command output owner is saved as placeholder "publisher_node"
+    And within "30s" DESCRIBE EMITTER "outgoing" on the leader node contains
+      """
+      messages_total sent relay=events physical_node={{publisher_node}} total=1
+      """
+    When the scenario-owned RabbitMQ application is stopped
+    And http payload is posted to host "publisher-recovery-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    Then within "30s" DESCRIBE EMITTER "outgoing" on the leader node contains
+      """
+      reconnect backoff:
+      """
+    When the scenario-owned RabbitMQ application is started again
+    Then RabbitMQ envelope queue "publisher_recovery_{{test_id}}" holds 2 ready messages
+    And the resumed RabbitMQ publisher connection is recorded
+    When http payload is posted to host "publisher-recovery-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":3}
+      """
+    Then RabbitMQ envelope queue "publisher_recovery_{{test_id}}" holds 3 ready messages
+    And within "30s" DESCRIBE EMITTER "outgoing" on the leader node contains
+      """
+      messages_total sent relay=events physical_node={{publisher_node}} total=3
+      """
+    And RabbitMQ still shows the same publisher connection
+    And RabbitMQ queue "publisher_recovery_{{test_id}}" yields these payloads in order
+      """
+      [{"seq":1},{"seq":2},{"seq":3}]
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   # Lapin logs each message a broker returns at warn with the whole message, its body included. The
   # node is one process with one log, so a single server process shows what an operator's filter
@@ -171,7 +257,7 @@ Feature: RabbitMQ emission
       CREATE WIRE JSON CODEC returned_event_codec
         FROM WIRE SCHEMA returned_event_wire
         TO SCHEMA returned_event;
-      CREATE RELAY returned_events SCHEMA returned_event UNBRANCHED;
+      CREATE RELAY returned_events SCHEMA returned_event UNPARAMETRIZED;
       CREATE VHOST edge returned-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT returned_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR returned_ingestor
@@ -180,9 +266,8 @@ Feature: RabbitMQ emission
         TIMESTAMP NOW
         TO returned_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT rabbit_main
       CONFIG {
@@ -195,7 +280,6 @@ Feature: RabbitMQ emission
         MANDATORY
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

@@ -95,6 +95,7 @@ use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
 mod append_submission_fault;
+mod application_hold;
 #[cfg(test)]
 mod archive_count_tests;
 mod cluster_identity;
@@ -109,17 +110,21 @@ pub use licensing::{
     StoredDecision, StoredDecisionOperation, StoredLicenseTransitions, StoredTrustDocument,
     VerifiedLicenseDecision,
 };
+mod node_losses;
 mod node_records;
 #[cfg(any(test, feature = "testing"))]
 pub use append_submission_fault::AppendSubmissionFailure;
 use append_submission_fault::AppendSubmissionFault;
 #[cfg(feature = "testing")]
 use append_submission_fault::AppendSubmissionFaults;
+#[cfg(feature = "testing")]
+use application_hold::ApplicationHold;
 pub use cluster_identity::{
     ClusterIdentity, ClusterIdentityError, ClusterIdentityRecord, ClusterKeyRotation,
     ClusterSigner, PendingClusterKey,
 };
 pub use cluster_parameters::ClusterParameterPlanningInputs;
+pub use node_losses::{LedMembers, NodeLossRefusal, RecordedMember};
 pub use node_records::CommittedNodeObservations;
 mod connectivity_fault;
 mod domain_mutation;
@@ -128,6 +133,7 @@ mod domain_start;
 #[cfg(all(test, feature = "shuttle"))]
 mod domain_stop_shuttle_tests;
 mod durable_batch;
+mod leader_catch_up;
 mod leadership;
 mod lease_refusal;
 mod membership_admission;
@@ -159,10 +165,11 @@ pub use domain_mutation::{
 };
 pub use domain_pause_recovery::OrphanedPauseRecovery;
 pub use domain_start::{DomainStart, DomainStartClock, DomainStartControl, DomainStartRefusal};
+use leader_catch_up::OpenedLog;
 pub use leadership::LeadershipObservation;
 use lease_refusal::LeaseRefusal;
 #[cfg(feature = "testing")]
-use lease_refusal::RefusalTarget;
+use lease_refusal::NamedWrite;
 #[cfg(any(test, feature = "testing"))]
 pub use lease_refusal::{CommandWrite, LicensingWrite};
 pub use restore::{
@@ -339,6 +346,7 @@ pub struct ScheduleTopologyInputs {
     voters: PlanningInputSet<ClusterNodeName>,
     cordoned: PlanningInputSet<ClusterNodeName>,
     records: BTreeMap<ClusterNodeName, CommittedNodeRecord>,
+    lost_runs: PlanningInputSet<ClusterNodeIdentity>,
 }
 
 impl ScheduleTopologyInputs {
@@ -346,6 +354,12 @@ impl ScheduleTopologyInputs {
     pub fn records(&self) -> &BTreeMap<ClusterNodeName, CommittedNodeRecord> {
         &self.records
     }
+
+    /// The recorded runs of members that the leader recorded lost, in node order.
+    pub fn lost_runs(&self) -> &[ClusterNodeIdentity] {
+        self.lost_runs.as_slice()
+    }
+
     pub fn members(&self) -> &[ClusterNodeName] {
         self.members.as_slice()
     }
@@ -356,6 +370,47 @@ impl ScheduleTopologyInputs {
 
     pub fn cordoned(&self) -> &[ClusterNodeName] {
         self.cordoned.as_slice()
+    }
+}
+
+/// The topology a decision's own tests state directly, without a consensus state behind it.
+#[cfg(feature = "testing")]
+impl ScheduleTopologyInputs {
+    /// A topology whose members are exactly `voters`, with no record, cordon or verdict.
+    pub fn of_voters(voters: impl IntoIterator<Item = ClusterNodeName>) -> Self {
+        let voters: PlanningInputSet<ClusterNodeName> = voters.into_iter().collect();
+        Self {
+            members: voters.clone(),
+            voters,
+            cordoned: [].into_iter().collect(),
+            records: BTreeMap::new(),
+            lost_runs: [].into_iter().collect(),
+        }
+    }
+
+    /// The topology with `learner` as a member that does not vote.
+    pub fn with_learner(mut self, learner: ClusterNodeName) -> Self {
+        self.members = self.members.0.into_iter().chain([learner]).collect();
+        self
+    }
+
+    /// The topology with `committed` as its node's record.
+    pub fn with_record(mut self, committed: CommittedNodeRecord) -> Self {
+        let node = committed.record.identity().node_id().clone();
+        self.records.insert(node, committed);
+        self
+    }
+
+    /// The topology with `node` cordoned.
+    pub fn with_cordon(mut self, node: ClusterNodeName) -> Self {
+        self.cordoned = self.cordoned.0.into_iter().chain([node]).collect();
+        self
+    }
+
+    /// The topology with `run` recorded lost.
+    pub fn with_lost_run(mut self, run: ClusterNodeIdentity) -> Self {
+        self.lost_runs = self.lost_runs.0.into_iter().chain([run]).collect();
+        self
     }
 }
 
@@ -475,8 +530,7 @@ pub enum ConsensusCommand {
         request_id: uuid::Uuid,
     },
     ActivateLicense {
-        binding: Box<ActivationBinding>,
-        decision: Box<ReceivedLicenseDecision>,
+        reference: nervix_models::CommandExecutionReference,
     },
     ApplyLicenseDecision {
         decision: Box<ReceivedLicenseDecision>,
@@ -670,6 +724,18 @@ pub enum ConsensusCommand {
     FenceNodeAdmission {
         identity: ClusterNodeIdentity,
     },
+    /// Records that the run a member's record names is lost, as the probes of the leader of
+    /// `tenure` judged it.
+    RecordNodeLoss {
+        run: ClusterNodeIdentity,
+        since: nervix_models::Timestamp,
+        tenure: LeaderTenure,
+    },
+    /// Withdraws the verdict about a run that answers the leader of `tenure` again.
+    WithdrawNodeLoss {
+        run: ClusterNodeIdentity,
+        tenure: LeaderTenure,
+    },
     OpenTransaction {
         transaction: Box<ReplicatedTransaction>,
         #[rkyv(with = nervix_models::CountAsU64)]
@@ -830,6 +896,8 @@ pub enum ConsensusConflict {
     DomainPlanningInputs { cause: DomainPlanningInputConflict },
     #[error("{refusal}")]
     DomainStart { refusal: DomainStartRefusal },
+    #[error("{refusal}")]
+    NodeLoss { refusal: NodeLossRefusal },
 }
 
 impl From<String> for ConsensusConflict {
@@ -1070,6 +1138,8 @@ impl std::fmt::Display for ConsensusCommand {
             Self::FenceNodeAdmission { identity } => {
                 write!(f, "fence-node-admission:{identity}")
             }
+            Self::RecordNodeLoss { run, .. } => write!(f, "record-node-loss:{run}"),
+            Self::WithdrawNodeLoss { run, .. } => write!(f, "withdraw-node-loss:{run}"),
             Self::OpenTransaction { transaction, .. } => {
                 write!(f, "open-transaction:{}", transaction.id)
             }
@@ -1188,6 +1258,21 @@ pub struct GossipNode {
 }
 
 impl GossipNode {
+    /// A node known by its run alone: nothing it advertises through gossip has arrived.
+    pub fn undiscovered(run: &ClusterNodeIdentity) -> Self {
+        Self {
+            licensing: None,
+            parameters: None,
+            node_id: run.node_id().clone(),
+            incarnation: run.incarnation(),
+            terminating: false,
+            client_url: None,
+            console_url: None,
+            interconnect_endpoint: None,
+            prerequisites: None,
+        }
+    }
+
     pub fn identity(&self) -> ClusterNodeIdentity {
         ClusterNodeIdentity::new(self.node_id.clone(), self.incarnation)
     }
@@ -1218,15 +1303,16 @@ impl GossipState {
         self.latest_admission_candidates().into_keys().collect()
     }
 
-    pub fn placement_candidate_node_ids(&self) -> BTreeSet<ClusterNodeName> {
+    /// The live nodes whose newest run has not advertised that it is terminating.
+    pub fn staying_node_ids(&self) -> BTreeSet<ClusterNodeName> {
         let current = self.latest_admission_candidates();
-        let mut candidates = BTreeSet::new();
+        let mut staying = BTreeSet::new();
         for (node_id, node) in current {
             if !node.terminating {
-                candidates.insert(node_id);
+                staying.insert(node_id);
             }
         }
-        candidates
+        staying
     }
 
     pub fn latest_nodes_by_id(&self) -> BTreeMap<ClusterNodeName, GossipNode> {
@@ -1876,6 +1962,7 @@ struct StateMachineData {
     cordoned_node_ids: Records<ClusterNodeName, ()>,
     node_admission_fences: Records<ClusterNodeName, ClusterNodeIncarnation>,
     node_records: Records<ClusterNodeName, CommittedNodeRecord>,
+    node_losses: Records<ClusterNodeName, nervix_models::NodeLoss>,
     domain_mutations: Records<DomainName, DomainMutationLease>,
     domain_restore_installations: Records<DomainName, restore::DomainRestoreInstallation>,
     transactions: Records<String, ReplicatedTransaction>,
@@ -1931,6 +2018,14 @@ impl StateMachineData {
                     self.node_records
                         .get(node)
                         .map(|record| (node.clone(), record.clone()))
+                })
+                .collect(),
+            lost_runs: membership
+                .nodes()
+                .filter_map(|(node, _)| {
+                    self.node_losses
+                        .get(node)
+                        .map(|loss| ClusterNodeIdentity::new(node.clone(), loss.incarnation))
                 })
                 .collect(),
             members: membership
@@ -2632,6 +2727,9 @@ impl RaftTopologyWatcher {
 /// because this node cannot write as the leader returns [`ConsensusError::LeadershipLost`] with
 /// what this node observed: the leader Raft names, no leader, or its own unconfirmed lease.
 ///
+/// A leader that decides a proposal from the state its node applied waits for
+/// [`Proposer::caught_up_tenure`] before it reads that state.
+///
 /// A proposer cannot change Raft membership:
 /// ```compile_fail
 /// use nervix_consensus::Proposer;
@@ -2701,6 +2799,7 @@ struct ConsensusState {
     raft: NervixRaft,
     // The Raft runtime independently owns the store as both log storage and state machine.
     store: FjallStore,
+    opened_log: OpenedLog,
     local_node_id: ClusterNodeName,
     interconnect_advertise_addr: NodeEndpoint,
     interconnect: Transport,
@@ -2736,6 +2835,8 @@ struct ConsensusTestProbeState {
     /// `FjallStore` retains a clone after construction so live delay and failure controls continue
     /// to reach the storage worker without borrowing this probe.
     storage_fault: StorageFault,
+    /// `FjallStore` retains a clone after construction, as it does of the storage fault.
+    application_hold: ApplicationHold,
     append_stream_counts: Mutex<BTreeMap<ClusterNodeName, AppendStreamCounts>>,
     connectivity: ConnectivityFault,
     lease_refusal: LeaseRefusal,
@@ -2838,7 +2939,7 @@ impl ConsensusTestProbe {
     ) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::Command { reference, write })
+            .arm(NamedWrite::Command { reference, write })
             .await;
     }
 
@@ -2848,7 +2949,7 @@ impl ConsensusTestProbe {
         reference: &nervix_models::CommandExecutionReference,
         write: CommandWrite,
     ) -> bool {
-        let target = RefusalTarget::Command {
+        let target = NamedWrite::Command {
             reference: reference.clone(),
             write,
         };
@@ -2860,7 +2961,15 @@ impl ConsensusTestProbe {
     pub async fn refuse_next_licensing_write_as_lapsed_lease(&self, write: LicensingWrite) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::Licensing(write))
+            .arm(NamedWrite::Licensing(write))
+            .await;
+    }
+
+    /// Simulate a lease lapse before the licensing refusal a scenario observes.
+    pub async fn refuse_licensing_write_after_unobserved_lapse(&self, write: LicensingWrite) {
+        self.inner
+            .lease_refusal
+            .arm_after_unobserved_lapse(NamedWrite::Licensing(write))
             .await;
     }
 
@@ -2868,8 +2977,52 @@ impl ConsensusTestProbe {
     pub async fn licensing_write_refused_as_lapsed_lease(&self, write: LicensingWrite) -> bool {
         self.inner
             .lease_refusal
-            .delivered(&RefusalTarget::Licensing(write))
+            .delivered(&NamedWrite::Licensing(write))
             .await
+    }
+
+    /// Holds back this node's application of the next committed licensing `write`, and with it of
+    /// everything the log holds after it, until the hold is released. The node keeps replicating,
+    /// so it can become the leader with those entries still unapplied.
+    pub fn hold_next_licensing_application(&self, write: LicensingWrite) {
+        self.inner
+            .application_hold
+            .arm(NamedWrite::Licensing(write));
+    }
+
+    /// Whether this node holds back its application of a committed licensing `write`.
+    pub fn holds_licensing_application(&self, write: LicensingWrite) -> bool {
+        self.inner
+            .application_hold
+            .holds(&NamedWrite::Licensing(write))
+    }
+
+    /// Holds back this node's application of `reference`'s committed `write` the same way.
+    pub fn hold_command_application(
+        &self,
+        reference: nervix_models::CommandExecutionReference,
+        write: CommandWrite,
+    ) {
+        self.inner
+            .application_hold
+            .arm(NamedWrite::Command { reference, write });
+    }
+
+    /// Whether this node holds back its application of `reference`'s committed `write`.
+    pub fn holds_command_application(
+        &self,
+        reference: &nervix_models::CommandExecutionReference,
+        write: CommandWrite,
+    ) -> bool {
+        self.inner.application_hold.holds(&NamedWrite::Command {
+            reference: reference.clone(),
+            write,
+        })
+    }
+
+    /// Lets this node apply the entry it holds back and everything after it.
+    pub fn release_held_application(&self) {
+        self.inner.application_hold.release();
     }
 
     /// Refuse this node's next proposal that ends `domain`'s stop the way a leader whose lease
@@ -2877,7 +3030,7 @@ impl ConsensusTestProbe {
     pub async fn refuse_next_domain_stop_ending_as_lapsed_lease(&self, domain: DomainName) {
         self.inner
             .lease_refusal
-            .arm(RefusalTarget::DomainStopEnding { domain })
+            .arm(NamedWrite::DomainStopEnding { domain })
             .await;
     }
 
@@ -2885,7 +3038,7 @@ impl ConsensusTestProbe {
     pub async fn domain_stop_ending_refused_as_lapsed_lease(&self, domain: &DomainName) -> bool {
         self.inner
             .lease_refusal
-            .delivered(&RefusalTarget::DomainStopEnding {
+            .delivered(&NamedWrite::DomainStopEnding {
                 domain: domain.clone(),
             })
             .await
@@ -3081,10 +3234,11 @@ impl Consensus {
         )
         .await
         .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
-        let store = FjallStore::from_database_with_storage_fault(
+        let store = FjallStore::from_database_with_test_hooks(
             db,
             settings.executor.clone(),
             test_probe.storage_fault(),
+            test_probe.inner.application_hold.clone(),
             settings.operations,
             settings.licensing.clone(),
         )
@@ -3249,6 +3403,9 @@ impl Consensus {
             append_stream_open_recorder,
             snapshot_transfer_ids: Arc::new(SnapshotTransferIds::new()),
         };
+        let opened_log = OpenedLog::of(&store)
+            .await
+            .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
         let raft = Raft::new(
             settings.node_id.clone(),
             config,
@@ -3304,6 +3461,7 @@ impl Consensus {
             inner: Arc::new(ConsensusState {
                 raft,
                 store,
+                opened_log,
                 local_node_id: settings.node_id,
                 interconnect_advertise_addr: settings.interconnect_advertise_addr,
                 interconnect: settings.interconnect,
@@ -3964,6 +4122,12 @@ impl Observer {
     pub async fn current_resources(&self) -> ResourceVersionStatus {
         (&self.inner.store.inner.state().resources).into()
     }
+    /// The committed members, voters, cordons, node records and loss verdicts a schedule decision
+    /// reads, from one applied state.
+    pub fn schedule_topology(&self) -> ScheduleTopologyInputs {
+        self.inner.store.inner.state().schedule_topology_inputs()
+    }
+
     pub async fn cordoned_node_ids(&self) -> BTreeSet<ClusterNodeName> {
         self.inner
             .store
@@ -3988,6 +4152,13 @@ impl Observer {
     /// command on this node.
     pub fn current_leader_tenure(&self) -> Option<LeaderTenure> {
         self.inner.leader_tenure()
+    }
+
+    /// What this node observes about the end of `tenure`, which it led, or nothing while it still
+    /// leads it.
+    pub fn observed_end_of(&self, tenure: &LeaderTenure) -> Option<LeadershipObservation> {
+        let current = self.inner.leader_tenure();
+        LeadershipObservation::of_end(&self.inner.local_node_id, tenure, current.as_ref())
     }
 
     /// The refusal a write would meet if this node's lease lapsed now: Raft forwards it to no one,
@@ -4032,6 +4203,24 @@ impl Observer {
                 "(none)".to_string()
             } else {
                 cordoned.into_iter().collect::<Vec<_>>().join(",")
+            }
+        ));
+        let losses = self.node_losses();
+        let mut lost = Vec::with_capacity(losses.len());
+        for (node, loss) in losses {
+            lost.push(format!(
+                "{node} incarnation={} since={} leader_term={}",
+                loss.incarnation,
+                loss.since.to_rfc3339(),
+                loss.term
+            ));
+        }
+        lines.push(format!(
+            "raft.lost_nodes: {}",
+            if lost.is_empty() {
+                "(none)".to_string()
+            } else {
+                lost.join(", ")
             }
         ));
         lines.push(format!(
@@ -4165,18 +4354,6 @@ impl Observer {
         live_voters.sort();
         live_voters.dedup();
         live_voters
-    }
-
-    pub async fn schedulable_live_voter_ids(
-        &self,
-        live_node_ids: impl IntoIterator<Item = ClusterNodeName>,
-    ) -> Vec<ClusterNodeName> {
-        let cordoned = self.cordoned_node_ids().await;
-        self.live_voter_ids(live_node_ids)
-            .await
-            .into_iter()
-            .filter(|node_id| !cordoned.contains(node_id))
-            .collect()
     }
 }
 
@@ -5552,11 +5729,7 @@ impl ConsensusState {
     fn leader_tenure(&self) -> Option<LeaderTenure> {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
-        let leader_id = metrics.current_leader.clone()?;
-        Some(LeaderTenure {
-            leader_id,
-            term: metrics.current_term,
-        })
+        LeaderTenure::observed(&metrics)
     }
 
     /// The report of a write Raft did not accept, given the tenure this node observed when it
@@ -6531,6 +6704,7 @@ fn validate_domain_planning_inputs(
     }
     if current.topology.cordoned != expected.topology.cordoned
         || current.topology.records != expected.topology.records
+        || current.topology.lost_runs != expected.topology.lost_runs
     {
         return Err(Report::new(DomainPlanningInputConflict::Eligibility(
             domain,
@@ -7147,6 +7321,7 @@ fn apply_consensus_command_at(
                 && committed.record.identity().incarnation() <= identity.incarnation()
             {
                 state.node_records.remove(identity.node_id());
+                node_losses::end(state, identity.node_id());
             }
             let replace = match state.node_admission_fences.get(identity.node_id()) {
                 Some(incarnation) => *incarnation < identity.incarnation(),
@@ -7157,6 +7332,12 @@ fn apply_consensus_command_at(
                     .node_admission_fences
                     .insert(identity.node_id().clone(), identity.incarnation());
             }
+        }
+        ConsensusCommand::RecordNodeLoss { run, since, tenure } => {
+            return node_losses::record(state, run, *since, tenure, context);
+        }
+        ConsensusCommand::WithdrawNodeLoss { run, tenure } => {
+            return node_losses::withdraw(state, run, tenure, context);
         }
         ConsensusCommand::OpenTransaction {
             transaction,
@@ -8686,7 +8867,7 @@ mod tests {
     }
 
     #[test]
-    fn placement_candidates_exclude_only_the_newest_terminating_incarnation() {
+    fn staying_nodes_exclude_only_the_newest_terminating_incarnation() {
         let gossip_node = |name: &str, incarnation, terminating| GossipNode {
             terminating,
             ..undiscovered_node(name, incarnation)
@@ -8709,7 +8890,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            state.placement_candidate_node_ids(),
+            state.staying_node_ids(),
             BTreeSet::from([
                 ClusterNodeName::parse("node-2").assured("the test node name is valid")
             ])
@@ -8718,7 +8899,7 @@ mod tests {
         state.live_nodes.push(gossip_node("node-1", 12, false));
 
         assert_eq!(
-            state.placement_candidate_node_ids(),
+            state.staying_node_ids(),
             BTreeSet::from([
                 ClusterNodeName::parse("node-1").assured("the test node name is valid"),
                 ClusterNodeName::parse("node-2").assured("the test node name is valid"),

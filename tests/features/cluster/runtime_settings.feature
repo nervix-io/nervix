@@ -60,14 +60,14 @@ Feature: Declared data-plane runtime settings
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA event_key (id I64);
       CREATE PARAMETRIZER by_id SCHEMA event_key TTL 1h;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_id
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_id
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge runtime-materialized-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR populate FROM intake MODE ACK MAX 1 ACK TIMEOUT 2m
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_id SET id = message.id
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY by_id SET id = message.id
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When 98304 distinct materialized rows in batches of 64 are acknowledged through host "runtime-materialized-{{test_id}}.example.com" path "/events"
@@ -158,17 +158,16 @@ Feature: Declared data-plane runtime settings
       CREATE SCHEMA event (id U32);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR grouped FROM broker TOPIC 'runtime_groups_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'runtime_groups_{{test_id}}' START AT EARLIEST
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER grouped_output FROM events
         TO broker TOPIC 'runtime_groups_output_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When Kafka message is published to topic "runtime_groups_{{test_id}}"

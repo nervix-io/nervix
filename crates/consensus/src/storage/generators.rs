@@ -293,6 +293,20 @@ fn schedule_topology_inputs(arbitrary: &mut Arbitrary<'_>) -> ScheduleTopologyIn
                 }
             })
             .collect(),
+        lost_runs: members
+            .iter()
+            .filter_map(|node| {
+                if arbitrary.entropy().flag() {
+                    let incarnation = arbitrary.incarnation();
+                    Some(nervix_models::ClusterNodeIdentity::new(
+                        node.clone(),
+                        incarnation,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect(),
         members: members.into_iter().collect(),
         voters: voters.into_iter().collect(),
         cordoned: cordoned.into_iter().collect(),
@@ -1223,6 +1237,10 @@ fn command_execution_effect(
         8 => CommandExecutionEffect::ActivateLicense {
             binding: Box::new(crate::licensing::tests::activation_binding(arbitrary)),
             decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
+            outcome: arbitrary
+                .entropy()
+                .flag()
+                .then_some(crate::LicensingCommandOutcome::Applied),
         },
         _ => CommandExecutionEffect::Restore(Box::new(restore_execution(arbitrary))),
     }
@@ -1533,9 +1551,14 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
     state.resources = resource_records(arbitrary, &limits);
     for _ in 0..arbitrary.entropy().count(RECORDS) {
         let committed = committed_node_record(arbitrary);
-        state
-            .node_records
-            .insert(committed.record.identity().node_id().clone(), committed);
+        let run = committed.record.identity().clone();
+        state.node_records.insert(run.node_id().clone(), committed);
+        // A verdict is only ever about the run its node's record names.
+        if arbitrary.entropy().flag() {
+            let mut loss = arbitrary.node_loss();
+            loss.incarnation = run.incarnation();
+            state.node_losses.insert(run.node_id().clone(), loss);
+        }
     }
     for _ in 0..arbitrary.entropy().count(RECORDS) {
         let node = arbitrary.rule_name::<ClusterNodeName>();
@@ -1952,6 +1975,8 @@ enum CommandVariant {
     ImportResourceVersion,
     SetNodeCordoned,
     FenceNodeAdmission,
+    RecordNodeLoss,
+    WithdrawNodeLoss,
     OpenTransaction,
     QueueTransactionStatement,
     TouchTransaction,
@@ -2034,6 +2059,8 @@ impl CommandVariant {
             ConsensusCommand::ImportResourceVersion { .. } => Self::ImportResourceVersion,
             ConsensusCommand::SetNodeCordoned { .. } => Self::SetNodeCordoned,
             ConsensusCommand::FenceNodeAdmission { .. } => Self::FenceNodeAdmission,
+            ConsensusCommand::RecordNodeLoss { .. } => Self::RecordNodeLoss,
+            ConsensusCommand::WithdrawNodeLoss { .. } => Self::WithdrawNodeLoss,
             ConsensusCommand::OpenTransaction { .. } => Self::OpenTransaction,
             ConsensusCommand::QueueTransactionStatement { .. } => Self::QueueTransactionStatement,
             ConsensusCommand::TouchTransaction { .. } => Self::TouchTransaction,
@@ -2122,8 +2149,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
             decision: optional(arbitrary, crate::licensing::tests::received_decision).map(Box::new),
         },
         CommandVariant::ActivateLicense => ConsensusCommand::ActivateLicense {
-            binding: Box::new(crate::licensing::tests::activation_binding(arbitrary)),
-            decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
+            reference: arbitrary.retry_reference(),
         },
         CommandVariant::ApplyLicenseDecision => ConsensusCommand::ApplyLicenseDecision {
             decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
@@ -2349,6 +2375,15 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
         },
         CommandVariant::FenceNodeAdmission => ConsensusCommand::FenceNodeAdmission {
             identity: arbitrary.node_identity(),
+        },
+        CommandVariant::RecordNodeLoss => ConsensusCommand::RecordNodeLoss {
+            run: arbitrary.node_identity(),
+            since: arbitrary.timestamp(),
+            tenure: leader_tenure(arbitrary),
+        },
+        CommandVariant::WithdrawNodeLoss => ConsensusCommand::WithdrawNodeLoss {
+            run: arbitrary.node_identity(),
+            tenure: leader_tenure(arbitrary),
         },
         CommandVariant::OpenTransaction => open_transaction_command(arbitrary),
         CommandVariant::QueueTransactionStatement => queue_statement_command(arbitrary),

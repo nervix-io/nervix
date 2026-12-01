@@ -215,7 +215,7 @@ fn a_materialized_branch_publication_owns_absence_beside_the_relay_snapshot() {
         2,
     )
     .originator
-    .assured("the concrete branch originates");
+    .assured("the branch originates");
     routes.install(
         branch_placement,
         slot,

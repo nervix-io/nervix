@@ -55,8 +55,8 @@ impl Definition {
             | "imbl::ord::map::GenericOrdMap"
             | "rpds::map::hash_trie_map::HashTrieMap"
             | "rpds::map::red_black_tree_map::RedBlackTreeMap"
-            | "nervix_branch_instances::registry::BranchInstanceRegistry"
-            | "nervix_branch_instances::membership::OwnedBranches" => Some(Collection::Keyed),
+            | "nervix_branches::registry::BranchRegistry"
+            | "nervix_branches::membership::OwnedBranches" => Some(Collection::Keyed),
             "alloc::vec::Vec"
             | "alloc::collections::vec_deque::VecDeque"
             | "alloc::collections::linked_list::LinkedList"
@@ -73,14 +73,14 @@ impl Definition {
             | "slab::Slab"
             | "sorted_vec::SortedVec"
             | "sorted_vec::SortedSet"
-            | "nervix_branch_instances::membership::BranchPresence"
-            | "nervix_branch_instances::membership::BranchMembership" => Some(Collection::Indexed),
+            | "nervix_branches::membership::BranchPresence"
+            | "nervix_branches::membership::BranchMembership" => Some(Collection::Indexed),
             _ => None,
         };
         let branch = match path {
             "nervix_server::runtime::branch_key::BranchKey"
             | "nervix_server::runtime::branch_key::BranchScope"
-            | "nervix_server::metrics::BranchInstanceMetricKey"
+            | "nervix_server::metrics::LiveBranchMetricKey"
             | "nervix_server::runtime::backup_state::BranchStateIdentity"
             | "nervix_server::runtime::state_store::RuntimeStatePlacement"
             | "nervix_models::quiesce::impact::BranchKeyFingerprint"
@@ -200,7 +200,7 @@ impl BranchRules {
         if payload::field(&owner, field.ident.name.as_str()) {
             return definition_path(cx.tcx, container.did()) == "alloc::vec::Vec";
         }
-        // These owners are already one concrete branch. They index its own parts by relay or
+        // These owners are already one branch. They index its own parts by relay or
         // route, with no branch identity in the collection's key.
         match (owner.as_str(), field.ident.name.as_str()) {
             ("nervix_server::runtime::branch_runtime::BranchRuntime", "relays") => {

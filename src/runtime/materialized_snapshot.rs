@@ -279,8 +279,8 @@ struct SealedRecordIdentities {
     identities: Vec<SealedRecordIdentity>,
 }
 
-/// One record's typed concrete branch identity and the watermarks it was materialized with. An
-/// absent branch is the unbranched record, never every branch.
+/// One record's typed branch identity and the watermarks it was materialized with. An
+/// absent branch is the unparametrized record, never every branch.
 #[derive(Debug, Clone, PartialEq, Archive, RkyvSerialize, RkyvDeserialize)]
 struct SealedRecordIdentity {
     branch: nervix_models::RemoteBranchKey,
@@ -1156,7 +1156,7 @@ impl RestoredMaterializedSnapshot {
         }
     }
 
-    /// Apply the relay's one-record-per-concrete-branch contract after decoding the shared
+    /// Apply the relay's one-record-per-branch contract after decoding the shared
     /// columnar container. A window's retained-row container permits repeated keys instead.
     pub(in crate::runtime) async fn open_relay(
         executor: &Executor,
@@ -1190,7 +1190,7 @@ impl RestoredMaterializedSnapshot {
                         .change_context(MaterializedSnapshotError::Execution)?;
                     if record.branch.is_none() && snapshot.records.len() != 1 {
                         return Err(MaterializedSnapshotError::decoding(
-                            "an unbranched materialized relay contains one record",
+                            "an unparametrized materialized relay contains one record",
                         ));
                     }
                     if !branches.insert(record.branch.clone()) {

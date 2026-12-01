@@ -42,7 +42,7 @@ fn relay_ref(relay: &str) -> NodeRef {
     NodeRef::new(ModelKind::Relay, named::<ModelName>(relay))
 }
 
-/// A branch of `partitions` partitions on relay `relay`, with the relay branched by it.
+/// A branch of `partitions` partitions on relay `relay`, with the relay parametrized by it.
 fn partitioned_relay(relay: &str, partitions: u16) -> [Model; 2] {
     let mut branch = branch_for_relay(relay, "row");
     let Model::Parametrizer(declaration) = &mut branch else {
@@ -51,7 +51,7 @@ fn partitioned_relay(relay: &str, partitions: u16) -> [Model; 2] {
     declaration.partitions = ParametrizerPartitions::Direct(
         std::num::NonZeroU16::new(partitions).assured("the fixture counts are nonzero"),
     );
-    [branch, relay_branched_by_relay_branch(relay, "row")]
+    [branch, relay_parametrized_by_relay_branch(relay, "row")]
 }
 
 fn sink(instances: EmitterInstances, inputs: &[&str]) -> CreateEmitter {
@@ -267,7 +267,7 @@ fn counted_instances_prefer_the_owner_of_a_partition_they_serve() {
 #[test]
 fn per_partition_groups_bind_each_instance_to_its_partition_of_every_input() {
     let mut relays = Vec::from(partitioned_relay("events", 4));
-    relays.push(relay_branched_like("more_events", "row", "events"));
+    relays.push(relay_parametrized_like("more_events", "row", "events"));
     let models = models(
         relays,
         sink(EmitterInstances::PerPartition, &["events", "more_events"]),
@@ -384,27 +384,27 @@ fn an_entity_that_runs_once_refuses_instances_with_its_declared_reason() {
 
 #[test]
 fn per_partition_needs_partitioned_inputs_and_instances_need_one_shared_branch() {
-    let unbranched = refusal(
+    let unparametrized = refusal(
         vec![relay("events", "row")],
         sink(EmitterInstances::PerPartition, &["events"]),
     );
     assert!(matches!(
-        unbranched.downcast_ref::<EmitterInstancingError>(),
+        unparametrized.downcast_ref::<EmitterInstancingError>(),
         Some(EmitterInstancingError::MissingPartitions)
     ));
 
     let mut relays = Vec::from(partitioned_relay("events", 4));
-    relays.push(relay("unbranched", "row"));
+    relays.push(relay("unparametrized", "row"));
     let mixed = refusal(
         relays,
         sink(
             EmitterInstances::Count(nonzero!(2u64)),
-            &["events", "unbranched"],
+            &["events", "unparametrized"],
         ),
     );
     assert!(matches!(
         mixed.downcast_ref::<EmitterInstancingError>(),
-        Some(EmitterInstancingError::DifferentBranch { relay }) if relay.as_str() == "unbranched"
+        Some(EmitterInstancingError::DifferentBranch { relay }) if relay.as_str() == "unparametrized"
     ));
 }
 

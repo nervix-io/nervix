@@ -2,7 +2,7 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** The immutable window snapshot codec, bounded Arrow and typed snapshot sections,
-//!   and restoration against a concrete branch lifetime.
+//!   and restoration against a branch lifetime.
 //! - **Depends on.** The shared replicated branch-state owner, window accumulator plans, Arrow
 //!   row views, and the bulk executor.
 //! - **Must not know.** Plexus text, connector protocols, control-plane transactions, or ACK state.
@@ -449,7 +449,7 @@ async fn encode_window_processor_snapshot_within(
     revision: u64,
     executor: &Executor,
 ) -> Result<Vec<u8>, Report<WindowSnapshotError>> {
-    // An empty forced-recovery checkpoint has no concrete branch lifetime. The nested Arrow
+    // An empty forced-recovery checkpoint has no branch lifetime. The nested Arrow
     // container requires a numeric generation, but the outer `None` makes restore return before
     // those empty sections are opened; only the outer typed incarnation selects behavior.
     let branch_generation = snapshot.incarnation.unwrap_or_default();
@@ -1448,7 +1448,7 @@ mod tests {
                 .assured("the generated row has its declared schema")
         }
 
-        /// A window of `rows` unbranched rows sharing one input and one argument batch, admitted at
+        /// A window of `rows` unparametrized rows sharing one input and one argument batch, admitted at
         /// consecutive sequences from 100 in branch lifetime `incarnation`.
         fn window_of(&self, rows: usize, incarnation: u64) -> WindowProcessorStateSnapshot {
             use meticulous::ResultExt as _;
@@ -1918,7 +1918,7 @@ mod tests {
         use nervix_arbitrary::{Arbitrary, Domain};
 
         let fixture = WindowSnapshotFixture::checkpoint();
-        for branched in [false, true] {
+        for parametrized in [false, true] {
             nervix_primitives::task::consume_budget().await;
             let mut identity_groups = None;
             let mut column_groups = None;
@@ -1932,7 +1932,7 @@ mod tests {
                     192,
                     96,
                     u8::from(padded),
-                    u8::from(branched),
+                    u8::from(parametrized),
                 ];
                 let mut arbitrary = Arbitrary::new(&seed, Domain::Vocabulary);
                 let case = WindowCheckpointCase::generated(arbitrary.entropy());

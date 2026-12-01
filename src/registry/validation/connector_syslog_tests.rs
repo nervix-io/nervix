@@ -23,7 +23,7 @@ use super::*;
 use crate::registry::{
     storage::Registry,
     test_fixtures::{
-        codec, named, relay, schema, temp_db_path, unbranched_transforming_outputs, wire_schema,
+        codec, named, relay, schema, temp_db_path, unparametrized_transforming_outputs, wire_schema,
     },
 };
 
@@ -46,7 +46,7 @@ fn syslog_listener(name: &str, client: &str) -> Model {
     Model::Ingestor(CreateIngestor {
         labels: Default::default(),
         name: named(name),
-        output_routes: unbranched_transforming_outputs("notifications"),
+        output_routes: unparametrized_transforming_outputs("notifications"),
         input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
             source: IngestorEntity::from(SyslogListenerIngestor {
                 client: named(client),

@@ -9,7 +9,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_licensing_protocol::test_fixture;
 use uuid::Uuid;
 
-use super::{verification_tests::SignedFixture, *};
+use super::{
+    verification_tests::{SignedFixture, admit_activation},
+    *,
+};
 use crate::{
     ConsensusCommand, ConsensusResponse, StateMachineData, apply_consensus_command,
     cluster_identity::tests::{rotation_candidate, rotation_request},
@@ -28,13 +31,8 @@ fn activated(fixture: &SignedFixture) -> StateMachineData {
     let decision = fixture.received(&fixture.decision, &[]);
     let binding = ActivationBinding::from_verified(&fixture.decision, "TESTABCD".to_owned())
         .assured("fixture binding");
-    applied(
-        &mut state,
-        ConsensusCommand::ActivateLicense {
-            binding: Box::new(binding),
-            decision: Box::new(decision),
-        },
-    );
+    let activate = admit_activation(&mut state, binding, decision);
+    applied(&mut state, activate);
     state
 }
 
@@ -95,6 +93,90 @@ fn finish_licensing_command(
             }),
         },
     );
+}
+
+#[test]
+fn an_activation_replay_keeps_a_release_pending_and_then_confirmed() {
+    let fixture = SignedFixture::new();
+    let mut state = fixture.state();
+    let decision = fixture.received(&fixture.decision, &[]);
+    let binding = fixture.binding(&decision);
+    let activate = admit_activation(&mut state, binding.clone(), decision);
+    let ConsensusCommand::ActivateLicense { reference } = &activate else {
+        panic!("expected an admitted activation");
+    };
+    assert_eq!(state.licensing_command_outcome(reference), None);
+    assert!(matches!(record(&state).mode, LicensingMode::Free { .. }));
+    applied(&mut state, activate.clone());
+    assert_eq!(
+        state.licensing_command_outcome(reference),
+        Some(crate::LicensingCommandOutcome::Applied)
+    );
+
+    let request_id = test_fixture::id(601);
+    let released_at = record(&state).licensing_time;
+    applied(
+        &mut state,
+        ConsensusCommand::ReleaseLicense {
+            reference: crate::cluster_identity::tests::reference(request_id),
+            binding: Box::new(binding),
+            request_id,
+            released_at,
+        },
+    );
+    assert!(matches!(&record(&state).mode, LicensingMode::Released(release) if release.awaiting()));
+    let pending = state.licensing.clone();
+    applied(&mut state, activate.clone());
+    assert_eq!(state.licensing, pending);
+
+    applied(
+        &mut state,
+        ConsensusCommand::ConfirmRelease {
+            request_id,
+            decision: None,
+        },
+    );
+    assert!(
+        matches!(record(&state).mode, LicensingMode::Free { last_release: Some(last) } if last == request_id)
+    );
+    let confirmed = state.licensing.clone();
+    applied(&mut state, activate.clone());
+    assert_eq!(state.licensing, confirmed);
+
+    finish_licensing_command(
+        &mut state,
+        reference,
+        crate::CommandExecutionDisposition::Failed,
+    );
+    assert!(
+        state
+            .command_executions
+            .get(reference)
+            .verified("retained activation")
+            .is_applying()
+    );
+    finish_licensing_command(
+        &mut state,
+        reference,
+        crate::CommandExecutionDisposition::Completed {
+            already_existed: false,
+        },
+    );
+    assert!(
+        !state
+            .command_executions
+            .get(reference)
+            .verified("retained activation")
+            .is_applying()
+    );
+    let replay = apply_consensus_command(&mut state, &activate);
+    assert_eq!(
+        replay.response,
+        ConsensusResponse::Conflict(crate::ConsensusConflict::LicenseDecision {
+            reason: LicenseDecisionError::ActivationExecutionMissing,
+        })
+    );
+    assert_eq!(state.licensing, confirmed);
 }
 
 #[test]
@@ -869,13 +951,8 @@ fn new_activation_supersedes_release_and_late_confirmation_cannot_replace_it() {
     let received = fixture.received(&decision, &record(&state).trust);
     let binding = ActivationBinding::from_verified(&decision, "TESTABCD".to_owned())
         .assured("new independent binding");
-    applied(
-        &mut state,
-        ConsensusCommand::ActivateLicense {
-            binding: Box::new(binding),
-            decision: Box::new(received),
-        },
-    );
+    let activate = admit_activation(&mut state, binding, received);
+    applied(&mut state, activate);
     let current = state.licensing.clone();
     applied(&mut state, release);
     assert_eq!(state.licensing, current);

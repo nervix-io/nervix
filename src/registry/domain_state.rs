@@ -35,12 +35,6 @@ use crate::registry::{
     placement::PlacementAnalysis,
     storage::StoredModelRecord,
     validation::{
-        branching::{
-            add_output_branch_dependency_edges, ensure_output_branch, infer_stream_branchings,
-            model_branch_selection, relay_declared_branch, relay_declared_branch_schema,
-            resolved_branch_selection, validate_branch_model,
-            validate_processing_branch_selections,
-        },
         connector::{
             effective_emitter_filter_map_schema, effective_ingestor_output_filter_map_schema,
             ensure_ingestor_timestamp_source, ensure_signaling_protocol_is_valid,
@@ -59,8 +53,13 @@ use crate::registry::{
             model_materialized_state_dependencies, validate_declared_materialized_state_references,
         },
         message_error::{
-            add_message_error_policy_edges, add_output_message_error_policy_edges,
-            validate_model_message_error_policies,
+            add_error_arm_edges, add_output_error_arm_edges, validate_model_error_arms,
+        },
+        parametrization::{
+            add_route_parametrizer_edges, ensure_route_parametrization,
+            infer_stream_parametrizations, model_parametrization, relay_branch_schema,
+            relay_parametrizer, resolve_parametrization, validate_parametrizer_model,
+            validate_processing_parametrizations,
         },
         processor::{
             InferencerRegistrySchema as _, add_correlation_timeout_action_edges,
@@ -131,16 +130,16 @@ impl DomainState {
 
         for (key, model) in models {
             has_inherited_partitions |= matches!(model, Model::Parametrizer(parametrizer) if parametrizer.partitions.is_inherited());
-            let resolved_branching = match model {
-                Model::Relay(relay) => Some(resolved_branch_selection(
+            let resolved_parametrization = match model {
+                Model::Relay(relay) => Some(resolve_parametrization(
                     domain,
                     &key.identifier,
                     models,
-                    &relay.branching,
+                    &relay.parametrization,
                 )?),
-                _ => model_branch_selection(model)
-                    .map(|branching| {
-                        resolved_branch_selection(domain, &key.identifier, models, branching)
+                _ => model_parametrization(model)
+                    .map(|parametrization| {
+                        resolve_parametrization(domain, &key.identifier, models, parametrization)
                     })
                     .transpose()?,
             };
@@ -160,7 +159,7 @@ impl DomainState {
                 identifier: key.identifier.clone(),
                 kind: key.kind,
                 config: Arc::new(model.clone()),
-                resolved_branching,
+                resolved_parametrization,
             };
             let index = graph.add_node(node);
             indices.insert(key.clone(), index);
@@ -189,8 +188,8 @@ impl DomainState {
                 .get(key)
                 .verified("the pass above added a graph node for every model in this map");
 
-            if let Some(branched_by) = model_branch_selection(model)
-                && let Some(parametrizer_ref) = branched_by.parametrizer_ref()
+            if let Some(parametrized_by) = model_parametrization(model)
+                && let Some(parametrizer_ref) = parametrized_by.parametrizer_ref()
             {
                 let parametrizer = expect_kind(
                     domain,
@@ -203,7 +202,7 @@ impl DomainState {
                 graph.add_edge(parametrizer, source, EdgeKind::RequiredBy);
             }
             match model {
-                Model::Ingestor(ingestor) => add_output_branch_dependency_edges(
+                Model::Ingestor(ingestor) => add_route_parametrizer_edges(
                     domain,
                     identifier,
                     models,
@@ -212,7 +211,7 @@ impl DomainState {
                     source,
                     &ingestor.output_routes,
                 )?,
-                Model::Reingestor(reingestor) => add_output_branch_dependency_edges(
+                Model::Reingestor(reingestor) => add_route_parametrizer_edges(
                     domain,
                     identifier,
                     models,
@@ -267,7 +266,7 @@ impl DomainState {
                         ModelKind::Schema,
                     )?;
                     graph.add_edge(branch_schema, source, EdgeKind::RequiredBy);
-                    validate_branch_model(domain, identifier, models, parametrizer)?;
+                    validate_parametrizer_model(domain, identifier, models, parametrizer)?;
                 }
                 Model::WireJsonSchema(schema) => {
                     ensure_wire_schema_has_fields(domain, identifier, schema)?;
@@ -402,7 +401,7 @@ impl DomainState {
                     for output in generator.output_routes.outputs() {
                         validate_generator_output(domain, identifier, models, generator, output)?;
                     }
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -442,12 +441,8 @@ impl DomainState {
                         &processor.from,
                         "inferencer input",
                     )?;
-                    let branch_schema = relay_declared_branch_schema(
-                        domain,
-                        identifier,
-                        models,
-                        first_input_relay,
-                    )?;
+                    let branch_schema =
+                        relay_branch_schema(domain, identifier, models, first_input_relay)?;
                     validate_from_where_for_internal_schemas(
                         domain,
                         identifier,
@@ -489,7 +484,7 @@ impl DomainState {
                             &generated_schema,
                         )?;
                     }
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -523,12 +518,8 @@ impl DomainState {
                         &processor.from,
                         "wasm processor input",
                     )?;
-                    let branch_schema = relay_declared_branch_schema(
-                        domain,
-                        identifier,
-                        models,
-                        first_input_relay,
-                    )?;
+                    let branch_schema =
+                        relay_branch_schema(domain, identifier, models, first_input_relay)?;
                     validate_from_where_for_internal_schemas(
                         domain,
                         identifier,
@@ -554,7 +545,7 @@ impl DomainState {
                         branch_schema,
                     )?;
 
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -776,7 +767,7 @@ impl DomainState {
                             consumer_schema,
                             "ingestor output",
                         )?;
-                        ensure_output_branch(
+                        ensure_route_parametrization(
                             domain,
                             identifier,
                             models,
@@ -792,7 +783,7 @@ impl DomainState {
                         ingestor,
                         producer_schema,
                     )?;
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -823,7 +814,7 @@ impl DomainState {
                         ModelKind::Schema,
                     )?;
                     graph.add_edge(schema, source, EdgeKind::RequiredBy);
-                    if let Some(parametrizer_ref) = stream.branching.parametrizer() {
+                    if let Some(parametrizer_ref) = stream.parametrization.parametrizer() {
                         let parametrizer = expect_kind(
                             domain,
                             identifier,
@@ -865,17 +856,13 @@ impl DomainState {
                     let mut input_parametrizations = HashMap::new();
                     for &(relay, _) in &input_schemas {
                         if let Some(parametrizer) =
-                            relay_declared_branch(domain, identifier, models, relay)?
+                            relay_parametrizer(domain, identifier, models, relay)?
                         {
                             input_parametrizations.entry(parametrizer).or_insert(relay);
                         }
                     }
-                    let branch_schema = relay_declared_branch_schema(
-                        domain,
-                        identifier,
-                        models,
-                        first_input_relay,
-                    )?;
+                    let branch_schema =
+                        relay_branch_schema(domain, identifier, models, first_input_relay)?;
                     validate_from_where_for_internal_schemas(
                         domain,
                         identifier,
@@ -911,7 +898,7 @@ impl DomainState {
                             consumer_schema,
                             "reingestor flow",
                         )?;
-                        ensure_output_branch(
+                        ensure_route_parametrization(
                             domain,
                             identifier,
                             models,
@@ -921,7 +908,7 @@ impl DomainState {
                             Some(&input_parametrizations),
                         )?;
                     }
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -1022,12 +1009,8 @@ impl DomainState {
                         &deduplicator.from,
                         "deduplicator input",
                     )?;
-                    let branch_schema = relay_declared_branch_schema(
-                        domain,
-                        identifier,
-                        models,
-                        first_input_relay,
-                    )?;
+                    let branch_schema =
+                        relay_branch_schema(domain, identifier, models, first_input_relay)?;
                     validate_from_where_for_internal_schemas(
                         domain,
                         identifier,
@@ -1052,7 +1035,7 @@ impl DomainState {
                         "deduplicator flow",
                         ProcessorOutputSchemaCompatibility::Compatible,
                     )?;
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -1127,7 +1110,7 @@ impl DomainState {
                         }));
                     };
                     let branch_schema =
-                        relay_declared_branch_schema(domain, identifier, models, left_relay)?;
+                        relay_branch_schema(domain, identifier, models, left_relay)?;
                     validate_scoped_from_where_for_internal_schemas(
                         domain,
                         identifier,
@@ -1178,7 +1161,7 @@ impl DomainState {
                             branch_schema,
                         )?;
                     }
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -1229,12 +1212,8 @@ impl DomainState {
                         &reorderer.from,
                         "reorderer input",
                     )?;
-                    let branch_schema = relay_declared_branch_schema(
-                        domain,
-                        identifier,
-                        models,
-                        first_input_relay,
-                    )?;
+                    let branch_schema =
+                        relay_branch_schema(domain, identifier, models, first_input_relay)?;
                     validate_from_where_for_internal_schemas(
                         domain,
                         identifier,
@@ -1259,7 +1238,7 @@ impl DomainState {
                         "reorderer flow",
                         ProcessorOutputSchemaCompatibility::Compatible,
                     )?;
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -1299,12 +1278,8 @@ impl DomainState {
                         &junction.from,
                         "junction input",
                     )?;
-                    let branch_schema = relay_declared_branch_schema(
-                        domain,
-                        identifier,
-                        models,
-                        first_input_relay,
-                    )?;
+                    let branch_schema =
+                        relay_branch_schema(domain, identifier, models, first_input_relay)?;
                     validate_from_where_for_internal_schemas(
                         domain,
                         identifier,
@@ -1329,7 +1304,7 @@ impl DomainState {
                         "junction flow",
                         ProcessorOutputSchemaCompatibility::Equal,
                     )?;
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -1376,12 +1351,8 @@ impl DomainState {
                         &window_processor.from,
                         "window processor input",
                     )?;
-                    let branch_schema = relay_declared_branch_schema(
-                        domain,
-                        identifier,
-                        models,
-                        first_input_relay,
-                    )?;
+                    let branch_schema =
+                        relay_branch_schema(domain, identifier, models, first_input_relay)?;
                     validate_from_where_for_internal_schemas(
                         domain,
                         identifier,
@@ -1406,7 +1377,7 @@ impl DomainState {
                         &input_schemas,
                         branch_schema,
                     )?;
-                    add_output_message_error_policy_edges(
+                    add_output_error_arm_edges(
                         domain,
                         identifier,
                         models,
@@ -1690,18 +1661,18 @@ impl DomainState {
                             SensitivityCompatibility::AllowSensitiveProducer,
                         )?;
                     }
-                    add_message_error_policy_edges(
+                    add_error_arm_edges(
                         domain,
                         identifier,
                         models,
                         &indices,
                         &mut graph,
                         source,
-                        &emitter.error_policies.message,
+                        &emitter.error_arms,
                     )?;
                 }
             }
-            validate_model_message_error_policies(domain, identifier, models, model)?;
+            validate_model_error_arms(domain, identifier, models, model)?;
         }
 
         if has_required_by_cycle(&graph) {
@@ -1721,8 +1692,8 @@ impl DomainState {
         super::partition_topology::validate_producers(domain, models)?;
         validate_vhost_hostnames(domain, models)?;
         validate_endpoint_paths(domain, models)?;
-        infer_stream_branchings(domain, models, &indices, &mut graph)?;
-        validate_processing_branch_selections(domain, models, &indices, &graph)?;
+        infer_stream_parametrizations(domain, models, &indices, &mut graph)?;
+        validate_processing_parametrizations(domain, models, &indices, &graph)?;
         let placement = PlacementAnalysis::build(domain, models, &indices, &mut graph)?;
 
         Ok(Self {

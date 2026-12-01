@@ -14,17 +14,17 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY unique_events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge published-dedup-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR remembered FROM incoming
-        DEDUPLICATE ON input.event_id, input.secret MAX TIME 1h BRANCHED BY by_tenant
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        DEDUPLICATE ON input.event_id, input.secret MAX TIME 1h PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_evidence TO unique_events;
       START;
       """
@@ -110,17 +110,17 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge published-window-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR retained FROM incoming
-        WIDTH 3 MESSAGES 1h DURATION STEP 3 MESSAGES MAX STATE SIZE 1MiB BRANCHED BY by_tenant
-        TO summaries SET samples = COUNT(input.value), total = SUM(input.value), tag = FIRST(input.secret) ON MESSAGE ERROR LOG;
+        WIDTH 3 MESSAGES 1h DURATION STEP 3 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant
+        TO summaries SET samples = COUNT(input.value), total = SUM(input.value), tag = FIRST(input.secret);
       START;
       """
     And http payload is posted to node "node-1" with host "published-window-{{test_id}}.example.com" path "/events"
@@ -215,17 +215,17 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY unique_events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge published-dedup-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR remembered FROM incoming
-        DEDUPLICATE ON input.event_id, input.secret MAX TIME 5s BRANCHED BY by_tenant
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        DEDUPLICATE ON input.event_id, input.secret MAX TIME 5s PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_evidence TO unique_events;
       START;
       """
@@ -270,17 +270,17 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge paged-window-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR retained FROM incoming
-        WIDTH 100 MESSAGES 1h DURATION STEP 100 MESSAGES MAX STATE SIZE 64MiB BRANCHED BY by_tenant
-        TO summaries SET samples = COUNT(input.message) ON MESSAGE ERROR LOG;
+        WIDTH 100 MESSAGES 1h DURATION STEP 100 MESSAGES MAX STATE SIZE 64MiB PARAMETRIZED BY by_tenant
+        TO summaries SET samples = COUNT(input.message);
       START;
       """
     And http payload for tenant "east" with a 524288 byte message is posted to host "paged-window-{{test_id}}.example.com" path "/events"
@@ -323,17 +323,17 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge sectioned-window-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR retained FROM incoming
-        WIDTH 100 MESSAGES 1h DURATION STEP 100 MESSAGES MAX STATE SIZE 64MiB BRANCHED BY by_tenant
-        TO summaries SET samples = COUNT(input.message) ON MESSAGE ERROR LOG;
+        WIDTH 100 MESSAGES 1h DURATION STEP 100 MESSAGES MAX STATE SIZE 64MiB PARAMETRIZED BY by_tenant
+        TO summaries SET samples = COUNT(input.message);
       START;
       """
     And http payload for tenant "east" with a 1048576 byte message is posted to host "sectioned-window-{{test_id}}.example.com" path "/events"

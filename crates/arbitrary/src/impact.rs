@@ -96,23 +96,23 @@ const EXECUTION_FAMILIES: [ModelVariant; 13] = [
 
 /// Every aspect of a Model change, in declaration order. The vocabulary declares no iterator over
 /// the aspects, so the tests below read every archived aspect back to keep this list complete.
-const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
+const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
     ModelChangeAspect::EntityLabels,
     ModelChangeAspect::RelayCapacity,
     ModelChangeAspect::RelaySchema,
-    ModelChangeAspect::RelayBranching,
+    ModelChangeAspect::RelayParametrization,
     ModelChangeAspect::RelayMaterializedState,
     ModelChangeAspect::ProcessorFilter,
     ModelChangeAspect::ProcessorInputWhere,
     ModelChangeAspect::ProcessorRouteConstruction,
     ModelChangeAspect::ProcessorRouteFlushPolicy,
     ModelChangeAspect::ProcessorCollectPolicy,
-    ModelChangeAspect::ProcessorMessageErrorPolicy,
+    ModelChangeAspect::ProcessorErrorArms,
     ModelChangeAspect::ProcessorErrorRouteTargets,
     ModelChangeAspect::ProcessorInputs,
     ModelChangeAspect::ProcessorRoutes,
     ModelChangeAspect::ProcessorMode,
-    ModelChangeAspect::ProcessorBranching,
+    ModelChangeAspect::ProcessorParametrization,
     ModelChangeAspect::ProcessorMaterializedState,
     ModelChangeAspect::DeduplicatorKeyspace,
     ModelChangeAspect::DeduplicatorMaxTime,
@@ -129,7 +129,8 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
     ModelChangeAspect::EmitterFlushPolicy,
     ModelChangeAspect::EmitterBatchPolicy,
     ModelChangeAspect::EmitterConstruction,
-    ModelChangeAspect::EmitterErrorPolicies,
+    ModelChangeAspect::EmitterErrorArms,
+    ModelChangeAspect::EmitterGeneralError,
     ModelChangeAspect::EmitterMaterializedState,
     ModelChangeAspect::EmitterInstances,
     ModelChangeAspect::IngestorSource,
@@ -145,7 +146,7 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
     ModelChangeAspect::ReingestorMaterializedState,
     ModelChangeAspect::GeneratorMaterializedState,
     ModelChangeAspect::GeneratorCadence,
-    ModelChangeAspect::GeneratorBranching,
+    ModelChangeAspect::GeneratorParametrization,
     ModelChangeAspect::GeneratorRoutes,
     ModelChangeAspect::CorrelatorCorrelation,
     ModelChangeAspect::CorrelatorMatchPolicy,
@@ -348,11 +349,11 @@ impl Arbitrary<'_> {
         NodeRef::new(kind, self.name::<ModelName>())
     }
 
-    /// Which concrete executions of a node an impact covers: the unbranched one, every one, every
+    /// Which concrete executions of a node an impact covers: the unparametrized one, every one, every
     /// key of a declared branch, or one through three fingerprinted keys of it.
-    pub fn concrete_branch_coverage(&mut self) -> ConcreteBranchCoverage {
+    pub fn branch_coverage(&mut self) -> ConcreteBranchCoverage {
         match self.entropy.byte() % 4 {
-            0 => ConcreteBranchCoverage::Unbranched,
+            0 => ConcreteBranchCoverage::Unparametrized,
             1 => ConcreteBranchCoverage::All,
             2 => ConcreteBranchCoverage::AllOfParametrizer {
                 parametrizer: self.name(),
@@ -373,7 +374,7 @@ impl Arbitrary<'_> {
     /// An execution node with the concrete executions an impact covers.
     pub fn execution_node_coverage(&mut self) -> ImpactNodeCoverage {
         let node = self.execution_node_ref();
-        let branches = self.concrete_branch_coverage();
+        let branches = self.branch_coverage();
         ImpactNodeCoverage::execution(node, branches)
     }
 
@@ -448,7 +449,7 @@ impl Arbitrary<'_> {
         let mut gate_boundaries = Vec::with_capacity(gate_count);
         for _ in 0..gate_count {
             let relay = self.name::<RelayName>();
-            let branches = self.concrete_branch_coverage();
+            let branches = self.branch_coverage();
             let attribution = self.impact_attribution(operations);
             gate_boundaries.push(AttributedGateBoundary {
                 boundary: ImpactGateBoundary { relay, branches },
@@ -1097,7 +1098,7 @@ impl Arbitrary<'_> {
     }
 
     /// The reset a `RESET WASM PROCESSOR ... STATE` statement requests for `processor` in its
-    /// transaction's domain: its unbranched state, every branch, or the branch its fields select.
+    /// transaction's domain: its unparametrized state, every branch, or the branch its fields select.
     fn requested_reset(&mut self, processor: &WasmProcessorName) -> ResetWasmState {
         let statement = self.statement_of(StatementVariant::ResetWasmState);
         let scope = match statement {
@@ -1396,7 +1397,7 @@ mod tests {
         "PauseRequirement::Domain",
         "QuiesceSubgraph::gate_boundaries",
         "ConcreteBranchCoverage::All",
-        "ConcreteBranchCoverage::Unbranched",
+        "ConcreteBranchCoverage::Unparametrized",
         "ConcreteBranchCoverage::AllOfParametrizer",
         "ConcreteBranchCoverage::Selected",
         "ImpactNodeCoverage::configuration",
@@ -1560,8 +1561,8 @@ mod tests {
         fn branches(&mut self, branches: &ConcreteBranchCoverage) {
             match branches {
                 ConcreteBranchCoverage::All => self.see("ConcreteBranchCoverage::All"),
-                ConcreteBranchCoverage::Unbranched => {
-                    self.see("ConcreteBranchCoverage::Unbranched");
+                ConcreteBranchCoverage::Unparametrized => {
+                    self.see("ConcreteBranchCoverage::Unparametrized");
                 }
                 ConcreteBranchCoverage::AllOfParametrizer { .. } => {
                     self.see("ConcreteBranchCoverage::AllOfParametrizer");

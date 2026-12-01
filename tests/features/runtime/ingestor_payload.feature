@@ -12,7 +12,7 @@ Feature: Ingestor payload facts
       CREATE SCHEMA measured (seq I64, bytes U64, remote_ip STRING OPTIONAL);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA measured UNBRANCHED;
+      CREATE RELAY events SCHEMA measured UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-payload.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       """
@@ -23,7 +23,7 @@ Feature: Ingestor payload facts
         FILTER WHERE payload.bytes > (9 AS U64)
         TO events INHERIT ALL SET bytes = payload.bytes, remote_ip = metadata.remote_ip
           WHERE payload.bytes < (11 AS U64)
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -55,7 +55,7 @@ Feature: Ingestor payload facts
       CREATE SCHEMA measured (seq I64, bytes U64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA measured UNBRANCHED;
+      CREATE RELAY events SCHEMA measured UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG {'bootstrap.servers' = '{{kafka_addr}}'};
       CREATE KAFKA TOPIC INGESTOR measured_in FROM broker TOPIC 'payload_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'payload_{{test_id}}' START AT EARLIEST MODE NO ACK
@@ -63,7 +63,7 @@ Feature: Ingestor payload facts
         FILTER WHERE payload.bytes > (9 AS U64)
         TO events INHERIT ALL SET bytes = payload.bytes
           WHERE payload.bytes < (11 AS U64)
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -94,13 +94,13 @@ Feature: Ingestor payload facts
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_in (region STRING, order_id STRING, amount I64, card STRING SENSITIVE);
       CREATE SCHEMA measured (region STRING, order_id STRING, amount I64, card STRING SENSITIVE, bytes U64, rows U64);
-      CREATE RELAY events SCHEMA measured UNBRANCHED;
+      CREATE RELAY events SCHEMA measured UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR measured_in FROM SCHEMA order_in
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
         FILTER WHERE payload.rows = (2 AS U64) AND payload.bytes > (0 AS U64)
         TO events INHERIT ALL SET bytes = payload.bytes, rows = payload.rows
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -133,14 +133,14 @@ Feature: Ingestor payload facts
       CREATE SCHEMA measured (seq I64, bytes U64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA measured UNBRANCHED;
+      CREATE RELAY events SCHEMA measured UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-threshold.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR measured_in
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         FILTER WHERE payload.bytes > (1024 AS U64)
         TO events INHERIT ALL SET bytes = payload.bytes
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;

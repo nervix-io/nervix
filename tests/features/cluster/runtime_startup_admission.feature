@@ -30,8 +30,8 @@ Feature: Runtime startup admission
         FROM WIRE SCHEMA admission_event_wire
         TO SCHEMA admission_event;
 
-      CREATE RELAY admission_input SCHEMA admission_event UNBRANCHED;
-      CREATE RELAY admission_output SCHEMA admission_event UNBRANCHED;
+      CREATE RELAY admission_input SCHEMA admission_event UNPARAMETRIZED;
+      CREATE RELAY admission_output SCHEMA admission_event UNPARAMETRIZED;
 
       CREATE VHOST admission_edge http-admission-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT admission_ingress
@@ -43,17 +43,15 @@ Feature: Runtime startup admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING admission_event_codec
         TO admission_input
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE JUNCTION admission_forwarder FROM admission_input
-        UNBRANCHED
+        UNPARAMETRIZED
         TO admission_output
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -67,7 +65,6 @@ Feature: Runtime startup admission
         ENCODE USING admission_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;

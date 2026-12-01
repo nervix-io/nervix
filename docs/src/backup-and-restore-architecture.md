@@ -111,7 +111,7 @@ selection, adoption and seed release. Restore retains the pending cut, so a dela
 resume it after the lifecycle advances. Count redistribution prepares the newest canonical
 generation and each actual owner's progress on every target primary and replica.
 
-The current archive uses format major `9` and manifest record version `5`. Its domain record is
+The current archive uses format major `10` and manifest record version `5`. Its domain record is
 version `3` and carries the domain pace, lifecycle, and labels. Named placement rules are
 canonical Models in the model document. Each unit-bearing record owns an eight-byte primitive
 rank with four-byte alignment. Rank zero is `Single`, ranks one through `2^32` select the full
@@ -133,7 +133,7 @@ A reader verifies an archive as a stream, without seeking:
 
 1. The first header must be the regular `manifest.rkyv` entry within the 64 MiB record limit;
    anything else is refused before the manifest is read.
-2. The manifest must hold archive format major version `9`, valid domain names, no duplicate path,
+2. The manifest must hold archive format major version `10`, valid domain names, no duplicate path,
    and a known record kind for every record section.
 3. Every following entry must be the next section the manifest names, with that exact length,
    within its content kind's bound, and with that digest once its bytes are drained. A missing,
@@ -531,7 +531,7 @@ conversion job retains that owner through cancellation. Later reads of a verifie
 sections at their recorded offsets without digesting them again.
 
 Unless the restore is `WITHOUT STATE`, preparation then converts state as installation will: every
-archived branch key is checked against the branching its restored entity declares, and every
+archived branch key is checked against the parametrization its restored entity declares, and every
 materialized relay, deduplicator keyspace and window is converted under the shapes the restored
 models give it, and the converted files are dropped. A dry run runs the same conversion, so a dry
 run that succeeds plans an archive whose state installs. [Archived Branch
@@ -576,7 +576,7 @@ them:
   buffer with a floor of 2 MiB.
 - **Inferencer tensors.** Planning checks the scheduled unit, schema/model fingerprints, declaration
   shapes, exact length/digest, typed branch fingerprint and lifecycle incarnation. The restored
-  branching checks the descriptor's key and names the branch in a refusal. The same conversion
+  parametrization checks the descriptor's key and names the branch in a refusal. The same conversion
   runs again during installation. One admitted storage job reads only the verified archive slice
   through a cancellable 64 KiB reader and wraps its identical ordered F32 bits in the current native
   snapshot frame. No ONNX invocation, cast or shape normalization occurs. The job reserves twice
@@ -1014,10 +1014,10 @@ already applied explicit start. Restore installs it beside the next offsets, so 
 it from the domain's start count would incorrectly claim that an incomplete ingestor initialization
 had finished. A later explicit start uses its new generation and resets the positions normally.
 
-Branch keys are typed. Every archived key must belong to the branching its restored entity declares,
+Branch keys are typed. Every archived key must belong to the parametrization its restored entity declares,
 exactly, with no value converted to fit, so no installed checkpoint names a branch the entity's
 routing could not reach. A section path names a branch by the BLAKE3 fingerprint of its key, or
-`unbranched`; installation checks that a key's fingerprint matches the one its section names.
+`unparametrized`; installation checks that a key's fingerprint matches the one its section names.
 
 ## Failure Semantics At Every Boundary
 

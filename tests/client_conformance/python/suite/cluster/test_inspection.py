@@ -19,6 +19,7 @@ def test_node_preview_retains_committed_facts(session: nx.Session) -> None:
     assert nodes.names == ["node-1"]
     row, = json.loads(nodes.json)["nodes"]
     assert row["name"] == "node-1" and row["record"]["properties"]["architecture"]
+    assert row["lost"] is None
     # ANCHOR_END: node_inspection
     assert execute(session, "DESCRIBE LICENSE;").node_inspection is None
 
@@ -28,11 +29,10 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
 ) -> None:
     relay = f"inspected_{unique}"
     ingestor = f"inspect_in_{unique}"
-    completed(session, f"CREATE RELAY {relay} SCHEMA suite_row UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;")
+    completed(session, f"CREATE RELAY {relay} SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;")
     completed(session, f"""CREATE CLIENT PRODUCER INGESTOR {ingestor}
         FROM SCHEMA suite_row MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
-        ON QUIESCE SUSPEND TIMESTAMP NOW TO {relay} INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;""")
+        ON QUIESCE SUSPEND TIMESTAMP NOW TO {relay} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;""")
     with session.open_ingestor(cluster.domain, ingestor, input_fields(), batches=2, bytes=1 << 20, cancel=deadline()) as producer:
         submission = producer.submit(build(producer.schema, [Row(71, secret="private-inspection")]), cancel=deadline())
         assert producer.rejoin(submission, cancel=deadline()).result == nx.SubmissionResult.COMPLETED
@@ -47,7 +47,7 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
     facts = {field.name: field.type for field in [*summary.schema.fields, *transitions.schema.fields]}
     assert facts["policy"] == nx.FieldType.STRING and facts["licensing_time"] == nx.FieldType.DATETIME
     assert facts["cluster_key_generation"] == nx.FieldType.U64 and facts["acknowledged"] == nx.FieldType.BOOL
-    outcome = execute(reader, f"SHOW RELAY {relay} MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;")
+    outcome = execute(reader, f"SHOW RELAY {relay} MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;")
     inspection = outcome.state_inspection
     assert isinstance(inspection, nx.Inspection)
     assert inspection.rejection is None

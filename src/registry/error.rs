@@ -16,9 +16,9 @@ use std::fmt;
 
 use error_stack::{Context, Report};
 use nervix_models::{
-    BranchSelection, ClientName, ConnectorKind, DomainName, EmitterEntityKind, EndpointName,
-    EndpointType, FieldName, IngestorEntityKind, IngestorMetadataType, ModelKind, ModelName,
-    ParametrizerName, ReingestorName, RelayName,
+    ClientName, ConnectorKind, DomainName, EmitterEntityKind, EndpointName, EndpointType,
+    ErrorArmPosition, FieldName, IngestorEntityKind, IngestorMetadataType, ModelKind, ModelName,
+    NodeParametrization, ParametrizerName, ReingestorName, RelayName,
 };
 use nervix_vm::program::WindowAggregateFunction;
 use thiserror::Error;
@@ -41,6 +41,22 @@ impl fmt::Display for DeclaredIngestorPayload {
             write!(formatter, "payload.{}", field.name())?;
         }
         Ok(())
+    }
+}
+
+/// The part of an error arm a refusal names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ErrorArmPart {
+    Where,
+    SendTo { relay: RelayName },
+}
+
+impl fmt::Display for ErrorArmPart {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Where => formatter.write_str("WHERE"),
+            Self::SendTo { relay } => write!(formatter, "SEND TO '{relay}'"),
+        }
     }
 }
 
@@ -215,7 +231,7 @@ pub(crate) enum ConnectorDeclarationIssue {
         site: EnvelopeValueSite,
         expected: nervix_models::EnvelopeValueType,
     },
-    #[error("PARTITION FROM BRANCH requires branched input; relay '{relay}' is unbranched")]
+    #[error("PARTITION FROM BRANCH requires parametrized input; relay '{relay}' is unparametrized")]
     PartitionRequiresBranch { relay: nervix_models::RelayName },
     #[error("{0}")]
     RateLimit(nervix_models::RateLimitRefusal),
@@ -634,7 +650,7 @@ pub(crate) enum RegistryError {
     },
     #[error(
         "window processor '{processor}' in domain '{domain}' route '{route}' uses a sketch and \
-         requires its branch to declare MAX INSTANCES"
+         requires its parametrizer to declare MAX BRANCHES"
     )]
     WindowSketchRequiresBranchLimit {
         domain: DomainName,
@@ -819,7 +835,7 @@ pub(crate) enum RegistryError {
         direction: &'static str,
     },
     #[error(
-        "{} '{node}' route '{route}' ON MESSAGE ERROR relay '{error_relay}' uses branch \
+        "{} '{node}' route '{route}' error arm sends to relay '{error_relay}', which uses branch \
          {actual_branch}, expected {expected_branch} in domain '{domain}'",
         .node_kind.as_str()
     )]
@@ -829,8 +845,32 @@ pub(crate) enum RegistryError {
         node: ModelName,
         route: RelayName,
         error_relay: RelayName,
-        actual_branch: BranchSelection,
-        expected_branch: BranchSelection,
+        actual_branch: NodeParametrization,
+        expected_branch: NodeParametrization,
+    },
+    /// The arm no error reaches, and the arm above it that handles every error it covers, are in
+    /// the report beneath.
+    #[error(
+        "{} '{node}' route '{route}' in domain '{domain}' writes an error arm no error reaches",
+        .node_kind.as_str()
+    )]
+    UnreachableErrorArm {
+        domain: DomainName,
+        node_kind: ModelKind,
+        node: ModelName,
+        route: RelayName,
+    },
+    #[error(
+        "{} '{node}' route '{route}' in domain '{domain}' has an invalid {part} in error arm {arm}",
+        .node_kind.as_str()
+    )]
+    InvalidErrorArm {
+        domain: DomainName,
+        node_kind: ModelKind,
+        node: ModelName,
+        route: RelayName,
+        arm: ErrorArmPosition,
+        part: ErrorArmPart,
     },
     #[error(
         "emitter '{emitter}' in domain '{domain}' VALUES target '{target}' for {connector} would \

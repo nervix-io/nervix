@@ -417,7 +417,7 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
 
 /// A reorderer unit task that answers an inspection's branch selection as the production one does,
 /// through the production answer from its own registry, which holds `branch` live as its
-/// unbranched state, while its restore is pending or once it has installed that branch.
+/// unparametrized state, while its restore is pending or once it has installed that branch.
 fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> ScheduledNodeTask {
     let mut instances = ProcessorBranches::new();
     instances.insert_restored(
@@ -665,7 +665,7 @@ fn answer_reads(
     })
 }
 
-/// A running reorderer unit of `runtime` whose one unbranched branch holds what `buffer` holds.
+/// A running reorderer unit of `runtime` whose one unparametrized branch holds what `buffer` holds.
 struct HoldingReorderer {
     domain: DomainName,
     processor: NodeRef,

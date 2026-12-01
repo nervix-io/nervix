@@ -493,7 +493,9 @@ impl Runtime {
             }
             (
                 tasks,
-                execution.branched_entrypoints.remove(&entity.identifier),
+                execution
+                    .parametrized_entrypoints
+                    .remove(&entity.identifier),
             )
         };
         let tasks = tasks.unwrap_or_default();
@@ -606,10 +608,14 @@ impl Runtime {
             local_node_id,
         ))
         .await;
-        let retirement = match (settled, retirement) {
-            (Err(error), _) => Err(error),
-            (Ok(()), Some(retirement)) => Box::pin(self.retire_ingestor_input(retirement)).await,
-            (Ok(()), None) => Ok(()),
+        let retirement = match settled {
+            Err(error) => Err(error),
+            Ok(()) => {
+                if let Some(retirement) = retirement {
+                    Box::pin(self.retire_ingestor_input(retirement)).await;
+                }
+                Ok(())
+            }
         };
         IngestorDestruction {
             released,

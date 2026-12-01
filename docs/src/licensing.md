@@ -48,6 +48,10 @@ ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-ABCDEFG2-your-secret';
 ACTIVATE LICENSE EPHEMERAL WITH KEY 'NVXK-ABCDEFG2-your-secret';
 ```
 
+If you lose an activation's reply, retrying that command with the same execution reference reports
+whether the original activation succeeded. If you released the license in the meantime, the retry
+leaves it released. A new activation uses a new execution reference.
+
 ## Staying Licensed
 
 A licensed cluster's leader talks to the licensing service at `https://licensing.nervix.io`, the
@@ -81,6 +85,8 @@ node, a domain or data.
 
 Every statement runs without a selected domain. If the cluster's leader changes while a statement
 runs, or cannot confirm that it still leads, the statement does not fail: the client repeats it and
-it completes once. [Cluster Licensing](node-settings.md#cluster-licensing) describes each in
-detail, [Licensing Metrics](metrics-and-observability.md#licensing-metrics) the metrics, and
+it completes once. A new leader first catches up with everything its predecessor stored, so a
+repeated statement finds what it already changed.
+[Cluster Licensing](node-settings.md#cluster-licensing) describes each in detail, [Licensing
+Metrics](metrics-and-observability.md#licensing-metrics) the metrics, and
 [Shared Licensing Protocol](licensing-protocol.md) the signed documents.

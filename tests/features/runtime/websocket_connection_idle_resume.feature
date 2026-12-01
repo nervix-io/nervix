@@ -8,14 +8,13 @@ Feature: Outbound WebSocket activity after a delayed payload handoff
       CREATE SCHEMA event ( user_id I64 );
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY received SCHEMA event UNBRANCHED;
+      CREATE RELAY received SCHEMA event UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT socket CONFIG {
         'endpoint' = '{{websocket_peer}}', 'ping_interval_ms' = '1000' {{websocket_idle_config}}
       };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """

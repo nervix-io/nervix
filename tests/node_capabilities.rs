@@ -172,7 +172,7 @@ async fn refused_branch_rows(
         .iter()
         .map(|refusal| refusal.delivery.channel_incarnation)
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(channels.len(), count, "each concrete branch was refused");
+    assert_eq!(channels.len(), count, "each branch was refused");
 }
 
 #[then(

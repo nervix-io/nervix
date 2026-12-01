@@ -228,8 +228,15 @@ An administrative **cordon** is the other eligibility control, and the two are i
 | Cleared by | `UNCORDON NODE <node_id>` | Process exit |
 | Visible as | `raft.cordoned_nodes` in `SHOW CLUSTER STATUS` | `terminating: true` in node status |
 
-Both filters compose when the scheduler chooses an owner: a candidate must be a live Raft voter
-that is neither cordoned nor a terminating incarnation. `RELOCATE` and `DESCRIBE RELOCATION` apply
+**Lost** is the third state that keeps work away from a node, and its owner is the leader: it records
+that one run of the node is lost, and withdraws that, as [Judging A Run
+Lost](./interconnect.md#judging-a-run-lost) describes. It belongs to the run, is stored in replicated
+consensus state, and is visible as `raft.lost_nodes` in `SHOW CLUSTER STATUS`. No flow sets or clears
+a state another owns: a node that stops is never cordoned or lost for stopping, and one that is lost
+is neither cordoned nor terminating for it.
+
+The filters compose when the scheduler chooses an owner: a candidate must be a Raft voter that is not
+lost and is neither cordoned nor a terminating incarnation. `RELOCATE` and `DESCRIBE RELOCATION` apply
 the same checks in a fixed order and name the first one that fails — not a Raft member, then not a
 live Raft voter, then `node '<node_id>' is terminating`, then `node '<node_id>' is cordoned`.
 The planning snapshot retains terminating live voters separately from the composed destination
@@ -494,7 +501,7 @@ redelivers those rows after the restart, and the restored window admits them bes
 restored.
 
 An ownership handoff publishes the remaining window for the destination to restore. Evicting a
-concrete branch has a different endpoint: it drops the branch's retained rows and aggregate state
+branch has a different endpoint: it drops the branch's retained rows and aggregate state
 before the final checkpoint, so a later branch with the same key begins with an empty window.
 The lifecycle checkpoint carries each branch incarnation; window restore accepts retained state
 only from that same incarnation. A restarted owner resumes those incarnations before it accepts any
@@ -570,7 +577,7 @@ the execution is about to cut, and reports each cut at `warn` with its `domain`,
 | --- | --- | --- |
 | `graceful shutdown cut held work that has no saved form yet` | `required_wait_messages`, `emitter_undelivered`, `reorderer_rows`, `correlator_records`, `window_acknowledgements`, `relay_batches`, `node_batches` | Held work whose kind has no saved form yet |
 | `graceful shutdown ended an ingestor's session and cut the payloads its pause retained` | `ingestor_pause_buffer` | Payloads an ingestor's quiesce buffer retained for a hold still open at the stop |
-| `graceful shutdown cut work that was still in motion as it saved` | `enforced` | A publish a retry put on the wire after the publishes on the wire had ended |
+| `graceful shutdown cut work that was still in motion as it saved` | `publish_on_the_wire`, `relay_admitting` | A publish a retry put on the wire after the publishes on the wire had ended, or a relay that took a batch while the node looked at what it would cut |
 
 What is cut is negatively acknowledged when the domain's execution stops: an ingestor with external
 acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. A
@@ -591,9 +598,9 @@ cannot complete, because the schedule assigns fewer replicas than it was capture
 longer executes the processor, fails and negatively acknowledges what it held.
 
 Runtime teardown gives each processor task a stop grace, and the processor task gives each of its
-branch tasks one of its own. A branched ingestor or reingestor route has no grace: the save stops
+branch tasks one of its own. A parametrized ingestor or reingestor route has no grace: the save stops
 it as a completed domain stop's teardown does, and it finishes the delivery of every branch.
-Terminal teardown ends every branched route no save stopped at once, as an enforced stop ends it:
+Terminal teardown ends every parametrized route no save stopped at once, as an enforced stop ends it:
 a delivery it still holds, such as one to a peer that is stopping with this node, is cut, as the
 save's cuts are. A processor task still stopping its branches when its grace ends is
 ended together with every branch task it holds. A branch still waiting for its checkpoint therefore
@@ -656,10 +663,10 @@ command after its effect is recorded, recovery resumes it with the original exec
 it does not admit the text as a fresh reset. The client receives success only after the replacement
 is usable, or a retained failure when that cannot be established.
 
-Resetting one concrete branch does not turn a sibling branch into shutdown work. Its scoped relay
+Resetting one branch does not turn a sibling branch into shutdown work. Its scoped relay
 gate and processor command lane select only that branch; sibling callbacks, checkpoints, outputs,
 ACKs, and timers continue until shutdown itself reaches them. Old timeout handles belong to the
-discarded branch instance and are never transferred to the fresh instance.
+discarded branch and are never transferred to the fresh instance.
 
 Payloads that other live nodes send into this node's relays while it saves are work in motion like any
 other. When every node terminates at once, each finds no other node to take its units, so each saves
@@ -1142,7 +1149,7 @@ per-emitter duplicate and loss conditions and the idempotency options each emitt
 
 ### Branch Isolation
 
-Branch isolation is preserved throughout. The save walks concrete branches one at a time,
+Branch isolation is preserved throughout. The save walks branches one at a time,
 branch-local state stays branch-local, and interleaved branches complete independently. Branch
 expiry is suspended while an entity is frozen for an ownership handoff, so a move cannot silently
 expire branch state mid-handoff. Nothing about shutdown merges branches or moves work between them.
@@ -1531,16 +1538,18 @@ the typed join error. After startup, the ordinary shutdown phases handle the ref
 ### Whole-Cluster Restart Keeps Ownership
 
 When every node restarts, the first node to lead can form a quorum while the others are still
-starting and gossip has not observed them live yet. Its automatic scheduling therefore waits, for
-the first ten seconds of its reconciliation, while any current voter has never been observed live
-by this process's reconciliation task. A first heartbeat relayed by another peer can initially put
-the voter in Chitchat's dead set before sufficient heartbeat intervals establish liveness. That
-initial dead verdict keeps the voter unobserved during the grace.
-Each owner that returns in that time keeps its work and restores it from its own storage and
-replicas. Live observations made while following survive a leadership change, and the original
-ten-second deadline continues running. Once it expires, a voter that never returned is eligible for
-ordinary failover. The observation history is private to this process and is discarded after the
-grace. See
+starting. That moves no work: a voter is lost only once the leader's own health probes of its
+recorded run have failed for the whole node-unavailability timeout, ten seconds by default, and the
+leader that has just started has not probed anyone yet. Each owner that answers within that time, as
+its recorded run or as the new one the restart began, keeps its work and restores it from its own
+storage and replicas. No further grace exists, and gossip delays or shortens none of it: a voter
+whose first heartbeat reaches the leader through another peer, or not at all, is judged by its
+answers alone.
+
+A voter that never returns is recorded lost when the timeout ends and is then eligible for ordinary
+failover. A verdict recorded before the restart is still recorded after it: it ends when the node's
+new run commits its record, and a new leader acts on it only once its own probe of that run has
+failed. See [Judging A Run Lost](./interconnect.md#judging-a-run-lost) and
 [Planned Ownership Handoffs And Failover](./control-plane.md#planned-ownership-handoffs-and-failover).
 
 ### Restoring Processor Branches
@@ -1778,7 +1787,7 @@ their shared grace are recorded at the same moment, one record for each.
 
 Existing metric families move during shutdown without naming it. Interconnect stream resets count
 `reason="shutdown"`. The ingestor quiesce families change as intake stops, but they carry no cause
-label, so a shutdown hold is not distinguishable there from another hold. Live branch instances fall
+label, so a shutdown hold is not distinguishable there from another hold. Live branches fall
 without incrementing the eviction counter, because a stopping node is not evicting branches. A
 client ingestor's endpoint logs `ended the producers of a client ingestor` at `info` with the count
 and reason `shutting down`, its gauges fall to zero, and the batches it answered while draining are

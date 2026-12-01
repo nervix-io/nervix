@@ -12,7 +12,7 @@ Feature: Ingest listener peer IPs
       CREATE SCHEMA measured (seq I64, remote_ip STRING OPTIONAL);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA measured UNBRANCHED;
+      CREATE RELAY events SCHEMA measured UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-ipv6.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR measured_in
@@ -20,7 +20,7 @@ Feature: Ingest listener peer IPs
         FILTER WHERE payload.bytes > (0 AS U64)
         TO events INHERIT ALL SET remote_ip = metadata.remote_ip
           WHERE metadata.remote_ip = '::1'
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -50,7 +50,7 @@ Feature: Ingest listener peer IPs
       CREATE SCHEMA measured (seq I64, remote_ip STRING OPTIONAL);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA measured UNBRANCHED;
+      CREATE RELAY events SCHEMA measured UNPARAMETRIZED;
       CREATE VHOST edge ws-{{test_id}}-ipv6.example.com;
       CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/events';
       CREATE WEBSOCKETS ENDPOINT INGESTOR measured_in
@@ -58,7 +58,7 @@ Feature: Ingest listener peer IPs
         FILTER WHERE payload.bytes > (0 AS U64)
         TO events INHERIT ALL SET remote_ip = metadata.remote_ip
           WHERE metadata.remote_ip = '::1'
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -88,14 +88,14 @@ Feature: Ingest listener peer IPs
       CREATE SCHEMA measured (seq I64, remote_ip STRING OPTIONAL);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA measured UNBRANCHED;
+      CREATE RELAY events SCHEMA measured UNPARAMETRIZED;
       CREATE SYSLOG CLIENT listener CONFIG {'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'};
       CREATE SYSLOG LISTENER INGESTOR measured_in
         FROM listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         FILTER WHERE payload.bytes > (0 AS U64)
         TO events INHERIT ALL SET remote_ip = metadata.remote_ip
           WHERE metadata.remote_ip = '::1'
-          UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;

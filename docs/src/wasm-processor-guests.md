@@ -10,7 +10,7 @@ state durable, fences its lifetimes, replaces them, and recovers them after a fa
 See [Choosing An Extension Tier](filter-map-functions.md#choosing-an-extension-tier) when deciding
 between builtins, operator-trusted Roto UDFs, and a WASM processor.
 
-The runtime creates one guest instance per concrete branch. Guest state must therefore be branch-local. Do not aggregate across branch keys inside the guest.
+The runtime creates one guest instance per branch. Guest state must therefore be branch-local. Do not aggregate across branch keys inside the guest.
 
 ## Module Sharing And Branch Memory
 
@@ -18,13 +18,13 @@ A node compiles the module file a WASM processor pins once, and keeps the compil
 long as the schedule assigns the processor to that node, as its owner or as a replica. The owner
 instantiates every branch from it, and a replica that
 [forced recovery](shutdown.md#when-the-former-owner-is-gone) promotes restores the branches' guests
-from it, so taking over a processor never waits for its module to compile. Each branch instance
+from it, so taking over a processor never waits for its module to compile. Each branch
 still has its own Wasmtime store, linear memory, guest state, and timeout handles. Compiled code is
 shared. Mutable guest memory is not.
 
 Capacity therefore grows with the linear-memory pages dirtied by each live branch, not with a full
 copy of compiled machine code per branch; each node the processor is assigned to holds one copy.
-See [Capacity Planning For Branched Graphs](capacity-planning.md#per-branch-cost-structure).
+See [Capacity Planning For Parametrized Graphs](capacity-planning.md#per-branch-cost-structure).
 
 WASM processor output flush is guest-controlled. `CREATE WASM PROCESSOR` does not accept `FLUSH EACH` or `FLUSH IMMEDIATE`; Nervix routes batches returned from `nervix_process_batch`, batches returned later from `nervix_on_timeout` callbacks requested by the guest, and batches released by `nervix_flush` when the host quiesces the branch, through the processor's declared `TO` clauses.
 
@@ -67,8 +67,8 @@ A module that defines more than one linear memory or more than one table is refu
 compiles it, before any branch instantiates.
 
 Fuel, memory or table exhaustion is handled by the processor's node-wide `ON GLOBAL ERROR` policy.
-Nervix discards that concrete branch's trapped guest instance; later work instantiates a replacement
-from the branch's committed [checkpoint](#checkpoints-and-acknowledgements). Other branch instances
+Nervix discards that branch's trapped guest instance; later work instantiates a replacement
+from the branch's committed [checkpoint](#checkpoints-and-acknowledgements). Other branches
 are independent and continue running. There is no separate WASM wall-clock timeout clause.
 
 Every guest call runs on a stack of its own: the node's `--wasm-stack-bytes` for the guest's frames,
@@ -234,9 +234,9 @@ immutable base independently visible to every route. The authoritative cross-lan
 it unless they own a strict compatibility rule for the exact Nervix version they
 are targeting.
 
-`branch_key` is the concrete branch key of this instance as its canonical JSON
+`branch_key` is the branch key of this instance as its canonical JSON
 text, for example `{"tenant":"alpha"}`. It is absent for the explicit
-unbranched instance of an unbranched processor; an unbranched execution is
+unparametrized instance of an unparametrized processor; an unparametrized execution is
 never represented by an empty key.
 
 `ProcessorTypeKind` is a FlatBuffers enum with these scalar variants:
@@ -263,7 +263,7 @@ typed timestamp or duration representation immediately after decoding. A guest r
 `DURATION` the same way, as a `Duration(Nanosecond)` column, and may declare one in a section of its
 [state description](#state-description).
 
-Treat this as configuration for the branch instance. Store what you need in guest state; reject it only when the processor cannot run correctly.
+Treat this as configuration for the branch. Store what you need in guest state; reject it only when the processor cannot run correctly.
 
 ## Batch Envelope
 
@@ -399,10 +399,10 @@ output row. It also selects the original record exposed through route
 expressions such as `input.field`. A source token does not add an ACK use.
 
 If the guest drops an input row, put that row's token set in `acked`. To fail it
-directly without invoking the processor message error policy, put it in
-`nacked` with a reason.
+directly without offering it to the route's error arms, put it in `nacked` with a reason.
 
-Use `message_errors` for per-message guest errors that must be handled through `ON MESSAGE ERROR` (`IGNORE`, `LOG`, or `SEND TO`). Global errors are not part of the ACK sidecar because they are guest/node state, not message lineage.
+Use `message_errors` for per-message guest errors that the route's error arms must handle. Global
+errors are not part of the ACK sidecar because they are guest/node state, not message lineage.
 
 Guests may expose this optional global-error channel:
 
@@ -464,7 +464,7 @@ has already accepted.
 
 Nervix saves guest state through `nervix_dump_state` at the end of every guest callback, as the
 checkpoint described below, and when it checkpoints a branch for an ownership handoff. It restores
-the committed checkpoint through `nervix_load_state`, after `nervix_init`, when the branch instance
+the committed checkpoint through `nervix_load_state`, after `nervix_init`, when the branch
 is recreated.
 
 A save that fails — a negative `nervix_dump_state` code, a trap, or an exhausted limit — is reported
@@ -492,7 +492,7 @@ the instance it is handed to. The Rust SDK's snapshot envelope permits a restore
 change if the domain type, branch key, and input and output schemas match. Guests with their own
 snapshot format decide whether a domain name change is valid for their application state.
 
-A concrete branch evicted for its `TTL` or instance limit stops without a quiesce flush, but its
+A branch evicted for its `TTL` or the branch limit stops without a quiesce flush, but its
 checkpoint stays: when the same branch key appears again, its new instance restores the last
 checkpoint that branch committed.
 
@@ -543,8 +543,8 @@ See [Resource Versions And Bindings](./resource-versions.md#classification-and-s
 
 #### Coordinated reset
 
-The control plane can replace the state lifetime of the explicit unbranched instance, one concrete
-branch, or every branch of a WASM processor, and a guest can ask for the lifetime of its own branch
+The control plane can replace the state lifetime of the explicit unparametrized instance, one branch,
+or every branch of a WASM processor, and a guest can ask for the lifetime of its own branch
 to be replaced through the same operation. One-branch reset leaves every sibling generation and
 task intact. All-branches reset advances the processor's shared generation and also covers branches
 that currently exist only as stored checkpoints, so a later appearance cannot restore their old
@@ -668,7 +668,7 @@ callback at a time, in this order:
 2. It validates the callback's output as a whole. Output that fails validation dispatches nothing,
    and every input the branch holds goes through `ON GLOBAL ERROR` instead.
 3. It dispatches the output rows to their relays, negatively acknowledges the `nacked` inputs, and
-   routes `message_errors` through the route's `ON MESSAGE ERROR` policy. It holds back the success
+   offers `message_errors` to the route's error arms. It holds back the success
    of every other input the callback decided: inputs carried into output rows, `acked` inputs,
    handled message errors, and inputs that `ON GLOBAL ERROR IGNORE` accepts after a failed
    callback. Output reaches downstream nodes, and can reach emitters, while its checkpoint is still on
@@ -850,7 +850,7 @@ are `state description` failures:
 
 A guest can call `nervix_timeout_after_nanos(delay)` while processing. The request is anchored at
 that operation's supplied domain snapshot, and `delay` is a logical duration. The host returns a
-monotonically increasing handle for that branch instance, counting from one, and answers a negative
+monotonically increasing handle for that branch, counting from one, and answers a negative
 `delay` with `-1`, which no granted handle can be. When the same bound domain and `START`
 generation reach the requested instant, the host calls:
 
@@ -863,7 +863,7 @@ After any successful timeout callback, the host repeatedly calls
 columns work identically in timeout output. Input-column references remain
 valid while their source token is live.
 
-Timeout handles belong to the branch instance that requested them. A recreated
+Timeout handles belong to the branch that requested them. A recreated
 instance starts without pending timeouts and never receives a handle issued to
 an earlier instance. A [guest-requested reset](#guest-requested-reset) drops the instance that
 asked together with every timeout it had requested, so no old handle survives into the new
@@ -1034,15 +1034,15 @@ GOTOOLCHAIN="$(sed -n 's/^toolchain //p' go.mod)" tinygo build \
 
 ## Failure Diagnostics
 
-Nervix reports a module that fails to compile, and every failure of a branch instance's guest
+Nervix reports a module that fails to compile, and every failure of a branch's guest
 operations and saved state, in one shape:
 
 ```text
 wasm processor '<processor>' <stage> failed (<branch>, resource '<resource>' version <version> file '<file>'[, export '<export>'][, saved state revision <revision>]): <cause>
 ```
 
-`<branch>` is `branch` followed by the lowercase hexadecimal fingerprint of the concrete branch's
-key, or `unbranched`. The fingerprint is the one `SHOW WASM PROCESSOR <processor> STATE` names
+`<branch>` is `branch` followed by the lowercase hexadecimal fingerprint of the branch's
+key, or `unparametrized`. The fingerprint is the one `SHOW WASM PROCESSOR <processor> STATE` names
 the branch's entry by, and a diagnostic never contains the key's field values, which the branch
 schema may declare `SENSITIVE`. `<export>` names the
 guest export whose call failed, or the export that runs the failed operation. `<revision>` appears

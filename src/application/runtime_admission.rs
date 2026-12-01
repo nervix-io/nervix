@@ -312,7 +312,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nervix_models::{
-        ClusterSchedule, CreateRelay, DomainSchedule, Model, RelayBranching, ScheduledNode,
+        ClusterSchedule, CreateRelay, DomainSchedule, Model, RelayParametrization, ScheduledNode,
         SchemaFingerprint,
     };
     use nonzero_ext::nonzero;
@@ -358,7 +358,7 @@ mod tests {
                         schema: nervix_models::SchemaName::parse("missing_schema")
                             .assured("the fixture schema name is valid"),
                         buffer: nonzero!(2usize),
-                        branching: RelayBranching::unbranched(),
+                        parametrization: RelayParametrization::unparametrized(),
                         materialized_state: None,
                     }),
                     SchemaFingerprint::from_digest([1; 32]),

@@ -53,10 +53,8 @@ impl RestorableBranchLifecycle {
     /// The branches the lifecycle names, least recently active first.
     pub(in crate::runtime) fn branches(
         &self,
-    ) -> error_stack::Result<
-        Vec<BranchInstanceSnapshotEntry<Option<BranchKey>>>,
-        BranchLruSnapshotError,
-    > {
+    ) -> error_stack::Result<Vec<BranchSnapshotEntry<Option<BranchKey>>>, BranchLruSnapshotError>
+    {
         decode_branch_lru_snapshot(&self.snapshot.payload)
     }
 }
@@ -1187,14 +1185,15 @@ impl Runtime {
                 let key = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
                 if let Some(ingestor) = self.inner.ingestors.get(&key) {
                     ingestor
-                        .branched
+                        .parametrized
                         .iter()
                         .map(|entrypoint| entrypoint.branch_runtime.clone())
                         .collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 }
-            } else if let Some(entrypoints) = execution.branched_entrypoints.get(&entity.identifier)
+            } else if let Some(entrypoints) =
+                execution.parametrized_entrypoints.get(&entity.identifier)
             {
                 entrypoints
                     .iter()
@@ -1227,7 +1226,7 @@ impl Runtime {
             )
         )]
         let mut entries =
-            HashMap::<Option<BranchKey>, BranchInstanceSnapshotEntry<Option<BranchKey>>>::default();
+            HashMap::<Option<BranchKey>, BranchSnapshotEntry<Option<BranchKey>>>::default();
         let mut lsm = 0_u64;
         for snapshot in snapshots {
             lsm = lsm.max(snapshot.lsm);

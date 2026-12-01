@@ -116,7 +116,7 @@ CREATE [IF NOT EXISTS] SYSLOG CODEC <name>
 
 CREATE [IF NOT EXISTS] BRANCH <name> SCHEMA <schema> TTL <duration>
   [PARTITIONS <n>]
-  [MAX INSTANCES <n> EVICT LRU];
+  [MAX BRANCHES <n> EVICT LRU];
 
 CREATE [IF NOT EXISTS] RELAY <name> SCHEMA <schema> [CAPACITY <n>]
   [WITH MATERIALIZED STATE LAST BY TIMESTAMP];
@@ -147,8 +147,8 @@ ALTER PARAMETRIZER <name>
 ALTER RELAY <name>
   SET CAPACITY <n> |
   SET SCHEMA <schema> |
-  SET BRANCHED BY <parametrizer> |
-  SET UNBRANCHED |
+  SET PARAMETRIZED BY <parametrizer> |
+  SET UNPARAMETRIZED |
   SET MATERIALIZED STATE LAST BY TIMESTAMP |
   DROP MATERIALIZED STATE
   [, ...];
@@ -163,7 +163,7 @@ ALTER JUNCTION <name>
   SET FILTER WHERE <expr> |
   DROP FILTER WHERE |
   SET ATTACHED | SET DETACHED |
-  SET BRANCHED BY <parametrizer> | SET UNBRANCHED |
+  SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ...
   [, ...];
@@ -175,7 +175,7 @@ ALTER DEDUPLICATOR <name>
   SET|DROP COLLECT ... |
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
-  SET BRANCHED BY <parametrizer> | SET UNBRANCHED |
+  SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ...
   [, ...];
@@ -187,9 +187,10 @@ ALTER REORDERER <name>
   SET|DROP COLLECT ... |
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
-  SET BRANCHED BY <parametrizer> | SET UNBRANCHED |
+  SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
-  ADD|DROP|REPLACE ROUTE ...
+  ADD|DROP|REPLACE ROUTE ... |
+  ALTER ROUTE TO <relay> <error arm change>
   [, ...];
 
 ALTER <CONNECTOR> <ENTITY> EMITTER <name>
@@ -213,6 +214,7 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <name>
   SET INSTANCES <count> | SET INSTANCES PER PARTITION |
   SET BATCH MAX MESSAGES <n> MAX SIZE <bytes> | DROP BATCH |
   SET FLUSH EACH <duration> MAX BATCH SIZE <bytes> | SET FLUSH IMMEDIATE |
+  <error arm change> |
   SET GENERAL ERROR IGNORE|LOG
   [, ...];
 
@@ -229,6 +231,7 @@ ALTER <CONNECTOR> <ENTITY> INGESTOR <name>
   SET FILTER WHERE <expr> | DROP FILTER WHERE |
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <construction change> |
+  ALTER ROUTE TO <relay> <error arm change> |
   SET GENERAL ERROR IGNORE|LOG
   [, ...];
 
@@ -238,14 +241,16 @@ ALTER REINGESTOR <name>
   SET|DROP FILTER WHERE ... |
   SET ATTACHED | SET DETACHED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
-  ADD|DROP|REPLACE ROUTE TO <relay> <construction> BRANCHED BY <parametrizer>|UNBRANCHED ...
+  ADD|DROP|REPLACE ROUTE TO <relay> <construction> PARAMETRIZED BY <parametrizer>|UNPARAMETRIZED ... |
+  ALTER ROUTE TO <relay> <error arm change>
   [, ...];
 
 ALTER GENERATOR <name>
   SET MATERIALIZED STATE <relay> |
   SET EACH <duration> |
-  SET BRANCHED BY <parametrizer> | SET UNBRANCHED |
-  ADD|DROP|REPLACE ROUTE ...
+  SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
+  ADD|DROP|REPLACE ROUTE ... |
+  ALTER ROUTE TO <relay> <error arm change>
   [, ...];
 
 ALTER PLACEMENT <placement>
@@ -475,19 +480,19 @@ TO <relay>
   [SET <field> = <expr>, ...]
   [WHERE <expr>]
   FLUSH ...
-  ON MESSAGE ERROR ...
+  [ON <class> ERROR [WHERE <expr>] <action> ... [RETHROW]] ...
 [TO <relay> ...]
 ```
 
 `COLLECT FOR` is optional on graph nodes that consume relay input through `FROM`. It is unavailable
 to ingestors, which read external systems rather than relays. When omitted, each incoming Arrow
 batch proceeds directly to node execution. When present, Nervix maintains an input batch
-independently for each source relay and concrete branch, then executes the node when the duration
+independently for each source relay and branch, then executes the node when the duration
 expires or the optional size boundary is reached. Correlators configure the clause independently
 after each `LEFT FROM` and `RIGHT FROM` relay list. Emitters place it after their complete
 `FROM <relay> [WHERE ...] [, ...]` list. All emitter inputs declare the same payload schema, but
 they may belong to different parametrizers; collection remains independent for each source
-relay and concrete branch. Generators do not read a `FROM` relay and therefore have no input
+relay and branch. Generators do not read a `FROM` relay and therefore have no input
 collection clause. The duration is measured on the domain clock and starts when the source and
 branch collector changes from empty to non-empty. A paced domain's `TIME RATE` scales that wait.
 
@@ -711,9 +716,8 @@ CREATE HTTP ENDPOINT INGESTOR notifications_in
     INHERIT ALL EXCEPT raw
     SET amount = message.amount + 1,
         normalized = lower(input.raw)
-    BRANCHED BY by_tenant SET tenant = message.tenant
+    PARAMETRIZED BY by_tenant SET tenant = message.tenant
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -731,7 +735,6 @@ CREATE KAFKA TOPIC EMITTER outbound
   WHERE (output.active AND output.amount > 5) OR contains(lower(trim(input.raw)), 'urgent')
   INVOKE write_header('tenant', input.tenant)
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -744,12 +747,11 @@ Generators use a narrower surface:
 CREATE GENERATOR synth_notifications
   USING MATERIALIZED STATE notifications
   EACH 100ms
-  BRANCHED BY by_tenant
+  PARAMETRIZED BY by_tenant
   TO generated_notifications
     SET user_id = relay_state.notifications.user_id,
         amount = relay_state.notifications.amount
-    FLUSH EACH 1s MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 1s MAX BATCH SIZE 1MiB;
 ```
 
 Generator-specific rules:
@@ -768,15 +770,47 @@ Generator-specific rules:
 The [Errors And Diagnostics](./errors-and-diagnostics.md) chapter explains how failures are
 classified before these policies receive them.
 
-Every `TO` route on an ingestor or relay-consuming processor must declare its message error policy after that route's construction clauses:
+A route of an ingestor, a reingestor, a processor or a generator handles the errors of its rows with
+the error arms it writes after its construction and flush, and an emitter with the arms it writes
+after its flush:
 
 ```plexus,ignore
-ON MESSAGE ERROR IGNORE | LOG | SEND TO error_stream
+ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]
+
+<class>  ::= ANY
+           | REJECTED | CODEC | VALIDATION | EVALUATION | LIMIT | DESTINATION LIMIT | REFUSED
+           | FAILED | UNAVAILABLE | THROTTLED | TIMEOUT | INTERRUPTED | INTERNAL
+<action> ::= SEND TO <relay> SET <field> = <expr>, ...
+           | LOG
+           | DROP
+```
+
+```plexus,ignore
+ON EVALUATION ERROR SEND TO error_stream
 SET error_reference = error.reference,
     error_class = error.class,
     source_id = input.id,
     attempted_total = partial_output.total
+ON REFUSED ERROR WHERE error.external_code = '23505' DROP
+ON REJECTED ERROR LOG RETHROW
 ```
+
+The first arm, from top to bottom, whose class covers the error and whose `WHERE` holds handles it,
+and no other runs. A row whose arm ends normally is acknowledged. A row whose arm ends with
+`RETHROW` is not, and neither is a row that no arm handles, which is reported as `LOG` reports it. A
+route that writes no arm is valid. An `ALTER` changes a list by position:
+
+```plexus,ignore
+<error arm change> ::=
+    ADD <arm> [AT <n>]
+  | DROP ON ERROR <n>
+  | REPLACE ON ERROR <n> <arm>
+  | SET <arm> ...
+  | DROP ON ERROR
+```
+
+[Message errors](processors.md#message-errors) defines matching, the scopes an arm reads, every
+outcome and [altering error arms](processors.md#altering-error-arms).
 
 An ingestor additionally declares its node-level general policy after the ingestor configuration:
 
@@ -789,19 +823,19 @@ codec refuses. Either form consumes the payload rather than having its ingestor 
 `LOG` reports the rejection and `IGNORE` does not. See
 [When The Codec Refuses A Payload](ingestors.md#when-the-codec-refuses-a-payload).
 
-Emitters attach `ON MESSAGE ERROR` to their single external route and retain `ON GENERAL ERROR` at
+Emitters write their error arms for their single external route and retain `ON GENERAL ERROR` at
 node level. WASM processors keep `ON GLOBAL ERROR` at node level for guest failures that are not
 tied to a message.
 
-`MESSAGE` errors carry a stable UUIDv7 reference, code, operation, optional operation index, sorted
+Message errors carry a stable UUIDv7 reference, class, operation, optional operation index, sorted
 affected field paths, timestamp, and a non-sensitive message. Error construction can read the
 eligible original input, the exact materialized-state snapshot, an all-optional `partial_output`,
 and the structured `error` scope. The error route preserves the branch in which the failure
 occurred. On flush-based nodes, `SEND TO` records are buffered independently for the owning `TO`
-route and concrete branch, then emitted when that route's `FLUSH` interval or maximum batch size
-fires. They are not dispatched immediately. Error-record construction failures are logged and
-no-acked without recursively invoking the same policy. General and global errors remain node-wide
-and do not inherit a route-local `FLUSH` policy.
+route and branch, then emitted when that route's `FLUSH` interval or maximum batch size fires. They
+are not dispatched immediately. An arm that fails while it handles an error is reported, and its row
+is not acknowledged; no arm is tried for that second failure. General and global errors remain
+node-wide and do not inherit a route-local `FLUSH` policy.
 
 Plexus names a client's connector in its head, such as `CREATE KAFKA CLIENT` or
 `CREATE HTTP CLIENT`. Configuration remains an ordered key-value block. A client may mount a
@@ -982,7 +1016,7 @@ RELOCATE <selection> ONTO NODE <node_id>
   [FOR <kind> <name> FOLLOW PREFERENCES | IGNORE PREFERENCES ...];
 ```
 
-`<state clauses>` are, in this order, an optional selector, `FOR ALL BRANCHES`, `FOR UNBRANCHED` or
+`<state clauses>` are, in this order, an optional selector, `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED` or
 `FOR BRANCH KEY { <field> = <literal>, ... }`, an optional `LIMIT <n> [AFTER '<continuation>']` and
 an optional `FORMAT TEXT | JSON`. Every state read returns one typed envelope; see
 [Inspect Materialized State](relay.md#inspect-materialized-state) for the clauses and
@@ -1071,7 +1105,10 @@ nodes whose Raft heartbeat, gossip interval or clock-skew tolerance differs from
 no leader or no record the leader published. Each live node's newest run follows in node name
 order, with its incarnation and its committed capacity claim: the capability line, ending with its
 [control-plane, session and client-link capabilities](node-settings.md#control-plane-and-session-capabilities),
-then its interconnect, membership, DNS, database and consensus capacities, or what the claim awaits. A node
+then its interconnect, membership, DNS, database and consensus capacities, or what the claim awaits. A
+node whose run is [recorded lost](interconnect.md#judging-a-run-lost) shows that beneath its
+incarnation, departed or not, with the lost run, since when and the leader term that recorded it, such
+as `lost: incarnation 7 since 2026-11-08T12:00:00Z (leader term 5)`. A node
 that publishes its running cluster parameters shows its interconnect liveness timings next, and
 every prerequisite follows in the order nodes compare them. A timing that differs from the leader's
 carries the leader's value beside it, and a node that has not published a record this node can
@@ -1151,14 +1188,14 @@ General notes:
   clock for the session alone and are not persisted either; see
   [Domain Clock Attachment](sessions.md#domain-clock-attachment)
 - session subscription names are unique within a connected session; one session may subscribe to relays from multiple domains, and `DELETE SUBSCRIPTION` uses the name rather than repeating subscription parameters
-- every `RELAY` is scheduled with one owner, or with one owner per partition when its branch
-  declares `PARTITIONS <n>` of more than one; only an owner instantiates its buffer, concrete
-  branch presence, fan-out, subscriptions, and metrics for the keys it owns
+- every `RELAY` is scheduled with one owner, or with one owner per partition when its parametrizer
+  declares `PARTITIONS <n>` of more than one. Only an owner instantiates its buffer, branch
+  presence, fan-out, subscriptions, and metrics for the keys it owns
 - relay `CAPACITY` bounds the owner buffer cluster-wide, once per partition of a partitioned
   relay; each producer node and remote consumer node adds one fixed in-flight dispatch slot,
   independent of branch count
 - materialized state adds scheduler-selected state replicas to the relay rather than a separate
   runtime-node kind; ordinary relays report no replicas
 - ingestors and reingestors construct branch identities, and a relay owner applies branch TTL and
-  `MAX INSTANCES` across all producers for that relay, each partition owner on its own keys
+  `MAX BRANCHES` across all producers for that relay, each partition owner on its own keys
 - `DESCRIBE INGESTOR` exposes runtime-facing ingestor state, including memory-backpressure state and committed Kafka `OFFSET BY DOMAIN` partition assignment

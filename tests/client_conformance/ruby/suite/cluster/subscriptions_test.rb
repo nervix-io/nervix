@@ -123,7 +123,7 @@ module RubySuite
     def test_dropping_a_relay_ends_its_subscription
       relay = unique('doomed')
       subscription = unique('ended')
-      completed("CREATE RELAY #{relay} SCHEMA suite_row BRANCHED BY by_tenant;")
+      completed("CREATE RELAY #{relay} SCHEMA suite_row PARAMETRIZED BY by_tenant;")
       completed("CREATE SUBSCRIPTION #{subscription} TO #{relay};")
       completed("DROP RELAY #{relay};")
       # ANCHOR: subscription_ended

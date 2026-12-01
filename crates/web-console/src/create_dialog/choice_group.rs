@@ -17,11 +17,8 @@ use nervix_models::ModelKind;
 
 use super::{
     ChoiceControl, ChoiceControlSignals, ChoiceLoad, CodecFormatDraft, CreateSignals,
-    RequestSender, event_target_value,
-    ingestor_route_draft::{AssignmentDraft, MessageErrorDraft},
-    placement_draft::CorridorSide,
-    processor_draft::StatePolicyDraft,
-    request_choices,
+    RequestSender, event_target_value, ingestor_route_draft::AssignmentDraft,
+    placement_draft::CorridorSide, processor_draft::StatePolicyDraft, request_choices,
 };
 
 /// One typed choice control: its search, its choices, and the buttons that page and refresh them.
@@ -290,7 +287,7 @@ pub(super) fn selected_choice(
             signals.ingestor.get().active_route().is_some_and(|route| {
                 node.kind == ModelKind::Parametrizer
                     && route
-                        .branch
+                        .parametrization
                         .current_parametrizer()
                         .is_some_and(|branch| branch.as_str() == node.identifier.as_str())
             })
@@ -305,7 +302,7 @@ pub(super) fn selected_choice(
         }
         (ChoiceControl::IngestErrorRelay, ChoiceValue::Model(node)) => {
             signals.ingestor.get().active_route().is_some_and(|route| {
-                route.message_error.current_relay().is_some_and(|relay| {
+                route.error_arms.current_relay().is_some_and(|relay| {
                     node.kind == ModelKind::Relay && relay.as_str() == node.identifier.as_str()
                 })
             })
@@ -324,7 +321,7 @@ pub(super) fn selected_choice(
             signals.active_processor().is_some_and(|signal| {
                 signal
                     .get()
-                    .branching
+                    .parametrization
                     .current_parametrizer()
                     .is_some_and(|branch| {
                         node.kind == ModelKind::Parametrizer
@@ -345,10 +342,13 @@ pub(super) fn selected_choice(
         (ChoiceControl::ProcessorRouteParametrizer, ChoiceValue::Model(node)) => {
             signals.active_processor().is_some_and(|signal| {
                 signal.get().active_route().is_some_and(|route| {
-                    route.branch.current_parametrizer().is_some_and(|branch| {
-                        node.kind == ModelKind::Parametrizer
-                            && branch.as_str() == node.identifier.as_str()
-                    })
+                    route
+                        .parametrization
+                        .current_parametrizer()
+                        .is_some_and(|branch| {
+                            node.kind == ModelKind::Parametrizer
+                                && branch.as_str() == node.identifier.as_str()
+                        })
                 })
             })
         }
@@ -377,7 +377,7 @@ pub(super) fn selected_choice(
         (ChoiceControl::ProcessorErrorRelay, ChoiceValue::Model(node)) => {
             signals.active_processor().is_some_and(|signal| {
                 signal.get().active_route().is_some_and(|route| {
-                    route.message_error.current_relay().is_some_and(|relay| {
+                    route.error_arms.current_relay().is_some_and(|relay| {
                         node.kind == ModelKind::Relay && relay.as_str() == node.identifier.as_str()
                     })
                 })
@@ -427,7 +427,9 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
             signals.relay.update(|draft| draft.select_schema(&node));
         }
         (ChoiceControl::RelayParametrizer, ChoiceValue::Model(node)) => {
-            signals.relay.update(|draft| draft.select_branch(&node));
+            signals
+                .relay
+                .update(|draft| draft.select_parametrizer(&node));
         }
         (ChoiceControl::SubscriptionRelay, ChoiceValue::Model(node)) => {
             signals
@@ -543,7 +545,9 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
             });
         }
         (ChoiceControl::IngestRouteParametrizer, ChoiceValue::Model(node)) => {
-            signals.ingestor.update(|draft| draft.select_branch(&node));
+            signals
+                .ingestor
+                .update(|draft| draft.select_parametrizer(&node));
         }
         (ChoiceControl::IngestRouteRelay, ChoiceValue::Model(node)) => {
             signals.ingestor.update(|draft| {
@@ -562,23 +566,21 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
         (ChoiceControl::IngestBranchField, ChoiceValue::Field(field)) => {
             signals.ingestor.update(|draft| {
                 if let Some(route) = draft.active_route_mut() {
-                    route.branch.add_assignment(field);
+                    route.parametrization.add_assignment(field);
                 }
             });
         }
         (ChoiceControl::IngestErrorRelay, ChoiceValue::Model(node)) => {
             signals.ingestor.update(|draft| {
                 if let Some(route) = draft.active_route_mut() {
-                    route.message_error.select_relay(&node);
+                    route.error_arms.select_relay(&node);
                 }
             });
         }
         (ChoiceControl::IngestErrorField, ChoiceValue::Field(field)) => {
             signals.ingestor.update(|draft| {
-                if let Some(route) = draft.active_route_mut()
-                    && let MessageErrorDraft::SendTo { assignments, .. } = &mut route.message_error
-                {
-                    assignments.push(AssignmentDraft::selected(field));
+                if let Some(route) = draft.active_route_mut() {
+                    route.error_arms.add_assignment(field);
                 }
             });
         }
@@ -589,7 +591,7 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
         }
         (ChoiceControl::ProcessorParametrizer, ChoiceValue::Model(node)) => {
             if let Some(signal) = signals.active_processor() {
-                signal.update(|draft| draft.select_branch(&node));
+                signal.update(|draft| draft.select_parametrizer(&node));
             }
         }
         (ChoiceControl::ProcessorStateRelay, ChoiceValue::Model(node)) => {
@@ -616,9 +618,9 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
             if let Some(signal) = signals.active_processor() {
                 signal.update(|draft| {
                     if let Some(route) = draft.active_route_mut() {
-                        let previous = route.branch.current_parametrizer().cloned();
-                        route.branch.select_branch(&node);
-                        if route.branch.current_parametrizer() != previous.as_ref()
+                        let previous = route.parametrization.current_parametrizer().cloned();
+                        route.parametrization.select_parametrizer(&node);
+                        if route.parametrization.current_parametrizer() != previous.as_ref()
                             && let Some(relay) = &mut route.relay
                         {
                             relay.invalidate();
@@ -658,7 +660,7 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
             if let Some(signal) = signals.active_processor() {
                 signal.update(|draft| {
                     if let Some(route) = draft.active_route_mut() {
-                        route.branch.add_assignment(field);
+                        route.parametrization.add_assignment(field);
                     }
                 });
             }
@@ -667,7 +669,7 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
             if let Some(signal) = signals.active_processor() {
                 signal.update(|draft| {
                     if let Some(route) = draft.active_route_mut() {
-                        route.message_error.select_relay(&node);
+                        route.error_arms.select_relay(&node);
                     }
                 });
             }
@@ -696,11 +698,8 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
         (ChoiceControl::ProcessorErrorField, ChoiceValue::Field(field)) => {
             if let Some(signal) = signals.active_processor() {
                 signal.update(|draft| {
-                    if let Some(route) = draft.active_route_mut()
-                        && let MessageErrorDraft::SendTo { assignments, .. } =
-                            &mut route.message_error
-                    {
-                        assignments.push(AssignmentDraft::selected(field));
+                    if let Some(route) = draft.active_route_mut() {
+                        route.error_arms.add_assignment(field);
                     }
                 });
             }

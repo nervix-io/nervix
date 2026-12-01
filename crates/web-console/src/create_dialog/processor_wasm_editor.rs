@@ -49,7 +49,7 @@ pub(super) fn ProcessorWasmLimitsEditor(signals: CreateSignals) -> impl IntoView
     let section = view! {
         <section class="create-wasm-limits">
             <h3>"Guest limits"</h3>
-            <p>"MAX FUEL bounds one logical guest operation, MAX MEMORY each branch instance's linear memory and MAX TABLE ELEMENTS the slots of its table; all three are required. The guest owns when its routes emit: guest output and the timeouts it requests set the cadence, so a WASM route declares no flush."</p>
+            <p>"MAX FUEL bounds one logical guest operation, MAX MEMORY each branch's linear memory and MAX TABLE ELEMENTS the slots of its table; all three are required. The guest owns when its routes emit: guest output and the timeouts it requests set the cadence, so a WASM route declares no flush."</p>
             <label class="create-field"><span>"MAX FUEL, a whole number of fuel units"</span>
                 <input class="create-wasm-max-fuel" type="text" inputmode="numeric" autocomplete="off"
                     prop:value=move || read_wasm(signals, |wasm| wasm.max_fuel.clone())

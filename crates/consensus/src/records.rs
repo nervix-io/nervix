@@ -158,6 +158,7 @@ stored_under_any_key!(
     (),
     ResourceCatalogEntry,
     nervix_models::ClusterNodeIncarnation,
+    nervix_models::NodeLoss,
     nervix_models::DomainClockAuthority,
     crate::DomainMutationLease,
     crate::restore::DomainRestoreInstallation,

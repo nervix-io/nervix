@@ -62,14 +62,13 @@ impl Fixture {
         let source_statement = format!(
             "CREATE KAFKA TOPIC INGESTOR source FROM broker TOPIC 'events' OFFSET BY DOMAIN \
              INSTANCES {instances} MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec TO \
-             events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR \
-             LOG"
+             events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG"
         );
         for source in [
             "CREATE SCHEMA event (value I64)",
             "CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value integer)",
             "CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event",
-            "CREATE RELAY events SCHEMA event UNBRANCHED",
+            "CREATE RELAY events SCHEMA event UNPARAMETRIZED",
             "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' }",
             &source_statement,
         ] {

@@ -21,15 +21,15 @@ Feature: The web console ends a waiting operation
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY outgoing SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_main TOPIC 'operation_console_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'operation_console_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO outgoing INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
       };
@@ -37,7 +37,7 @@ Feature: The web console ends a waiting operation
         ATTACHED
         TO held_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then Kafka consumer group "operation_console_group_{{test_id}}" eventually has 1 consumers

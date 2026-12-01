@@ -15,7 +15,7 @@ Feature: Redis ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE WIRE JSON CODEC notification_after_hold FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{redis_addr}}',
         'subscription_buffer_messages' = '2',
@@ -24,9 +24,8 @@ Feature: Redis ingestion
       CREATE REDIS PUBSUB INGESTOR redis_notifications
         FROM redis_main CHANNEL 'bounded_{{test_id}}' MODE NO ACK
         ON QUIESCE <handling> DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
+        TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -93,7 +92,7 @@ Feature: Redis ingestion
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{redis_idle_peer}}',
         'idle_timeout_ms' = '1000',
@@ -102,9 +101,8 @@ Feature: Redis ingestion
       CREATE REDIS PUBSUB INGESTOR redis_notifications
         FROM redis_main CHANNEL 'idle_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
+        TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -154,7 +152,7 @@ Feature: Redis ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_redis_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_redis_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_redis_notifications;
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
@@ -168,10 +166,9 @@ Feature: Redis ingestion
         FILTER WHERE payload.bytes > (0 AS U64)
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_redis_notifications
+        PARAMETRIZED BY by_redis_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -214,7 +211,7 @@ Feature: Redis ingestion
       );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA delivered_notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA delivered_notification UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{redis_addr}}',
         'subscription_buffer_messages' = '16',
@@ -226,8 +223,7 @@ Feature: Redis ingestion
         TO notifications INHERIT ALL
         SET channel = metadata.channel, pattern = metadata.pattern
         WHERE channel != 'orders_{{test_id}}.skip'
-        UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
+        UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -327,7 +323,7 @@ Feature: Redis ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_redis_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_redis_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_redis_notifications;
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
@@ -340,10 +336,9 @@ Feature: Redis ingestion
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_redis_notifications
+        PARAMETRIZED BY by_redis_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;

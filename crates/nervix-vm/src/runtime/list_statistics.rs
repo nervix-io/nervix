@@ -14,7 +14,8 @@
 //! place, a quantile copies a list's values into one scratch buffer the whole batch reuses and
 //! selects within it without sorting the column, and an index compares the child values where they
 //! lie. Elements order as `min` and `max` order them: floating-point values by the IEEE 754 total
-//! order, `BOOL` with `false` first, `STRING` by its bytes, and `DATETIME` by its instant.
+//! order, `BOOL` with `false` first, `STRING` by its bytes, `DATETIME` by its instant, and
+//! `DURATION` by its signed length.
 
 #![cfg_attr(
     nervix_lint,

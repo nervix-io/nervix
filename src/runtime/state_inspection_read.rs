@@ -852,7 +852,7 @@ impl PageWalk {
     fn selects(&self, branch: Option<BranchKeyFingerprint>) -> bool {
         match self.selection {
             StateInspectionBranchSelection::All => true,
-            StateInspectionBranchSelection::Unbranched => branch.is_none(),
+            StateInspectionBranchSelection::Unparametrized => branch.is_none(),
             StateInspectionBranchSelection::Branch(wanted) => branch == Some(wanted),
         }
     }

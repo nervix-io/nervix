@@ -7,7 +7,7 @@ Feature: Forced recovery during destination startup
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a non-node-1-owned branched state-counting WASM reset graph is running
+    And a non-node-1-owned parametrized state-counting WASM reset graph is running
     When these Plexus commands are executed on node "node-1"
       """
       CORDON NODE node-1;

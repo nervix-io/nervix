@@ -9,7 +9,7 @@ Feature: ClickHouse admission and case-preserving delivery
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE CLICKHOUSE CLIENT checked CONFIG {
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix',
         'timeout_ms' = '5000'
@@ -19,7 +19,7 @@ Feature: ClickHouse admission and case-preserving delivery
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'clickhouse_user_id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "<diagnostic>"
       """
@@ -41,15 +41,15 @@ Feature: ClickHouse admission and case-preserving delivery
       """
 
     Examples:
-      | cluster_size | change                                                 | values                                                      | finish                                                                                        | diagnostic                                                      |
-      | 1            | CREATE CLICKHOUSE TABLE EMITTER refused FROM events TO | 'id' = input.id, 'id' = input.id                            | BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG | duplicate VALUES key 'id'                                       |
-      | 3            | CREATE CLICKHOUSE TABLE EMITTER refused FROM events TO | 'id' = input.id, 'id' = input.id                            | BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG | duplicate VALUES key 'id'                                       |
-      | 1            | ALTER CLICKHOUSE TABLE EMITTER accepted SET TO         | 'id' = input.id, 'id' = input.id                            |                                                                                               | duplicate VALUES key 'id'                                       |
-      | 3            | ALTER CLICKHOUSE TABLE EMITTER accepted SET TO         | 'id' = input.id, 'id' = input.id                            |                                                                                               | duplicate VALUES key 'id'                                       |
-      | 1            | CREATE CLICKHOUSE TABLE EMITTER refused FROM events TO | 'clickhouse_user_id' = input.id, 'clickhouse_action' = NULL | BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG | VALUES key 'clickhouse_action' expression type inference failed |
-      | 3            | CREATE CLICKHOUSE TABLE EMITTER refused FROM events TO | 'clickhouse_user_id' = input.id, 'clickhouse_action' = NULL | BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG | VALUES key 'clickhouse_action' expression type inference failed |
-      | 1            | ALTER CLICKHOUSE TABLE EMITTER accepted SET TO         | 'clickhouse_user_id' = input.id, 'clickhouse_action' = NULL |                                                                                               | VALUES key 'clickhouse_action' expression type inference failed |
-      | 3            | ALTER CLICKHOUSE TABLE EMITTER accepted SET TO         | 'clickhouse_user_id' = input.id, 'clickhouse_action' = NULL |                                                                                               | VALUES key 'clickhouse_action' expression type inference failed |
+      | cluster_size | change                                                 | values                                                      | finish                                                                   | diagnostic                                                      |
+      | 1            | CREATE CLICKHOUSE TABLE EMITTER refused FROM events TO | 'id' = input.id, 'id' = input.id                            | BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG | duplicate VALUES key 'id'                                       |
+      | 3            | CREATE CLICKHOUSE TABLE EMITTER refused FROM events TO | 'id' = input.id, 'id' = input.id                            | BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG | duplicate VALUES key 'id'                                       |
+      | 1            | ALTER CLICKHOUSE TABLE EMITTER accepted SET TO         | 'id' = input.id, 'id' = input.id                            |                                                                          | duplicate VALUES key 'id'                                       |
+      | 3            | ALTER CLICKHOUSE TABLE EMITTER accepted SET TO         | 'id' = input.id, 'id' = input.id                            |                                                                          | duplicate VALUES key 'id'                                       |
+      | 1            | CREATE CLICKHOUSE TABLE EMITTER refused FROM events TO | 'clickhouse_user_id' = input.id, 'clickhouse_action' = NULL | BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG | VALUES key 'clickhouse_action' expression type inference failed |
+      | 3            | CREATE CLICKHOUSE TABLE EMITTER refused FROM events TO | 'clickhouse_user_id' = input.id, 'clickhouse_action' = NULL | BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG | VALUES key 'clickhouse_action' expression type inference failed |
+      | 1            | ALTER CLICKHOUSE TABLE EMITTER accepted SET TO         | 'clickhouse_user_id' = input.id, 'clickhouse_action' = NULL |                                                                          | VALUES key 'clickhouse_action' expression type inference failed |
+      | 3            | ALTER CLICKHOUSE TABLE EMITTER accepted SET TO         | 'clickhouse_user_id' = input.id, 'clickhouse_action' = NULL |                                                                          | VALUES key 'clickhouse_action' expression type inference failed |
 
   Scenario Outline: ClickHouse clients refuse unknown keys and TLS identity on HTTP on <cluster_size> nodes
     Given a <cluster_size> node nervix cluster is started
@@ -98,13 +98,12 @@ Feature: ClickHouse admission and case-preserving delivery
       CREATE SCHEMA event (user_id I64, action STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (user_id integer, action string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge clickhouse-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming
         FROM intake MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE CLICKHOUSE CLIENT checked MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '<address>', 'database' = 'default',
         'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' <trust>
@@ -113,8 +112,7 @@ Feature: ClickHouse admission and case-preserving delivery
         TO checked TABLE '<table>' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'clickhouse_user_id' = input.user_id,
           'clickhouse_action' = input.action, 'clickhouse_now' = 'qualified' }
-        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains

@@ -168,10 +168,10 @@ pub(crate) fn source_specs(
         };
         let mut branches = BTreeSet::new();
         for route in ingestor.output_routes.outputs() {
-            let Some(branching) = &route.branch else {
+            let Some(parametrization) = &route.parametrization else {
                 continue;
             };
-            let Some(branch) = branching.constructed_parametrizer() else {
+            let Some(branch) = parametrization.constructed_parametrizer() else {
                 continue;
             };
             if let Some(Model::Parametrizer(declaration)) =
@@ -273,9 +273,9 @@ pub(in crate::registry) fn validate_producers(
         }
         for route in routes.outputs() {
             let Some(parametrizer) = route
-                .branch
+                .parametrization
                 .as_ref()
-                .and_then(|branching| branching.constructed_parametrizer())
+                .and_then(|parametrization| parametrization.constructed_parametrizer())
             else {
                 continue;
             };

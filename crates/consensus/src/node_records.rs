@@ -109,6 +109,8 @@ pub(super) fn announce(
             record: record.clone(),
         },
     );
+    // The verdict was about the run whose record this one replaces.
+    node_losses::end(state, identity.node_id());
     AppliedConsensusCommand::applied(StateMachineChanges::default())
 }
 
@@ -117,6 +119,7 @@ pub struct CommittedNodeObservations {
     pub members: BTreeSet<ClusterNodeName>,
     pub voters: BTreeSet<ClusterNodeName>,
     pub cordoned: BTreeSet<ClusterNodeName>,
+    pub losses: BTreeMap<ClusterNodeName, nervix_models::NodeLoss>,
     pub records: BTreeMap<ClusterNodeName, CommittedNodeRecord>,
 }
 
@@ -136,7 +139,7 @@ impl Observer {
         (&self.inner.store.inner.state().node_records).into()
     }
 
-    /// Observe membership, cordons and retained records at the same applied state.
+    /// Observe membership, cordons, loss verdicts and retained records at the same applied state.
     pub fn committed_node_observations(&self) -> CommittedNodeObservations {
         let state = self.inner.store.inner.state();
         let membership = state.last_membership.membership();
@@ -144,6 +147,7 @@ impl Observer {
             members: membership.nodes().map(|(node, _)| node.clone()).collect(),
             voters: membership.voter_ids().collect(),
             cordoned: state.cordoned_node_ids.keys().cloned().collect(),
+            losses: (&state.node_losses).into(),
             records: (&state.node_records).into(),
         }
     }

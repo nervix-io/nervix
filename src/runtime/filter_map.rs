@@ -1089,7 +1089,7 @@ pub(super) async fn evaluate_output_branch_program(
     Ok(outcomes)
 }
 
-/// Why branch construction gave one row no concrete branch key.
+/// Why branch construction gave one row no branch key.
 ///
 /// Every failed row keeps this typed value, and its text is formatted only where the row's failure
 /// is reported, so a batch whose rows fail builds no report or message for any of them.
@@ -1138,7 +1138,7 @@ impl BranchKeyColumns {
         Ok(Self { fields })
     }
 
-    /// The concrete branch key output row `row` wrote.
+    /// The branch key output row `row` wrote.
     fn key(
         &self,
         row: usize,

@@ -3,7 +3,7 @@
 //! Layer: edges.
 //!
 //! - **Owns.** The relay form's name, schema and branch reference controls, its explicit
-//!   branching choice, capacity, and materialized-state options.
+//!   parametrization choice, capacity, and materialized-state options.
 //! - **Depends on.** Browser draft signals, the model-owned materialized-state variants, and the
 //!   shared choice UI.
 //! - **Must not know.** Registry internals, statement parsing, or how a command is dispatched.
@@ -54,41 +54,41 @@ pub(super) fn RelayEditor(
         <Show when=move || signals.relay.get().schema.is_some_and(|schema| !schema.is_current()) fallback=|| ()>
             <p class="create-reference-invalid" role="alert">"The selected schema's domain changed. Select a schema again."</p>
         </Show>
-        <fieldset class="create-choice-group create-branching-options">
-            <legend>"Branching"</legend>
+        <fieldset class="create-choice-group create-parametrization-options">
+            <legend>"Parametrization"</legend>
             <div class="create-choice-buttons">
-                <button type="button" data-value="UNBRANCHED"
-                    class:active=move || signals.relay.get().branching.is_unbranched()
+                <button type="button" data-value="UNPARAMETRIZED"
+                    class:active=move || signals.relay.get().parametrization.is_unparametrized()
                     disabled=pending
                     on:click=move |_| {
-                        signals.relay.update(RelayDraft::choose_unbranched);
+                        signals.relay.update(RelayDraft::choose_unparametrized);
                         signals.edit();
-                    }>"UNBRANCHED"</button>
-                <button type="button" data-value="BRANCHED BY"
-                    class:active=move || signals.relay.get().branching.is_branched()
+                    }>"UNPARAMETRIZED"</button>
+                <button type="button" data-value="PARAMETRIZED BY"
+                    class:active=move || signals.relay.get().parametrization.is_parametrized()
                     disabled=pending
                     on:click=move |_| {
-                        signals.relay.update(RelayDraft::choose_branched);
+                        signals.relay.update(RelayDraft::choose_parametrized);
                         signals.edit();
-                    }>"BRANCHED BY"</button>
+                    }>"PARAMETRIZED BY"</button>
             </div>
         </fieldset>
-        <Show when=move || signals.relay.get().branching.is_branched() fallback=|| ()>
+        <Show when=move || signals.relay.get().parametrization.is_parametrized() fallback=|| ()>
             <ChoiceGroup class_name="create-parametrizer-ref" label="Parametrizer"
                 control=ChoiceControl::RelayParametrizer signals=signals request_tx=request_tx
                 session_generation=session_generation />
         </Show>
-        <Show when=move || signals.relay.get().branching.selected_parametrizer().is_some() fallback=|| ()>
+        <Show when=move || signals.relay.get().parametrization.selected_parametrizer().is_some() fallback=|| ()>
             <p class="create-selected-parametrizer">{move || {
                 let draft = signals.relay.get();
-                match draft.branching.selected_parametrizer() {
-                    Some(branch) => format!("Selected branch: {}", branch.name()),
+                match draft.parametrization.selected_parametrizer() {
+                    Some(branch) => format!("Selected parametrizer: {}", branch.name()),
                     None => String::new(),
                 }
             }}</p>
         </Show>
-        <Show when=move || signals.relay.get().branching.selected_parametrizer().is_some_and(|branch| !branch.is_current()) fallback=|| ()>
-            <p class="create-reference-invalid" role="alert">"The selected branch's domain changed. Select a branch again."</p>
+        <Show when=move || signals.relay.get().parametrization.selected_parametrizer().is_some_and(|branch| !branch.is_current()) fallback=|| ()>
+            <p class="create-reference-invalid" role="alert">"The selected parametrizer's domain changed. Select a parametrizer again."</p>
         </Show>
         <label class="create-field">
             <span>"Capacity · batches the relay owner buffers"</span>

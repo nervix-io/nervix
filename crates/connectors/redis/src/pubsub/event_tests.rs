@@ -1,6 +1,10 @@
-//! Layer: test harness.
+//! Checks of the events a Redis emitter reports beside the outcome of each record.
+//!
+//! Outside the layer order: a test harness.
+//!
 //! - **Owns.** Event observations and delivery outcomes through the production Redis emitter.
-//! - **Depends on.** The connector contract, counting RESP peer and retained host double.
+//! - **Depends on.** The connector contract, the counting RESP peer, and the scripted emitter host
+//!   and its pool waits.
 //! - **Must not know.** The server's metrics, graph, retries or acknowledgement maps.
 
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -14,14 +18,14 @@ use super::{counting_redis::CountingRedis, test_fixture::Fixture, *};
 
 /// The lease a host takes for one emitter on a command pool it opened against the fixture peer.
 async fn lease(fixture: &Fixture, redis: &CountingRedis) -> PooledClientLease<RedisCommandPool> {
-    let pool = open_redis_command_pool(
+    let pool = RedisCommandPool::open(
         &[ClientConfigEntry {
             key: "addr".into(),
             value: redis.url(),
         }],
         ClientPoolBounds::new(1, std::num::NonZeroU32::MIN)
             .assured("both fixture pool bounds are one"),
-        fixture.dns.clone(),
+        &fixture.pooled_client_host(),
     )
     .await
     .assured("the fixture peer accepts the configured local command connection");

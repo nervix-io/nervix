@@ -15,13 +15,12 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge envelope-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT incoming ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM incoming MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ <entity> EMITTER outgoing FROM events
         TO broker <destination> MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s
@@ -38,7 +37,7 @@ Feature: RabbitMQ emitter properties follow the declared envelope
         INHERIT ALL
         INVOKE write_header(CASE WHEN input.seq > 0 THEN 'content_type' ELSE 'other' END, 'first'),
                write_header(CASE WHEN input.seq > 0 THEN 'content_type' ELSE 'other' END, 'separate-header')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And emitter "outgoing" enters stall mode
@@ -126,19 +125,18 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge persistent-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT incoming ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM incoming MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{envelope_broker_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER outgoing FROM events
         TO broker QUEUE 'persistent_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
         ENCODE USING event_codec PERSISTENT INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "persistent-{{test_id}}.example.com" path "/events"
@@ -170,7 +168,7 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       """
     When these Plexus commands fail with "requires an exact, non-null, non-sensitive <type> value"
@@ -178,7 +176,7 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       CREATE RABBITMQ QUEUE EMITTER refused FROM events TO broker QUEUE 'unused'
         MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ENCODE USING event_codec
         PROPERTIES { '<property>' = <value> }
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -200,20 +198,19 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       CREATE SCHEMA rejected ( seq I64, error_code STRING, operation STRING );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected UNPARAMETRIZED;
       CREATE VHOST edge time-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT incoming ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM incoming MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER outgoing FROM events TO broker QUEUE 'time_{{test_id}}'
         MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
         ENCODE USING event_codec TIMESTAMP from_unix('nanosecond', input.seq)
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION rejected_subscription TO rejected_events;

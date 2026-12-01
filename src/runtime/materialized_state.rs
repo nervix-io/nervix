@@ -34,7 +34,7 @@ use nervix_primitives::{
 };
 
 use super::{
-    BranchInstanceRegistry, BranchKey, RuntimeStateOperationError, RuntimeStatePlacement,
+    BranchKey, BranchRegistry, RuntimeStateOperationError, RuntimeStatePlacement,
     StateAssignmentAuthority, StateAssignmentToken, StateCapability, StateReplicationRoles,
     lsm_sequence::LsmSequence,
     materialized_snapshot::{
@@ -602,7 +602,7 @@ impl MaterializedRelayStateRead {
         })
     }
 
-    /// Every record this state holds, each with the concrete branch it belongs to.
+    /// Every record this state holds, each with the branch it belongs to.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -614,7 +614,7 @@ impl MaterializedRelayStateRead {
         self.capture().records().to_vec()
     }
 
-    /// The record of exactly one branch. An absent key names the unbranched record, never every
+    /// The record of exactly one branch. An absent key names the unparametrized record, never every
     /// branch; a branch without a record simply has none.
     #[cfg_attr(
         nervix_lint,
@@ -639,7 +639,7 @@ impl MaterializedRelayStateRead {
     pub(super) fn restored_branch_instances(
         &self,
         activated_at: nervix_models::Timestamp,
-    ) -> BranchInstanceRegistry<Option<BranchKey>, ()> {
+    ) -> BranchRegistry<Option<BranchKey>, ()> {
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -647,7 +647,7 @@ impl MaterializedRelayStateRead {
                 reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
             )
         )]
-        let mut instances = BranchInstanceRegistry::new();
+        let mut instances = BranchRegistry::new();
         for (branch, published) in self.state.entries.load().iter() {
             if published.load_full().is_some() {
                 instances.insert_changed(branch.clone(), activated_at, ());
@@ -1210,7 +1210,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn unbranched_materialized_state_snapshot_restores_entries() {
+    async fn unparametrized_materialized_state_snapshot_restores_entries() {
         let executor = Executor::new(nervix_execution::ExecutionConfig::default())
             .assured("the default execution configuration is internally consistent");
         let placement = test_placement("notifications");
@@ -1243,7 +1243,7 @@ mod tests {
             .read()
             .seal_after(&executor, &Runtime::new().inner.snapshot_staging, None)
             .await
-            .assured("unbranched materialized state should seal")
+            .assured("unparametrized materialized state should seal")
             .assured("a sealed generation should exist");
 
         let restored = RestoredMaterializedSnapshot::open_relay(

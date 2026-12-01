@@ -23,10 +23,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::time::{Instant, timeout};
 
 use super::{
-    DescribedEmitterRetry, ICEBERG_REST_ADDR, IcebergCatalogGate, ScenarioWorld,
-    append_cucumber_log_line, common::iceberg_catalog_gate::HeldCommitArrival, current_leader_node,
-    docstring, expand_placeholders, iceberg_row_matches_expected, iceberg_staging_files,
-    iceberg_table_rows, parse_duration_text, run_plexus_commands_on_node, rustfs_iceberg_table,
+    DescribedRetry, ICEBERG_REST_ADDR, IcebergCatalogGate, ScenarioWorld, append_cucumber_log_line,
+    common::iceberg_catalog_gate::HeldCommitArrival, current_leader_node, docstring,
+    expand_placeholders, iceberg_row_matches_expected, iceberg_staging_files, iceberg_table_rows,
+    parse_duration_text, run_plexus_commands_on_node, rustfs_iceberg_table,
 };
 
 /// The snapshot summary property that counts every row the table holds at that snapshot.
@@ -437,7 +437,7 @@ struct WholeClassWait {
 
 impl WholeClassWait {
     fn from_describe_output(output: &str) -> Option<Self> {
-        let error = DescribedEmitterRetry::from_describe_output(output).transient_error?;
+        let error = DescribedRetry::from_describe_output(output).transient_error?;
         let wait =
             error.strip_prefix("Iceberg commit waits for the whole bulk memory class of ")?;
         let (capacity, batch) = wait.split_once(" bytes for a staged batch of ")?;

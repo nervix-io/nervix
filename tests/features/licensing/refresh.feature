@@ -45,11 +45,14 @@ Feature: Licensing refresh and committed deadline crossings
     And a <cluster_size> node nervix cluster is started
     When a persistent license is activated through the running quorum
     Then the committed license decision is saved as placeholder "before_refusal"
+    And the licensing requests so far are counted as placeholder "before_attempts"
     And the licensing service holds exactly one authenticated notification stream
     And the current leader node is saved as placeholder "refresh_leader"
     # A replaced working key makes the refresh install trust documents before it applies its decision.
     When the licensing service installs a replacement working key
     Given node "{{refresh_leader}}" refuses its next "<refused>" proposal because it cannot confirm its lease
+    And on three nodes, node "{{refresh_leader}}" has a lease lapse before its armed "<refused>" refusal
+    And the next background command observes node "{{refresh_leader}}" refuse its "<refused>" proposal
     When this Plexus command request begins executing in the background on the leader node
       """
       REFRESH LICENSE;
@@ -63,7 +66,7 @@ Feature: Licensing refresh and committed deadline crossings
       """
     Then the committed license decision is newer than placeholder "before_refusal"
     And the committed license decision is the licensing service's current decision
-    And the repeated license refresh asked the licensing service again
+    And at least two different license refresh requests since placeholder "before_attempts" asked from placeholder "before_refusal"
     And node "{{refresh_leader}}" observability metric "nervix_licensing_requests_total" with labels eventually equals 0
       """
       operation="activation.refresh"
@@ -82,9 +85,11 @@ Feature: Licensing refresh and committed deadline crossings
     And a <cluster_size> node nervix cluster is started
     When a persistent license is activated through the running quorum
     Then the committed license decision is saved as placeholder "before_refusal"
+    And the licensing requests so far are counted as placeholder "before_attempts"
     And the licensing service holds exactly one authenticated notification stream
     And the current leader node is saved as placeholder "refresh_leader"
     Given node "{{refresh_leader}}" refuses its next "refreshed license decision" proposal because it cannot confirm its lease
+    And on three nodes, node "{{refresh_leader}}" has a lease lapse before its armed "refreshed license decision" refusal
     When these Plexus commands are executed on the leader node
       """
       REFRESH LICENSE;
@@ -92,7 +97,7 @@ Feature: Licensing refresh and committed deadline crossings
     Then node "{{refresh_leader}}" refused its "refreshed license decision" proposal because it could not confirm its lease
     And the committed license decision is newer than placeholder "before_refusal"
     And the committed license decision is the licensing service's current decision
-    And the repeated license refresh asked the licensing service again
+    And at least two different license refresh requests since placeholder "before_attempts" asked from placeholder "before_refusal"
 
     Examples:
       | cluster_size |
@@ -107,6 +112,7 @@ Feature: Licensing refresh and committed deadline crossings
     And a 3 node nervix cluster is started
     When a persistent license is activated through the running quorum
     Then the committed license decision is saved as placeholder "before_move"
+    And the licensing requests so far are counted as placeholder "before_attempts"
     And the current leader node is saved as placeholder "refresh_leader"
     And a node other than placeholder "refresh_leader" is saved as placeholder "refresh_successor"
     Given the next licensing response is held at the service
@@ -124,7 +130,108 @@ Feature: Licensing refresh and committed deadline crossings
       """
     Then the committed license decision is newer than placeholder "before_move"
     And the committed license decision is the licensing service's current decision
-    And the repeated license refresh asked the licensing service again
+    And at least two different license refresh requests since placeholder "before_attempts" asked from placeholder "before_move"
+
+  Scenario: A refresh repeated on a new leader that has not applied its predecessor's decision completes once
+    Given an HTTPS licensing test service is available
+    # No notification reports the predecessor's decision, so only the operator refreshes.
+    And the licensing notification stream is "blocked"
+    And a 3 node nervix cluster is started
+    When a persistent license is activated through the running quorum
+    Then the committed license decision is saved as placeholder "before_refresh"
+    And the current leader node is saved as placeholder "refresh_leader"
+    And a node other than placeholder "refresh_leader" is saved as placeholder "refresh_successor"
+    Given node "{{refresh_successor}}" holds back its application of the next committed "refreshed license decision"
+    When these Plexus commands are executed on the leader node
+      """
+      REFRESH LICENSE;
+      """
+    Then the committed license decision is newer than placeholder "before_refresh"
+    And the committed license decision is saved as placeholder "predecessor_decision"
+    And node "{{refresh_successor}}" holds back its application of the committed "refreshed license decision"
+    And the licensing requests so far are counted as placeholder "asked_before_move"
+    When leadership is transferred from node "{{refresh_leader}}" to node "{{refresh_successor}}"
+    And these Plexus commands begin executing in the background as "repeated"
+      """
+      REFRESH LICENSE;
+      """
+    Then background Plexus execution "repeated" is still running after "2s"
+    When node "{{refresh_successor}}" applies the entries it held back
+    Then within "30s" background Plexus execution "repeated" reaches a successful outcome
+    And the committed license decision is newer than placeholder "predecessor_decision"
+    And the committed license decision is the licensing service's current decision
+    And every license refresh since placeholder "asked_before_move" was asked from placeholder "predecessor_decision" or a newer decision
+    And node "{{refresh_successor}}" observability metric "nervix_licensing_requests_total" with labels eventually equals 0
+      """
+      operation="activation.refresh"
+      outcome="rejected_by_cluster"
+      """
+
+  Scenario: A refresh is answered as leadership loss when its leader loses its leadership before it caught up
+    Given an HTTPS licensing test service is available
+    And the licensing notification stream is "blocked"
+    And a 3 node nervix cluster is started
+    When a persistent license is activated through the running quorum
+    Then the committed license decision is saved as placeholder "before_refresh"
+    And the current leader node is saved as placeholder "refresh_leader"
+    And a node other than placeholder "refresh_leader" is saved as placeholder "refresh_successor"
+    Given node "{{refresh_successor}}" holds back its application of the next committed "refreshed license decision"
+    When these Plexus commands are executed on the leader node
+      """
+      REFRESH LICENSE;
+      """
+    Then the committed license decision is newer than placeholder "before_refresh"
+    And the committed license decision is saved as placeholder "predecessor_decision"
+    And node "{{refresh_successor}}" holds back its application of the committed "refreshed license decision"
+    And the licensing requests so far are counted as placeholder "asked_before_move"
+    When leadership is transferred from node "{{refresh_leader}}" to node "{{refresh_successor}}"
+    And this Plexus command request begins executing in the background on the leader node
+      """
+      REFRESH LICENSE;
+      """
+    Then the background command request has not completed within "2s"
+    When leadership is transferred from node "{{refresh_successor}}" to node "{{refresh_leader}}"
+    Then the background command request is refused because leadership moved
+    When node "{{refresh_successor}}" applies the entries it held back
+    Then the licensing service received no refresh since placeholder "asked_before_move"
+    When these Plexus commands are executed on the leader node
+      """
+      REFRESH LICENSE;
+      """
+    Then the committed license decision is newer than placeholder "predecessor_decision"
+    And every license refresh since placeholder "asked_before_move" was asked from placeholder "predecessor_decision" or a newer decision
+
+  Scenario: An automatic refresh of a new leader that has not applied its predecessor's decision asks from no older one
+    Given an HTTPS licensing test service is available
+    And the licensing notification stream is "blocked"
+    And a 3 node nervix cluster is started
+    When a persistent license is activated through the running quorum
+    Then the committed license decision is saved as placeholder "before_automatic"
+    And the current leader node is saved as placeholder "refresh_leader"
+    And a node other than placeholder "refresh_leader" is saved as placeholder "refresh_successor"
+    Given node "{{refresh_successor}}" holds back its application of the next committed "refreshed license decision"
+    # The leader refreshes the due decision. Its successor still sees the due one.
+    When both licensing clocks pass the refresh deadline
+    Then the committed license decision is newer than placeholder "before_automatic"
+    And the committed license decision is saved as placeholder "predecessor_decision"
+    And node "{{refresh_successor}}" holds back its application of the committed "refreshed license decision"
+    And the licensing requests so far are counted as placeholder "asked_before_move"
+    When leadership is transferred from node "{{refresh_leader}}" to node "{{refresh_successor}}"
+    # A leader that did not wait for what its predecessor decided would ask at once.
+    And physical time passes for "2s"
+    And node "{{refresh_successor}}" applies the entries it held back
+    # An operator's refresh takes its turn after the new leader's own attempt ended.
+    And these Plexus commands are executed on the leader node
+      """
+      REFRESH LICENSE;
+      """
+    Then the committed license decision is newer than placeholder "predecessor_decision"
+    And every license refresh since placeholder "asked_before_move" was asked from placeholder "predecessor_decision" or a newer decision
+    And node "{{refresh_successor}}" observability metric "nervix_licensing_requests_total" with labels eventually equals 0
+      """
+      operation="activation.refresh"
+      outcome="rejected_by_cluster"
+      """
 
   Scenario Outline: An automatic refresh its leader cannot write counts no rejection and completes later on <cluster_size> nodes
     Given an HTTPS licensing test service is available

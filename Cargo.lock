@@ -6855,7 +6855,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nervix-branch-instances"
+name = "nervix-branches"
 version = "0.1.0-dev"
 dependencies = [
  "ahash",
@@ -7564,6 +7564,7 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-crypto-policy",
  "nervix-dns",
  "nervix-execution",
  "nervix-model-harness",
@@ -7571,6 +7572,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "nervix-test-environment",
+ "rcgen",
  "redis",
  "rustls",
  "rustls-pki-types",
@@ -7579,6 +7581,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "url",
 ]
 
 [[package]]
@@ -8416,7 +8419,7 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-backup",
  "nervix-bounded-write",
- "nervix-branch-instances",
+ "nervix-branches",
  "nervix-checkpoint-replication",
  "nervix-client-core",
  "nervix-client-wire",
@@ -10293,7 +10296,7 @@ dependencies = [
 [[package]]
 name = "pulsar"
 version = "6.9.0"
-source = "git+https://github.com/nervix-io/pulsar-rs.git?branch=nervix-rustls-client-config#39fa340c6a5a2c846cae4cc0cba948975997867c"
+source = "git+https://github.com/nervix-io/pulsar-rs.git?branch=nervix-rustls-client-config#0a083ead44efea6a199f556c509410a6c8ec34e3"
 dependencies = [
  "async-channel",
  "async-trait",

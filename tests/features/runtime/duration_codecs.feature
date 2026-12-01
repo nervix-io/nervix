@@ -41,14 +41,13 @@ Feature: Codecs carry DURATION values
       CREATE WIRE JSON CODEC timing_codec FROM WIRE SCHEMA timing_wire TO SCHEMA timing
         ENCODE fraction AS SECONDS, micros AS MICROS, millis AS MILLIS, nanos AS NANOS,
           seconds AS SECONDS, text AS ISO8601, waits AS SECONDS;
-      CREATE RELAY timings SCHEMA timing UNBRANCHED;
+      CREATE RELAY timings SCHEMA timing UNPARAMETRIZED;
       CREATE VHOST edge json-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/timings';
       CREATE HTTP ENDPOINT INGESTOR timing_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timing_codec
-        TO timings INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT json_durations CONFIG {
         'endpoint' = '{{http_receiver.json_durations}}', 'timeout_ms' = 5000
       };
@@ -57,8 +56,7 @@ Feature: Codecs carry DURATION values
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING timing_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION timing_subscription TO timings;
       START;
       """
@@ -133,16 +131,15 @@ Feature: Codecs carry DURATION values
         ENCODE float_ceil AS SECONDS CEIL, float_floor AS SECONDS FLOOR, float_plain AS SECONDS,
           float_round AS SECONDS ROUND, whole_ceil AS SECONDS CEIL, whole_floor AS SECONDS FLOOR,
           whole_round AS SECONDS ROUND;
-      CREATE RELAY requests SCHEMA request UNBRANCHED;
-      CREATE RELAY roundings SCHEMA rounding UNBRANCHED;
+      CREATE RELAY requests SCHEMA request UNPARAMETRIZED;
+      CREATE RELAY roundings SCHEMA rounding UNPARAMETRIZED;
       CREATE VHOST edge rounded-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/requests';
       CREATE HTTP ENDPOINT INGESTOR request_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_codec
-        TO requests INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION round_requests FROM requests UNBRANCHED
+        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION round_requests FROM requests UNPARAMETRIZED
         TO roundings
           SET id = input.id,
               float_ceil = <value>,
@@ -152,8 +149,7 @@ Feature: Codecs carry DURATION values
               whole_ceil = <value>,
               whole_floor = <value>,
               whole_round = <value>
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT rounded_durations CONFIG {
         'endpoint' = '{{http_receiver.rounded_durations}}', 'timeout_ms' = 5000
       };
@@ -162,8 +158,7 @@ Feature: Codecs carry DURATION values
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING rounding_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "rounded-durations-{{test_id}}.example.com" path "/requests"
@@ -203,22 +198,20 @@ Feature: Codecs carry DURATION values
       CREATE WIRE JSON SCHEMA waiting_wire MODE STRICT (id string, wait integer);
       CREATE WIRE JSON CODEC waiting_codec FROM WIRE SCHEMA waiting_wire TO SCHEMA waiting
         ENCODE wait AS SECONDS;
-      CREATE RELAY requests SCHEMA request UNBRANCHED;
-      CREATE RELAY waitings SCHEMA waiting UNBRANCHED;
-      CREATE RELAY refusals SCHEMA refusal UNBRANCHED;
+      CREATE RELAY requests SCHEMA request UNPARAMETRIZED;
+      CREATE RELAY waitings SCHEMA waiting UNPARAMETRIZED;
+      CREATE RELAY refusals SCHEMA refusal UNPARAMETRIZED;
       CREATE VHOST edge whole-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/requests';
       CREATE HTTP ENDPOINT INGESTOR request_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_codec
-        TO requests INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION time_requests FROM requests UNBRANCHED
+        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION time_requests FROM requests UNPARAMETRIZED
         TO waitings
           SET id = input.id,
               wait = IF input.id = 'whole' THEN 2s ELSE 1.5s END
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT whole_durations CONFIG {
         'endpoint' = '{{http_receiver.whole_durations}}', 'timeout_ms' = 5000
       };
@@ -228,7 +221,7 @@ Feature: Codecs carry DURATION values
           ENCODE USING waiting_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO refusals
+        ON ANY ERROR SEND TO refusals
           SET id = input.id,
               error_code = error.class,
               operation = error.operation,
@@ -264,6 +257,78 @@ Feature: Codecs carry DURATION values
       | 3            |
 
   @duration_codecs
+  Scenario Outline: A DURATION its rule cannot write inside a list fails its message, and the error names that message on <cluster_size> nodes
+    Given HTTP receiver "listed_durations" is running
+    And HTTP receiver "listed_durations" answers unscripted requests with "respond 204"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA waiting (id STRING, waits <duration_list>);
+      CREATE SCHEMA refusal (error_code STRING, error_message STRING, id STRING, operation STRING);
+      CREATE WIRE JSON SCHEMA waiting_wire MODE STRICT (id string, waits array);
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA waiting_wire TO SCHEMA waiting
+        ENCODE waits AS NANOS;
+      CREATE WIRE JSON CODEC writing_codec FROM WIRE SCHEMA waiting_wire TO SCHEMA waiting
+        ENCODE waits AS SECONDS;
+      CREATE RELAY waitings SCHEMA waiting UNPARAMETRIZED;
+      CREATE RELAY refusals SCHEMA refusal UNPARAMETRIZED;
+      CREATE VHOST edge listed-durations-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/waitings';
+      CREATE HTTP ENDPOINT INGESTOR waiting_source
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO waitings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP CLIENT listed_durations CONFIG {
+        'endpoint' = '{{http_receiver.listed_durations}}', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST EMITTER waiting_sink FROM waitings
+        TO listed_durations METHOD 'POST' PATH '/waitings'
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
+          ENCODE USING writing_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO refusals
+          SET id = input.id,
+              error_code = error.class,
+              operation = error.operation,
+              error_message = error.message
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION refusals_subscription TO refusals;
+      START;
+      """
+    And http payload is posted to host "listed-durations-{{test_id}}.example.com" path "/waitings"
+      """
+      {"id":"writable","waits":[2000000000,1500000000]}
+      """
+    Then HTTP receiver "listed_durations" eventually receives at least 1 requests
+    And HTTP receiver "listed_durations" request 1 carries this "JSON" payload
+      """
+      {"id":"writable","waits":[2,1.5]}
+      """
+    # No float holds the longest DURATION as a number of seconds, and the rule names no rounding word.
+    # The message is alone in its batch, so the error names row 0, while the value it refuses is the
+    # third of the message's list.
+    When http payload is posted to host "listed-durations-{{test_id}}.example.com" path "/waitings"
+      """
+      {"id":"longest","waits":[2000000000,1500000000,9223372036854775807]}
+      """
+    Then within "10s" the relay subscription receives payloads containing all fragments
+      """
+      "id":"longest" | "error_code":"codec" | "operation":"encode" | JSON field 'waits' cannot be written as a DURATION at row 0: no float holds the duration as a number of seconds
+      """
+    And HTTP receiver "listed_durations" has captured exactly 1 request
+
+    Examples:
+      | cluster_size | duration_list |
+      | 1            | VEC<DURATION> |
+      | 3            | VEC<DURATION> |
+
+  @duration_codecs
   Scenario Outline: A payload whose DURATION does not convert exactly is refused on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -289,14 +354,13 @@ Feature: Codecs carry DURATION values
       );
       CREATE WIRE JSON CODEC checked_codec FROM WIRE SCHEMA checked_wire TO SCHEMA checked
         ENCODE millis AS MILLIS, nanos AS NANOS, seconds AS SECONDS ROUND, text AS ISO8601;
-      CREATE RELAY checks SCHEMA checked UNBRANCHED;
+      CREATE RELAY checks SCHEMA checked UNPARAMETRIZED;
       CREATE VHOST edge checked-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/checks';
       CREATE HTTP ENDPOINT INGESTOR check_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING checked_codec
-        TO checks INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO checks INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION checks_subscription TO checks;
       START;
       """
@@ -398,14 +462,13 @@ Feature: Codecs carry DURATION values
       CREATE WIRE CBOR CODEC timing_codec FROM WIRE SCHEMA timing_wire TO SCHEMA timing
         ENCODE fraction AS SECONDS, micros AS MICROS, millis AS MILLIS, nanos AS NANOS,
           seconds AS SECONDS FLOOR, text AS ISO8601, waits AS SECONDS;
-      CREATE RELAY timings SCHEMA timing UNBRANCHED;
+      CREATE RELAY timings SCHEMA timing UNPARAMETRIZED;
       CREATE VHOST edge cbor-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/timings';
       CREATE HTTP ENDPOINT INGESTOR timing_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timing_codec
-        TO timings INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT cbor_durations CONFIG {
         'endpoint' = '{{http_receiver.cbor_durations}}', 'timeout_ms' = 5000
       };
@@ -414,8 +477,7 @@ Feature: Codecs carry DURATION values
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING timing_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION timing_subscription TO timings;
       START;
       """
@@ -473,14 +535,13 @@ Feature: Codecs carry DURATION values
       CREATE WIRE AVRO CODEC timing_codec FROM WIRE SCHEMA timing_wire TO SCHEMA timing
         ENCODE nanos AS NANOS, micros AS MICROS CEIL, millis AS MILLIS, fraction AS SECONDS,
           text AS ISO8601, whole_waits AS MILLIS, float_waits AS SECONDS;
-      CREATE RELAY timings SCHEMA timing UNBRANCHED;
+      CREATE RELAY timings SCHEMA timing UNPARAMETRIZED;
       CREATE VHOST edge avro-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/timings';
       CREATE HTTP ENDPOINT INGESTOR timing_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timing_codec
-        TO timings INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT avro_durations CONFIG {
         'endpoint' = '{{http_receiver.avro_durations}}', 'timeout_ms' = 5000
       };
@@ -489,8 +550,7 @@ Feature: Codecs carry DURATION values
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING timing_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION timing_subscription TO timings;
       START;
       """
@@ -528,14 +588,13 @@ Feature: Codecs carry DURATION values
       CREATE SCHEMA timed (id STRING, wait DURATION);
       CREATE JAQ JSON CODEC timed_codec TO SCHEMA timed
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '{id: .id, wait: .wait}';
-      CREATE RELAY timed_events SCHEMA timed UNBRANCHED;
+      CREATE RELAY timed_events SCHEMA timed UNPARAMETRIZED;
       CREATE VHOST edge jaq-durations-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/timed';
       CREATE HTTP ENDPOINT INGESTOR timed_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timed_codec
-        TO timed_events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO timed_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT jaq_durations CONFIG {
         'endpoint' = '{{http_receiver.jaq_durations}}', 'timeout_ms' = 5000
       };
@@ -544,8 +603,7 @@ Feature: Codecs carry DURATION values
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING timed_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION timed_subscription TO timed_events;
       START;
       """

@@ -24,18 +24,17 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY by_tenant;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge drop-report-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR counted FROM readings
-        WIDTH 3 MESSAGES STEP 3 MESSAGES BRANCHED BY by_tenant
-        TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value)
-        ON MESSAGE ERROR LOG;
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value);
       START;
       """
     When http payload is posted to node "node-1" with host "drop-report-{{test_id}}.example.com" path "/readings"
@@ -119,11 +118,11 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( id STRING );
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY unique_events SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY unique_events SCHEMA event UNPARAMETRIZED;
       CREATE DEDUPLICATOR dedup_events FROM incoming
-        DEDUPLICATE ON input.id MAX TIME 10m UNBRANCHED
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given client "operator" is connected to the leader node
@@ -157,10 +156,10 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( id STRING );
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY copied SCHEMA event UNBRANCHED;
-      CREATE JUNCTION copy FROM incoming UNBRANCHED
-        TO copied INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY copied SCHEMA event UNPARAMETRIZED;
+      CREATE JUNCTION copy FROM incoming UNPARAMETRIZED
+        TO copied INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given client "operator" is connected to the leader node
@@ -208,13 +207,13 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY copied SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY kept SCHEMA event BRANCHED BY by_tenant;
-      CREATE JUNCTION copy FROM incoming BRANCHED BY by_tenant
-        TO copied INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION keep FROM incoming BRANCHED BY by_tenant
-        TO kept INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY copied SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY kept SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE JUNCTION copy FROM incoming PARAMETRIZED BY by_tenant
+        TO copied INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION keep FROM incoming PARAMETRIZED BY by_tenant
+        TO kept INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given client "operator" is connected to the leader node
@@ -282,18 +281,17 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY readings SCHEMA reading BRANCHED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY by_tenant;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge stop-report-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR collection_window FROM readings
-        WIDTH 3 MESSAGES STEP 3 MESSAGES BRANCHED BY by_tenant
-        TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value)
-        ON MESSAGE ERROR LOG;
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value);
       START;
       """
     When http payload is posted to node "node-1" with host "stop-report-{{test_id}}.example.com" path "/readings"
@@ -378,13 +376,13 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY outgoing SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge enforced-report-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT stuck_api CONFIG {
         'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 600000
       };
@@ -392,7 +390,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
         ATTACHED
         TO stuck_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When http payload is posted to node "node-1" with host "enforced-report-{{test_id}}.example.com" path "/events"
@@ -410,20 +408,31 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       """
       STOP ENFORCE AFTER 0s;
       """
-    Then the typed stop report without counts is
+    # The one record is in three states of the emitter at once: the step that publishes it, the
+    # record still to publish and the publish on the wire. Each state has a name and a count of its
+    # own, and the answer lists the entity once.
+    Then the typed stop report is
       """
       domain: {{domain}}
       enforced by this command
-      emitter published: enforced
+      emitter published: emitter_records_in_motion 1
+      emitter published: node_work_in_motion 1
+      emitter published: publish_on_the_wire 1
+      """
+    And the last command output contains
+      """
+      emitter 'published': steps and batches in hand (1), records still to publish (1), publishes on the wire (1)
       """
     And the typed stop report has a report of every node
     # The first stop was plain: its outcome reports the same stop and names the other request.
     And the background command request succeeds
-    And the typed stop report without counts is
+    And the typed stop report is
       """
       domain: {{domain}}
       enforced by another command
-      emitter published: enforced
+      emitter published: emitter_records_in_motion 1
+      emitter published: node_work_in_motion 1
+      emitter published: publish_on_the_wire 1
       """
     And HTTP receiver "stuck" eventually sees the client abandon at least 1 unfinished response
 

@@ -602,21 +602,21 @@ visual ingestor uses a distinct ingestor-reference target for each of the 15 con
 pairs that read an external system; a client producer ingestor selects its schema through the
 schema target instead. Each ingestor-reference target requires a domain and offers clients of its
 pair's connector, except the HTTP endpoint and WebSocket endpoint targets, which offer endpoints of
-that `TYPE`. Its decoding-codec target offers codecs that can decode. An unbranched-relay
-target needs a domain; a branched-relay target also needs the selected parametrizer and offers
-relays with exactly that parametrizer. Ingestor error relays use the unbranched target. A
+that `TYPE`. Its decoding-codec target offers codecs that can decode. An unparametrized-relay
+target needs a domain; a parametrized-relay target also needs the selected parametrizer and offers
+relays with exactly that parametrizer. Ingestor error relays use the unparametrized target. A
 branch-field target takes a domain and parametrizer reference. Ingestor decoded and output fields use the existing
 codec-field and relay-field targets. A junction, deduplicator, reorderer, or reingestor asks for
 another input relay with a domain and the first relay reference; candidates have that relay's exact named schema and branch.
 The same dependencies with the output-relay target select the input branch, and with the
 materialized-relay target select only relays with materialized state in that branch. A generator
 reads no input, so its materialized relay uses the generator-materialized-relay target: with a
-domain alone it offers unbranched relays with materialized state, and with a domain and a branch
-reference the relays with materialized state branched by exactly that branch. A placement form
+domain alone it offers unparametrized relays with materialized state, and with a domain and a branch
+reference the relays with materialized state parametrized by exactly that branch. A placement form
 asks the placement-member target with a domain for each `FROM` and `TO` member; it offers the
 placement-eligible runtime nodes, with the attached transaction prefix applied, and its page digest
 includes each candidate's definition. Route
-construction of an unbranched or named branch uses the ingestor relay targets, while branch keys
+construction of an unparametrized or named branch uses the ingestor relay targets, while branch keys
 and record fields use the branch-field and relay-field targets. These processor targets resolve
 against the attached transaction prefix, and their page digests include the selected input
 definition. The typed target and dependencies remain part of the cursor identity. A
@@ -821,12 +821,26 @@ release and a rotation ask the service under the one request identity their exec
 gives them, however often they resume, and record one outcome. A refusal by the service or by the
 cluster remains a `RequestFailed`.
 
+A node that has just become the leader applies everything its predecessors committed before a
+licensing command decides anything there. A command its client repeats, or the leader resumes, so
+finds its own earlier effects: a refresh asks from the decision the cluster holds, a release and a
+rotation find a rotation that already completed, and an activation finds that it is installed, also
+when a refresh replaced its decision since. A command whose admission is part of what the leader had
+not applied yet is completed from its record, and one whose outcome is part of it is answered from
+the record and changes nothing. A refusal by the cluster is the command's outcome only while the
+node leads the tenure it read its state in. After that, another leader's change may be all it
+reports, and the command is recovered or repeated as after any other loss of leadership.
+
 `REFRESH LICENSE` is not recorded under its reference. A node that cannot write as the leader, or
-whose leadership ends while it waits for the licensing service, answers it with `LeaderRedirect`,
-and the client repeats it. The repeat is a new refresh: it asks the licensing service again, from
-the decision the cluster holds by then, and the decision it commits supersedes any the service
-issued to the interrupted refresh. `ACTIVATE LICENSE` is answered with `LeaderRedirect` the same way
-until it is admitted, and its repeat under the same reference keeps its creation request identity.
+whose leadership ends while it catches up or waits for the licensing service, answers it with
+`LeaderRedirect`, and the client repeats it. The repeat is a new refresh: it asks the licensing
+service again, from the decision the cluster holds by then, and the decision it commits supersedes
+any the service issued to the interrupted refresh. `ACTIVATE LICENSE`, `RELEASE LICENSE` and
+`ROTATE LICENSE CLUSTER KEY` are answered with `LeaderRedirect` the same way when the leadership
+ends while they are prepared: while the node catches up or, for an activation, waits for the
+licensing service. That answer says nothing about an earlier attempt under the same reference. Once
+their admission is proposed, their outcome is unknown until it is learned under the reference. A
+repeated `ACTIVATE LICENSE` under the same reference keeps its creation request identity.
 
 For a WASM state reset, loss of Raft leadership during generation publication leaves the durable
 step applying under its original reference. The request can wait for recovery or answer
@@ -1098,6 +1112,9 @@ Plane](./control-plane.md#replicated-plexus-transactions) owns the lifecycle, th
 and the limits, and [Transaction Quiescence And Impact Inspection](./transaction-quiescence.md) owns
 planning, previews, and reports. This section describes how a transaction travels over the protocol.
 
+The impact report uses `UnparametrizedCoverage` for the single execution of a node or relay that
+has no branch key.
+
 **Opening.** `BEGIN` is an ordinary `CommandRequest` for the selected domain, which must already
 exist, and every later request of the transaction names that domain. The outcome's
 `TransactionStatus` carries the transaction's identity, domain, state, and accepted and applied
@@ -1232,12 +1249,12 @@ A `Runtime` notice that reports an error of a graph node also carries that error
 `ServerNotice.error` is a `NoticeError` table holding the error's `ErrorClass` (one of the eleven
 [error classes](./errors-and-diagnostics.md#the-message-error-record), `Codec` through `Internal`
 and then `DestinationLimit`, which follows them so that every earlier value keeps its number)
-and the producing node as a `NodeRef` (its `ModelKind` and its name). It is present when a route's
-`ON MESSAGE ERROR LOG`, a node's `ON GENERAL ERROR LOG` or a WASM processor's `ON GLOBAL ERROR LOG`
-reported a failure, a decode rejection or a `RATE LIMIT` rejection, on the serving node or on the
-peer whose runtime fanned the event out; it is absent on every other notice, including a runtime
-notice about a connector failure the node recovered from. A client that selects runtime errors by
-class or by node reads these fields and never parses the text.
+and the producing node as a `NodeRef` (its `ModelKind` and its name). It is present when a `LOG` of
+an error arm, a row that no arm handled, an arm that failed, a node's `ON GENERAL ERROR LOG` or a
+WASM processor's `ON GLOBAL ERROR LOG` reported a failure, a decode rejection or a `RATE LIMIT`
+rejection, on the serving node or on the peer whose runtime fanned the event out; it is absent on
+every other notice, including a runtime notice about a connector failure the node recovered from. A
+client that selects runtime errors by class or by node reads these fields and never parses the text.
 
 A membership notice reports only a change of the live set. Model changes, subscriptions opening or
 closing and domain starts change what members publish through gossip, not which members are live,
@@ -1541,8 +1558,8 @@ the value nor its nullness. A null in a nullable field is `NullCell`; a list ele
 or redacted. A null fixed array has no visible elements: physical child nulls masked by its Arrow
 validity are not encoded.
 
-A frame holds rows of one concrete branch. Its branch key is written once per frame, with sensitive
-key fields redacted, and is absent exactly when the relay is unbranched. The encoder groups the
+A frame holds rows of one branch. Its branch key is written once per frame, with sensitive
+key fields redacted, and is absent exactly when the relay is unparametrized. The encoder groups the
 selected rows of a relay batch into runs of adjacent rows with the same branch key, so interleaved
 branches produce one frame per run.
 
@@ -1604,7 +1621,7 @@ of queued subscription frames, it can reach the client after the new generation'
 The server ends a generation with `SubscriptionEnded`, its last frame, in two cases. `RelayChanged`
 means the relay was redefined, so the schema the subscription announced no longer describes its
 rows: a payload field's name, position, type, nullability, or sensitivity changed, the relay became
-branched or unbranched, or its branch or branch key schema changed. `RelayRemoved` means the relay,
+parametrized or unparametrized, or its branch or branch key schema changed. `RelayRemoved` means the relay,
 or its domain, no longer exists. The relay fan-out ends every subscriber before a batch of another
 definition can reach it, so no row of a redefined relay is ever read against the earlier schema.
 Stopping and starting the domain, a rebuild that keeps the definition, a capacity or
@@ -2618,7 +2635,7 @@ The protocol guarantees:
 - **Responsive control.** Replies and session events are never queued behind subscription rows, and
   a command waiting for its completion boundary delays no concurrent request.
 - **Typed rows.** A Row frame carries every value with its declared type and nullability, withholds
-  every sensitive value, and names its concrete branch. Its schema precedes it, and no row of a
+  every sensitive value, and names its branch. Its schema precedes it, and no row of a
   redefined relay reaches a subscription announced under the earlier definition.
 - **Named losses.** A subscription reports the rows the server skipped, the rows a `DROPPING`
   subscription discarded before its next rows, and its end. The Rust client and its bindings also
@@ -2771,6 +2788,10 @@ Placement-policy choices use `ChoiceTarget::PlacementPolicy` with no dependencie
 policies for named placement rules; the rule's scope and the candidate graph determine which
 policies are applicable. Domain pace is a separate domain-creation choice.
 
+Ingestor route choices use `ChoiceTarget::IngestParametrizedRelay` with the route's parametrizer
+reference or `ChoiceTarget::IngestUnparametrizedRelay` when the route has no parametrizer.
+The server matches the exact parametrization when it offers relays.
+
 ## Entity Label Inspection
 
 `CommandOutcome.entity_labels` carries one `EntityLabelsInspection`, independently of the display
@@ -2795,9 +2816,15 @@ A single-statement `SHOW NODES` command returns `CommandOutcome.node_inspection`
 `TEXT` and `JSON`. A successful read carries one `NodeInspection`, with a vector of unique node
 names in ascending order. Each
 row includes the answering node's observations of the node's live, voter, cordoned and
-terminating flags. A row's optional committed record contains the applied revision, optional CPU
-count and memory limit, the detected properties and the exact ordered tag map. Counts, byte sizes
-and revisions use unsigned 64-bit integers.
+terminating flags. A row whose node's recorded run is recorded lost holds a `NodeLoss`: the lost run's
+incarnation, when the leader recorded the verdict in nanoseconds since the Unix epoch, and that
+leader's term, each required. A row without one is not lost, and the verdict is a state of its own
+beside the cordoned and terminating flags. A row's optional committed record contains the applied
+revision, optional CPU count and memory limit, the detected properties and the exact ordered tag map.
+Counts, byte sizes, revisions, incarnations and terms use unsigned 64-bit integers.
+
+The JSON projection names the verdict `lost`: `null`, or an object with `incarnation`, `since` as RFC
+3339 text in UTC with the fractional digits the instant needs, and `term`.
 
 Typed property choices preserve the differences between a detected value, no GPU device and an
 undetected value with its recorded reason. The GPU inventory retains its per-device model and
@@ -2827,19 +2854,33 @@ It names the domain, and its `ending` is `StopCompleted`, or `StopEnforced` with
 enforced the stop: an operator's, by its execution reference, or the licensing stop's. `nodes` lists
 every node that ran the domain, in ascending name order. Each is either `ReportedStopCuts`, with every
 `StopCut` its teardown made, empty when it cut nothing, or `UnreportedStopCuts`
-when the node left or restarted before its report was collected. An entity that held work in several
-states of motion, such as a publish on the wire beside records waiting for the next flush, has a cut
-of the same kind for each, so cuts of one kind do not add up to a number of records. Every request
-that joined one stop receives the same report. A `STOP` that was refused, cancelled or withdrawn
-carries none.
+when the node left or restarted before its report was collected. The cuts of a node are listed in
+ascending order of their entity's kind's text and name and then of their `StopCutKind`, an entity
+and a kind at most once and never with a count of zero. Every request that joined one stop receives
+the same report. A `STOP` that was refused, cancelled or withdrawn carries none.
+
+`StopCutKind` first names the states of motion work was cut in: `NodeWorkInMotion` counts the
+steps a node had in hand and the batches it had queued, collected or buffered for a route,
+`RelayBatchesInMotion` the batches a relay was still delivering, `RelayAdmitting` a relay that took a
+batch as its node looked at what the domain held, `EmitterRecordsInMotion` the records an emitter
+held to publish, the records of a publish on the wire included, and `PublishOnTheWire` the publish
+attempts on the wire. An enforced stop can carry each of them, and a completed one
+`RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its drain had rested. The
+other kinds are held work that has no saved form yet and an ingestor's discarded pause buffer. Each
+kind names what its count is, and the counts of the states of motion overlap: one record whose
+publish is on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one
+`PublishOnTheWire`. A reader reports each count under its own kind and never adds the counts of
+different kinds together. [Stopping A Domain](domains-and-time.md#stopping-a-domain) owns what each
+state counts.
 
 The message of either answer is rendered from the same value, so a client reads the tables and shows
 the message. Every entity and node name, domain and execution reference is validated as the
 vocabulary spells it, and the receiver refuses an undeclared kind, an ending or a node without its
-union value, and a list that repeats an entry or leaves its declared order. The `DROP` entry of the
-[statement catalog](plexus-overview.md#statement-catalog) owns what a drop discards, and [Stopping A
-Domain](domains-and-time.md#stopping-a-domain) what a stop cuts. Counts use unsigned 64-bit integers,
-and large reports use the ordinary reply-transfer and `ReplyTooLarge` contracts.
+union value, a cut of nothing, and a list that repeats an entry or leaves its declared order. The
+`DROP` entry of the [statement catalog](plexus-overview.md#statement-catalog) owns what a drop
+discards, and [Stopping A Domain](domains-and-time.md#stopping-a-domain) what a stop cuts. Counts use
+unsigned 64-bit integers, and large reports use the ordinary reply-transfer and `ReplyTooLarge`
+contracts.
 
 ## State Inspection Envelope
 
@@ -2901,10 +2942,10 @@ ordinary reply-transfer protocol when it needs more than one frame. The transfer
 record. A terminal reply after an interrupted transfer discards the incomplete record. The types
 describe the complete facts for each unit:
 the default generation, the latest reset as `WasmResetFacts` (request reference, the `WasmStateScope`
-union of `WasmUnbranchedScope`, `WasmBranchScope` with its 32-byte `Fingerprint` and
+union of `WasmUnparametrizedScope`, `WasmBranchScope` with its 32-byte `Fingerprint` and
 `WasmAllBranchesScope`, phase, reason, published generation and readiness), the complete entry
 count, `WasmCheckpointCounts` and `WasmRecoveryCounts`, and the returned `WasmBranchStateFacts` in
-strictly increasing branch order. An entry's absent `branch` is the unbranched execution; it carries
+strictly increasing branch order. An entry's absent `branch` is the unparametrized execution; it carries
 a `WasmCheckpointFacts` (generation, optional committed and latest revisions, stage and optional
 required and confirmed replica counts), a `WasmRecoveryFacts` (refused generation, rejection,
 request reference and outcome) or both, never neither. An entry with a checkpoint also carries a

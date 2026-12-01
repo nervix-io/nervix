@@ -1151,7 +1151,7 @@ async fn a_restoration_expecting_another_schema_than_its_relay_announces_is_refu
         .completed(1, "CREATE SCHEMA event_record ( value STRING );")
         .await;
     session
-        .completed(2, "CREATE RELAY events SCHEMA event_record UNBRANCHED;")
+        .completed(2, "CREATE RELAY events SCHEMA event_record UNPARAMETRIZED;")
         .await;
     let earlier = RowSchema {
         fields: vec![SchemaField {

@@ -170,7 +170,7 @@ fn section(
     let columns = ArrowRowBatch::new(&schema, batch)
         .assured("the Row schema derives from these exact Arrow columns");
     let limits = SessionLimits::DEFAULT;
-    let mut encoder = StateRowsEncoder::unbranched(&limits);
+    let mut encoder = StateRowsEncoder::unparametrized(&limits);
     for index in 0..batch.num_rows() {
         encoder.push_row(|writer| columns.write_row(index, writer))?;
     }

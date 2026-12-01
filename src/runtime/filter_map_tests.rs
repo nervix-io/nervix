@@ -1,8 +1,8 @@
 use ahash::HashMap;
 use nervix_models::{
-    AckMode, CreateEmitter, CreateSchema, EmitterEntity, ErrorPolicies, FieldPath, KafkaEmitter,
-    KafkaTopicEmitter, MessageErrorOperation, ModelName, ParseAsType, ProcessorInputs, RetryPolicy,
-    Timestamp, ZeroMqEmitter, ZeroMqPushEmitter,
+    AckMode, CreateEmitter, CreateSchema, EmitterEntity, FieldPath, GeneralErrorPolicy,
+    KafkaEmitter, KafkaTopicEmitter, MessageErrorOperation, ModelName, ParseAsType,
+    ProcessorInputs, RetryPolicy, Timestamp, ZeroMqEmitter, ZeroMqPushEmitter,
 };
 use nervix_primitives::sync::Arc;
 use nonzero_ext::nonzero;
@@ -36,7 +36,7 @@ fn validation_filter_map_program(
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &ResolvedBranching::unbranched(),
+            current_parametrization: &ResolvedParametrization::unparametrized(),
             udfs: None,
         },
     )
@@ -436,7 +436,7 @@ async fn filter_map_can_read_branch_namespace() {
         ("amount", ParseAsType::I64),
         ("branch_tenant", ParseAsType::String),
     ]);
-    let branching = test_branching(&[("tenant", ParseAsType::String)]);
+    let parametrization = test_parametrization(&[("tenant", ParseAsType::String)]);
     let program = compile_processor_output_filter_map_program(
         &named("project_notifications"),
         &[named("notifications")],
@@ -456,7 +456,7 @@ async fn filter_map_can_read_branch_namespace() {
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &branching,
+            current_parametrization: &parametrization,
             udfs: None,
         },
     )
@@ -538,7 +538,7 @@ async fn projection_can_read_branch_namespace() {
         ("amount", ParseAsType::I64),
         ("branch_tenant", ParseAsType::String),
     ]);
-    let branching = test_branching(&[("tenant", ParseAsType::String)]);
+    let parametrization = test_parametrization(&[("tenant", ParseAsType::String)]);
     let program = compile_processor_output_filter_map_program(
         &named("project_notifications"),
         &[named("notifications")],
@@ -558,7 +558,7 @@ async fn projection_can_read_branch_namespace() {
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &branching,
+            current_parametrization: &parametrization,
             udfs: None,
         },
     )
@@ -654,7 +654,7 @@ async fn inherit_all_preserves_fixed_size_array_values_through_the_vm() {
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &ResolvedBranching::unbranched(),
+            current_parametrization: &ResolvedParametrization::unparametrized(),
             udfs: None,
         },
     )
@@ -721,7 +721,7 @@ async fn ordered_set_error_reports_operation_index_and_previous_partial_value() 
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &ResolvedBranching::unbranched(),
+            current_parametrization: &ResolvedParametrization::unparametrized(),
             udfs: None,
         },
     )
@@ -812,7 +812,7 @@ mod typed_operation_tests;
 #[test]
 fn filter_map_rejects_missing_branch_key() {
     let schema = test_schema(&[("tenant", ParseAsType::String)]);
-    let branching = test_branching(&[("region", ParseAsType::String)]);
+    let parametrization = test_parametrization(&[("region", ParseAsType::String)]);
     let error = compile_processor_output_filter_map_program(
         &named("project_notifications"),
         &[named("notifications")],
@@ -829,7 +829,7 @@ fn filter_map_rejects_missing_branch_key() {
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &branching,
+            current_parametrization: &parametrization,
             udfs: None,
         },
     )
@@ -883,7 +883,8 @@ async fn emitter_invocations_run_after_set_for_selected_rows_and_append_headers(
             max_batch_size: "1MiB".to_string(),
         },
         mode: AckMode::Attached,
-        error_policies: ErrorPolicies::handled_by_log(),
+        error_arms: nervix_models::ErrorArms::NONE,
+        general_error_policy: GeneralErrorPolicy::Log,
         construction: construction(
             "INHERIT tenant SET normalized = lower(input.raw) WHERE input.active INVOKE \
              write_header(lower(\"TENANT\"),
@@ -911,7 +912,7 @@ async fn emitter_invocations_run_after_set_for_selected_rows_and_append_headers(
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &ResolvedBranching::unbranched(),
+            current_parametrization: &ResolvedParametrization::unparametrized(),
             udfs: None,
         },
     )
@@ -1225,7 +1226,7 @@ async fn filter_map_internal_types_roundtrip_matches_http_logic_fixture() {
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &ResolvedBranching::unbranched(),
+            current_parametrization: &ResolvedParametrization::unparametrized(),
             udfs: None,
         },
     )

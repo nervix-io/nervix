@@ -26,7 +26,7 @@ use crate::{
                   as Backup And Restore's archive format states"
     )
 )]
-pub const ARCHIVE_FORMAT_MAJOR: u16 = 9;
+pub const ARCHIVE_FORMAT_MAJOR: u16 = 10;
 
 /// What an archive is and every section it holds, in the order the archive holds them.
 #[derive(Debug, Clone, PartialEq, Eq)]

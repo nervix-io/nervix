@@ -21,7 +21,7 @@ Feature: SQS ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_sqs_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_sqs_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_sqs_notifications;
         CREATE SQS CLIENT sqs_main
         CONFIG {
           'endpoint' = '{{sqs_endpoint}}',
@@ -35,10 +35,9 @@ Feature: SQS ingestion
         FILTER WHERE payload.bytes > (0 AS U64)
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_sqs_notifications
+        PARAMETRIZED BY by_sqs_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -85,7 +84,7 @@ Feature: SQS ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_sqs_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_sqs_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_sqs_notifications;
         CREATE SQS CLIENT sqs_main
         CONFIG {
           'endpoint' = '{{sqs_endpoint}}',
@@ -98,10 +97,9 @@ Feature: SQS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_sqs_notifications
+        PARAMETRIZED BY by_sqs_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -146,7 +144,7 @@ Feature: SQS ingestion
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_forwarded_endpoint}}',
         'region' = 'us-east-1',
@@ -159,9 +157,8 @@ Feature: SQS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -201,7 +198,7 @@ Feature: SQS ingestion
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
         'region' = 'us-east-1',
@@ -214,9 +211,8 @@ Feature: SQS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -250,7 +246,7 @@ Feature: SQS ingestion
       CREATE WIRE JSON CODEC held_event_codec FROM WIRE SCHEMA held_event_wire TO SCHEMA held_event;
       CREATE WIRE JSON CODEC held_event_codec_v2 FROM WIRE SCHEMA held_event_wire TO SCHEMA held_event;
       CREATE SCHEMA held_metadata (marker STRING, receive_count U32 OPTIONAL, sent_at DATETIME OPTIONAL);
-      CREATE RELAY held_events SCHEMA held_metadata UNBRANCHED;
+      CREATE RELAY held_events SCHEMA held_metadata UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_held_endpoint}}',
         'region' = 'us-east-1',
@@ -264,9 +260,8 @@ Feature: SQS ingestion
         TO held_events
           INHERIT ALL
           SET receive_count = metadata.receive_count, sent_at = metadata.sent_at
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION held_subscription TO held_events;
       START;
@@ -330,7 +325,7 @@ Feature: SQS ingestion
         CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-        CREATE RELAY notifications SCHEMA notification UNBRANCHED CAPACITY 16;
+        CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY 16;
         CREATE SQS CLIENT sqs_main
         CONFIG {
           'endpoint' = '{{sqs_held_endpoint}}',
@@ -350,14 +345,12 @@ Feature: SQS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SQS QUEUE EMITTER sqs_forward FROM notifications TO sqs_out QUEUE 'parallel_out_{{test_id}}' SEND SINGLE MODE ACK RETRY POLICY BACKOFF 100ms MAX 200ms ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -417,7 +410,7 @@ Feature: SQS ingestion
         CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-        CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+        CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
         CREATE SQS CLIENT sqs_main
         CONFIG {
           'endpoint' = '{{sqs_endpoint}}',
@@ -430,14 +423,12 @@ Feature: SQS ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SQS QUEUE EMITTER sqs_forward FROM notifications TO sqs_main QUEUE 'rejected_out_{{test_id}}' SEND SINGLE MODE ACK RETRY POLICY BACKOFF 100ms MAX 200ms ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;

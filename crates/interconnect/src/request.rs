@@ -433,6 +433,9 @@ impl InterconnectRequest for ApplicationHealthProbe {
     const NAME: &'static str = "application_health_probe";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Liveness;
+    // A probe is what tells whether its target lives, so it reaches a member that membership does
+    // not list live: a lost run that answers again, or one gossip never introduced.
+    const REQUIRES_LIVE_TARGET: bool = false;
 }
 
 /// The application progress one process incarnation has reached for control-plane completion.

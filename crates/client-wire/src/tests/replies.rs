@@ -542,9 +542,9 @@ fn subscription_lifecycle_replies_round_trip() {
         message: "created subscription 'live'".to_string(),
         diagnostics: Vec::new(),
     }));
-    let mut unbranched = row_schema();
-    unbranched.branch = None;
-    unbranched.fields.clear();
+    let mut unparametrized = row_schema();
+    unparametrized.branch = None;
+    unparametrized.fields.clear();
     assert_round_trips(ReplyBody::Subscribe(SubscribeOutcome {
         disposition: SubscribeDisposition::Opened(Box::new(SubscriptionOpened {
             subscription: crate::SubscriptionHandle {
@@ -554,7 +554,7 @@ fn subscription_lifecycle_replies_round_trip() {
             domain: name("tenant"),
             relay: name("orders"),
             subscription_type: SubscriptionType::Row,
-            schema: unbranched,
+            schema: unparametrized,
         })),
         message: String::new(),
         diagnostics: Vec::new(),

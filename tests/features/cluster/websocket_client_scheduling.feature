@@ -12,7 +12,7 @@ Feature: WebSocket client ingestor scheduling
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT ws_main
         CONFIG {
           'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
@@ -22,9 +22,8 @@ Feature: WebSocket client ingestor scheduling
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -44,14 +43,13 @@ Feature: WebSocket client ingestor scheduling
     Then the last cluster status owner for scheduled "ingestor" "ws_notifications" is saved as placeholder "original_ws_owner"
     When these Plexus commands are executed on the leader node
       """
-      CREATE RELAY copied_notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY copied_notifications SCHEMA notification UNPARAMETRIZED;
       CREATE JUNCTION notification_copy
         FROM notifications
-        UNBRANCHED
+        UNPARAMETRIZED
         TO copied_notifications
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then within "5s" node "node-1" eventually reports scheduled "ingestor" "ws_notifications" owner equals placeholder "original_ws_owner"
     When the websocket client test server sends a payload
@@ -76,7 +74,7 @@ Feature: WebSocket client ingestor scheduling
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT ws_main
         CONFIG {
           'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
@@ -86,9 +84,8 @@ Feature: WebSocket client ingestor scheduling
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -98,7 +95,7 @@ Feature: WebSocket client ingestor scheduling
     When these Plexus commands are executed on the leader node
       """
       UNCORDON NODE node-1;
-      CREATE RELAY uncordon_reconciliation_probe SCHEMA notification UNBRANCHED;
+      CREATE RELAY uncordon_reconciliation_probe SCHEMA notification UNPARAMETRIZED;
       """
     Then within "5s" node "node-2" eventually reports scheduled "ingestor" "ws_notifications" owner equals placeholder "original_ws_owner"
     When the websocket client test server sends a payload
@@ -122,7 +119,7 @@ Feature: WebSocket client ingestor scheduling
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT ws_main
         CONFIG {
           'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
@@ -132,9 +129,8 @@ Feature: WebSocket client ingestor scheduling
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -172,7 +168,7 @@ Feature: WebSocket client ingestor scheduling
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT ws_main
         CONFIG {
           'endpoint' = '{{mock_ws_addr}}/ws/{{test_id}}'
@@ -182,9 +178,8 @@ Feature: WebSocket client ingestor scheduling
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;

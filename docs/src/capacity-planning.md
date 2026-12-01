@@ -1,8 +1,8 @@
-# Capacity Planning For Branched Graphs
+# Capacity Planning For Parametrized Graphs
 
 Nervix bounds work; the operator sizes it. The runtime provides backpressure for message-batch
 processing through bounded [relay capacity](relay.md#capacity), and it bounds branch population
-through branch `TTL` and optional `MAX INSTANCES <n> EVICT LRU`. The capacity-planning contract
+through branch `TTL` and optional `MAX BRANCHES <n> EVICT LRU`. The capacity-planning contract
 also requires observable eviction and resource consumption. Current signals cover process memory,
 traffic, latency, relay-buffer occupancy, branch population, eviction counts, and branch-local
 relay inspection, but not per-node state size. Remaining signals are stated in
@@ -14,12 +14,12 @@ change the answer.
 
 ## Per-Branch Cost Structure
 
-One live branch instance can hold the following at each graph node that belongs to the branch:
+One live branch can hold the following at each graph node that belongs to the branch:
 
 - branch-local task and runtime-node state;
 - route buffers until the route's flush boundary;
-- the relay owner's shared buffer, bounded by `CAPACITY` across all concrete branches of the
-  relay, or across the concrete branches of one partition on each partition owner of a partitioned
+- the relay owner's shared buffer, bounded by `CAPACITY` across all branches of the
+  relay, or across the branches of one partition on each partition owner of a partitioned
   relay;
 - pending flush timers;
 - deduplication entries retained within `MAX TIME`;
@@ -89,7 +89,7 @@ What an inferencer's charges cover: loading a branch's session is charged only a
 on the bulk workers, and each model run is charged its working set from the relay pool, the mapped
 input, the native copy the model reads, its public outputs and any carried state. The model each
 session holds stays outside every executor budget for as long as its branch lives, once for each
-concrete branch, and so do the intermediate tensors a run computes. `WORKING MEMORY RELEASED` frees
+branch, and so do the intermediate tensors a run computes. `WORKING MEMORY RELEASED` frees
 those when the run ends; `WORKING MEMORY RETAINED` keeps up to the largest run's for the branch's
 next run. Size node memory for the models and retained working memory of the branches a node runs,
 beyond the executor ceilings below.
@@ -244,7 +244,7 @@ The claim does not itself resize executor pools or memory budgets.
   remain live. Shorter TTL releases idle branches sooner. Idle time is measured from a branch's
   last accepted input, and a physical maintenance scan releases expired branches, so peak branch
   population reflects the TTL plus that scan latency. See [TTL](relay.md#ttl).
-- `MAX INSTANCES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
+- `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
   A partitioned relay applies the ceiling in each partition owner, so its relay keeps up to `n`
   branches per partition.
@@ -267,7 +267,7 @@ The claim does not itself resize executor pools or memory budgets.
   emitters those are. `FLUSH IMMEDIATE` minimizes configured wait but still micro-batches.
 - Cluster interconnect carries each relay batch as one Arrow IPC body with a fixed 32 MiB limit.
   It reserves one unadmitted batch and one terminal outcome per active logical channel. Channels
-  are concrete-branch local, so waiting work in one branch does not consume another branch's
+  are branch local, so waiting work in one branch does not consume another branch's
   ordering slot. A receiving node also keeps, for every peer, a watermark for each channel that
   peer used within the channel's retention: twice the longest `REMOTE_RELAY_TOTAL_TIMEOUT` its
   deliveries captured, ten minutes at the defaults. Each watermark is charged to the relay memory
@@ -300,7 +300,7 @@ The claim does not itself resize executor pools or memory budgets.
 - Stateful `MAX TIME`, `WIDTH`, and `STEP` trade history and aggregation coverage against retained
   entries, open windows, and buffered rows.
 - Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not
-  reduce the cost of any branch instance that becomes live.
+  reduce the cost of any branch that becomes live.
 
 See the existing [FLUSH tuning guidance](plexus-overview.md) instead of treating example values as
 defaults.
@@ -312,13 +312,12 @@ defaults.
   except ONNX Runtime, which allocates its sessions' models and working memory through the C
   library's allocator, outside jemalloc. On a node that runs inferencers, also watch the process's
   resident memory as the operating system reports it.
-- `nervix_branch_instances` shows the current concrete branch-key population per domain, branch
-  declaration, and physical node.
+- `nervix_branches` counts live branches per domain, parametrizer, and physical node.
 - `nervix_branch_evictions_total` shows LRU pressure and TTL churn through its `reason` label.
 - Sustained high `nervix_relay_buffer_len` percentiles show downstream backpressure at the relay
   owner buffer; its `partition` label names the partition of a partitioned relay.
 - High `nervix_delivery_latency_seconds` percentiles show downstream lag between graph nodes.
-- `DESCRIBE RELAY <relay> WHERE (...)` confirms whether one concrete branch-local relay exists and
+- `DESCRIBE RELAY <relay> WHERE (...)` confirms whether one branch-local relay exists and
   reports its buffer metrics when available.
 - `DESCRIBE INGESTOR <name>` reports `memory-backpressure: active|inactive`.
 
@@ -330,7 +329,7 @@ For runtime ownership and snapshot boundaries, see [Data Plane](data-plane.md). 
 metric families and cardinality policy, see
 [Metrics And Observability](metrics-and-observability.md).
 
-An inferencer with `STATE` retains one immutable native F32 generation per concrete branch. Snapshot publication shares that generation by pointer; sealing copies values only at a checkpoint boundary on a charged bulk CPU worker. The declared state, shape vectors and derived rkyv framing must fit one configured snapshot section. `CREATE` refuses a larger declaration before storage; runtime preparation repeats the bound check. Encoding and restoration charge their bounded temporary buffers separately from the branch's native state.
+An inferencer with `STATE` retains one immutable native F32 generation per branch. Snapshot publication shares that generation by pointer; sealing copies values only at a checkpoint boundary on a charged bulk CPU worker. The declared state, shape vectors and derived rkyv framing must fit one configured snapshot section. `CREATE` refuses a larger declaration before storage; runtime preparation repeats the bound check. Encoding and restoration charge their bounded temporary buffers separately from the branch's native state.
 
 Transport, DNS and consensus local capacities are described in
 [Node Settings](node-settings.md#transport-resolver-and-database-capacities). The startup memory

@@ -57,6 +57,11 @@ the finished transaction recorded: the same transaction for its opening, each ap
 admission, and the transaction's terminal outcome for its commit or revert. The result it finalizes
 therefore describes the effects the interrupted attempt applied, and none of them applies again.
 
+`ACTIVATE LICENSE` records the command's successful effect in the same Raft entry that installs
+the activation. If leadership changes before the command's final reply is recorded, reconciliation
+and client retries use that recorded success to finish the command. A release that ran in the
+meantime stays in effect, including any confirmation still owed to the licensing service.
+
 A WASM state reset follows this rule in both its first application and recovery. A typed loss of
 Raft leadership during generation publication leaves the transaction step applying. The same
 reset request resumes against the committed schedule and completes only at `Ready`, without

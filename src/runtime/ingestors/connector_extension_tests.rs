@@ -5,8 +5,9 @@
 //! - **Owns.** Driving the production ingestor host's poll and batch intake into a full extension
 //!   class, and the delivery, quiesce decisions, stop, transport service and work accounting of a
 //!   payload that waits.
-//! - **Depends on.** The production ingestor host, the endpoint ingestor fixture that installs the
-//!   domain, and a single-worker executor.
+//! - **Depends on.** The production ingestor host and composition path, the endpoint ingestor
+//!   fixture that installs the domain, the scripted connector of each entity, and a single-worker
+//!   executor.
 //! - **Must not know.** Broker drivers or the ingestor loops that call the host.
 
 #![cfg_attr(
@@ -16,35 +17,45 @@
 
 use futures_util::FutureExt as _;
 use nervix_connector::{IngestorPollMessage, NoIngestHeaders, RetainedIngestHeaders};
+use nervix_connector_fake::{
+    FakeIngestor, FakeIngestorEntity as _, FakeKafkaTopic, FakeMqttTopic, FakeNatsStream,
+    FakeNatsSubject, FakePulsarTopic, FakeRabbitMqQueue, FakeRedisPubSub, FakeSqsQueue,
+    FakeSyslogListener, FakeWebsocketsConnection, FakeZeroMqPull,
+};
 use nervix_execution::CpuClass;
 use nervix_models::{
     CreateSchema, IngestQuiesceMode, IngestQuiesceOverflow, ParseAsType, SchemaField,
 };
 
 use super::*;
-use crate::runtime::ingestors::endpoint::tests::{start_endpoint_ingestor, unfolding_wire_format};
-
-/// How a test host takes in what its ingestor hands it.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct HostIntake {
-    /// Whether what the ingestor reads while quiesced passes through the quiesce control.
-    buffered: bool,
-    /// Whether the host flushes the ingest group after each payload it takes in, rather than
-    /// leaving the group to its ingestor loop's flush.
-    flush_each_intake: bool,
-}
-
-/// The intake of an ingestor whose input passes through its quiesce control, which flushes the
-/// ingest group after each payload.
-pub(super) const WAITING_INTAKE: HostIntake = HostIntake {
-    buffered: true,
-    flush_each_intake: true,
+use crate::runtime::ingestors::{
+    composition::BrokerLoop,
+    composition_fixture::{ComposingNode, FakeStartPlan},
+    endpoint::tests::{start_endpoint_ingestor, unfolding_wire_format},
 };
 
+/// The intake of an ingestor whose input passes through its quiesce control, which flushes the
+/// ingest group after each payload, as a WebSocket connection declares.
+pub(super) const WAITING_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
+    nervix_models::IngestorEntityKind::Websockets(
+        nervix_models::WebsocketsIngestorEntity::Connection,
+    )
+    .capabilities(),
+    IngestorAckPolicy::None,
+);
+
 /// The intake a paced ingestor's host has: its loop, not each intake, flushes the ingest group.
-pub(super) const PACED_INTAKE: HostIntake = HostIntake {
-    buffered: false,
-    flush_each_intake: false,
+pub(super) const PACED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
+    nervix_models::IngestorEntityKind::Prometheus(nervix_models::PrometheusIngestorEntity::Query)
+        .capabilities(),
+    IngestorAckPolicy::None,
+);
+
+/// The policy the fixture's hosts service a held transport again by, whose every wait is shorter
+/// than a tenth of a second.
+const HELD_TRANSPORT_POLICY: ParsedRetryPolicy = ParsedRetryPolicy {
+    backoff: Duration::from_millis(10),
+    max_backoff: Duration::from_millis(40),
 };
 
 /// A running domain whose endpoint ingestor `event_source` unfolds every payload on the extension
@@ -55,7 +66,7 @@ pub(super) struct UnfoldingDomain {
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     delivered: RelaySubscriptionReceiver<RelayRecordBatch>,
-    /// The branched entrypoints the hosts this fixture made feed.
+    /// The parametrized entrypoints the hosts this fixture made feed.
     entrypoints: Vec<Arc<IngestorRouteRuntime>>,
 }
 
@@ -85,7 +96,7 @@ impl UnfoldingDomain {
                     sensitive: false,
                 }],
             })),
-            ResolvedBranching::unbranched(),
+            ResolvedParametrization::unparametrized(),
         );
         let delivered = runtime
             .subscribe_stream(&domain, &named("events"), &subscriber)
@@ -116,7 +127,7 @@ impl UnfoldingDomain {
         &mut self,
         quiesce: Arc<IngestorQuiesceControl>,
         shutdown: watch::Receiver<bool>,
-        intake: HostIntake,
+        intake: IngestorIntakePolicy,
     ) -> RuntimeIngestorHost {
         let connector_host = self.connector_host(
             crate::runtime::ingestors::connector_host::IngestorEntityServices::default(),
@@ -155,7 +166,7 @@ impl UnfoldingDomain {
         &mut self,
         quiesce: Arc<IngestorQuiesceControl>,
         shutdown: watch::Receiver<bool>,
-        intake: HostIntake,
+        intake: IngestorIntakePolicy,
         connector_host: IngestorConnectorHost,
     ) -> RuntimeIngestorHost {
         let plan = self.planned_ingestor();
@@ -175,13 +186,13 @@ impl UnfoldingDomain {
             output_routes,
             filter_where,
             rate_limit,
-            branched_templates,
+            parametrized_templates,
             metrics,
         } = dependencies;
-        let entrypoints = self.runtime.start_branched_entrypoint_runtimes(
+        let entrypoints = self.runtime.start_parametrized_entrypoint_runtimes(
             &self.domain,
             &ModelName::from(&self.ingestor),
-            branched_templates,
+            parametrized_templates,
         );
         self.entrypoints.extend(entrypoints.runtimes);
         RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
@@ -195,7 +206,7 @@ impl UnfoldingDomain {
             filter_where,
             codec,
             metrics,
-            branched_senders: entrypoints.senders,
+            parametrized_senders: entrypoints.senders,
             quiesce,
             shutdown,
             unit: Unit::SINGLE,
@@ -204,8 +215,8 @@ impl UnfoldingDomain {
                 &self.ingestor,
                 Unit::SINGLE,
             ),
-            buffered_intake: intake.buffered,
-            flush_each_intake: intake.flush_each_intake,
+            intake,
+            retry: super::tests::cadence_of(HELD_TRANSPORT_POLICY),
             general_error_policy: plan.ingestor.general_error_policy.clone(),
             rate_limit,
             connector_host,
@@ -743,9 +754,9 @@ async fn a_batch_whose_ingestor_bypasses_the_quiesce_control_waits_on_through_a_
         .host(
             quiesce.clone(),
             shutdown,
-            HostIntake {
-                buffered: false,
-                flush_each_intake: true,
+            IngestorIntakePolicy {
+                quiesced: QuiescedIntake::Dispatched,
+                flushes_each: true,
             },
         )
         .await;
@@ -971,5 +982,265 @@ async fn an_acknowledged_batch_stays_outstanding_until_its_ingestor_settles_it()
             .ingestor_outstanding_for_ownership_handoff(),
         0
     );
+    fixture.finish().await;
+}
+
+/// Runs `$check` with the intake of a unit composed for each entity the host's broker loop reads.
+macro_rules! for_every_composed_intake {
+    ($check:ident) => {{
+        let composing = ComposingNode::resolving().await;
+        macro_rules! composed {
+            ($entity:ident) => {{
+                let (_messages, receiver) = mpsc::channel(1);
+                let plan =
+                    FakeStartPlan::<$entity, BrokerLoop>::opening(FakeIngestor::new(receiver));
+                let start = composing.compose(plan).await;
+                $check($entity::KIND, start.intake).await;
+            }};
+        }
+        composed!(FakeKafkaTopic);
+        composed!(FakePulsarTopic);
+        composed!(FakeRabbitMqQueue);
+        composed!(FakeSqsQueue);
+        composed!(FakeMqttTopic);
+        composed!(FakeNatsSubject);
+        composed!(FakeNatsStream);
+        composed!(FakeRedisPubSub);
+        composed!(FakeZeroMqPull);
+        composed!(FakeSyslogListener);
+        composed!(FakeWebsocketsConnection);
+    }};
+}
+
+/// Whatever an entity declares of its intake, what its unit reads waits for the extension workers
+/// when they cannot unfold it now, counting meanwhile as work its unit admitted, and is delivered
+/// once they have room.
+#[nervix_primitives::test]
+async fn what_a_composed_unit_reads_waits_for_the_extension_workers_whatever_its_entity_declares() {
+    async fn check(entity: nervix_models::IngestorEntityKind, intake: IngestorIntakePolicy) {
+        let mut fixture = UnfoldingDomain::start().await;
+        let mut errors = fixture.runtime.events().subscribe();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let quiesce = fixture.quiesce();
+        let mut host = fixture.host(quiesce, shutdown, intake).await;
+
+        let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+        let taken_in = nervix_primitives::task::spawn(async move {
+            let intake = take_in_unacknowledged(&mut host, 7).await;
+            (host, intake)
+        });
+        fixture.reach_unfolding().await;
+        assert_eq!(fixture.admitted_work(), 1, "{entity}");
+        assert!(errors.recv().now_or_never().is_none(), "{entity}");
+
+        filled.release().await;
+        let (mut host, intake) =
+            nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
+                .await
+                .expect("the batch is unfolded once the extension workers have room")
+                .expect("the intake task does not panic");
+        assert!(matches!(intake, Ok(())), "{entity}: {intake:?}");
+        host.flush().await.expect("the open group flushes");
+        assert_eq!(
+            fixture.delivered_user_ids(1).await,
+            vec![Some(RuntimeValue::I64(7))],
+            "{entity}"
+        );
+        assert_eq!(fixture.admitted_work(), 0, "{entity}");
+        assert_eq!(host.interactions.unfolding_refused.get(), 0, "{entity}");
+        fixture.finish().await;
+    }
+    for_every_composed_intake!(check);
+}
+
+/// A pause that meets what a unit reads while it waits for the extension workers ends the wait of an
+/// entity that declares a buffering mode, whose buffer retains it, and never that of an entity that
+/// only suspends, not even under memory pressure.
+#[nervix_primitives::test]
+async fn a_pause_meets_a_composed_units_waiting_intake_as_its_entity_declares() {
+    async fn check(entity: nervix_models::IngestorEntityKind, intake: IngestorIntakePolicy) {
+        let mut fixture = UnfoldingDomain::start().await;
+        let retains = intake.quiesced.is_decided();
+        let (mode, cause) = if retains {
+            (
+                IngestQuiesceMode::Buffer {
+                    max_size: "1MiB".to_string(),
+                    overflow: IngestQuiesceOverflow::DropOldest,
+                },
+                IngestorQuiesceCause::EntityHold,
+            )
+        } else {
+            (
+                IngestQuiesceMode::Suspend,
+                IngestorQuiesceCause::MemoryPressure,
+            )
+        };
+        let quiesce = quiesce_control(&fixture, mode);
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let mut host = fixture.host(quiesce.clone(), shutdown, intake).await;
+
+        let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+        let taken_in = nervix_primitives::task::spawn(async move {
+            let intake = take_in_unacknowledged(&mut host, 7).await;
+            (host, intake)
+        });
+        fixture.reach_unfolding().await;
+        quiesce.engage(cause);
+        if retains {
+            let (mut host, intake) =
+                nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
+                    .await
+                    .expect("the pause ends the wait while the extension class is still full")
+                    .expect("the intake task does not panic");
+            assert!(matches!(intake, Ok(())), "{entity}: {intake:?}");
+            assert_eq!(quiesce.counters().buffered_records, 1, "{entity}");
+            quiesce.release(cause);
+            filled.release().await;
+            let drained = host.replay_buffered().await;
+            assert!(matches!(drained, Ok(true)), "{entity}: {drained:?}");
+            host.flush().await.expect("the replayed group flushes");
+        } else {
+            filled.release().await;
+            let (mut host, intake) =
+                nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
+                    .await
+                    .expect("the batch is unfolded once the extension workers have room")
+                    .expect("the intake task does not panic");
+            assert!(matches!(intake, Ok(())), "{entity}: {intake:?}");
+            host.flush().await.expect("the open group flushes");
+        }
+        assert_eq!(
+            fixture.delivered_user_ids(1).await,
+            vec![Some(RuntimeValue::I64(7))],
+            "{entity}"
+        );
+        assert_eq!(
+            quiesce.counters(),
+            IngestorQuiesceCounters::default(),
+            "{entity}"
+        );
+        fixture.finish().await;
+    }
+    for_every_composed_intake!(check);
+}
+
+/// Session control of a transport whose every service fails, which records when each started.
+pub(super) struct FailingHold {
+    pub(super) services: watch::Sender<Vec<Instant>>,
+}
+
+#[async_trait]
+impl IngestorReadHold for FailingHold {
+    async fn maintain(&mut self, _until: Option<Instant>) -> Report<IngestorError> {
+        self.services
+            .send_modify(|services| services.push(Instant::now()));
+        Report::new(IngestorError::Read { connector: "fake" })
+    }
+}
+
+/// Asserts that the services of a failing hold waited on the fixture's policy, and that `status`
+/// shows the failure with the policy's longest wait.
+fn assert_serviced_on_the_cadence(services: &[Instant], status: &IngestorStatus) {
+    for (pair, wait) in services.windows(2).zip([10, 20, 40, 40]) {
+        let waited = pair[1].duration_since(pair[0]);
+        assert!(
+            waited >= Duration::from_millis(wait),
+            "a service started {waited:?} after the failed one before it, below {wait} ms"
+        );
+    }
+    let shown = status
+        .connection
+        .snapshot()
+        .assured("a failed service is shown until a batch is confirmed");
+    assert_eq!(shown.error, "failed to read from fake ingestor");
+    let retry = shown
+        .retry
+        .as_ref()
+        .assured("a failed service is shown with the wait before the next one");
+    assert_eq!(retry.reconnect.backoff, HELD_TRANSPORT_POLICY.max_backoff);
+    assert_eq!(retry.outcome, ConnectorOutcome::Transient);
+}
+
+/// A failed service of the transport judged nothing of the batch that waits for the extension
+/// workers, so the batch waits on and the host services the transport again on the ingestor's retry
+/// cadence, showing each failure with the wait before the next service.
+#[nervix_primitives::test]
+async fn a_failed_service_beside_a_waiting_batch_is_tried_again_on_the_cadence_and_shown() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = fixture.quiesce();
+    let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
+    let status = host.status.clone();
+    let (services, mut serviced) = watch::channel(Vec::new());
+
+    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let taken_in = nervix_primitives::task::spawn(async move {
+        let mut hold = FailingHold { services };
+        let payload = br#"{"user_id":7}"#.to_vec();
+        let intake = host
+            .intake_unacknowledged(
+                vec![IngestorIntakeMessage {
+                    payload: &payload,
+                    metadata: IngestMetadataRow::headers(
+                        &NoIngestHeaders,
+                        &nervix_connector::NoIngestMetadata(0),
+                    ),
+                }],
+                Some(&mut hold),
+            )
+            .await;
+        (host, intake)
+    });
+    let services = nervix_primitives::time::timeout(
+        Duration::from_secs(10),
+        serviced.wait_for(|services| services.len() >= 5),
+    )
+    .await
+    .expect("the host services the transport again after each failure")
+    .expect("the hold publishes its services while the intake runs")
+    .clone();
+    assert_serviced_on_the_cadence(&services, &status);
+
+    filled.release().await;
+    let (_host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
+        .await
+        .expect("the batch is unfolded once the extension workers have room")
+        .expect("the intake task does not panic");
+    assert!(
+        matches!(intake, Ok(())),
+        "a failed service fails nothing of the batch: {intake:?}"
+    );
+    assert_eq!(
+        fixture.delivered_user_ids(1).await,
+        vec![Some(RuntimeValue::I64(7))]
+    );
+    fixture.finish().await;
+}
+
+/// A hold for the unit's allowance services the transport again on the same cadence, and lasts as
+/// long as the allowance needs whatever the services answered.
+#[nervix_primitives::test]
+async fn a_failed_service_of_an_allowance_hold_is_tried_again_on_the_cadence_and_shown() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = fixture.quiesce();
+    let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
+    let status = host.status.clone();
+    let (services, serviced) = watch::channel(Vec::new());
+    let mut hold = FailingHold { services };
+
+    let until = Instant::now() + Duration::from_secs(1);
+    let held = host.hold_intake(until, Some(&mut hold)).await;
+    assert!(
+        matches!(held, Ok(())),
+        "a failed service ends no hold: {held:?}"
+    );
+    assert!(Instant::now() >= until);
+    let services = serviced.borrow().clone();
+    assert!(
+        services.len() >= 5,
+        "the transport is serviced again for as long as the hold lasts: {services:?}"
+    );
+    assert_serviced_on_the_cadence(&services, &status);
     fixture.finish().await;
 }

@@ -359,7 +359,7 @@ pub(crate) fn write_runtime_value(
 pub enum SubscriptionRowEncodingError {
     #[error("branch schema contains duplicate field `{field}`")]
     DuplicateBranchSchemaField { field: FieldName },
-    #[error("branch declaration repeats field `{field}`")]
+    #[error("parametrization repeats field `{field}`")]
     DuplicateBranchField { field: FieldName },
     #[error("parametrizer `{parametrizer}` references missing schema field `{field}`")]
     MissingBranchSchemaField {
@@ -417,9 +417,9 @@ pub enum SubscriptionRowEncodingError {
     SelectedRowOutOfBounds { row: usize, batch_rows: usize },
     #[error("selected rows are not increasing at {previous} followed by {next}")]
     SelectedRowsNotIncreasing { previous: usize, next: usize },
-    #[error("row {row} has a branch key for an unbranched subscription")]
+    #[error("row {row} has a branch key for an unparametrized subscription")]
     UnexpectedBranchKey { row: usize },
-    #[error("row {row} has no branch key for a branched subscription")]
+    #[error("row {row} has no branch key for a parametrized subscription")]
     MissingBranchKey { row: usize },
     #[error("row {row} branch key has {actual} fields, expected {expected}")]
     BranchFieldCount {

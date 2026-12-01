@@ -259,7 +259,7 @@ bits. A continuation remains opaque to every binding; server selection and fenci
 The native owner tests compare complete JSON, exact frame bytes and schema metadata while testing
 independent close/GC lifetimes. The host's registered bounded inspection property checks the
 complete envelope and shared-frame projection. The one-/three-node public scenarios in
-`native_binding_inspection.feature` cover empty pages, refusal, sensitive branched pages,
+`native_binding_inspection.feature` cover empty pages, refusal, sensitive parametrized pages,
 continuation and views retained after session close. Normal pytest, minitest and JUnit suites
 also exercise the public classes; their exact member and test inventory is checked by
 `just validate-client-suites`.

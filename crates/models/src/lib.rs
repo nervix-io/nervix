@@ -46,6 +46,7 @@ mod emitter_envelope;
 mod emitter_instances;
 mod entity_drop;
 mod entity_labels;
+mod error_arm;
 mod execution_unit;
 mod expression;
 mod http_request;
@@ -61,6 +62,7 @@ mod names;
 mod node_capabilities;
 pub use database_settings::*;
 mod node_endpoint;
+mod node_loss;
 mod node_operations;
 mod node_record;
 mod node_selector;
@@ -158,21 +160,22 @@ pub use connector::{
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, DEFAULT_CONNECT_TIMEOUT, DeadlineKey,
-    DeclaredBounds, DeclaredBuffer, DeclaredDelivery, DeclaredEvents, DeclaredPublishing,
-    DeclaredQuiesce, DeclaredValueMapping, DeclaredWait, DriverUrl, EmitterBodyForm, EmitterChange,
-    EmitterClientReference, EmitterDeclaration, EmitterEntity, EmitterEntityBody,
-    EmitterEntityCapabilities, EmitterEntityChange, EmitterEntityKind, EmitterEntityMetadata,
-    EmitterEntityModel, EmitterModeChange, EmitterPayloadFormat, EmitterPublication,
-    EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings,
-    EndpointIngestMode, EndpointPauseResponse, EnvelopeClauseForm, EnvelopeClauseKind,
-    EnvelopeValueType, ExternalCodeDeclaration, ExternalName, ExternalNameDeclaration,
-    ExternalNameError, ExternalOutcomeDeclaration, ExternalResponseCode, GcsConfigEntry,
-    HTTP_CLIENT_SECRET_KEY_PREFIX, HTTP_DEFAULT_MAX_BODY_SIZE, HeaderLayout, HeaderModel,
-    HeaderNames, HeaderPair, HeaderPairsError, HeaderValueType, HeaderValues, HostPort,
-    HostPortError, HttpConfigEntry, HttpEmitter, HttpEmitterChange, HttpEmitterEntity,
-    HttpEndpointIngestor, HttpEndpointIngestorChange, HttpIngestor, HttpIngestorEntity,
-    HttpRequestEmitter, HttpRequestEmitterChange, HttpRequestEmitterMode, HttpRequestHeader,
-    HttpRequestHeaderValue, HttpRequestHeadersError, HttpRequestIngestMode, HttpRequestIngestor,
+    DeclaredBounds, DeclaredBuffer, DeclaredDelivery, DeclaredEvents, DeclaredIntakeBatch,
+    DeclaredPolls, DeclaredPublishing, DeclaredQuiesce, DeclaredValueMapping, DeclaredWait,
+    DriverUrl, EmitterBodyForm, EmitterChange, EmitterClientReference, EmitterDeclaration,
+    EmitterEntity, EmitterEntityBody, EmitterEntityCapabilities, EmitterEntityChange,
+    EmitterEntityKind, EmitterEntityMetadata, EmitterEntityModel, EmitterModeChange,
+    EmitterPayloadFormat, EmitterPublication, EmitterReference, EmitterReferenceKind,
+    EmitterValueMapping, EmitterValueMappings, EndpointIngestMode, EndpointPauseResponse,
+    EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType, ExternalCodeDeclaration,
+    ExternalName, ExternalNameDeclaration, ExternalNameError, ExternalOutcomeDeclaration,
+    ExternalResponseCode, FirstPoll, GcsConfigEntry, HTTP_CLIENT_SECRET_KEY_PREFIX,
+    HTTP_DEFAULT_MAX_BODY_SIZE, HeaderLayout, HeaderModel, HeaderNames, HeaderPair,
+    HeaderPairsError, HeaderValueType, HeaderValues, HostPort, HostPortError, HttpConfigEntry,
+    HttpEmitter, HttpEmitterChange, HttpEmitterEntity, HttpEndpointIngestor,
+    HttpEndpointIngestorChange, HttpIngestor, HttpIngestorEntity, HttpRequestEmitter,
+    HttpRequestEmitterChange, HttpRequestEmitterMode, HttpRequestHeader, HttpRequestHeaderValue,
+    HttpRequestHeadersError, HttpRequestIngestMode, HttpRequestIngestor,
     HttpRequestIngestorAlteration, HttpRequestIngestorChange, HttpRequestPublishingMode,
     IcebergCatalog, IcebergCatalogProperties, IcebergEmitter, IcebergEmitterChange,
     IcebergEmitterEntity, IcebergFileIoEntry, IcebergLocationError, IcebergNamespace,
@@ -181,11 +184,12 @@ pub use connector::{
     IcebergTableEmitterMode, IcebergTableName, IcebergTablePublishingMode, IcebergValueMapping,
     IngestAcknowledgement, IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceMode,
     IngestQuiesceOverflow, IngestStartPosition, IngestorAlteration, IngestorDeclaration,
-    IngestorEntity, IngestorEntityBody, IngestorEntityCapabilities, IngestorEntityChange,
-    IngestorEntityKind, IngestorEntityMetadata, IngestorEntityModel, IngestorExternalPartitions,
-    IngestorInstances, IngestorInstancingCapability, IngestorMetadataDeclaration,
-    IngestorMetadataField, IngestorMetadataType, IngestorPayloadDeclaration, IngestorPayloadField,
-    IngestorReference, IngestorReferenceKind, KAFKA_COMMIT_ANSWER_DEADLINE, KafkaConfigEntry,
+    IngestorDrive, IngestorEntity, IngestorEntityBody, IngestorEntityCapabilities,
+    IngestorEntityChange, IngestorEntityKind, IngestorEntityMetadata, IngestorEntityModel,
+    IngestorExecution, IngestorExternalPartitions, IngestorHostPolicy, IngestorInstances,
+    IngestorInstancingCapability, IngestorMetadataDeclaration, IngestorMetadataField,
+    IngestorMetadataType, IngestorPayloadDeclaration, IngestorPayloadField, IngestorReference,
+    IngestorReferenceKind, IntakeFlush, KAFKA_COMMIT_ANSWER_DEADLINE, KafkaConfigEntry,
     KafkaConsumerGroupName, KafkaEmitter, KafkaEmitterChange, KafkaEmitterEntity, KafkaIngestMode,
     KafkaIngestor, KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicEmitter,
     KafkaTopicEmitterChange, KafkaTopicEmitterMode, KafkaTopicIngestor,
@@ -211,7 +215,7 @@ pub use connector::{
     NatsStreamEmitterChange, NatsStreamIngestMode, NatsStreamIngestor, NatsStreamIngestorChange,
     NatsStreamName, NatsStreamPublishingMode, NatsSubjectEmitter, NatsSubjectEmitterChange,
     NatsSubjectIngestor, NatsSubjectIngestorAlteration, NatsSubjectIngestorChange, NatsSubjectName,
-    NatsSubjectPublishingMode, OTEL_ATTRIBUTES_ENCODING, OTEL_HEADERS_FORMAT,
+    NatsSubjectPublishingMode, NodeResolverUse, OTEL_ATTRIBUTES_ENCODING, OTEL_HEADERS_FORMAT,
     OTEL_HISTOGRAM_VALUE_FIELDS, OTEL_HISTOGRAM_VALUE_TYPES, OTEL_LOG_VALUE_FIELDS,
     OTEL_LOG_VALUE_TYPES, OTEL_NUMBER_VALUE_FIELDS, OTEL_NUMBER_VALUE_TYPES,
     OTEL_RESOURCE_ENCODING, OTEL_TLS_ENDPOINT_RULE, OTEL_TRACE_VALUE_FIELDS,
@@ -224,21 +228,22 @@ pub use connector::{
     OtelTracesPublishingMode, OtelUnsupportedFeature, OtelValueField, OtelValueMapping,
     OtelValuePresence, OtelValueRule, OwnedQueryOption, POSTGRES_MESSAGE_SIZE_MAXIMUM,
     PROMETHEUS_DEFAULT_MAX_BODY_SIZE, PROMETHEUS_VECTOR_RESULT, PULSAR_OUTBOUND_CAPACITY,
-    PercentEncodedHeaders, PositionClass, PostgresConfigEntry, PostgresConflictAction,
-    PostgresConflictError, PostgresEmitter, PostgresEmitterChange, PostgresEmitterEntity,
-    PostgresSslMode, PostgresTableEmitter, PostgresTableEmitterChange, PostgresTableEmitterMode,
-    PostgresTableName, PostgresTablePublishingMode, PostgresValueEncoding, PostgresValueMapping,
-    PrometheusApiRoot, PrometheusApiRootError, PrometheusClientConfigError, PrometheusConfigEntry,
-    PrometheusIngestMode, PrometheusIngestor, PrometheusIngestorEntity, PrometheusNonFiniteValue,
-    PrometheusQueryIngestor, PrometheusQueryIngestorAlteration, PrometheusQueryIngestorChange,
-    PrometheusSample, PrometheusSampleValue, PrometheusSampleValueError,
-    PrometheusUnsupportedResult, PropertyDeclaration, PropertyType, PulsarConfigEntry,
-    PulsarEmitter, PulsarEmitterChange, PulsarEmitterEntity, PulsarIngestMode, PulsarIngestor,
-    PulsarIngestorEntity, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
+    PercentEncodedHeaders, PollIntakeBatch, PositionClass, PostgresConfigEntry,
+    PostgresConflictAction, PostgresConflictError, PostgresEmitter, PostgresEmitterChange,
+    PostgresEmitterEntity, PostgresSslMode, PostgresTableEmitter, PostgresTableEmitterChange,
+    PostgresTableEmitterMode, PostgresTableName, PostgresTablePublishingMode,
+    PostgresValueEncoding, PostgresValueMapping, PrometheusApiRoot, PrometheusApiRootError,
+    PrometheusClientConfigError, PrometheusConfigEntry, PrometheusIngestMode, PrometheusIngestor,
+    PrometheusIngestorEntity, PrometheusNonFiniteValue, PrometheusQueryIngestor,
+    PrometheusQueryIngestorAlteration, PrometheusQueryIngestorChange, PrometheusSample,
+    PrometheusSampleValue, PrometheusSampleValueError, PrometheusUnsupportedResult,
+    PropertyDeclaration, PropertyType, PulsarConfigEntry, PulsarEmitter, PulsarEmitterChange,
+    PulsarEmitterEntity, PulsarIngestMode, PulsarIngestor, PulsarIngestorEntity,
+    PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
     PulsarSubscriptionType, PulsarTopicEmitter, PulsarTopicEmitterChange, PulsarTopicEmitterMode,
     PulsarTopicIngestor, PulsarTopicIngestorAlteration, PulsarTopicIngestorChange, PulsarTopicName,
-    PulsarTopicPublishingMode, RabbitMqConfigEntry, RabbitMqEmitter, RabbitMqEmitterChange,
-    RabbitMqEmitterEntity, RabbitMqEmitterMode, RabbitMqExchangeEmitter,
+    PulsarTopicPublishingMode, QuiescedIntake, RabbitMqConfigEntry, RabbitMqEmitter,
+    RabbitMqEmitterChange, RabbitMqEmitterEntity, RabbitMqEmitterMode, RabbitMqExchangeEmitter,
     RabbitMqExchangeEmitterChange, RabbitMqExchangeName, RabbitMqExchangePublishingMode,
     RabbitMqIngestMode, RabbitMqIngestor, RabbitMqIngestorEntity, RabbitMqQueueEmitter,
     RabbitMqQueueEmitterChange, RabbitMqQueueIngestor, RabbitMqQueueIngestorAlteration,
@@ -285,8 +290,8 @@ pub use domain_clock::{
 pub use domain_stop::{
     DomainStop, DomainStopCause, DomainStopEnding, DomainStopReport, DomainStopping,
     LICENSING_STOP_ENFORCE_AFTER, NodeStopReport, OperatorStopRequest, StopCut, StopCutKind,
-    StopCutReason, StopEnding, StopReport, StopRequest, StopRequestAdmission, StopRequestId,
-    StopWithdrawal,
+    StopCutReason, StopCuts, StopEnding, StopReport, StopRequest, StopRequestAdmission,
+    StopRequestId, StopWithdrawal,
 };
 pub use duration_text::{DurationTextError, DurationTextUnit, parse_duration_text};
 pub use duration_value::{
@@ -310,12 +315,16 @@ pub use emitter_instances::{
 };
 pub use entity_drop::{DiscardedWork, DiscardedWorkKind, DropReport};
 pub use entity_labels::*;
+pub use error_arm::{
+    ErrorArm, ErrorArmAction, ErrorArmActions, ErrorArmBody, ErrorArmPosition, ErrorArms,
+    ErrorArmsAlteration, ErrorArmsAlterationError, ErrorClassSelector, UnreachableErrorArm,
+};
 pub use execution_unit::{Unit, UnitIndexError, UnitKind};
 pub use expression::{
     Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator, CaseBranch, Expression,
     ExternalValue, FieldReference, FieldScope, Float64Literal, Inheritance, InheritedField,
     Invocation, Literal, MaterializedStateDependency, MaterializedStatePolicy, MembershipOperator,
-    OutputBranch, RangeOperator, RouteConstruction, UnaryOperator,
+    RangeOperator, RouteConstruction, RouteParametrization, UnaryOperator,
 };
 pub use http_request::{
     HttpApplicationHeaders, HttpBodyMode, HttpHeaderLimits, HttpHeaderName, HttpHeaderValue,
@@ -350,6 +359,7 @@ pub use node_capabilities::{
 pub use node_endpoint::{
     NodeEndpoint, NodeEndpointParseError, NodeServiceUrl, NodeServiceUrlParseError,
 };
+pub use node_loss::NodeLoss;
 pub use node_record::{
     CommittedNodeRecord, CudaProviderRegistration, Detected, ExecutionProviders, GpuDevice,
     GpuDevices, GpuInventory, MAX_NODE_TAGS, MAX_PROPERTY_LIST_ITEMS, MAX_PROPERTY_TEXT_BYTES,
@@ -471,24 +481,24 @@ pub use statement::{
     AckWindow, AlterGenerator, AlterGeneratorError, AlterGeneratorOperation, AlterIngestor,
     AlterIngestorError, AlterIngestorOperation, AlterParametrizer, AlterParametrizerError,
     AlterParametrizerOperation, AlterRelay, AlterRelayError, AlterRelayOperation,
-    AlterTransportIngestorOperation, BranchSelection, CodecBatchContainer, CodecEncoding,
-    CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig,
-    CodecWireFormat, CordonNode, CreateCodec, CreateDomain, CreateEndpoint, CreateGenerator,
-    CreateIngestor, CreateLookup, CreateParametrizer, CreateRelay, CreateResource,
-    CreateSignalingProtocol, CreateStatement, CreateSubscription, CreateUser, CreateVhost,
-    DeleteSubscription, DescribeClient, DescribeCluster, DescribeCorrelator, DescribeDeduplicator,
-    DescribeDomain, DescribeEmitter, DescribeEndpoint, DescribeIngestor, DescribeJunction,
-    DescribeLicense, DescribeLookup, DescribeParametrizer, DescribePlacement, DescribeReingestor,
-    DescribeRelay, DescribeReorderer, DescribeResource, DescribeTransaction, DescribeUdf,
-    DescribeWindowProcessor, DomainConfig, DomainLifecycleCommand, DomainPace, DomainStartPoint,
-    DomainState, DomainStatus, DomainTick, DrainNode, DropModel, DropNode, DurationRounding,
-    EmitterRetryPolicy, EndpointKind, EndpointType, ErrorPolicies, GeneralErrorPolicy,
-    IngestTimestampSource, InspectionFormat, LookupQuery, MaterializedRelayState,
-    MessageErrorPolicy, Model, ModelKind, ParametrizerEviction, PartitionSeed, RelayBranching,
-    Relocation, RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
-    RelocationSelection, RelocationUnitSelection, ResolvedBranching, ResolvedCodecWireFormat,
-    RetryPolicy, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes,
-    ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
+    AlterTransportIngestorOperation, CodecBatchContainer, CodecEncoding, CodecEncodingRule,
+    CodecJaqFormat, CodecJaqTransformations, CodecProtobufConfig, CodecWireFormat, CordonNode,
+    CreateCodec, CreateDomain, CreateEndpoint, CreateGenerator, CreateIngestor, CreateLookup,
+    CreateParametrizer, CreateRelay, CreateResource, CreateSignalingProtocol, CreateStatement,
+    CreateSubscription, CreateUser, CreateVhost, DeleteSubscription, DescribeClient,
+    DescribeCluster, DescribeCorrelator, DescribeDeduplicator, DescribeDomain, DescribeEmitter,
+    DescribeEndpoint, DescribeIngestor, DescribeJunction, DescribeLicense, DescribeLookup,
+    DescribeParametrizer, DescribePlacement, DescribeReingestor, DescribeRelay, DescribeReorderer,
+    DescribeResource, DescribeTransaction, DescribeUdf, DescribeWindowProcessor, DomainConfig,
+    DomainLifecycleCommand, DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainTick,
+    DrainNode, DropModel, DropNode, DurationRounding, EmitterRetryPolicy, EndpointKind,
+    EndpointType, GeneralErrorPolicy, IngestTimestampSource, InspectionFormat, LookupQuery,
+    MaterializedRelayState, Model, ModelKind, NodeParametrization, ParametrizerEviction,
+    PartitionSeed, RelayParametrization, Relocation, RelocationMember,
+    RelocationPreferenceOverride, RelocationPreferenceStrategy, RelocationSelection,
+    RelocationUnitSelection, ResolvedCodecWireFormat, ResolvedParametrization, RetryPolicy,
+    ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowPlacements,
+    ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
     SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep,
     SignalingWireFormat, StartDomain, StateInspectedProcessor, StateInspectionPageRequest,
     Statement, StopDomain, SubscriptionBinding, SubscriptionDeliveryBehavior, SubscriptionLiteral,

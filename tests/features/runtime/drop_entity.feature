@@ -24,16 +24,16 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY outgoing SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY copied SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY copied SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_main TOPIC 'drop_down_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'drop_down_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO outgoing INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT down_api CONFIG {
         'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
       };
@@ -41,9 +41,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ATTACHED
         TO down_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION copy FROM outgoing BRANCHED BY by_tenant
-        TO copied INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION copy FROM outgoing PARAMETRIZED BY by_tenant
+        TO copied INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION copied_events TO copied;
       START;
       """
@@ -117,22 +117,21 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY ordered SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY copied SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY ordered SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY copied SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_main TOPIC 'drop_reorder_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'drop_reorder_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER order_rows FROM incoming BY input.seq MAX TIME 10m
-        BRANCHED BY by_tenant TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
-      CREATE JUNCTION copy FROM incoming BRANCHED BY by_tenant
-        TO copied INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE JUNCTION copy FROM incoming PARAMETRIZED BY by_tenant
+        TO copied INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION copied_rows TO copied;
       START;
       """
@@ -197,24 +196,24 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY left_events SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY right_events SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY pairs SCHEMA pair BRANCHED BY by_tenant;
+      CREATE RELAY left_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY right_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY pairs SCHEMA pair PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR left_ingestor
         FROM kafka_main TOPIC 'drop_left_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'drop_left_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO left_events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO left_events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR right_ingestor
         FROM kafka_main TOPIC 'drop_right_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'drop_right_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO right_events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO right_events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE CORRELATOR match_pairs
         LEFT FROM left_events
         RIGHT FROM right_events
@@ -222,9 +221,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO pairs SET tenant = left.tenant, id = left.id, matched = right.id
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION matched_pairs TO pairs;
       START;
       """
@@ -277,22 +276,22 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY settings SCHEMA tenant_setting BRANCHED BY by_tenant
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY settings SCHEMA tenant_setting PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY resolved SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY resolved SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_main TOPIC 'drop_wait_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'drop_wait_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION resolve FROM incoming
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE settings REQUIRED WAIT
-        TO resolved INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO resolved INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION resolved_events TO resolved;
       START;
       """
@@ -345,20 +344,19 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_main TOPIC 'drop_window_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'drop_window_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR counted FROM incoming
-        WIDTH 3 MESSAGES STEP 3 MESSAGES BRANCHED BY by_tenant
-        TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value)
-        ON MESSAGE ERROR LOG;
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value);
       CREATE SUBSCRIPTION summary_rows TO summaries;
       START;
       """
@@ -410,20 +408,19 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY regrouped SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY regrouped SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_main TOPIC 'drop_reingest_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'drop_reingest_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO incoming INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REINGESTOR regroup FROM incoming
-        TO regrouped INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        TO regrouped INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION regrouped_events TO regrouped;
       START;
       """
@@ -472,18 +469,17 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE SCHEMA amount ( tenant STRING, amount I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY amounts SCHEMA amount BRANCHED BY by_tenant
+      CREATE RELAY amounts SCHEMA amount PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY totals SCHEMA amount BRANCHED BY by_tenant;
+      CREATE RELAY totals SCHEMA amount PARAMETRIZED BY by_tenant;
       CREATE GENERATOR tenant_totals
         USING MATERIALIZED STATE amounts
         EACH 100ms
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO totals
           SET tenant = relay_state.amounts.tenant,
               amount = relay_state.amounts.amount
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     Given client "operator" is connected to the leader node
@@ -518,7 +514,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE SCHEMA event ( tenant STRING );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge drop-config-{{test_id}}.example.com;
       CREATE SIGNALING PROTOCOL subscribe_first
         FORMAT JSON
@@ -567,15 +563,15 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED CAPACITY 1;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED CAPACITY 1;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_main TOPIC 'drop_relay_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'drop_relay_group_{{test_id}}' START AT EARLIEST
           MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO outgoing INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT down_api CONFIG {
         'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
       };
@@ -583,7 +579,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ATTACHED
         TO down_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then Kafka consumer group "drop_relay_group_{{test_id}}" eventually has 1 consumers
@@ -645,15 +641,14 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE SCHEMA event ( value I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY replayed SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY replayed SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge drop-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming
         FROM intake MODE ACK MAX 8 ACK TIMEOUT 2m
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 120000
       };
@@ -661,7 +656,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ATTACHED
         TO held_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When endpoint request "first" is posted on node "node-1" host "drop-{{test_id}}.example.com" path "/events"
@@ -716,13 +711,13 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY unique_events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE DEDUPLICATOR dedup_events FROM incoming
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given client "operator" is connected to the leader node
@@ -736,8 +731,8 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE DEDUPLICATOR dedup_events FROM incoming
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       COMMIT;
       """
     Then the last command output contains
@@ -770,19 +765,19 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY unique_events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge changed-drop-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_events FROM incoming
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_rows TO unique_events;
       START;
       """
@@ -809,8 +804,8 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE DEDUPLICATOR dedup_events FROM incoming
         DEDUPLICATE ON input.id
         MAX TIME 20m
-        BRANCHED BY by_tenant
-        TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       COMMIT;
       """
     Then the last command carries no drop report
@@ -865,21 +860,21 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
-      CREATE RELAY incoming SCHEMA txn BRANCHED BY by_tenant;
-      CREATE RELAY unique_txns SCHEMA txn BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA txn PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_txns SCHEMA txn PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_main TOPIC 'drop_dedup_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'drop_dedup_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM incoming
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO unique_txns INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO unique_txns INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_rows TO unique_txns;
       START;
       """
@@ -910,8 +905,8 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE DEDUPLICATOR dedup_txns FROM incoming
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO unique_txns INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO unique_txns INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_rows_again TO unique_txns;
       """
     When Kafka message is published to topic "drop_dedup_{{test_id}}"

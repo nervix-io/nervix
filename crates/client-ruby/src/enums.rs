@@ -47,16 +47,20 @@ host_enum! { StopEnding from StopEnding {
 } }
 
 host_enum! { StopCutKind from StopCutKind {
-    Enforced = 1 as "ENFORCED",
-    WindowAcknowledgements = 2 as "WINDOW_ACKNOWLEDGEMENTS",
-    ReordererRows = 3 as "REORDERER_ROWS",
-    CorrelatorRecords = 4 as "CORRELATOR_RECORDS",
-    RequiredWaitMessages = 5 as "REQUIRED_WAIT_MESSAGES",
-    EmitterUndelivered = 6 as "EMITTER_UNDELIVERED",
-    BranchLimitEntry = 7 as "BRANCH_LIMIT_ENTRY",
-    RelayBatches = 8 as "RELAY_BATCHES",
-    NodeBatches = 9 as "NODE_BATCHES",
-    IngestorPauseBuffer = 10 as "INGESTOR_PAUSE_BUFFER",
+    NodeWorkInMotion = 1 as "NODE_WORK_IN_MOTION",
+    RelayBatchesInMotion = 2 as "RELAY_BATCHES_IN_MOTION",
+    RelayAdmitting = 3 as "RELAY_ADMITTING",
+    EmitterRecordsInMotion = 4 as "EMITTER_RECORDS_IN_MOTION",
+    PublishOnTheWire = 5 as "PUBLISH_ON_THE_WIRE",
+    WindowAcknowledgements = 6 as "WINDOW_ACKNOWLEDGEMENTS",
+    ReordererRows = 7 as "REORDERER_ROWS",
+    CorrelatorRecords = 8 as "CORRELATOR_RECORDS",
+    RequiredWaitMessages = 9 as "REQUIRED_WAIT_MESSAGES",
+    EmitterUndelivered = 10 as "EMITTER_UNDELIVERED",
+    BranchLimitEntry = 11 as "BRANCH_LIMIT_ENTRY",
+    RelayBatches = 12 as "RELAY_BATCHES",
+    NodeBatches = 13 as "NODE_BATCHES",
+    IngestorPauseBuffer = 14 as "INGESTOR_PAUSE_BUFFER",
 } }
 
 host_enum! { StopCutReason from StopCutReason {

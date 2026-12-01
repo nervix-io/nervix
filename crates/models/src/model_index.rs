@@ -170,7 +170,7 @@ impl<Version> IntoIterator for ModelIndex<Version> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CreateRelay, CreateSchema, RelayBranching, RelayName, SchemaName};
+    use crate::{CreateRelay, CreateSchema, RelayName, RelayParametrization, SchemaName};
 
     fn relay(name: &str) -> Model {
         Model::Relay(CreateRelay {
@@ -178,7 +178,7 @@ mod tests {
             name: RelayName::parse(name).expect("valid relay name"),
             schema: SchemaName::parse("events").expect("valid schema name"),
             buffer: nonzero_ext::nonzero!(4usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: None,
         })
     }

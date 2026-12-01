@@ -22,7 +22,7 @@ Feature: Kafka ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -32,10 +32,9 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -60,7 +59,7 @@ Feature: Kafka ingestion
       | 3            | 1         | 1             |
       | 3            | 2         | 1             |
 
-  Scenario Outline: Kafka emitter forwards a multi-chunk unbranched batch with exact count parity
+  Scenario Outline: Kafka emitter forwards a multi-chunk unparametrized batch with exact count parity
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -81,7 +80,7 @@ Feature: Kafka ingestion
       CREATE WIRE JSON CODEC forwarding_event_codec
         FROM WIRE SCHEMA forwarding_event_wire
         TO SCHEMA forwarding_event;
-      CREATE RELAY forwarding_events SCHEMA forwarding_event UNBRANCHED;
+      CREATE RELAY forwarding_events SCHEMA forwarding_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -93,9 +92,8 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING forwarding_event_codec
         TO forwarding_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER kafka_forward
         FROM forwarding_events
@@ -105,7 +103,6 @@ Feature: Kafka ingestion
         ENCODE USING forwarding_event_codec
         INHERIT ALL
         FLUSH EACH 500ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -141,7 +138,7 @@ Feature: Kafka ingestion
       CREATE WIRE JSON CODEC grouped_event_codec
         FROM WIRE SCHEMA grouped_event_wire
         TO SCHEMA grouped_event;
-      CREATE RELAY grouped_events SCHEMA routed_grouped_event UNBRANCHED;
+      CREATE RELAY grouped_events SCHEMA routed_grouped_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -155,9 +152,8 @@ Feature: Kafka ingestion
         TO grouped_events
         INHERIT ALL
         SET group_clock = now()
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION grouped_events_subscription TO grouped_events;
       """
@@ -194,7 +190,7 @@ Feature: Kafka ingestion
       CREATE WIRE JSON CODEC mixed_event_codec
         FROM WIRE SCHEMA mixed_event_wire
         TO SCHEMA mixed_event;
-      CREATE RELAY mixed_events SCHEMA mixed_event UNBRANCHED;
+      CREATE RELAY mixed_events SCHEMA mixed_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -206,9 +202,8 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING mixed_event_codec
         TO mixed_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION mixed_events_subscription TO mixed_events;
       """
@@ -259,7 +254,7 @@ Feature: Kafka ingestion
         TO SCHEMA nested_event;
       CREATE SCHEMA nested_tenant ( tenant STRING );
       CREATE PARAMETRIZER by_nested_tenant SCHEMA nested_tenant TTL 5m;
-      CREATE RELAY nested_events SCHEMA nested_event BRANCHED BY by_nested_tenant;
+      CREATE RELAY nested_events SCHEMA nested_event PARAMETRIZED BY by_nested_tenant;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -271,10 +266,9 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING nested_event_codec
         TO nested_events
         INHERIT ALL
-        BRANCHED BY by_nested_tenant
+        PARAMETRIZED BY by_nested_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION nested_events_subscription TO nested_events;
       """
@@ -326,7 +320,7 @@ Feature: Kafka ingestion
       CREATE WIRE JSON CODEC poison_event_codec
         FROM WIRE SCHEMA poison_event_wire
         TO SCHEMA poison_event;
-      CREATE RELAY poison_events SCHEMA poison_event UNBRANCHED;
+      CREATE RELAY poison_events SCHEMA poison_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -338,9 +332,8 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING poison_event_codec
         TO poison_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION poison_events_subscription TO poison_events;
       """
@@ -404,7 +397,7 @@ Feature: Kafka ingestion
       CREATE WIRE JSON CODEC poison_event_codec
         FROM WIRE SCHEMA poison_event_wire
         TO SCHEMA poison_event;
-      CREATE RELAY poison_events SCHEMA poison_event UNBRANCHED;
+      CREATE RELAY poison_events SCHEMA poison_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -416,9 +409,8 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING poison_event_codec
         TO poison_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR IGNORE;
       CREATE SUBSCRIPTION poison_events_subscription TO poison_events;
       """
@@ -472,7 +464,7 @@ Feature: Kafka ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -482,10 +474,9 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -527,7 +518,7 @@ Feature: Kafka ingestion
       CREATE SCHEMA down_event ( seq I64 );
       CREATE WIRE JSON SCHEMA down_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC down_codec FROM WIRE SCHEMA down_wire TO SCHEMA down_event;
-      CREATE RELAY down_events SCHEMA down_event UNBRANCHED;
+      CREATE RELAY down_events SCHEMA down_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT down_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}',
         'socket.timeout.ms' = '500'
@@ -536,8 +527,8 @@ Feature: Kafka ingestion
         FROM down_kafka TOPIC 'no_ack_down_{{test_id}}'
         OFFSET BY DOMAIN MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING down_codec
-        TO down_events INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO down_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION down_subscription TO down_events;
       START;
       """
@@ -574,7 +565,7 @@ Feature: Kafka ingestion
       CREATE WIRE JSON SCHEMA refused_commit_wire MODE STRICT ( event_id integer );
       CREATE WIRE JSON CODEC refused_commit_codec
         FROM WIRE SCHEMA refused_commit_wire TO SCHEMA refused_commit_event;
-      CREATE RELAY refused_commit_records SCHEMA refused_commit_event UNBRANCHED;
+      CREATE RELAY refused_commit_records SCHEMA refused_commit_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT refused_commit_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}'
       };
@@ -584,8 +575,8 @@ Feature: Kafka ingestion
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING refused_commit_codec
-        TO refused_commit_records INHERIT ALL UNBRANCHED
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO refused_commit_records INHERIT ALL UNPARAMETRIZED
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION refused_commit_subscription TO refused_commit_records;
       START;
@@ -638,7 +629,7 @@ Feature: Kafka ingestion
       CREATE WIRE JSON SCHEMA retired_event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC retired_event_codec
         FROM WIRE SCHEMA retired_event_wire TO SCHEMA retired_event;
-      CREATE RELAY retired_events SCHEMA retired_event UNBRANCHED;
+      CREATE RELAY retired_events SCHEMA retired_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT retiring_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}',
         'session.timeout.ms' = '6000',
@@ -650,15 +641,15 @@ Feature: Kafka ingestion
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING retired_event_codec
-        TO retired_events INHERIT ALL UNBRANCHED
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO retired_events INHERIT ALL UNPARAMETRIZED
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE VHOST edge retire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR healthy_ingestor
         FROM intake MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retired_event_codec
-        TO retired_events INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO retired_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION retirement_subscription TO retired_events;
       START;
       """
@@ -738,7 +729,7 @@ Feature: Kafka ingestion
         TO SCHEMA event;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY events SCHEMA routed_event BRANCHED BY by_tenant;
+        CREATE RELAY events SCHEMA routed_event PARAMETRIZED BY by_tenant;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -751,9 +742,8 @@ Feature: Kafka ingestion
         INHERIT ALL
         SET source_offset = metadata.offset
         WHERE message.user_id > 10
-        BRANCHED BY by_tenant SET tenant = message.tenant
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION events_subscription TO events;
       """
@@ -831,7 +821,7 @@ Feature: Kafka ingestion
       CREATE WIRE JSON CODEC sourced_event_codec
         FROM WIRE SCHEMA sourced_event_wire
         TO SCHEMA sourced_event;
-      CREATE RELAY sourced_events SCHEMA routed_sourced_event UNBRANCHED;
+      CREATE RELAY sourced_events SCHEMA routed_sourced_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -848,9 +838,8 @@ Feature: Kafka ingestion
             source_offset = metadata.offset,
             first_route = coalesce(read_header('route'), 'absent'),
             route_count = count(read_headers('route'))
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION sourced_events_subscription TO sourced_events;
       """
@@ -907,7 +896,7 @@ Feature: Kafka ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -917,15 +906,13 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -966,7 +953,7 @@ Feature: Kafka ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -976,15 +963,13 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -1026,7 +1011,7 @@ Feature: Kafka ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -1036,15 +1021,13 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -1086,7 +1069,7 @@ Feature: Kafka ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -1096,10 +1079,9 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -1142,7 +1124,7 @@ Feature: Kafka ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -1152,15 +1134,13 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications DETACHED TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -1201,7 +1181,7 @@ Feature: Kafka ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -1211,15 +1191,13 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -1263,8 +1241,8 @@ Feature: Kafka ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
-        CREATE RELAY forwarded_notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
+        CREATE RELAY forwarded_notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -1274,24 +1252,21 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR passthrough FROM notifications
         DETACHED
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         TO forwarded_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM forwarded_notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -1336,8 +1311,8 @@ Feature: Kafka ingestion
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
-        CREATE RELAY forwarded_notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
+        CREATE RELAY forwarded_notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -1347,23 +1322,20 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR passthrough FROM notifications
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
-        BRANCHED BY by_kafka_notifications
+        PARAMETRIZED BY by_kafka_notifications
         TO forwarded_notifications
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM forwarded_notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION forwarded_notifications_subscription TO forwarded_notifications;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
@@ -1415,7 +1387,7 @@ Feature: Kafka ingestion
         CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-        CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+        CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -1425,9 +1397,8 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -1501,7 +1472,7 @@ Feature: Kafka ingestion
         CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-        CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+        CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -1511,18 +1482,16 @@ Feature: Kafka ingestion
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE KAFKA TOPIC INGESTOR kafka_grouped
         FROM kafka_main TOPIC 'dropped_{{test_id}}' OFFSET BY CONSUMER GROUP 'operator_{{test_id}}' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;

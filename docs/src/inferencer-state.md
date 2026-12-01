@@ -5,7 +5,7 @@
 An inferencer that declares `STATE` runs a model whose state lives between invocations: a recurrent
 detector, a forecaster whose residual is the score, a streaming model with a key-value cache. The
 model carries that state as explicit ports. Each `STATE` entry pairs a model input with the output
-that produces its successor, and Nervix carries the tensors from one message of a concrete branch
+that produces its successor, and Nervix carries the tensors from one message of a branch
 to the next. This chapter defines that contract end to end: who owns each piece of the carried
 state, what is durable and what is not, how a published generation becomes a snapshot, a replica
 copy, a handoff transfer and an archive section, which identity fences out every earlier
@@ -54,7 +54,7 @@ codec and every transfer act on those typed values.
 
 ## Branch Ownership
 
-Every concrete branch of an inferencer has its own native ONNX session and, with `STATE`, its own
+Every branch of an inferencer has its own native ONNX session and, with `STATE`, its own
 carried tensors. The branch task owns both and is the only task that changes them. The session
 keeps working memory from one model run to the next only under `WORKING MEMORY RETAINED`; see
 [Working memory](./processors.md#working-memory). Carried state never lives there: it enters a
@@ -67,8 +67,8 @@ admitted job on the node's extension workers, and the job hands it back with the
 no lock guards it. See [Execution](./processors.md#execution) and [Executor Admission And
 Draining](./execution-primitives.md#executor-admission-and-draining).
 
-An unbranched inferencer carries one state sequence, the explicit unbranched instance. A branched
-inferencer carries one per concrete key and has no unbranched instance. The branch belongs to one
+An unparametrized inferencer carries one state sequence, the explicit unparametrized instance. A parametrized
+inferencer carries one per concrete key and has no unparametrized instance. The branch belongs to one
 partition of its parametrization, and the inferencer's unit for that partition owns its tensors.
 When the partition count changes, the partition the new count places a key in claims the key with
 its tensors, as it claims the key's other state, before the key's next record runs; see [Changing
@@ -77,7 +77,7 @@ Runtime](./branch-owned-runtime.md).
 
 The committed schedule gives each unit one owner and zero or more replicas. Only the owner runs the
 branch and publishes its tensors. A replica keeps durable copies of the owner's generations. The
-control plane, the inspection and the logs name a concrete branch by its fingerprint, never by its
+control plane, the inspection and the logs name a branch by its fingerprint, never by its
 field values.
 
 ## What Is Durable
@@ -113,7 +113,7 @@ Each admitted batch runs as follows on the branch task:
 1. `FILTER WHERE` rows are removed and materialized dependencies are resolved before the batch is
    admitted, so a filtered row never reaches the model.
 2. `INPUTS` are evaluated over the batch. A message whose evaluation fails, or whose mapped values
-   do not form the declared tensors, fails alone through each route's `ON MESSAGE ERROR`.
+   do not form the declared tensors, fails alone through each route's error arms.
 3. The model runs one message at a time, in arrival order. Each message's call reads the carried
    tensors as its state inputs. A call is accepted only when every public output and every state
    successor is valid; then all successors advance together and become the state the next message
@@ -160,7 +160,7 @@ after a restart.
 
 ### Eviction And Drop
 
-A branch evicted for its `TTL` or its instance limit discards its tensors and publishes an empty
+A branch evicted for its `TTL` or its branch limit discards its tensors and publishes an empty
 final generation before its replication route retires. A returning key therefore starts from
 `INITIAL`, as a window does, and quiet keys never accumulate state. Dropping the inferencer removes
 its stored snapshots.
@@ -168,7 +168,7 @@ its stored snapshots.
 ## Identity
 
 Every snapshot is stored, served, replicated, transferred, archived and restored under a
-placement: the domain, the inferencer, its scheduled unit, the concrete branch or the unbranched
+placement: the domain, the inferencer, its scheduled unit, the branch or the unparametrized
 instance, and the runtime state `Inferencer { schema, model }`.
 
 - `schema` is the fingerprint of the schemas the inferencer's records are laid out by, as for every
@@ -213,7 +213,7 @@ section, the executor's `snapshot_section_bytes` operation limit of 8 MiB. `CREA
 checks the derived footprint before storing the inferencer, and preparing `INITIAL` checks it again
 before the processor plan is published. The bound derives from that section size; inferencer state
 has no limit or setting of its own. Total memory is the per-branch bytes times the live branches,
-which the branch's `MAX INSTANCES` bounds. See [Capacity Planning](./capacity-planning.md).
+which the parametrizer's `MAX BRANCHES` bounds. See [Capacity Planning](./capacity-planning.md).
 
 ### Publication, Persistence And Replicas
 
@@ -413,7 +413,7 @@ nodes with interleaved records of two branches, and through checks over the prod
 | Guarantee | Evidence |
 | --- | --- |
 | One implementation, arrival order and branch isolation | `inferencer_admission.feature` "Routes with different FLUSH policies receive the result of one model run"; `inferencer_state.feature` "Stateful inference carries one ordered sum per branch across independent routes" |
-| A failed message changes nothing | `inferencer_state.feature` "A model refusal preserves the preceding state and routes the original input" and "Unbranched inference skips filtered and failed inputs without advancing its constant initial state"; `inferencer_admission.feature` "A row the model refuses fails alone while the rows around it are delivered"; the owner test `messages_that_fail_because_their_jobs_outputs_cannot_be_joined_leave_the_carried_state`, for a batch that runs as several jobs whose outputs cannot be joined |
+| A failed message changes nothing | `inferencer_state.feature` "A model refusal preserves the preceding state and routes the original input" and "Unparametrized inference skips filtered and failed inputs without advancing its constant initial state"; `inferencer_admission.feature` "A row the model refuses fails alone while the rows around it are delivered"; the owner test `messages_that_fail_because_their_jobs_outputs_cannot_be_joined_leave_the_carried_state`, for a batch that runs as several jobs whose outputs cannot be joined |
 | Restart and graceful stop | `inferencer_state.feature` "Stateful inferencer snapshots preserve interleaved branch sums across a cluster restart"; `inferencer_state_lifecycle.feature` "Stateful inference resumes both interleaved branch sums after STOP and START"; `inferencer_state_handoff.feature` "A graceful cluster stop writes the final inference generation of both branches" |
 | No state across identities | `inferencer_state_lifecycle.feature` "Recreating an inferencer starts both branch sums from INITIAL", "TTL eviction starts returning inferencer branches from INITIAL" and "Capacity eviction cannot restore a previous inferencer lifetime after restart"; `inferencer_state_rebinding.feature` "Rebinding resets both branches while uploads, unchanged versions and refused models preserve them" |
 | Planned handoff | `inferencer_state_handoff.feature` "Relocating a stateful inferencer moves both branch sums exactly", "A drained owner hands both inferencer branch sums to its successor" and "An entity-paused alteration upstream of a stateful inferencer keeps both branch sums"; the Shuttle check `shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_freeze`; the owner tests `a_handoff_carries_an_inferencer_publication_newer_than_its_stored_snapshot` and `a_handoff_without_a_routed_inferencer_state_carries_the_stored_snapshot` |

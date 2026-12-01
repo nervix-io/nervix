@@ -15,13 +15,13 @@
 
 use ahash::HashMap;
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::{AckMode, ErrorPolicies, ModelKind, ModelName, NodeRef};
+use nervix_models::{AckMode, GeneralErrorPolicy, ModelKind, ModelName, NodeRef};
 use nervix_primitives::{sync::StdArc, thread};
 
 use super::*;
 use crate::registry::{
-    BranchedProcessorNodeSpec, BranchedProcessorOperationSpec, BranchedProcessorOutputsSpec,
-    BranchedProcessorSpec,
+    ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
+    ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
 };
 
 const MODEL_THREAD_JOINS: &str =
@@ -39,24 +39,24 @@ where
 
 fn plan(processor: &str, input: &str) -> StdArc<PublishedProcessorPlan> {
     StdArc::new(PublishedProcessorPlan {
-        source: Arc::new(BranchedProcessorNodeSpec {
-            spec: BranchedProcessorSpec {
+        source: Arc::new(ParametrizedProcessorNodeSpec {
+            spec: ParametrizedProcessorSpec {
                 kind: ModelKind::Junction,
                 processor: named(processor),
                 input_relays: vec![named(input)],
                 input_collect_policies: HashMap::default(),
                 mode: AckMode::Attached,
-                error_policies: ErrorPolicies::handled_by_log(),
+                general_error_policy: GeneralErrorPolicy::Log,
                 from_where: HashMap::default(),
                 filter_where: None,
                 materialized_state: Vec::new(),
-                operation: BranchedProcessorOperationSpec::Junction {
-                    output_routes: BranchedProcessorOutputsSpec { routes: Vec::new() },
+                operation: ParametrizedProcessorOperationSpec::Junction {
+                    output_routes: ParametrizedProcessorOutputsSpec { routes: Vec::new() },
                 },
             },
             parametrizer: None,
             branch_ttl: None,
-            branch_max_instances: None,
+            branch_max_branches: None,
             binding: Default::default(),
         }),
         unit_revision: ProcessorUnitRevision::Stateless,

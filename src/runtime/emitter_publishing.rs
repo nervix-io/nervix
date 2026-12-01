@@ -23,7 +23,7 @@ use nervix_connector::{
     EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, RejectedEmitterMember,
     physical_time::PhysicalDeadline,
 };
-use nervix_models::ConnectorOutcome;
+use nervix_models::{ConnectorOutcome, ExternalErrorCode};
 
 use super::{
     emitter_buffer::GiveUpClock, emitter_retry::EmitterGiveUp,
@@ -353,6 +353,8 @@ pub(super) struct OpenEmitterConnector {
 
 struct EmitterResumeFailure {
     reason: String,
+    /// The outside system's own code, when the connector attached one to the failure.
+    external_code: Option<ExternalErrorCode>,
     retry_kind: EmitterRetryKind,
     wait: Duration,
 }
@@ -361,6 +363,7 @@ impl EmitterResumeFailure {
     fn from_report(error: &Report<EmitterRuntimeError>) -> Self {
         Self {
             reason: emitter_error_message(error),
+            external_code: super::emitter_retry::emitter_external_code(error),
             retry_kind: EmitterRetryKind::publish(error),
             wait: super::emitter_retry::emitter_resume_wait(error),
         }
@@ -629,6 +632,18 @@ impl EmitterConnectorState {
                 .as_ref()
                 .map(|failure| failure.reason.as_str()),
             Self::Unavailable { reason, .. } => Some(reason.as_str()),
+        }
+    }
+
+    /// The outside system's own code for what keeps the connector from publishing, where it gave
+    /// one.
+    pub(super) fn unavailable_code(&self) -> Option<ExternalErrorCode> {
+        match self {
+            Self::Open(open) => open
+                .resume_failure
+                .as_ref()
+                .and_then(|failure| failure.external_code.clone()),
+            Self::Unavailable { .. } => None,
         }
     }
 
@@ -1575,8 +1590,8 @@ pub(super) async fn finish_rejected_records(
                 ))
             })?;
         let newly_rejected = batch
-            .mark_rejected_after_delivery(
-                row_index,
+            .mark_rejected_after_delivery(row_index, async {
+                // The arms resolve the row however they end, so every outcome rejects it here.
                 context
                     .runtime
                     .handle_structured_message_error(MessageErrorHandling {
@@ -1584,16 +1599,16 @@ pub(super) async fn finish_rejected_records(
                         domain: &context.domain,
                         node_kind: ModelKind::Emitter,
                         node: &ModelName::from(&context.emitter),
-                        source_route: None,
-                        policy: &context.error_policies.message,
+                        arms: Some(ErrorArmsSite::Emitter),
                         message: RelayMessage { key, record, acks },
                         error,
                         partial_output,
                         materialized_state,
                         ingest_metadata: None,
                         execution_now,
-                    }),
-            )
+                    })
+                    .await;
+            })
             .await?;
         if newly_rejected {
             outcomes.reject(class);
@@ -1717,8 +1732,6 @@ mod tests {
         let projection = super::super::emitter_values::MappedValuesProjection::compile(
             super::super::emitter_values::MappedValuesProjectionInit {
                 vm_settings: nervix_vm::VmSettings::default(),
-                label: "ClickHouse",
-                namespace: "clickhouse",
                 emitter: &emitter,
                 mapping: &mapping,
                 input_schema: crate::runtime::test_fixtures::input_schema().arrow_schema(),

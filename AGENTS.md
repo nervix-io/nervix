@@ -664,7 +664,7 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 ### Graphs without loops
 
 - A domain's graph has no loops: data never comes back to a relay it already passed, whether it
-  travels along a route, an `ON MESSAGE ERROR SEND TO` route or an `ON CORRELATION TIMEOUT SEND
+  travels along a route, the `SEND TO` of an error arm or an `ON CORRELATION TIMEOUT SEND
   TO` action, or reaches a node as a relay's materialized state. The registry refuses a change that
   would close one before any of it applies, and names the loop.
 - Every order that follows the data may rely on it, such as the order in which a change stops the
@@ -732,9 +732,9 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 - Sensitivity may be promoted but never downgraded implicitly. External emission of a sensitive
   value requires explicit leakage, including codec payloads, direct `VALUES`, inherited fields and
   written headers.
-- Multiple ordinary inputs to one processor reference the same declared schema Model, and they share
-  the exact parametrizer or are all unbranched. Correlators apply the same rule independently to the
-  left and right sides.
+- Multiple ordinary inputs to one processor reference the same declared schema Model, and they
+  share the exact parametrizer or are all unparametrized. Correlators apply the same rule
+  independently to the left and right sides.
 
 ### Wire schemas
 
@@ -782,11 +782,11 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 
 ### Branches
 
-- Unbranched execution is an absent branch key; a concrete branch key is non-empty and typed. Never
-  encode unbranched execution with an empty string, empty map, zero-field schema, synthetic root
-  branch or reserved user identifier.
+- Unparametrized execution has no branch key. A branch key is non-empty and typed. Never encode
+  unparametrized execution with an empty string, empty map, zero-field schema, synthetic root branch
+  or reserved user identifier.
 - Ingestors construct outgoing branches route by route.
-- Reingestors are branch-boundary nodes. Each route becomes unbranched or constructs a key for a
+- Reingestors are branch-boundary nodes. Each route becomes unparametrized or constructs a key for a
   named parametrization distinct from every input relay's. Equal key schemas or values still
   require the route to evaluate the destination's key assignments.
 - Junctions, deduplicators, reorderers, window processors, inferencers, WASM processors, correlators
@@ -796,10 +796,10 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   ordering-group expressions may read each source branch's typed fields before that boundary;
   every input retains its own branch schema and partition count through evaluation and publication.
 - Normal processors never subscribe to a mixed logical relay, combine branch keys, share mutable
-  processing state across branches, or publish through a fallback that bypasses concrete branch
+  processing state across branches, or publish through a fallback that bypasses branch
   routing.
 - Error routes preserve the branch in which the failed operation executed, and their target relay
-  has the same exact parametrizer; ingestor errors are unbranched.
+  has the same exact parametrizer; ingestor errors are unparametrized.
 
 ### A branch owns its runtime
 
@@ -842,7 +842,7 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
 
 ### Flush and route errors
 
-- `FLUSH` and `ON MESSAGE ERROR` are route-local contracts; a general or global error policy is
+- `FLUSH` and error arms are route-local contracts; a general or global error policy is
   node-wide.
 - Every flush-based route requires either `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or
   `FLUSH IMMEDIATE`; hidden defaults and optional fallback cadences are forbidden. Emitters always
@@ -856,10 +856,18 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   anywhere in the domain, an entity gate, a drain, a stop or a backup. On an overloaded machine it
   may leave slightly after the bound. Early delivery is perfectly fine and correct behavior, never
   a defect to repair or report, and sending early or late never by itself loses or repeats a row.
-- Message errors are structured and carry a stable reference, code, operation, affected fields,
-  timestamp and non-sensitive message. Error handlers may inspect the original eligible input, the
-  exact captured materialized-state snapshot and an all-optional `partial_output` view.
-- Error handling never recursively invokes the same policy when constructing the error record fails.
+- Message errors are structured and carry a stable reference, class, operation, affected fields,
+  timestamp and non-sensitive message. Error arms may inspect the original eligible input, the exact
+  captured materialized-state snapshot and an all-optional `partial_output` view.
+- A route, or an emitter, which has none, handles the errors of its rows with the ordered `ON
+  <class> ERROR [WHERE …]` arms it writes, and nothing else handles one: the first arm whose class
+  covers the error and whose condition holds runs, an arm no error can reach is refused before the
+  commit, and a row no arm handles is reported and not acknowledged. `LOG`, an unhandled error and a
+  failed arm report; `RETHROW` writes no event and no warning, since rethrowing can be the ordinary
+  way to handle data on the hot path. [Message errors](docs/src/processors.md#message-errors) owns
+  the outcomes.
+- Error handling never recurses: an arm that fails is reported, its row is not acknowledged, and no
+  arm is offered that failure.
 
 ### Connector envelopes and subscriptions
 
@@ -927,7 +935,7 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
 - In async code, a loop whose body performs async work calls
   `nervix_primitives::task::consume_budget().await` once per iteration, near the top of the body.
 - State that changes for every record, row, batch, remote frame or acknowledgement has exactly one
-  mutable owner: a task, a concrete branch, a delivery channel or an ingestor attempt. The owner keeps
+  mutable owner: a task, a branch, a delivery channel or an ingestor attempt. The owner keeps
   it in ordinary collections and uses their `entry` API freely; exclusive ownership does not pin the
   task to an operating-system thread. Other tasks observe it only through an immutable value the
   owner publishes when it changes, never through the owner's collection.
@@ -1325,7 +1333,7 @@ at `tests/`, depends on `httparse`.
   the exact error type or return contract, naming the actual behavior and never inherited from an
   enclosing callable, module or package; no numeric allowance replaces it ([Errors And
   Diagnostics](docs/src/errors-and-diagnostics.md)).
-- Text naming a concrete branch uses the runtime's `BranchScope`, the key's fingerprint, never its
+- Text naming a branch uses the runtime's `BranchScope`, the key's fingerprint, never its
   field values. Parse errors report precise expected and found tokens with renderable source spans,
   and messages prefer semantic labels to generic ones.
 

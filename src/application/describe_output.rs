@@ -26,15 +26,15 @@ use nervix_interconnect::{
     IngestorDescribeEnvelope, LookupDescribeEnvelope, TransportPositionEnvelope,
 };
 use nervix_models::{
-    BranchSelection, CanonicalPlexusError, ClusterNodeName, CreateCorrelator, CreateDeduplicator,
-    CreateEmitter, CreateEndpoint, CreateIngestor, CreateJunction, CreateReingestor,
-    CreateReorderer, CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, FieldPath,
+    CanonicalPlexusError, ClusterNodeName, CreateCorrelator, CreateDeduplicator, CreateEmitter,
+    CreateEndpoint, CreateIngestor, CreateJunction, CreateReingestor, CreateReorderer,
+    CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, ErrorArms, FieldPath,
     HeaderModel, IcebergTableEmitter, IngestTimestampSource, IngestorEntity, IngestorInput,
-    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName, NodeRef,
-    NodeUnitRef, PlacementName, PlacementPolicy, ProcessorInputs, ProcessorOutputs,
-    RequestedResourceVersion, ResourceDescription, ResourceEntryContent, ResourceManifestEntry,
-    ResourceUsage, ResourceVersionEntries, ScheduledNode, Unit, UnitKind, WasmUnitStateInspection,
-    expression_to_plexus,
+    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName,
+    NodeParametrization, NodeRef, NodeUnitRef, PlacementName, PlacementPolicy, ProcessorInputs,
+    ProcessorOutputs, RequestedResourceVersion, ResourceDescription, ResourceEntryContent,
+    ResourceManifestEntry, ResourceUsage, ResourceVersionEntries, ScheduledNode, Unit, UnitKind,
+    WasmUnitStateInspection, expression_to_plexus,
 };
 use nervix_vm::window::{WindowAggregateDemand, WindowAggregateProgram, WindowArguments};
 use sorted_vec::SortedSet;
@@ -378,23 +378,12 @@ pub(in crate::application) fn format_ingestor_describe_output(
     lines.extend(ingestor.input.entity_presentation().describe_lines()?);
     lines.push("batch: none".to_owned());
     let mut flush = Vec::new();
-    let mut errors = vec![
-        ingestor
-            .general_error_policy
-            .to_canonical_plexus()
-            .to_owned(),
-    ];
     for output in ingestor.output_routes.outputs() {
         let policy = match &output.flush_policy {
             Some(policy) => policy.to_canonical_plexus(),
             None => "none".to_owned(),
         };
         flush.push(format!("{}={policy}", output.relay));
-        errors.push(format!(
-            "{}={}",
-            output.relay,
-            output.message_error_policy.to_canonical_plexus()?
-        ));
     }
     lines.push(format!(
         "flush: {}",
@@ -404,7 +393,10 @@ pub(in crate::application) fn format_ingestor_describe_output(
             flush.join("; ")
         }
     ));
-    lines.push(format!("errors: {}", errors.join("; ")));
+    lines.push(format!(
+        "errors: {}",
+        ingestor.general_error_policy.to_canonical_plexus()
+    ));
     lines.push(format!(
         "streams: {}",
         ingestor
@@ -499,7 +491,7 @@ pub(in crate::application) fn format_ingestor_describe_output(
     if let IngestorInput::Client(_) = &ingestor.input {
         lines.extend(format_client_producer_lines(summary));
     }
-    lines.extend(format_processor_output_lines(&ingestor.output_routes));
+    lines.extend(format_processor_output_lines(&ingestor.output_routes)?);
     let memory_backpressure_state = if summary.memory_backpressure_paused {
         "active"
     } else {
@@ -665,17 +657,21 @@ fn format_client_producer_lines(summary: &RuntimeIngestorDescribe) -> Vec<String
     ]
 }
 
-fn format_branch_selection(branched_by: &BranchSelection) -> &str {
-    match branched_by.parametrizer() {
+fn format_node_parametrization(parametrized_by: &NodeParametrization) -> &str {
+    match parametrized_by.parametrizer() {
         Some(name) => name.as_str(),
-        None => "UNBRANCHED",
+        None => "UNPARAMETRIZED",
     }
 }
 
-fn format_output_branch(branch: Option<&nervix_models::OutputBranch>) -> &str {
-    match branch {
-        Some(nervix_models::OutputBranch::BranchedBy { parametrizer, .. }) => parametrizer.as_str(),
-        Some(nervix_models::OutputBranch::Unbranched) => "UNBRANCHED",
+fn format_route_parametrization(
+    parametrization: Option<&nervix_models::RouteParametrization>,
+) -> &str {
+    match parametrization {
+        Some(nervix_models::RouteParametrization::ParametrizedBy { parametrizer, .. }) => {
+            parametrizer.as_str()
+        }
+        Some(nervix_models::RouteParametrization::Unparametrized) => "UNPARAMETRIZED",
         None => "NODE-WIDE",
     }
 }
@@ -694,7 +690,7 @@ pub(in crate::application) fn append_metrics_lines(
 
 pub(in crate::application) fn format_relay_describe_output(
     relay: &nervix_models::CreateRelay,
-    branching: &nervix_models::ResolvedBranching,
+    parametrization: &nervix_models::ResolvedParametrization,
     scheduled_node: Option<&ScheduledNode>,
 ) -> String {
     let mut lines = vec![
@@ -704,21 +700,21 @@ pub(in crate::application) fn format_relay_describe_output(
     lines.extend(format_schedule_placement_lines(scheduled_node));
     lines.extend([
         format!("schema: {}", relay.schema.as_str()),
-        format!("branched by: {}", {
-            if let Some(branch) = relay.branching.parametrizer() {
+        format!("parametrized by: {}", {
+            if let Some(branch) = relay.parametrization.parametrizer() {
                 branch.as_str()
-            } else if relay.branching.is_unbranched() {
-                "UNBRANCHED"
+            } else if relay.parametrization.is_unparametrized() {
+                "UNPARAMETRIZED"
             } else {
                 "-"
             }
         }),
         format!(
             "branch fields: {}",
-            if branching.is_unbranched() {
+            if parametrization.is_unparametrized() {
                 "-".to_string()
             } else {
-                branching
+                parametrization
                     .field_names()
                     .map(|name| name.as_str())
                     .collect::<Vec<_>>()
@@ -735,7 +731,7 @@ pub(in crate::application) fn format_relay_describe_output(
             }
         ),
     ]);
-    if !branching.is_unbranched() {
+    if !parametrization.is_unparametrized() {
         lines.push("branch-local describe: use WHERE bindings".to_string());
     }
     append_entity_label_lines(&mut lines, &relay.labels);
@@ -799,7 +795,41 @@ fn format_partition_placement_lines(scheduled_node: &ScheduledNode) -> Vec<Strin
     lines
 }
 
-fn format_processor_output_lines(outputs: &ProcessorOutputs) -> Vec<String> {
+/// One line per error arm with its number, after `owner`, or one line that says there is none.
+pub(in crate::application) fn format_error_arm_lines(
+    owner: &str,
+    arms: &ErrorArms,
+) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
+    if arms.is_empty() {
+        return Ok(vec![format!("{owner}error arms: none")]);
+    }
+    let mut lines = Vec::with_capacity(arms.len());
+    for (position, arm) in arms.numbered() {
+        lines.push(format!(
+            "{owner}error arm {position}: {}",
+            arm.to_canonical_plexus()?
+        ));
+    }
+    Ok(lines)
+}
+
+/// The error arms of every route, after the route's number.
+pub(in crate::application) fn format_route_error_arm_lines(
+    outputs: &ProcessorOutputs,
+) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
+    let mut lines = Vec::new();
+    for (index, output) in outputs.outputs().enumerate() {
+        lines.extend(format_error_arm_lines(
+            &format!("output {index} "),
+            &output.error_arms,
+        )?);
+    }
+    Ok(lines)
+}
+
+fn format_processor_output_lines(
+    outputs: &ProcessorOutputs,
+) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
     let mut lines = Vec::new();
     let output_count = outputs.outputs().count();
     lines.push(format!("outputs: {output_count}"));
@@ -814,18 +844,22 @@ fn format_processor_output_lines(outputs: &ProcessorOutputs) -> Vec<String> {
             None => "none".to_string(),
         };
         lines.push(format!(
-            "output {index}: into={} construction={} branch={} flush={flush}",
+            "output {index}: into={} construction={} parametrized_by={} flush={flush}",
             output.relay.as_str(),
             if !output.construction.is_empty() {
                 "present"
             } else {
                 "none"
             },
-            format_output_branch(output.branch.as_ref())
+            format_route_parametrization(output.parametrization.as_ref())
         ));
+        lines.extend(format_error_arm_lines(
+            &format!("output {index} "),
+            &output.error_arms,
+        )?);
     }
 
-    lines
+    Ok(lines)
 }
 
 fn processor_input_names(inputs: &ProcessorInputs) -> String {
@@ -877,7 +911,7 @@ pub(in crate::application) fn format_deduplicator_describe_output(
     name: impl Into<ModelName>,
     deduplicator: &CreateDeduplicator,
     scheduled_node: Option<&ScheduledNode>,
-) -> String {
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("deduplicator: {}", name.as_str()),
@@ -913,16 +947,16 @@ pub(in crate::application) fn format_deduplicator_describe_output(
         ),
         format!("  max time: {}", deduplicator.max_time),
     ]);
-    lines.extend(format_processor_output_lines(&deduplicator.output_routes));
+    lines.extend(format_processor_output_lines(&deduplicator.output_routes)?);
     append_entity_label_lines(&mut lines, &deduplicator.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 pub(in crate::application) fn format_junction_describe_output(
     name: impl Into<ModelName>,
     junction: &CreateJunction,
     scheduled_node: Option<&ScheduledNode>,
-) -> String {
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("junction: {}", name.as_str()),
@@ -931,7 +965,10 @@ pub(in crate::application) fn format_junction_describe_output(
     lines.extend(format_schedule_placement_lines(scheduled_node));
     lines.extend([
         format!("from: {}", processor_input_names(&junction.from)),
-        format!("branch: {}", format_branch_selection(&junction.branched_by)),
+        format!(
+            "parametrized by: {}",
+            format_node_parametrization(&junction.parametrized_by)
+        ),
         format!("mode: {}", junction.mode.as_ref()),
         format!(
             "filter-where: {}",
@@ -943,16 +980,16 @@ pub(in crate::application) fn format_junction_describe_output(
         ),
         "branch-local: true".to_string(),
     ]);
-    lines.extend(format_processor_output_lines(&junction.output_routes));
+    lines.extend(format_processor_output_lines(&junction.output_routes)?);
     append_entity_label_lines(&mut lines, &junction.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 pub(in crate::application) fn format_reingestor_describe_output(
     name: impl Into<ModelName>,
     reingestor: &CreateReingestor,
     scheduled_node: Option<&ScheduledNode>,
-) -> String {
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("reingestor: {}", name.as_str()),
@@ -971,16 +1008,16 @@ pub(in crate::application) fn format_reingestor_describe_output(
             }
         ),
     ]);
-    lines.extend(format_processor_output_lines(&reingestor.output_routes));
+    lines.extend(format_processor_output_lines(&reingestor.output_routes)?);
     append_entity_label_lines(&mut lines, &reingestor.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 pub(in crate::application) fn format_correlator_describe_output(
     name: impl Into<ModelName>,
     correlator: &CreateCorrelator,
     scheduled_node: Option<&ScheduledNode>,
-) -> String {
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("correlator: {}", name.as_str()),
@@ -991,8 +1028,8 @@ pub(in crate::application) fn format_correlator_describe_output(
         format!("left: {}", processor_input_names(&correlator.left)),
         format!("right: {}", processor_input_names(&correlator.right)),
         format!(
-            "branch: {}",
-            format_branch_selection(&correlator.branched_by)
+            "parametrized by: {}",
+            format_node_parametrization(&correlator.parametrized_by)
         ),
         format!("mode: {}", correlator.mode.as_ref()),
         format!("match: {}", correlator.match_policy.as_ref()),
@@ -1024,9 +1061,9 @@ pub(in crate::application) fn format_correlator_describe_output(
         "persistent state: false".to_string(),
         "replicated state: false".to_string(),
     ]);
-    lines.extend(format_processor_output_lines(&correlator.output_routes));
+    lines.extend(format_processor_output_lines(&correlator.output_routes)?);
     append_entity_label_lines(&mut lines, &correlator.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 fn format_correlation_timeout_action(action: &nervix_models::CorrelationTimeoutAction) -> String {
@@ -1042,7 +1079,7 @@ pub(in crate::application) fn format_reorderer_describe_output(
     name: impl Into<ModelName>,
     reorderer: &CreateReorderer,
     scheduled_node: Option<&ScheduledNode>,
-) -> String {
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("reorderer: {}", name.as_str()),
@@ -1068,9 +1105,9 @@ pub(in crate::application) fn format_reorderer_describe_output(
         "persistent state: false".to_string(),
         "replicated state: false".to_string(),
     ]);
-    lines.extend(format_processor_output_lines(&reorderer.output_routes));
+    lines.extend(format_processor_output_lines(&reorderer.output_routes)?);
     append_entity_label_lines(&mut lines, &reorderer.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 /// Whether an emitter instance's task runs on the node it is scheduled on.
@@ -1165,9 +1202,10 @@ pub(in crate::application) fn format_emitter_describe_output(
         "flush: {}",
         emitter.flush_policy.to_canonical_plexus()
     ));
+    lines.extend(format_error_arm_lines("", &emitter.error_arms)?);
     lines.push(format!(
         "errors: {}",
-        emitter.error_policies.to_canonical_plexus()?
+        emitter.general_error_policy.to_canonical_plexus()
     ));
     lines.extend([
         format!(
@@ -1267,7 +1305,7 @@ pub(in crate::application) fn format_window_processor_describe_output(
     processor: &CreateWindowProcessor,
     aggregate: &WindowAggregateProgram,
     scheduled_node: Option<&ScheduledNode>,
-) -> String {
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("window processor: {}", name.as_str()),
@@ -1290,13 +1328,13 @@ pub(in crate::application) fn format_window_processor_describe_output(
         "branch-local: true".to_string(),
         format!("aggregate structures: {}", aggregate.demands().len()),
     ]);
-    lines.extend(format_processor_output_lines(&processor.output_routes));
+    lines.extend(format_processor_output_lines(&processor.output_routes)?);
     let references = aggregate.demand_reference_counts();
     for demand in aggregate.demands() {
         lines.extend(format_window_aggregate_demand(demand, &references));
     }
     append_entity_label_lines(&mut lines, &processor.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 pub(in crate::application) fn format_wasm_processor_describe_output(
@@ -1304,7 +1342,7 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
     processor: &nervix_models::CreateWasmProcessor,
     scheduled_node: Option<&ScheduledNode>,
     summaries: &[(Unit, WasmUnitStateInspection)],
-) -> String {
+) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
         format!("wasm processor: {}", name.as_str()),
@@ -1341,7 +1379,7 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
         "persistent state: true".to_string(),
         "replicated state: true".to_string(),
     ]);
-    lines.extend(format_processor_output_lines(&processor.output_routes));
+    lines.extend(format_processor_output_lines(&processor.output_routes)?);
     // The summary of each unit's lifetimes and counts; `SHOW WASM PROCESSOR ... STATE` pages the
     // branch entries behind them.
     for (unit, summary) in summaries {
@@ -1351,7 +1389,7 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
         lines.extend(nervix_client_wire::wasm_unit_summary_lines(summary));
     }
     append_entity_label_lines(&mut lines, &processor.labels);
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 /// The text `DESCRIBE RESOURCE <name>` prints for `description`.
@@ -1771,6 +1809,7 @@ mod tests {
         let correlator =
             format_correlator_describe_output(name, &arbitrary.create_correlator(), None);
         for description in [reorderer, correlator] {
+            let description = description.assured("a generated model renders as canonical Plexus");
             assert!(
                 description.contains(
                     "branch-local: true\npersistent state: false\nreplicated state: false\n"

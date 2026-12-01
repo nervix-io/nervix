@@ -14,9 +14,9 @@ use std::{
 
 use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
 use nervix_models::{
-    AckMode, BranchKeyFingerprint, BranchSelection, ClusterNodeIdentity, ClusterNodeIncarnation,
-    ClusterNodeName, CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainSchedule,
-    DomainStartPoint, DomainState, DomainStatus, GeneralErrorPolicy, Model, ProcessorInputs,
+    AckMode, BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
+    CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainSchedule, DomainStartPoint,
+    DomainState, DomainStatus, GeneralErrorPolicy, Model, NodeParametrization, ProcessorInputs,
     ProcessorOutputs, RelayName, ResourceName, ResourceNodeState, ResourceNodeStatus,
     ResourceReplicaKey, ScheduledNode, SchemaFingerprint, WasmProcessorLimits, WasmProcessorName,
     WasmStateGeneration,
@@ -511,7 +511,7 @@ async fn node_admission_fence_recovers_after_reopen() -> TestResult {
 }
 
 /// A WASM processor's guest-state generations are committed control-plane state. The transitions a
-/// domain mutation publishes, for one concrete branch and then for every branch, are exactly what the
+/// domain mutation publishes, for one branch and then for every branch, are exactly what the
 /// store recovers after a restart, and a publication that does not hold the domain mutation lease
 /// changes neither the stored generations nor anything else.
 #[nervix_primitives::test]
@@ -525,7 +525,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
             name: WasmProcessorName::parse("guest")?,
             from: ProcessorInputs::single(RelayName::parse("input")?),
             output_routes: ProcessorOutputs::single(RelayName::parse("output")?),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             resource: ResourceName::parse("guest_bundle")?,
             resource_version: 1,
             file: "processors/guest.wasm".to_string(),

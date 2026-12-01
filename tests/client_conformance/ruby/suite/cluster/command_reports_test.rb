@@ -78,15 +78,15 @@ module RubySuite
       [
         "CREATE SCHEMA reading_#{window} ( id U32 );",
         "CREATE SCHEMA summary_#{window} ( samples I64 );",
-        "CREATE RELAY readings_#{window} SCHEMA reading_#{window} UNBRANCHED;",
-        "CREATE RELAY #{summaries} SCHEMA summary_#{window} UNBRANCHED;",
+        "CREATE RELAY readings_#{window} SCHEMA reading_#{window} UNPARAMETRIZED;",
+        "CREATE RELAY #{summaries} SCHEMA summary_#{window} UNPARAMETRIZED;",
         "CREATE CLIENT PRODUCER INGESTOR readings_in_#{window} FROM SCHEMA reading_#{window} " \
         'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND ' \
-        "TIMESTAMP NOW TO readings_#{window} INHERIT ALL UNBRANCHED " \
-        'FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;',
+        "TIMESTAMP NOW TO readings_#{window} INHERIT ALL UNPARAMETRIZED " \
+        'FLUSH IMMEDIATE ON GENERAL ERROR LOG;',
         "CREATE WINDOW PROCESSOR #{window} FROM readings_#{window} " \
-        'WIDTH 100 MESSAGES STEP 100 MESSAGES UNBRANCHED ' \
-        "TO #{summaries} SET samples = COUNT(input.id) ON MESSAGE ERROR LOG;"
+        'WIDTH 100 MESSAGES STEP 100 MESSAGES UNPARAMETRIZED ' \
+        "TO #{summaries} SET samples = COUNT(input.id);"
       ].each { |statement| completed(statement, owner) }
       fields = NX::Fields.new
       fields.add('id', NX::FieldType::U32)
@@ -97,7 +97,7 @@ module RubySuite
         builder.fixed(0, 0, [1, 2].pack('L2'))
         writing.submit(builder.finish, cancel: RubySuite.deadline)
         RubySuite.wait_until('the window did not retain both rows') do
-          state = execute("SHOW WINDOW PROCESSOR #{window} STATE FOR UNBRANCHED FORMAT JSON;", owner)
+          state = execute("SHOW WINDOW PROCESSOR #{window} STATE FOR UNPARAMETRIZED FORMAT JSON;", owner)
           counts = state.state_inspection&.counts
           !counts.nil? && counts.rows == 2
         end

@@ -7,7 +7,7 @@ Feature: MongoDB collection declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (value I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'mongodb://127.0.0.1:27017/events'
       };
@@ -18,7 +18,7 @@ Feature: MongoDB collection declarations
       CREATE MONGODB COLLECTION EMITTER output FROM events
         TO mongo_client COLLECTION 'events' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'bad{{nul}}key' = input.value } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -32,14 +32,14 @@ Feature: MongoDB collection declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (value I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'mongodb://127.0.0.1:27017/events'
       };
       CREATE MONGODB COLLECTION EMITTER output FROM events
         TO mongo_client COLLECTION 'events' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'good.key' = input.value } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     And a NUL character placeholder "nul" is prepared
     When these Plexus commands fail with "NUL"
@@ -68,7 +68,7 @@ Feature: MongoDB collection declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (value I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'mongodb://127.0.0.1:27017/events'
       };
@@ -78,7 +78,7 @@ Feature: MongoDB collection declarations
       CREATE MONGODB COLLECTION EMITTER output FROM events
         TO mongo_client COLLECTION 'Orders café 2026' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'value' = input.value } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER output;
       """
     Then the last command output contains
@@ -117,7 +117,7 @@ Feature: MongoDB collection declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (value I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MONGODB CLIENT mongo_client POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'mongodb://127.0.0.1:27017/events'
       };
@@ -127,7 +127,7 @@ Feature: MongoDB collection declarations
       CREATE MONGODB COLLECTION EMITTER output FROM events
         TO mongo_client COLLECTION '<collection>' MODE <mode>
         VALUES { 'value' = input.value <extra_value> } <construction>
-        BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:

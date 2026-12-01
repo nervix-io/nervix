@@ -291,7 +291,7 @@ current connection, retry and deadline limits.
   `Ingestor` for transport metadata and when a TLS connection exposes a verified client subject.
   Check its `Quiesce` section before promising retention and its `Emitter` section before sizing
   the complete codec payload or interpreting a local write as delivery.
-- Every relay declares a schema and explicit branch selection. Its `CAPACITY` is the cluster-wide
+- Every relay declares a schema and explicit parametrization. Its `CAPACITY` is the cluster-wide
   owner-buffer bound, once per partition when its parametrizer declares `PARTITIONS <n>`, not a
   per-branch or per-consumer bound; nonowner producer and remote consumer nodes each have one
   additional fixed dispatch slot. `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` changes the count on a
@@ -303,7 +303,7 @@ current connection, retry and deadline limits.
   count while discovery is pending or choose an external partition with a branch expression.
   On native 64-bit targets, its positive integer range ends at `18446744073709551615`, and stored,
   replicated, and restarted definitions retain the exact accepted capacity.
-- Every ordinary processor input/output uses the same parametrizer, or all are unbranched.
+- Every ordinary processor input/output uses the same parametrizer, or all are unparametrized.
 - Every multi-input emitter relay declares the same payload schema. Its inputs may use different
   parametrizers, but each input retains its own branch through collection and external publish;
   node-wide materialized dependencies and message-error relays match every input branch exactly.
@@ -338,31 +338,30 @@ current connection, retry and deadline limits.
   emitter's codec, and `BATCH MESSAGE` in a batching emitter's protobuf codec. A batching Kafka,
   Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS, Sentry or Syslog emitter publishes each run of
   compatible records from successive Arrow carriers in one flush, one source relay and one exact
-  branch (or unbranched source) as one container (array, TOML `batch` key, XML `batch`
+  branch (or unparametrized source) as one container (array, TOML `batch` key, XML `batch`
   root, protobuf `BATCH MESSAGE`, one syslog frame) or as its codec's `ON EMITTING BATCH` value, so
   consumers must read that container. `MAX SIZE` is the exact encoded payload length, including
   escaping, the container and any transformation expansion; an oversize candidate is halved, and a
-  record that alone exceeds it goes to `ON MESSAGE ERROR` as a `validation` error, so leave headroom
-  for the largest record rather than sizing it to a typical one. A failing `ON EMITTING BATCH`
-  rejects every member of that batch with one shared error reference. A payload whose outcome is
-  unknown is retried with the same bytes and members, so consumers deduplicating a retry see a
+  record that alone exceeds it goes to the emitter's error arms as a `validation` error, so leave
+  headroom for the largest record rather than sizing it to a typical one. A failing `ON EMITTING
+  BATCH` rejects every member of that batch with one shared error reference. A payload whose outcome
+  is unknown is retried with the same bytes and members, so consumers deduplicating a retry see a
   whole repeated batch, never a regrouped one. Keep `MAX SIZE` below the destination's own message
   limit with room for the key, headers or attributes written around the payload: a batch message
   over a limit the client can see (Kafka, MQTT, NATS, Pulsar, SQS) is rejected with every member as
-  a `refused` `publish` error, as is one a Pulsar topic's own `maxMessageSize` refuses under
-  `MODE ACK` and one whose body RabbitMQ refuses as larger than its `max_message_size`. RabbitMQ
-  counts the body alone, so a `MAX SIZE` no larger than `max_message_size` suffices there; see
-  [Emitters](../../../../docs/src/emitters.md#broker-and-message-emitters).
-  A ClickHouse, Postgres, MySQL or MongoDB emitter writes the rows of successive carriers of one
-  relay and branch as inserts or bulk writes of at most `MAX MESSAGES` rows whose measured request —
-  the `JSONEachRow` body, the statement text and bound values, or the member documents — is at most
-  `MAX SIZE`; a row that alone exceeds it follows `ON MESSAGE ERROR` as a `validation` error. MySQL
-  also caps each insert at the rows whose placeholders fit 65,535, and a MongoDB document above
-  16 MiB is rejected before its write; see
-  [Database writes](../../../../docs/src/emitters.md#database-writes).
-  A batching OTEL emitter bounds each export request by the number of successfully mapped source
-  records and the exact uncompressed protobuf size, including resource and scope. An oversized
-  candidate is divided and an oversized singleton follows `ON MESSAGE ERROR`; without the clause,
+  a `refused` `publish` error, as is one a Pulsar topic's own `maxMessageSize` refuses under `MODE
+  ACK` and one whose body RabbitMQ refuses as larger than its `max_message_size`. RabbitMQ counts
+  the body alone, so a `MAX SIZE` no larger than `max_message_size` suffices there; see
+  [Emitters](../../../../docs/src/emitters.md#broker-and-message-emitters). A ClickHouse, Postgres,
+  MySQL or MongoDB emitter writes the rows of successive carriers of one relay and branch as inserts
+  or bulk writes of at most `MAX MESSAGES` rows whose measured request — the `JSONEachRow` body, the
+  statement text and bound values, or the member documents — is at most `MAX SIZE`; a row that alone
+  exceeds it goes to the emitter's error arms as a `validation` error. MySQL also caps each insert
+  at the rows whose placeholders fit 65,535, and a MongoDB document above 16 MiB is rejected before
+  its write; see [Database writes](../../../../docs/src/emitters.md#database-writes). A batching
+  OTEL emitter bounds each export request by the number of successfully mapped source records and
+  the exact uncompressed protobuf size, including resource and scope. An oversized candidate is
+  divided and an oversized singleton goes to the emitter's error arms; without the clause,
   OTEL keeps one export request per pending Arrow batch. Unlike the database emitters, an OTEL
   request never combines records of two Arrow batches, with or without the clause. A receiver's
   HTTP `413` is not retried or divided, so keep `MAX SIZE` within the receiver's limit. With or
@@ -373,7 +372,7 @@ current connection, retry and deadline limits.
   Check SQS `.fifo` queue and group-expression requirements against the
   [SQS emitter contract](../../../../docs/src/emitters.md#sqs), including branch-field scope.
 - Every MongoDB emitter maps integers that fit the BSON signed 64-bit range. A `U64` value above
-  that range is rejected through `ON MESSAGE ERROR` instead of being written or used as an
+  that range is rejected through the emitter's error arms instead of being written or used as an
   `ON CONFLICT` target, so map such a column to `STRING` when the full unsigned range must reach
   the collection.
   BSON `VALUES` keys cannot contain NUL. Mutual TLS uses paired `tls_cert_file` and `tls_key_file`
@@ -402,9 +401,10 @@ current connection, retry and deadline limits.
   in a WASM processor.
 - Every agent-generated UDF includes Roto `test` blocks. Those tests run during `CREATE UDF` and
   must pass before the declaration is persisted.
-- Every flush-based route has a flush policy and every route has a message error policy. Treat
-  `FLUSH EACH` as a branch-local domain-logical duration and `FLUSH IMMEDIATE` as a branch-local
-  physical 100 µs minimum; start either only when its route buffer changes from empty to non-empty.
+- Every flush-based route has a flush policy and every failure the user wants handled has an error
+  arm on its route. Treat `FLUSH EACH` as a branch-local domain-logical duration and `FLUSH
+  IMMEDIATE` as a branch-local physical 100 µs minimum; start either only when its route buffer
+  changes from empty to non-empty.
 - Treat an emitter's `FLUSH EACH` and the Iceberg `COMMIT EACH` as domain-logical, and its publish
   retry backoff, acknowledgement keepalive, emitter acknowledgement timeout, stop and drain deadlines,
   and any server-supplied HTTP `Retry-After` as physical. A failed attempt keeps the pending
@@ -619,24 +619,23 @@ current connection, retry and deadline limits.
   SUSPEND` and nothing else: no external connector client, codec, `DECODE USING`, headers, or `NO ACK`. The
   schema is the exact contract producers declare, including optionality and sensitivity, and a
   paced domain requires its timestamp source. Changing its schema, mode, timestamp, filter, routes
-  other than `FLUSH`, or branch declarations ends attached producers. The Rust client may restore a
+  other than `FLUSH`, or parametrizations ends attached producers. The Rust client may restore a
   producer handle with a fresh attachment after a session gap or relocation only when the domain
   `START` generation and endpoint contract still match; unresolved sent batches remain of unknown
-  outcome. A row that fails on a route follows that route's `ON MESSAGE ERROR` policy, so under
-  `LOG` its whole batch fails processing as `rejected`.
+  outcome. A row that fails on a route is offered to that route's error arms, so when it is rethrown
+  or no arm handles it, its whole batch fails processing as `rejected`.
 - Every client emitter declares `CLIENT CONSUMER EMITTER ... TO SCHEMA <output_schema> MODE ACK SEQUENTIAL|ACK
   PARALLEL MAX <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d>`, a required `BATCH` row and
   byte limit, and an explicit `FLUSH` policy. It constructs exactly that schema as native Arrow;
-  a sensitive input needs explicit leakage, and a row whose encoded IPC cannot fit alone follows
-  `ON MESSAGE ERROR`. Its `ON MESSAGE ERROR SEND TO` route reads each failed row's source record as
-  `input` and the constructed record as the all-optional `partial_output` of the output schema.
-  There is no external client, codec, header operation, or direct `VALUES`
-  body. An attached emitter holds ingestor acknowledgement until the application ACKs; a detached
-  emitter releases it earlier. Consumers compete for output and are volatile across
-  session or owner loss. The Rust client may restore a matching consumer handle with a fresh
-  attachment, but reports the gap before new output and never sends an old delivery reference to
-  the replacement. Applications must handle a repeated delivery identity with a fresh ACK
-  reference and uncertain ACK confirmation.
+  a sensitive input needs explicit leakage, and a row whose encoded IPC cannot fit alone goes to its
+  error arms. They read each failed row's source record as `input` and the constructed record as the
+  all-optional `partial_output` of the output schema. There is no external client, codec, header
+  operation, or direct `VALUES` body. An attached emitter holds ingestor acknowledgement until the
+  application ACKs; a detached emitter releases it earlier. Consumers compete for output and are
+  volatile across session or owner loss. The Rust client may restore a matching consumer handle with
+  a fresh attachment, but reports the gap before new output and never sends an old delivery
+  reference to the replacement. Applications must handle a repeated delivery identity with a fresh
+  ACK reference and uncertain ACK confirmation.
 - HTTP `EVERY`, Prometheus `EVERY`, and generator `EACH` use domain-logical cadence. HTTP and
   generators run once immediately; Prometheus first runs after one interval. Keep later work on
   the original schedule, coalesce missed periods without a catch-up burst, query Prometheus at the
@@ -677,7 +676,7 @@ current connection, retry and deadline limits.
   every delivery report; `CREATE KAFKA CLIENT` refuses `delivery.report.only.error` as Nervix-owned.
 - A `KAFKA TOPIC` emitter's `TIMESTAMP <expression>` is each record's Kafka create time: an exact,
   non-null, non-sensitive `DATETIME`, written as the millisecond that contains it. A time before
-  `1970-01-01T00:00:00.001Z` rejects its record through `ON MESSAGE ERROR`. Read `Emitters` →
+  `1970-01-01T00:00:00.001Z` rejects its record through the emitter's error arms. Read `Emitters` →
   `Kafka`.
 - Every Sentry emitter references a `SENTRY CLIENT` with a project DSN and a positive `timeout_ms`,
   encodes one event JSON object per record, or per batch through `ON EMITTING BATCH`, and has no
@@ -756,7 +755,7 @@ Choose checks relevant to the configured graph:
 - `SHOW CREATE <kind> <name>;` confirms the stored canonical definition.
 - `DESCRIBE RELAY <relay>;` reports the relay owner and optional materialized-state replicas, or
   one owner line per partition of a partitioned relay;
-  `DESCRIBE RELAY <relay> WHERE (...);` is owner-authoritative for concrete branch state and names
+  `DESCRIBE RELAY <relay> WHERE (...);` is owner-authoritative for branch state and names
   the key's partition and its owner.
 - `SHOW RELAY <relay> MATERIALIZED STATE;` inspects materialized data and placement, masking
   `SENSITIVE` payload fields and branch-key fields on both the owner and other nodes.
@@ -779,10 +778,10 @@ Choose checks relevant to the configured graph:
 - The observability server's `/metrics` endpoint reports raw graph-edge counters and histograms,
   including batch-size resolution for tuning collection and flush boundaries. Read `Metrics And
   Observability` for the current histogram buckets. The endpoint also reports
-  `nervix_branch_instances` per domain, parametrizer, and physical node, plus
+  `nervix_branches` per domain, parametrizer, and physical node, plus
   `nervix_branch_evictions_total` split by `reason="lru"` or `reason="ttl"`.
-- A server error, negative acknowledgement or log names a concrete branch as `branch <fingerprint>`
-  or `unbranched`, never by key values. Match the fingerprint to the one
+- A server error, negative acknowledgement or log names a branch as `branch <fingerprint>`
+  or `unparametrized`, never by key values. Match the fingerprint to the one
   `SHOW WASM PROCESSOR <processor> STATE` and `DESCRIBE BACKUP` print, and read key values from a
   subscription, which masks `SENSITIVE` key fields.
 - `DESCRIBE RESOURCE` confirms uploads and reports `latest`, the completed version `VERSION LATEST`

@@ -6,8 +6,8 @@
 //!   filters, ordering groups and HTTP request fields, the host context its connector reports
 //!   through, and the emitter's failure semantics.
 //! - **Depends on.** The emitter's execution and emitter start plans and compiled programs, the relay interaction that
-//!   delivers its input, its buffer, retry schedule and publishing, and the node's metrics, events
-//!   and error policies.
+//!   delivers its input, its buffer, retry schedule and publishing, and the node's metrics, events,
+//!   error arms and general error policy.
 //! - **Must not know.** Which emitter crate the emitter publishes through, how its records are
 //!   encoded or mapped, or how the registry validated it.
 
@@ -80,7 +80,7 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     pub(super) emitter: EmitterName,
     /// The unit of the emitter this task runs: its `Single` unit, or one of its instances.
     pub(super) unit: Unit,
-    pub(super) error_policies: ErrorPolicies,
+    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) udfs: Option<UdfExecutor>,
     /// The bound clock that resolves this emitter's explicit `FLUSH EACH` and `COMMIT EACH`
     /// cadences. Publish attempts, retry backoff, acknowledgement keepalive and stop deadlines
@@ -123,7 +123,9 @@ struct EmitterBatchContext<'a> {
     node: &'a ModelName,
     output_metrics: &'a EmitterOutputMetrics,
     interactions: &'a EmitterInteractionMetrics,
-    error_policies: &'a ErrorPolicies,
+    /// Whether handling an error with the emitter's arms can read the row it names.
+    error_arms_read_rows: bool,
+    general_error_policy: &'a GeneralErrorPolicy,
     source_filters: &'a HashMap<RelayName, CompiledProgramWithMaterializedInterest>,
     filter_map: Option<&'a CompiledEmitterFilterMapProgram>,
     ordering_group: Option<&'a CompiledOrderingGroup>,
@@ -264,8 +266,8 @@ pub(in crate::runtime) enum EmitterRuntimeError {
     PublishStalled,
     #[error("failed to build the publish batch")]
     BuildPublishBatch,
-    /// `publish_failure` is the emitter's description of the publish failure, which its message
-    /// error policy would otherwise have reported for each message of the batch.
+    /// `publish_failure` is the emitter's description of the publish failure, which its error arms
+    /// would otherwise have received for each message of the batch.
     #[error("failed to split a batch whose publish failed ({publish_failure}) into its messages")]
     SplitFailedBatch { publish_failure: String },
     #[error("the source filter of input relay '{relay}' failed")]
@@ -755,7 +757,7 @@ impl EmitterGeneralErrorHandler for EmitterConnectorContext {
         class: MessageErrorClass,
         reason: String,
     ) {
-        match self.error_policies.general {
+        match self.general_error_policy {
             GeneralErrorPolicy::Ignore => acks.acknowledge(),
             GeneralErrorPolicy::Log => {
                 let report = format!(
@@ -1195,7 +1197,7 @@ impl EmitterTask {
         } = build;
         let EmitterTaskDeps {
             input_schema,
-            input_branching,
+            input_parametrization,
             materialized_relay_specs: materialized_stream_specs,
             lookups,
         } = deps;
@@ -1225,7 +1227,7 @@ impl EmitterTask {
             settings: runtime.inner.vm_settings,
             available_materialized_streams: &materialized_stream_specs,
             available_lookups: &lookups,
-            current_branching: &input_branching,
+            current_parametrization: &input_parametrization,
             udfs: udfs.as_ref(),
         };
         let programs = EmitterTaskPrograms::compile(
@@ -1301,11 +1303,12 @@ impl EmitterTask {
             ),
         };
         let task_flush_policy = emitter.flush_policy.clone();
-        let task_error_policies = emitter.error_policies.clone();
+        let error_arms_read_rows = emitter.error_arms_read_rows;
+        let task_general_error_policy = emitter.general_error_policy.clone();
         let task_materialized_state = emitter.materialized_state.clone();
         let retention = EmitterBranchRetention::new(
             &emitter.inputs,
-            runtime.inner.branch_instance_expiration_scan_interval,
+            runtime.inner.branch_expiration_scan_interval,
         );
         let fault_injection = runtime.inner.fault_injection.clone();
         let runtime = runtime.clone();
@@ -1453,7 +1456,7 @@ impl EmitterTask {
                 domain: task_domain.clone(),
                 emitter: task_emitter.clone(),
                 unit,
-                error_policies: task_error_policies.clone(),
+                general_error_policy: task_general_error_policy.clone(),
                 udfs,
                 clock: domain_clock.clone(),
                 remote_ack_timing: runtime.remote_ack_timing().clone(),
@@ -1498,7 +1501,8 @@ impl EmitterTask {
                 node: &task_emitter_node,
                 output_metrics: &task_output_metrics,
                 interactions: &context.interactions,
-                error_policies: &task_error_policies,
+                error_arms_read_rows,
+                general_error_policy: &task_general_error_policy,
                 source_filters: &programs.source_filters,
                 filter_map: programs.filter_map.as_ref(),
                 ordering_group: programs.ordering_group.as_ref(),
@@ -1656,7 +1660,7 @@ impl EmitterTaskLoop<'_> {
                             &self.context.domain,
                             ModelKind::Emitter,
                             &self.context.emitter,
-                            &self.context.error_policies,
+                            &self.context.general_error_policy,
                             [&failure.acks],
                             &failure.error,
                         );
@@ -1791,9 +1795,11 @@ impl EmitterTaskLoop<'_> {
                             .retry
                             .include_acks(self.state.connector.pending_acks(&self.state.buffer));
                         // Not reaching the destination fails every batch the emitter holds.
-                        self.state
-                            .give_up
-                            .record_unavailable(&mut self.state.buffer, &reason);
+                        self.state.give_up.record_unavailable(
+                            &mut self.state.buffer,
+                            &reason,
+                            self.state.connector.unavailable_code(),
+                        );
                         self.state
                             .give_up_due_work(self.context, &self.batch_context)
                             .await;
@@ -2049,9 +2055,11 @@ impl EmitterTaskLoop<'_> {
                         if let Some(reason) = self.state.connector.unavailable_reason() {
                             let reason = reason.to_owned();
                             // A reconnect that failed is a failed attempt for every batch held.
-                            self.state
-                                .give_up
-                                .record_unavailable(&mut self.state.buffer, &reason);
+                            self.state.give_up.record_unavailable(
+                                &mut self.state.buffer,
+                                &reason,
+                                self.state.connector.unavailable_code(),
+                            );
                             self.state
                                 .give_up_due_work(self.context, &self.batch_context)
                                 .await;
@@ -2182,9 +2190,11 @@ impl EmitterTaskLoop<'_> {
                         // has failed its first attempt. One that only waits for a retry already
                         // scheduled has not been attempted yet.
                         if let Some(reason) = unavailable.as_deref() {
-                            self.state
-                                .give_up
-                                .record_unavailable(&mut self.state.buffer, reason);
+                            self.state.give_up.record_unavailable(
+                                &mut self.state.buffer,
+                                reason,
+                                self.state.connector.unavailable_code(),
+                            );
                         }
                         if !self.state.retry.is_active() {
                             self.state.retry.defer(
@@ -2328,7 +2338,7 @@ impl EmitterBatchContext<'_> {
             self.runtime.handle_general_error_for_staged_acks(
                 self.domain,
                 &NodeRef::new(ModelKind::Emitter, self.emitter),
-                self.error_policies,
+                self.general_error_policy,
                 &staged,
                 MessageErrorClass::UNAVAILABLE,
                 &error,
@@ -2347,7 +2357,7 @@ impl EmitterBatchContext<'_> {
         external_code: Option<ExternalErrorCode>,
     ) {
         // The rows an earlier attempt delivered are sent, and this is the last time the emitter
-        // holds them, so they are counted before the rest follow the error policy.
+        // holds them, so they are counted before the rest follow the error arms.
         if let Some(report) = batch.delivered_report() {
             self.observe_sent(&report);
         }
@@ -2409,8 +2419,7 @@ impl EmitterBatchContext<'_> {
                     domain: self.domain,
                     node_kind: ModelKind::Emitter,
                     node: self.node,
-                    source_route: None,
-                    policy: &self.error_policies.message,
+                    arms: Some(ErrorArmsSite::Emitter),
                     message: RelayMessage { record, ..message },
                     error,
                     partial_output,
@@ -2434,7 +2443,7 @@ impl EmitterBatchContext<'_> {
         self.runtime.handle_general_error_for_acks(
             self.domain,
             &NodeRef::new(ModelKind::Emitter, self.emitter),
-            self.error_policies,
+            self.general_error_policy,
             acks,
             class,
             error,
@@ -2447,9 +2456,8 @@ impl EmitterBatchContext<'_> {
             .handle_planned_message_errors(
                 Some(&self.error_routing.load()),
                 self.domain,
-                ModelKind::Emitter,
-                self.emitter,
-                self.error_policies,
+                NodeRef::new(ModelKind::Emitter, self.emitter),
+                Some(ErrorArmsSite::Emitter),
                 errors,
             )
             .await;
@@ -2491,7 +2499,7 @@ impl EmitterBatchContext<'_> {
                     self.domain,
                     ModelKind::Emitter,
                     self.emitter,
-                    self.error_policies,
+                    self.general_error_policy,
                     dependency_error_acks.iter(),
                     &error,
                 );
@@ -2761,14 +2769,11 @@ impl EmitterBatchContext<'_> {
         }
     }
 
-    /// Whether the emitter keeps, with every batch it buffers, what the error route of a row reads
-    /// once the row fails after the emitter's route ran. Only an error route that sends to an error
-    /// relay reads a row; `LOG` and `IGNORE` read the error alone.
+    /// Whether the emitter keeps, with every batch it buffers, what its error arms read of a row
+    /// once the row fails after the emitter's route ran. Only an arm that sends to an error relay,
+    /// or whose condition tests more than the error, reads a row.
     fn keeps_error_route_inputs(&self) -> bool {
-        match self.error_policies.message {
-            MessageErrorPolicy::Dlq { .. } => true,
-            MessageErrorPolicy::Ignore | MessageErrorPolicy::Log => false,
-        }
+        self.error_arms_read_rows
     }
 
     /// `publish_batch` with what the error route of each of its rows reads once the row fails after

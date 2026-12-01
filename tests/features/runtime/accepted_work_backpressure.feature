@@ -14,17 +14,17 @@ Feature: Accepted work waits for internal worker room
       CREATE SCHEMA event ( id STRING, value I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id string, value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY accepted SCHEMA event UNBRANCHED;
-      CREATE RELAY delivered SCHEMA event UNBRANCHED;
+      CREATE RELAY accepted SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY delivered SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge accepted-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO accepted INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR IGNORE;
-      CREATE JUNCTION transform FROM accepted UNBRANCHED
+      CREATE JUNCTION transform FROM accepted UNPARAMETRIZED
         TO delivered SET id = input.id, value = <expression>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION output TO delivered;
       START;
       """
@@ -81,12 +81,12 @@ Feature: Accepted work waits for internal worker room
       CREATE SCHEMA event ( id STRING, value I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id string, value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY delivered SCHEMA event UNBRANCHED;
+      CREATE RELAY delivered SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge remote-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO delivered INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO delivered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR IGNORE;
       START;
       DESCRIBE RELAY delivered;
@@ -133,17 +133,17 @@ Feature: Accepted work waits for internal worker room
       CREATE SCHEMA event ( id STRING, value I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id string, value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY accepted SCHEMA event UNBRANCHED;
-      CREATE RELAY delivered SCHEMA event UNBRANCHED;
+      CREATE RELAY accepted SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY delivered SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge accepted-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO accepted INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR IGNORE;
-      CREATE JUNCTION transform FROM accepted UNBRANCHED
+      CREATE JUNCTION transform FROM accepted UNPARAMETRIZED
         TO delivered SET id = input.id, value = udf::add_one(input.value)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION output TO delivered;
       START;
       """
@@ -187,17 +187,17 @@ Feature: Accepted work waits for internal worker room
       CREATE SCHEMA event ( id STRING, value I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id string, value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY accepted SCHEMA event UNBRANCHED;
-      CREATE RELAY delivered SCHEMA event UNBRANCHED;
+      CREATE RELAY accepted SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY delivered SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge accepted-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO accepted INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR IGNORE;
-      CREATE JUNCTION transform FROM accepted UNBRANCHED
+      CREATE JUNCTION transform FROM accepted UNPARAMETRIZED
         TO delivered SET id = input.id, value = udf::add_one(input.value)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION output TO delivered;
       START;
       """
@@ -238,13 +238,13 @@ Feature: Accepted work waits for internal worker room
       CREATE SCHEMA event ( id STRING, value I64 );
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY accepted SCHEMA event UNBRANCHED;
+      CREATE RELAY accepted SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge request-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress
         MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO accepted INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION output TO accepted;
       START;
@@ -285,33 +285,31 @@ Feature: Accepted work waits for internal worker room
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY accepted SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY unique_events SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY ordered_events SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY left_windows SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY right_windows SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY delivered SCHEMA event BRANCHED BY tenants;
+      CREATE RELAY accepted SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY ordered_events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY left_windows SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY right_windows SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY delivered SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge stateful-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO accepted INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR IGNORE;
+        TO accepted INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR IGNORE;
       CREATE DEDUPLICATOR unique_events FROM accepted DEDUPLICATE ON input.id MAX TIME 5m
-        BRANCHED BY tenants TO unique_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY tenants TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE REORDERER ordered_events FROM unique_events BY input.value MAX TIME 1ms
-        BRANCHED BY tenants TO ordered_events INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY tenants TO ordered_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR windows FROM ordered_events WIDTH 2 MESSAGES STEP 1 MESSAGES
-        BRANCHED BY tenants
+        PARAMETRIZED BY tenants
         TO left_windows SET tenant = LAST(input.tenant), id = LAST(input.id), value = SUM(input.value)
-          ON MESSAGE ERROR LOG
-        TO right_windows SET tenant = LAST(input.tenant), id = LAST(input.id), value = SUM(input.value)
-          ON MESSAGE ERROR LOG;
+        TO right_windows SET tenant = LAST(input.tenant), id = LAST(input.id), value = SUM(input.value);
       CREATE CORRELATOR pairs LEFT FROM left_windows RIGHT FROM right_windows
         CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5m
-        ON CORRELATION TIMEOUT DROP, DROP BRANCHED BY tenants
+        ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY tenants
         TO delivered SET tenant = left.tenant, id = left.id, value = right.value
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION output TO delivered;
       START;
       """
@@ -408,20 +406,20 @@ Feature: Accepted work waits for internal worker room
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY tenants;
-      CREATE RELAY scored SCHEMA scored BRANCHED BY tenants;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY tenants;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY tenants;
       CREATE VHOST edge model-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
-        TO features INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR IGNORE;
+        TO features INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR IGNORE;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS {'features' <tensor_type>[2] = input.vector}
         STATE {'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS}
         OUTPUT SCHEMA {'score' <tensor_type>[1]}
-        BRANCHED BY tenants TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY tenants TO scored SET score = score FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION output TO scored;
       START;
       """
@@ -477,7 +475,7 @@ Feature: Accepted work waits for internal worker room
     And node-3 starts with vm-inline-row-limit = 0
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}

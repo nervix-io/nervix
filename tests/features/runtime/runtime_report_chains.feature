@@ -11,7 +11,7 @@ Feature: Runtime report chains
       CREATE SCHEMA cadence_record ( value I64 );
       CREATE WIRE JSON SCHEMA cadence_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC cadence_codec FROM WIRE SCHEMA cadence_wire TO SCHEMA cadence_record;
-      CREATE RELAY cadence_records SCHEMA cadence_record UNBRANCHED;
+      CREATE RELAY cadence_records SCHEMA cadence_record UNPARAMETRIZED;
       CREATE HTTP CLIENT cadence_http CONFIG {
         'endpoint' = 'http://127.0.0.1:1/events',
         'timeout_ms' = 5000
@@ -22,9 +22,8 @@ Feature: Runtime report chains
         TIMESTAMP NOW
         TO cadence_records
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION cadence_subscription TO cadence_records;
       START AT '2262-04-11T23:00:00Z' TIME RATE 0.000001;

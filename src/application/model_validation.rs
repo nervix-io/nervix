@@ -27,7 +27,7 @@ use nervix_execution::{
 use nervix_models::{
     CreateInferencer, CreateLookup, DomainName, DomainPace, InferencerName,
     InferencerTensorDimension, InferencerTensorSchema, IngestorName, LookupName, Model, ModelKind,
-    ResourceId, ResourceName, UdfName, VhostName, WasmProcessorName,
+    ResourceId, ResourceName, SignalingProtocolName, UdfName, VhostName, WasmProcessorName,
 };
 use ort::{
     session::Session,
@@ -91,6 +91,11 @@ pub(in crate::application) enum ModelBindingValidationError {
     Lookup {
         domain: DomainName,
         node: LookupName,
+    },
+    #[error("invalid SIGNALING PROTOCOL '{node}' in domain '{domain}'")]
+    SignalingProtocol {
+        domain: DomainName,
+        node: SignalingProtocolName,
     },
     #[error("INFERENCER '{node}' binding validation failed in domain '{domain}'")]
     Inferencer {
@@ -382,9 +387,9 @@ impl OnnxTensorMetadata {
 
 impl SessionServiceImpl {
     /// Validates the bindings a planned batch would activate: everything that has to reach outside
-    /// the registry (domain pace, resource storage, ONNX metadata, WASM module compilation) and
-    /// therefore cannot live in `DomainState::build`, which follower synchronization and startup
-    /// replay also run.
+    /// the registry (domain pace, resource storage, protobuf descriptors, ONNX metadata, WASM module
+    /// compilation) and therefore cannot live in `DomainState::build`, which follower
+    /// synchronization and startup replay also run.
     ///
     /// This runs over the candidate models the batch produces rather than over the statements that
     /// produced them, so `CREATE` and every present and future `ALTER` share one boundary.
@@ -430,6 +435,22 @@ impl SessionServiceImpl {
                             domain: domain.clone(),
                             node: lookup.name.clone(),
                         })?;
+                }
+                Model::SignalingProtocol(protocol) => {
+                    // A domain build or an ingestor's start compiles the protocol only after the
+                    // commit, so a version that does not describe its messages has to reject the
+                    // batch here.
+                    let invalid = || ModelBindingValidationError::SignalingProtocol {
+                        domain: domain.clone(),
+                        node: protocol.name.clone(),
+                    };
+                    let planned = crate::registry::PlannedSignalingProtocol::decide(protocol)
+                        .change_context_lazy(invalid)?;
+                    self.inner
+                        .runtime
+                        .prove_signaling_protocol(domain, &planned)
+                        .await
+                        .change_context_lazy(invalid)?;
                 }
                 Model::Inferencer(processor) => {
                     self.validate_inferencer_binding(domain, processor)
@@ -931,7 +952,7 @@ impl SessionServiceImpl {
 #[cfg(test)]
 mod tests {
     use nervix_models::{
-        AckMode, BranchSelection, InferencerTensorElementType, InferencerTensorRepresentation,
+        AckMode, InferencerTensorElementType, InferencerTensorRepresentation, NodeParametrization,
         ProcessorInputs, ProcessorOutputs,
     };
     use nonzero_ext::nonzero;
@@ -1530,7 +1551,7 @@ mod tests {
             name: named("scoring"),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             resource: named("model"),
             resource_version: 1,
             file: "model.onnx".to_string(),

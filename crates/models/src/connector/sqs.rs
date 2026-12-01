@@ -45,11 +45,11 @@ use crate::{
     EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
     EmitterReferenceKind, EnvelopeClauseKind, Expression, HeaderLayout, HeaderModel,
     HeaderValueType, IngestAcknowledgement, IngestDeliveryKind, IngestQuiesceMode,
-    IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration,
-    OptionForm, OptionPresence, OptionValue, PayloadSizeLimit, PositionClass, PropertyType,
-    RetryPolicy,
+    IngestorDeclaration, IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities,
+    IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField,
+    IngestorMetadataType, IngestorReference, IngestorReferenceKind, IntakeFlush,
+    LocatorDeclaration, LocatorName, NodeResolverUse, OptionChoice, OptionDeclaration, OptionForm,
+    OptionPresence, OptionValue, PayloadSizeLimit, PositionClass, PropertyType, RetryPolicy,
 };
 
 configured_client!(Sqs: unpooled, config CLIENT_CONFIG, CreateClientSqs => SqsConfigEntry);
@@ -215,7 +215,13 @@ impl IngestorDeclaration for SqsQueueIngestor {
             IngestorMetadataField::new("sequence_number", IngestorMetadataType::String),
             IngestorMetadataField::new("sender_id", IngestorMetadataType::String),
         ]),
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            resolver: NodeResolverUse::Required,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Sqs),
         position_class: PositionClass::BrokerRedelivered,
         acknowledgement_confirmation: AcknowledgementConfirmation::Answered,

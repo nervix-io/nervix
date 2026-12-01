@@ -10,7 +10,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_models::{MessageErrorPolicy, OutputBranch, ParseAsType};
+use nervix_models::{ErrorArms, ParseAsType, RouteParametrization};
 
 use super::*;
 use crate::registry::test_fixtures::named;
@@ -21,8 +21,8 @@ fn output_with_construction(raw: &str) -> ProcessorOutput {
         construction: nervix_plexus::parse_route_construction(raw)
             .expect("the test route is valid Plexus"),
         flush_policy: None,
-        message_error_policy: MessageErrorPolicy::Log,
-        branch: Some(OutputBranch::Unbranched),
+        error_arms: ErrorArms::NONE,
+        parametrization: Some(RouteParametrization::Unparametrized),
     }
 }
 

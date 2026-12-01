@@ -1,4 +1,4 @@
-//! Restoring the concrete branches a processor task owns before the task accepts input.
+//! Restoring the branches a processor task owns before the task accepts input.
 //!
 //! Layer: data plane.
 //!
@@ -60,7 +60,7 @@ pub(super) type RestoreBuilt = error_stack::Result<Option<BuiltBranches>, Proces
 /// The lifecycle a restore's branches belong to and the lifetime each of them resumes.
 struct RestorePlan {
     lifecycle: RestorableBranchLifecycle,
-    lifetimes: Vec<BranchInstanceSnapshotEntry<Option<BranchKey>>>,
+    lifetimes: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
 }
 
 /// Every branch one attempt built and has not started yet, with the lifecycle that names them.
@@ -72,7 +72,7 @@ pub(super) struct BuiltBranches {
 /// One branch an attempt built, with the lifetime it resumes.
 struct BuiltBranch {
     branch: PreparedProcessorBranch,
-    lifetime: BranchInstanceSnapshotEntry<Option<BranchKey>>,
+    lifetime: BranchSnapshotEntry<Option<BranchKey>>,
 }
 
 impl PendingProcessorBranchRestore {
@@ -126,7 +126,7 @@ impl PendingProcessorBranchRestore {
     pub(super) fn begin(
         &self,
         context: &ProcessorRuntimeContext,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
     ) -> ProcessorBranchRestoreAttempt {
         match self.plan(context, template) {
             Err(error) => ProcessorBranchRestoreAttempt::ended(Err(error)),
@@ -152,7 +152,7 @@ impl PendingProcessorBranchRestore {
     fn plan(
         &self,
         context: &ProcessorRuntimeContext,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
     ) -> error_stack::Result<Option<RestorePlan>, ProcessorBranchTaskError> {
         let runtime = &context.runtime_handle;
         let placement = branch_lru_placement(runtime, &context.domain, template)
@@ -190,7 +190,7 @@ impl PendingProcessorBranchRestore {
                             },
                         ));
                     }
-                    lifetimes.push(BranchInstanceSnapshotEntry {
+                    lifetimes.push(BranchSnapshotEntry {
                         key: handoff.key.clone(),
                         last_ingestion: handoff.restored_at,
                         incarnation: handoff.incarnation,
@@ -221,7 +221,7 @@ impl PendingProcessorBranchRestore {
         &mut self,
         attempt: ProcessorBranchRestoreAttempt,
         context: &ProcessorRuntimeContext,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
         instances: &mut ProcessorBranches,
         last_persisted_lru_lsm: &mut u64,
     ) -> error_stack::Result<(), ProcessorBranchTaskError> {
@@ -250,7 +250,7 @@ impl RestorePlan {
     async fn build(
         self,
         context: ProcessorRuntimeContext,
-        template: Arc<BranchInstanceTemplate>,
+        template: Arc<BranchTemplate>,
         executor: Executor,
     ) -> RestoreBuilt {
         let Self {
@@ -291,7 +291,7 @@ impl BuiltBranches {
     fn start(
         self,
         context: &ProcessorRuntimeContext,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
         instances: &mut ProcessorBranches,
         source: &mut ProcessorBranchRestoreSource,
     ) -> u64 {
@@ -318,7 +318,7 @@ impl BuiltBranches {
                 None => VecDeque::new(),
             };
             let task = built.branch.start(pending_materialized);
-            runtime.observe_branch_instance_created(
+            runtime.observe_branch_created(
                 &context.domain,
                 template.parametrizer.as_ref(),
                 &built.lifetime.key,

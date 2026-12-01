@@ -200,7 +200,7 @@ impl ArchiveRecord for DeduplicatorStateDescriptor {
         let wire: DeduplicatorDescriptorWire =
             decode_record(path, Self::KIND, Self::VERSION, bytes)?;
         validate_branch(path, &wire.branch)?;
-        if wire.branch.is_branched() != wire.branch_fingerprint.is_some() {
+        if wire.branch.is_parametrized() != wire.branch_fingerprint.is_some() {
             return Err(invalid(path, "deduplicator branch fingerprint"));
         }
         validate_group_count(path, wire.keys, wire.groups, "deduplicator group count")?;
@@ -269,7 +269,7 @@ impl ArchiveRecord for WindowStateDescriptor {
     fn decode(path: &str, bytes: &[u8]) -> Result<Self, Report<ArchiveReadError>> {
         let wire: WindowDescriptorWire = decode_record(path, Self::KIND, Self::VERSION, bytes)?;
         validate_branch(path, &wire.branch)?;
-        if wire.branch.is_branched() != wire.branch_fingerprint.is_some() {
+        if wire.branch.is_parametrized() != wire.branch_fingerprint.is_some() {
             return Err(invalid(path, "window branch fingerprint"));
         }
         if wire.incarnation == 0 {
@@ -464,7 +464,7 @@ mod tests {
             schema: SchemaFingerprint::from_digest([1; 32]),
             model: WindowModelDigest::from_digest([2; 32]),
             branch_fingerprint: None,
-            branch: nervix_models::BranchKeyFields::Unbranched,
+            branch: nervix_models::BranchKeyFields::Unparametrized,
             revision: 4,
             incarnation: 1,
             first_sequence: None,

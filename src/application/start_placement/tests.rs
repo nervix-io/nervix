@@ -143,10 +143,10 @@ fn a_start_move_keeps_the_committed_assignment_of_a_unit_the_planner_does_not_pl
 /// waits for an admitted node.
 const UNADMITTED_DEDUPLICATOR: [&str; 5] = [
     "CREATE SCHEMA transaction ( tenant STRING, transaction_id STRING );",
-    "CREATE RELAY inbound SCHEMA transaction UNBRANCHED;",
-    "CREATE RELAY deduped SCHEMA transaction UNBRANCHED;",
+    "CREATE RELAY inbound SCHEMA transaction UNPARAMETRIZED;",
+    "CREATE RELAY deduped SCHEMA transaction UNPARAMETRIZED;",
     "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX TIME 10m \
-     UNBRANCHED TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+     UNPARAMETRIZED TO deduped INHERIT ALL FLUSH IMMEDIATE;",
     "CREATE PLACEMENT mars_dedup FOR dedup_txns REQUIRE NODES WHERE tag('zone') = 'mars';",
 ];
 

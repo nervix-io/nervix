@@ -308,9 +308,9 @@ archive; see [Restore Streams](#restore-streams).
   domain and MUST match the selected connector and entity; the `HTTP ENDPOINT` and
   `WEBSOCKETS ENDPOINT` targets return endpoints of that `TYPE`, and the others return clients of
   the pair's connector. The ingestor codec target carries a
-  domain and returns only decoding codecs. Its unbranched relay target carries a domain, while its
-  branched relay target carries a domain followed by a parametrizer `Model` reference. Ingestor
-  error relays use the unbranched target. A branch-field lookup carries a domain followed by a
+  domain and returns only decoding codecs. Its unparametrized relay target carries a domain, while its
+  parametrized relay target carries a domain followed by a parametrizer `Model` reference. Ingestor
+  error relays use the unparametrized target. A branch-field lookup carries a domain followed by a
   parametrizer `Model` reference. Decoded and relay output fields
   use the codec-field and relay-field targets above. Processor compatible-input, input-branch
   output, and materialized-relay targets each carry a domain followed by the first input relay's
@@ -319,8 +319,8 @@ archive; see [Restore Streams](#restore-streams).
   uses the ingestor relay target for its selected branch; a reingestor's first input uses the
   ordinary relay target. Reingestor routes that construct a different branch use the ingestor
   relay and branch-field targets. A generator's materialized-relay target carries a domain alone
-  for an unbranched generator, or a domain followed by its parametrizer `Model` reference, and returns
-  only relays with materialized state on exactly that branch declaration; the generator's routes
+  for an unparametrized generator, or a domain followed by its parametrizer `Model` reference, and returns
+  only relays with materialized state on exactly that parametrization; the generator's routes
   then use the input-branch target with that relay as the first input. A placement-member
   target carries a domain and returns exactly the runtime nodes a placement rule accepts as
   `FROM` or `TO` members. An emitter-reference
@@ -332,7 +332,7 @@ archive; see [Restore Streams](#restore-streams).
   followed by the first input relay and requires its exact named schema while allowing different
   input branches. Emitter materialized-state
   and error-relay targets carry a domain followed by every selected input relay, in input order;
-  candidates must match every input's exact branch declaration, and materialized candidates must
+  candidates must match every input's exact parametrization, and materialized candidates must
   declare materialized state. Schema-field targets carry a domain followed by the output schema.
 - **Q-2.** A client MUST use the returned `ChoiceValue`, rather than its presentation label, for
   selection. For completed resource versions it MUST handle `ResourceVersionNumber` and
@@ -589,15 +589,16 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
 
 ## Reading Rows
 
-The reply that opens a subscription carries a `RowSchema`: the relay's fields in declared order,
-each with its name, type, nullability, and sensitivity, and, exactly when the relay is branched, its
-parametrizer with the branch key fields. Every later batch is positional against that schema.
+The reply that opens a subscription carries a `RowSchema`. It lists the relay's fields in declared
+order, with each field's name, type, nullability and sensitivity. A parametrized relay also has a
+`RowParametrization` in the schema's `branch` field. That table names the parametrizer and lists the
+fields of the branch key in key order. Every later batch is positional against the schema.
 
 - **R-1.** A client MUST read a `RowBatch` only against the schema of the generation its frame
   names.
 - **R-2.** Before it exposes any value of a batch, a client MUST check the batch against that
   schema, and MUST treat a batch that does not conform as a protocol violation:
-  - a batch of a branched relay carries a `branch_key`, and a batch of an unbranched relay carries
+  - a batch of a parametrized relay carries a `branch_key`, and a batch of an unparametrized relay carries
     none;
   - a row holds exactly one cell per schema field, and a branch key exactly one cell per key field,
     in declared order;
@@ -1514,7 +1515,9 @@ host guides demonstrate their ownership and committed/staged accessors.
 
 Clients MUST preserve the typed `CommandOutcome.node_inspection` independently of the command's
 display message. A successful `SHOW NODES` can contain an empty vector. Keep the node names
-in order, the four membership flags and the optional committed record per node. For a record,
+in order, the four membership flags, the optional loss verdict and the optional committed record per
+node. For a verdict, retain its full-width incarnation and term and its exact time. A row without one
+is not lost, whatever its flags say: clients MUST NOT derive a loss from the live flag. For a record,
 retain its full-width revision, optional CPU count and byte limit, typed detection values and
 reasons, exact tags, and the per-device and execution-provider order. Read the typed fields from
 the envelope. The command's selected format only governs how it is displayed.
@@ -1538,8 +1541,9 @@ For a drop report, keep every entity with its kind and name, every discarded kin
 count, and the nodes that did not report. For a stop report, keep the domain, the ending with the
 request that enforced it, and every node with every one of its cuts, distinguishing a node that cut
 nothing from one that did not report. A node that did not report leaves its part unknown, never zero.
-Keep repeated cuts of one entity and kind apart: each counts another state of motion, and adding them
-up does not give a number of records.
+An entity and a kind have at most one cut on a node. Show each cut with the name of its kind: the
+first kinds of [`StopCutKind`](client-session-protocol.md#drop-and-stop-reports) are states of
+motion whose counts overlap, so a client MUST NOT add the counts of different kinds together.
 
 A retry under the same execution reference returns the report of the recorded outcome. The native
 bindings expose both as views that outlive the outcome, with the same enumeration values in every
@@ -1597,7 +1601,7 @@ sensitive: clients MUST present every guest section field as withheld and MUST N
 Clients MUST refuse a zero generation or revision, an unordered or stateless entry, more returned
 entries than the complete count, a description beside no checkpoint, a guest section field that is
 not sensitive, and undeclared enum values or union members, as for every other table. An
-absent fingerprint is the unbranched execution, never an empty or zero fingerprint. Resume a WASM
+absent fingerprint is the unparametrized execution, never an empty or zero fingerprint. Resume a WASM
 continuation with the same domain, processor and selector; a refused resume starts a new read, and
 entries of the abandoned sequence are not combined with the new one.
 

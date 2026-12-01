@@ -13,20 +13,20 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA region_key ( region STRING );
       CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
-      CREATE RELAY incoming SCHEMA notification BRANCHED BY by_region;
-      CREATE RELAY ordered SCHEMA notification BRANCHED BY by_region;
+      CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_region;
+      CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_region;
       CREATE VHOST edge reorderer-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO incoming INHERIT ALL BRANCHED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER held_notifications
         FROM incoming
         BY input.sequence
         MAX TIME 10m
-        BRANCHED BY by_region
-        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_region
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION ordered_evidence TO ordered;
       START;
       """
@@ -151,20 +151,20 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON CODEC payment_codec FROM WIRE SCHEMA payment_wire TO SCHEMA payment_event;
       CREATE SCHEMA tenant_key ( tenant STRING SENSITIVE );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY orders SCHEMA order_event BRANCHED BY by_tenant;
-      CREATE RELAY payments SCHEMA payment_event BRANCHED BY by_tenant;
-      CREATE RELAY paid SCHEMA paid_order BRANCHED BY by_tenant;
+      CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY payments SCHEMA payment_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY paid SCHEMA paid_order PARAMETRIZED BY by_tenant;
       CREATE VHOST edge correlator-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT order_ingress ON edge PATH '/orders';
       CREATE HTTP ENDPOINT payment_ingress ON edge PATH '/payments';
       CREATE HTTP ENDPOINT INGESTOR order_ingestor FROM order_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
-        TO orders INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR payment_ingestor FROM payment_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
-        TO payments INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO payments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE CORRELATOR settle_orders
         LEFT FROM orders
         RIGHT FROM payments
@@ -172,13 +172,12 @@ Feature: Bounded typed reorderer and correlator state inspection
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO paid
           SET tenant = left.tenant,
             order_id = left.order_id,
             amount = right.amount
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION paid_evidence TO paid;
       START;
       """
@@ -272,20 +271,20 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA region_key ( region STRING );
       CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
-      CREATE RELAY incoming SCHEMA notification BRANCHED BY by_region;
-      CREATE RELAY ordered SCHEMA notification BRANCHED BY by_region;
+      CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_region;
+      CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_region;
       CREATE VHOST edge steady-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO incoming INHERIT ALL BRANCHED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER steady_notifications
         FROM incoming
         BY input.sequence
         MAX TIME 300ms
-        BRANCHED BY by_region
-        TO ordered INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_region
+        TO ordered INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION ordered_evidence TO ordered;
       START;
       """
@@ -343,22 +342,22 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA region_key ( region STRING );
       CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
-      CREATE RELAY incoming SCHEMA notification BRANCHED BY by_region;
-      CREATE RELAY settlements SCHEMA notification BRANCHED BY by_region;
-      CREATE RELAY ordered SCHEMA notification BRANCHED BY by_region;
-      CREATE RELAY settled SCHEMA notification BRANCHED BY by_region;
+      CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_region;
+      CREATE RELAY settlements SCHEMA notification PARAMETRIZED BY by_region;
+      CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_region;
+      CREATE RELAY settled SCHEMA notification PARAMETRIZED BY by_region;
       CREATE VHOST edge stopped-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO incoming INHERIT ALL BRANCHED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER held_notifications
         FROM incoming
         BY input.sequence
         MAX TIME 10m
-        BRANCHED BY by_region
-        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_region
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE CORRELATOR settle_notifications
         LEFT FROM incoming
         RIGHT FROM settlements
@@ -366,12 +365,11 @@ Feature: Bounded typed reorderer and correlator state inspection
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
-        BRANCHED BY by_region
+        PARAMETRIZED BY by_region
         TO settled
           SET region = left.region,
             sequence = left.sequence
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "stopped-state-{{test_id}}.example.com" path "/notifications"
@@ -409,7 +407,8 @@ Feature: Bounded typed reorderer and correlator state inspection
       persistent state: false
       replicated state: false
       outputs: 1
-      output 0: into=ordered construction=present branch=NODE-WIDE flush=1h max-batch-size=1MiB
+      output 0: into=ordered construction=present parametrized_by=NODE-WIDE flush=1h max-batch-size=1MiB
+      output 0 error arms: none
       labels: {}
       branches: unavailable (owner_unavailable)
       rows: unavailable (owner_unavailable)
@@ -424,11 +423,16 @@ Feature: Bounded typed reorderer and correlator state inspection
       persistent state: false
       replicated state: false
       outputs: 1
-      output 0: into=settled construction=present branch=NODE-WIDE flush=IMMEDIATE
+      output 0: into=settled construction=present parametrized_by=NODE-WIDE flush=IMMEDIATE
+      output 0 error arms: none
       labels: {}
       branches: unavailable (owner_unavailable)
       rows: unavailable (owner_unavailable)
       state bytes: unavailable (owner_unavailable)
+      """
+    And the last command output contains
+      """
+      parametrized by: by_region
       """
     When client "reader" submits this Plexus command request
       """
@@ -460,20 +464,20 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY ordered SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY ordered SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge first-row-reorderer-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER held
         FROM incoming
         BY input.value
         MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 64MiB ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 64MiB;
       START;
       """
     And http payload for tenant "east" with value 1 and a 1048576 byte message is posted to host "first-row-reorderer-{{test_id}}.example.com" path "/events"
@@ -515,20 +519,20 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY ordered SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY ordered SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge paged-reorderer-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REORDERER held
         FROM incoming
         BY input.value
         MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 64MiB ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 64MiB;
       START;
       """
     And http payload for tenant "east" with value 1 and a 1048576 byte message is posted to host "paged-reorderer-{{test_id}}.example.com" path "/events"

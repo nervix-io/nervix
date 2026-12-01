@@ -40,13 +40,13 @@ Feature: Narrow schedule activation on ownership change
 
       CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
 
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
 
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
 
-      CREATE RELAY spare_input SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY spare_input SCHEMA transaction PARAMETRIZED BY by_tenant;
 
-      CREATE RELAY spare_output SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY spare_output SCHEMA transaction PARAMETRIZED BY by_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -59,20 +59,18 @@ Feature: Narrow schedule activation on ownership change
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO deduped
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -82,11 +80,10 @@ Feature: Narrow schedule activation on ownership change
     And these Plexus commands are executed on the leader node
       """
       CREATE JUNCTION spare_route FROM spare_input
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO spare_output
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -215,13 +212,13 @@ Feature: Narrow schedule activation on ownership change
 
       CREATE IF NOT EXISTS PARAMETRIZER by_gauge_tenant SCHEMA tenant_branch TTL 30m;
 
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_gauge_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_gauge_tenant;
 
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_gauge_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_gauge_tenant;
 
-      CREATE RELAY spare_input SCHEMA transaction BRANCHED BY by_gauge_tenant;
+      CREATE RELAY spare_input SCHEMA transaction PARAMETRIZED BY by_gauge_tenant;
 
-      CREATE RELAY spare_output SCHEMA transaction BRANCHED BY by_gauge_tenant;
+      CREATE RELAY spare_output SCHEMA transaction PARAMETRIZED BY by_gauge_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -234,20 +231,18 @@ Feature: Narrow schedule activation on ownership change
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound
         INHERIT ALL
-        BRANCHED BY by_gauge_tenant
+        PARAMETRIZED BY by_gauge_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_gauge_tenant
+        PARAMETRIZED BY by_gauge_tenant
         TO deduped
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -257,11 +252,10 @@ Feature: Narrow schedule activation on ownership change
     And these Plexus commands are executed on the leader node
       """
       CREATE JUNCTION spare_route FROM spare_input
-        BRANCHED BY by_gauge_tenant
+        PARAMETRIZED BY by_gauge_tenant
         TO spare_output
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -292,7 +286,7 @@ Feature: Narrow schedule activation on ownership change
       """
       "transaction_id":"txn-1"
       """
-    And node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 1
+    And node "node-1" observability metric "nervix_branches" with labels eventually equals 1
       """
       domain="{{domain}}"
       parametrizer="by_gauge_tenant"
@@ -307,7 +301,7 @@ Feature: Narrow schedule activation on ownership change
       """
       - domain={{domain}} kind=junction name=spare_route owner=node-2
       """
-    And node "node-1" observability metric "nervix_branch_instances" with labels eventually equals 1
+    And node "node-1" observability metric "nervix_branches" with labels eventually equals 1
       """
       domain="{{domain}}"
       parametrizer="by_gauge_tenant"
@@ -354,16 +348,16 @@ Feature: Narrow schedule activation on ownership change
       CREATE IF NOT EXISTS PARAMETRIZER by_wait_tenant SCHEMA tenant_branch TTL 30m;
 
       CREATE RELAY tenant_state SCHEMA notification
-        BRANCHED BY by_wait_tenant
+        PARAMETRIZED BY by_wait_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
-      CREATE RELAY incoming SCHEMA notification BRANCHED BY by_wait_tenant;
+      CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_wait_tenant;
 
-      CREATE RELAY enriched SCHEMA notification BRANCHED BY by_wait_tenant;
+      CREATE RELAY enriched SCHEMA notification PARAMETRIZED BY by_wait_tenant;
 
-      CREATE RELAY spare_input SCHEMA notification BRANCHED BY by_wait_tenant;
+      CREATE RELAY spare_input SCHEMA notification PARAMETRIZED BY by_wait_tenant;
 
-      CREATE RELAY spare_output SCHEMA notification BRANCHED BY by_wait_tenant;
+      CREATE RELAY spare_output SCHEMA notification PARAMETRIZED BY by_wait_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -380,10 +374,9 @@ Feature: Narrow schedule activation on ownership change
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO tenant_state
         INHERIT ALL
-        BRANCHED BY by_wait_tenant
+        PARAMETRIZED BY by_wait_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -391,20 +384,18 @@ Feature: Narrow schedule activation on ownership change
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming
         INHERIT ALL
-        BRANCHED BY by_wait_tenant
+        PARAMETRIZED BY by_wait_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE JUNCTION enrich_events FROM incoming
-        BRANCHED BY by_wait_tenant
+        PARAMETRIZED BY by_wait_tenant
         USING MATERIALIZED STATE tenant_state REQUIRED WAIT
         TO enriched
         INHERIT ALL
         SET source = relay_state.tenant_state.source
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -414,11 +405,10 @@ Feature: Narrow schedule activation on ownership change
     And these Plexus commands are executed on the leader node
       """
       CREATE JUNCTION spare_route FROM spare_input
-        BRANCHED BY by_wait_tenant
+        PARAMETRIZED BY by_wait_tenant
         TO spare_output
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -535,13 +525,13 @@ Feature: Narrow schedule activation on ownership change
 
       CREATE IF NOT EXISTS PARAMETRIZER by_window_tenant SCHEMA tenant_branch TTL 30m;
 
-      CREATE RELAY metrics SCHEMA metric BRANCHED BY by_window_tenant;
+      CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_window_tenant;
 
-      CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_window_tenant;
+      CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_window_tenant;
 
-      CREATE RELAY spare_input SCHEMA metric BRANCHED BY by_window_tenant;
+      CREATE RELAY spare_input SCHEMA metric PARAMETRIZED BY by_window_tenant;
 
-      CREATE RELAY spare_output SCHEMA metric BRANCHED BY by_window_tenant;
+      CREATE RELAY spare_output SCHEMA metric PARAMETRIZED BY by_window_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -554,19 +544,17 @@ Feature: Narrow schedule activation on ownership change
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics
         INHERIT ALL
-        BRANCHED BY by_window_tenant
+        PARAMETRIZED BY by_window_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE WINDOW PROCESSOR latency_window FROM metrics
         WIDTH 4 MESSAGES
         STEP 4 MESSAGES
-        BRANCHED BY by_window_tenant
+        PARAMETRIZED BY by_window_tenant
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency)
-        ON MESSAGE ERROR LOG;
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), total_latency = SUM(input.latency);
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -576,11 +564,10 @@ Feature: Narrow schedule activation on ownership change
     And these Plexus commands are executed on the leader node
       """
       CREATE JUNCTION spare_route FROM spare_input
-        BRANCHED BY by_window_tenant
+        PARAMETRIZED BY by_window_tenant
         TO spare_output
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -671,15 +658,15 @@ Feature: Narrow schedule activation on ownership change
 
       CREATE IF NOT EXISTS PARAMETRIZER by_group_tenant SCHEMA tenant_branch TTL 30m;
 
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_group_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_group_tenant;
 
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_group_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_group_tenant;
 
-      CREATE RELAY corridor_input SCHEMA transaction BRANCHED BY by_group_tenant;
+      CREATE RELAY corridor_input SCHEMA transaction PARAMETRIZED BY by_group_tenant;
 
-      CREATE RELAY corridor_stage SCHEMA transaction BRANCHED BY by_group_tenant;
+      CREATE RELAY corridor_stage SCHEMA transaction PARAMETRIZED BY by_group_tenant;
 
-      CREATE RELAY corridor_output SCHEMA transaction BRANCHED BY by_group_tenant;
+      CREATE RELAY corridor_output SCHEMA transaction PARAMETRIZED BY by_group_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -692,20 +679,18 @@ Feature: Narrow schedule activation on ownership change
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound
         INHERIT ALL
-        BRANCHED BY by_group_tenant
+        PARAMETRIZED BY by_group_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_group_tenant
+        PARAMETRIZED BY by_group_tenant
         TO deduped
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -716,11 +701,10 @@ Feature: Narrow schedule activation on ownership change
     And these Plexus commands are executed on the leader node
       """
       CREATE JUNCTION corridor_source FROM corridor_input
-        BRANCHED BY by_group_tenant
+        PARAMETRIZED BY by_group_tenant
         TO corridor_stage
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -730,11 +714,10 @@ Feature: Narrow schedule activation on ownership change
     And these Plexus commands are executed on the leader node
       """
       CREATE JUNCTION corridor_emitter FROM corridor_stage
-        BRANCHED BY by_group_tenant
+        PARAMETRIZED BY by_group_tenant
         TO corridor_output
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE PLACEMENT keep_corridor_local
         FROM corridor_source TO corridor_emitter PREFER COLOCATION RANK 1;
@@ -867,12 +850,12 @@ Feature: Narrow schedule activation on ownership change
       CREATE IF NOT EXISTS PARAMETRIZER by_move_tenant SCHEMA tenant_branch TTL 30m;
 
       CREATE RELAY tenant_state SCHEMA notification
-        BRANCHED BY by_move_tenant
+        PARAMETRIZED BY by_move_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 
-      CREATE RELAY incoming SCHEMA notification BRANCHED BY by_move_tenant;
+      CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_move_tenant;
 
-      CREATE RELAY enriched SCHEMA notification BRANCHED BY by_move_tenant;
+      CREATE RELAY enriched SCHEMA notification PARAMETRIZED BY by_move_tenant;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -889,10 +872,9 @@ Feature: Narrow schedule activation on ownership change
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO tenant_state
         INHERIT ALL
-        BRANCHED BY by_move_tenant
+        PARAMETRIZED BY by_move_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -900,10 +882,9 @@ Feature: Narrow schedule activation on ownership change
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming
         INHERIT ALL
-        BRANCHED BY by_move_tenant
+        PARAMETRIZED BY by_move_tenant
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -915,13 +896,12 @@ Feature: Narrow schedule activation on ownership change
     And these Plexus commands are executed on the leader node
       """
       CREATE JUNCTION enrich_events FROM incoming
-        BRANCHED BY by_move_tenant
+        PARAMETRIZED BY by_move_tenant
         USING MATERIALIZED STATE tenant_state REQUIRED WAIT
         TO enriched
         INHERIT ALL
         SET source = relay_state.tenant_state.source
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -1006,7 +986,7 @@ Feature: Narrow schedule activation on ownership change
       CREATE SCHEMA metric ( value I32, tenant STRING );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -1017,9 +997,8 @@ Feature: Narrow schedule activation on ownership change
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO raw_metrics
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

@@ -67,7 +67,7 @@ pub(crate) struct EndpointIngestBinding {
     pub(super) filter_where: Option<CompiledProgramWithMaterializedInterest>,
     pub(super) codec: Arc<CompiledCodec>,
     pub(super) metrics: MessageMetricsHandle,
-    pub(super) branched_senders: HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+    pub(super) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     /// Consumes a body the ingestor's codec refuses.
     pub(super) decode_rejections: DecodeRejections,
     /// Counts the header values of the requests and WebSocket upgrades routed to the ingestor that
@@ -357,19 +357,6 @@ impl Runtime {
         path: &str,
     ) -> EndpointResolution<ResolvedEndpointRoute> {
         self.inner.endpoint_intake_routes.resolve(host, path)
-    }
-
-    pub(in crate::runtime) async fn signaling_protocol(
-        &self,
-        domain: &DomainName,
-        signaling_protocol: &SignalingProtocolName,
-    ) -> Option<Arc<CompiledSignalingProtocol>> {
-        let routing = self.domain_routing(domain)?;
-        routing
-            .load()
-            .signaling_protocols
-            .get(signaling_protocol)
-            .cloned()
     }
 }
 
@@ -759,7 +746,7 @@ impl Runtime {
                 return EndpointRequestOutcome::Refused(EndpointInputRefusal::Codec);
             }
         }
-        let routed_ack = if binding.branched_senders.is_empty() {
+        let routed_ack = if binding.parametrized_senders.is_empty() {
             root.clone()
         } else {
             root.attached()
@@ -783,7 +770,7 @@ impl Runtime {
             .flush_ingest_collector(
                 &binding.domain,
                 &binding.ingestor,
-                &binding.branched_senders,
+                &binding.parametrized_senders,
                 &mut collector,
             )
             .await;
@@ -865,7 +852,7 @@ impl Runtime {
                     .flush_ingest_collector(
                         &binding.domain,
                         &binding.ingestor,
-                        &binding.branched_senders,
+                        &binding.parametrized_senders,
                         &mut collector,
                     )
                     .await;

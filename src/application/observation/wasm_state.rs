@@ -30,7 +30,7 @@ use nervix_consensus::ConsensusRuntimeState;
 use nervix_interconnect::{DuplexResponses, ReadWasmStatePage, WasmStatePageFrame};
 use nervix_models::{
     ClusterNodeIdentity, CreateWasmProcessor, DomainName, DomainNodeRef, InspectionFormat,
-    ModelKind, ModelName, ResolvedBranching, ResolvedStateBranchSelection, ScheduledNode,
+    ModelKind, ModelName, ResolvedParametrization, ResolvedStateBranchSelection, ScheduledNode,
     ShowWasmProcessorState, StateInspectionBranchSelection, StateInspectionCounts,
     StateInspectionOrigin, StateInspectionRejection, StateInspectionStage, Unit,
     WasmBranchStateInspection, WasmCheckpointInspection, WasmProcessorName, WasmStateBinding,
@@ -59,7 +59,7 @@ struct WasmInspectionPlan {
     processor: WasmProcessorName,
     node: ScheduledNode,
     binding: WasmStateBinding,
-    branched: bool,
+    parametrized: bool,
     control_revision: u64,
     selection: StateInspectionBranchSelection,
     entries: usize,
@@ -414,19 +414,19 @@ impl SessionServiceImpl {
             .ok_or(StateInspectionRejection::UnknownEntity)?;
         let binding = WasmStateBinding::of_scheduled(processor.node)
             .ok_or(StateInspectionRejection::NotReady)?;
-        let branching = processor
+        let parametrization = processor
             .node
-            .resolved_branching
+            .resolved_parametrization
             .as_ref()
             .ok_or(StateInspectionRejection::NotReady)?;
         let selection = match &show.selection {
             None => StateInspectionBranchSelection::All,
-            Some(selection) => match selection.resolve(branching).map_err(|error| {
+            Some(selection) => match selection.resolve(parametrization).map_err(|error| {
                 inspection_refusal(error, StateInspectionRejection::InvalidSelection)
             })? {
                 ResolvedStateBranchSelection::AllBranches => StateInspectionBranchSelection::All,
-                ResolvedStateBranchSelection::Unbranched => {
-                    StateInspectionBranchSelection::Unbranched
+                ResolvedStateBranchSelection::Unparametrized => {
+                    StateInspectionBranchSelection::Unparametrized
                 }
                 ResolvedStateBranchSelection::Branch { fingerprint, .. } => {
                     StateInspectionBranchSelection::Branch(fingerprint)
@@ -481,7 +481,10 @@ impl SessionServiceImpl {
             processor: show.processor.clone(),
             node: processor.node.clone(),
             binding,
-            branched: matches!(branching, ResolvedBranching::Branched { .. }),
+            parametrized: matches!(
+                parametrization,
+                ResolvedParametrization::Parametrized { .. }
+            ),
             control_revision: state.revision,
             selection,
             entries,
@@ -555,7 +558,7 @@ impl SessionServiceImpl {
                 .cloned()
                 .collect();
             let unit_counts = StateInspectionCounts {
-                branches: if plan.branched {
+                branches: if plan.parametrized {
                     u64::try_from(state.entries).assured("a bounded entry count fits u64")
                 } else {
                     0
@@ -1066,7 +1069,7 @@ mod tests {
 
     use super::*;
 
-    /// An unbranched entry whose checkpoint committed revision 2, with a description of `sections`
+    /// An unparametrized entry whose checkpoint committed revision 2, with a description of `sections`
     /// one-field sections when `sections` is `Some`.
     fn entry(sections: Option<usize>) -> WasmBranchStateInspection {
         let revision = NonZeroU64::new(2);

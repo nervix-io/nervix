@@ -1,6 +1,6 @@
 Feature: Relay delivery across a node capability roll
   A retained input batch keeps its row acknowledgements while its receiver restarts with a
-  different committed bound. Both concrete branches arrive once through the resulting slices.
+  different committed bound. Both branches arrive once through the resulting slices.
 
   @node_capability_roll
   Scenario Outline: A pending two-branch batch adopts a receiver's <change> relay bound
@@ -14,18 +14,17 @@ Feature: Relay delivery across a node capability roll
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY records SCHEMA incoming BRANCHED BY tenants;
+      CREATE RELAY records SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR input
         FROM SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO records INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-          FLUSH EACH 250ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+        TO records INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+          FLUSH EACH 250ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER output FROM records
         TO SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       RELOCATE INGESTOR input ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE RELAY records ONTO NODE node-2 IGNORE PREFERENCES;
@@ -69,18 +68,17 @@ Feature: Relay delivery across a node capability roll
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY records SCHEMA incoming BRANCHED BY tenants;
+      CREATE RELAY records SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR input
         FROM SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO records INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-          FLUSH EACH 250ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+        TO records INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+          FLUSH EACH 250ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER output FROM records
         TO SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       RELOCATE INGESTOR input ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE RELAY records ONTO NODE node-2 IGNORE PREFERENCES;

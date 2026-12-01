@@ -90,6 +90,32 @@ async fn arm_licensing_lease_refusal(world: &mut ScenarioWorld, node: String, pr
         .await;
 }
 
+#[given(expr = "the next background command observes node {string} refuse its {string} proposal")]
+fn observe_next_licensing_lease_refusal(world: &mut ScenarioWorld, node: String, proposal: String) {
+    let node = expand_placeholders(world, &node);
+    world.command_probes.observe_next_licensing_refusal(
+        super::common::cluster::node_name(&node),
+        licensing_write(&proposal),
+    );
+}
+
+#[given(expr = "on three nodes, node {string} has a lease lapse before its armed {string} refusal")]
+async fn precede_licensing_refusal_with_a_lapse(
+    world: &mut ScenarioWorld,
+    node: String,
+    proposal: String,
+) {
+    if world.cluster().node_ids().len() != 3 {
+        return;
+    }
+    let node = expand_placeholders(world, &node);
+    let node = super::common::cluster::node_name(&node);
+    world
+        .fault_injection
+        .refuse_licensing_write_after_unobserved_lapse(&node, licensing_write(&proposal))
+        .await;
+}
+
 #[then(expr = "node {string} refused its {string} proposal because it could not confirm its lease")]
 async fn observe_licensing_lease_refusal(
     world: &mut ScenarioWorld,
@@ -116,6 +142,56 @@ async fn observe_licensing_lease_refusal(
     .unwrap_or_else(|_| {
         panic!("node '{node}' did not attempt the {proposal} at the armed proposal boundary")
     });
+}
+
+#[then(
+    expr = "on three nodes, node {string} refused its {string} proposal because it could not \
+            confirm its lease"
+)]
+async fn observe_three_node_licensing_lease_refusal(
+    world: &mut ScenarioWorld,
+    node: String,
+    proposal: String,
+) {
+    if world.cluster().node_ids().len() == 3 {
+        observe_licensing_lease_refusal(world, node, proposal).await;
+    }
+}
+
+/// The node keeps replicating while it holds the entry back, so leadership can move to it before it
+/// applied what its predecessor committed.
+#[given(expr = "node {string} holds back its application of the next committed {string}")]
+fn hold_back_licensing_application(world: &mut ScenarioWorld, node: String, write: String) {
+    let node = expand_placeholders(world, &node);
+    let node = super::common::cluster::node_name(&node);
+    world
+        .fault_injection
+        .hold_next_licensing_application(&node, licensing_write(&write));
+}
+
+#[then(expr = "node {string} holds back its application of the committed {string}")]
+async fn observe_held_licensing_application(
+    world: &mut ScenarioWorld,
+    node: String,
+    write: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let node = super::common::cluster::node_name(&node);
+    let held = licensing_write(&write);
+    timeout(STATUS_WAIT_BUDGET, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if world
+                .fault_injection
+                .holds_licensing_application(&node, held)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("node '{node}' was handed no committed {write} to apply"));
 }
 
 /// The answer of the background request, which sent one command and kept what it was answered, as
@@ -992,10 +1068,9 @@ async fn corrupt_response_signature(world: &mut ScenarioWorld) {
         .await;
 }
 
-#[given(expr = "the next licensing response has {string} tampering")]
-async fn tamper_response(world: &mut ScenarioWorld, name: String) {
-    use nervix_licensing_test_service::{Fault, Tamper};
-    let tamper = match name.as_str() {
+fn response_tampering(name: &str) -> nervix_licensing_test_service::Tamper {
+    use nervix_licensing_test_service::Tamper;
+    match name {
         "signature" => Tamper::Signature,
         "unauthorized_key" => Tamper::UnauthorizedKey,
         "revoked_key" => Tamper::RevokedKey,
@@ -1009,28 +1084,56 @@ async fn tamper_response(world: &mut ScenarioWorld, name: String) {
         "request" => Tamper::Request,
         "earlier_revision" => Tamper::PriorDecision,
         _ => panic!("undeclared signed tampering fixture {name}"),
-    };
+    }
+}
+
+#[given(expr = "the next licensing response has {string} tampering")]
+async fn tamper_response(world: &mut ScenarioWorld, name: String) {
+    let tamper = response_tampering(&name);
     world
         .licensing_service
         .as_ref()
         .verified("fixture started")
-        .configure(|model| model.script(Fault::Tamper(tamper)))
+        .configure(|model| model.script(nervix_licensing_test_service::Fault::Tamper(tamper)))
         .await;
 }
 
 #[when("an explicit license refresh is refused by decision verification")]
 async fn refused_refresh(world: &mut ScenarioWorld) {
+    verify_refresh_refusal(world, None).await;
+}
+
+#[when(
+    expr = "an explicit license refresh with {string} tampering is refused by decision \
+            verification"
+)]
+async fn refused_tampered_refresh(world: &mut ScenarioWorld, name: String) {
+    verify_refresh_refusal(world, Some(response_tampering(&name))).await;
+}
+
+async fn verify_refresh_refusal(
+    world: &mut ScenarioWorld,
+    tampering: Option<nervix_licensing_test_service::Tamper>,
+) {
     let client = leader_license_client(world).await;
-    let outcome = client
-        .execute("REFRESH LICENSE;")
-        .await
-        .assured("refresh has a terminal public outcome");
     let peer = world.licensing_service.as_ref().verified("fixture started");
+    if let Some(tamper) = tampering {
+        peer.configure(|model| model.tamper_committed_refreshes(Some(tamper)))
+            .await;
+    }
+    let outcome = client.execute("REFRESH LICENSE;").await;
+    if tampering.is_some() {
+        peer.configure(|model| model.tamper_committed_refreshes(None))
+            .await;
+    }
+    let outcome = outcome.assured("refresh has a terminal public outcome");
     let requests = peer.requests().await;
     let faults = peer.configure(|model| model.fault_observations()).await;
-    assert!(
-        !outcome.succeeded(),
-        "tampered decision was accepted: {}; requests={requests:?}; fault consumers={faults:?}",
+    assert_eq!(
+        outcome.disposition,
+        nervix_client_wire::CommandDisposition::Failed,
+        "expected a decision verification refusal: {}; requests={requests:?}; fault \
+         consumers={faults:?}",
         outcome.message,
     );
     assert!(
@@ -1449,19 +1552,112 @@ async fn one_request_identity(world: &mut ScenarioWorld, operation: String) {
     assert_eq!(identities.len(), 1, "{ledger}");
 }
 
-#[then("the repeated license refresh asked the licensing service again")]
-async fn refresh_asked_again(world: &mut ScenarioWorld) {
-    let identities = request_identities(
-        world,
-        nervix_licensing_protocol::requests::Operation::Refresh,
-    )
-    .await;
+#[then(
+    expr = "at least two different license refresh requests since placeholder {string} asked from \
+            placeholder {string}"
+)]
+async fn refresh_asked_again(world: &mut ScenarioWorld, counted: String, decision: String) {
+    use nervix_licensing_protocol::requests::{RefreshState, Request};
+
+    let applied_revision = described_revision(&saved_license(world, &decision));
+    let requests = refreshes_since(world, &counted).await;
     let ledger = service_ledger(world).await;
-    assert_eq!(
-        identities.len(),
-        2,
-        "the refused refresh and its repeat are two requests of their own; {ledger}"
+    let mut identities = std::collections::BTreeSet::new();
+    for request in &requests {
+        let Request::Refresh {
+            common,
+            state: RefreshState::Committed(applied),
+            ..
+        } = request
+        else {
+            panic!("expected a refresh of the committed activation; {ledger}");
+        };
+        assert_eq!(
+            applied.applied_decision_revision, applied_revision,
+            "{ledger}"
+        );
+        identities.insert(common.request_id);
+    }
+    assert!(
+        identities.len() >= 2,
+        "the interrupted refresh and its repeat are requests of their own; {ledger}"
     );
+}
+
+/// Later steps tell by this count what the service was asked since.
+#[then(expr = "the licensing requests so far are counted as placeholder {string}")]
+async fn count_licensing_requests(world: &mut ScenarioWorld, name: String) {
+    let received = world
+        .licensing_service
+        .as_ref()
+        .verified("fixture started")
+        .requests()
+        .await
+        .len();
+    world.placeholders.insert(name, received.to_string());
+}
+
+/// The refreshes the service received after the requests counted as `counted`, oldest first.
+async fn refreshes_since(
+    world: &ScenarioWorld,
+    counted: &str,
+) -> Vec<nervix_licensing_protocol::requests::Request> {
+    use nervix_licensing_protocol::requests::Request;
+
+    let counted = world
+        .placeholders
+        .get(counted)
+        .verified("the licensing requests were counted")
+        .parse::<usize>()
+        .assured("a request count renders as usize");
+    world
+        .licensing_service
+        .as_ref()
+        .verified("fixture started")
+        .requests()
+        .await
+        .into_iter()
+        .skip(counted)
+        .filter(|request| matches!(request, Request::Refresh { .. }))
+        .collect()
+}
+
+/// The decision revision a refresh names is the one its leader read before it asked the service.
+#[then(
+    expr = "every license refresh since placeholder {string} was asked from placeholder {string} \
+            or a newer decision"
+)]
+async fn refreshes_asked_from(world: &mut ScenarioWorld, counted: String, decision: String) {
+    use nervix_licensing_protocol::requests::{RefreshState, Request};
+
+    let oldest = described_revision(&saved_license(world, &decision));
+    let refreshes = refreshes_since(world, &counted).await;
+    let ledger = service_ledger(world).await;
+    assert!(
+        !refreshes.is_empty(),
+        "the service received no refresh since; {ledger}"
+    );
+    for refresh in refreshes {
+        let Request::Refresh {
+            state: RefreshState::Committed(applied),
+            ..
+        } = refresh
+        else {
+            panic!("a refresh was asked without a committed decision; {ledger}");
+        };
+        assert!(
+            applied.applied_decision_revision >= oldest,
+            "a refresh was asked from decision {}, which decision {oldest} had replaced; {ledger}",
+            applied.applied_decision_revision
+        );
+    }
+}
+
+#[then(expr = "the licensing service received no refresh since placeholder {string}")]
+async fn no_refresh_since(world: &mut ScenarioWorld, counted: String) {
+    let refreshes = refreshes_since(world, &counted).await;
+    let ledger = service_ledger(world).await;
+    assert!(refreshes.is_empty(), "{ledger}");
 }
 
 #[when("the licensing service revokes its working key")]

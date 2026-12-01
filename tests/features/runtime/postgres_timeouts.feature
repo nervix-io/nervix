@@ -14,14 +14,14 @@ Feature: Postgres statement deadlines
       CREATE SCHEMA notification ( user_id I64, action STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge pg-timeout-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{postgres_addr}}', 'timeout_ms' = '1000'
       };
@@ -34,7 +34,7 @@ Feature: Postgres statement deadlines
           'postgres_action' = LOWER(input.action)
         }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "pg-timeout-{{test_id}}.example.com" path "/notifications"
@@ -73,14 +73,14 @@ Feature: Postgres statement deadlines
       CREATE SCHEMA notification ( user_id I64, action STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge pg-silent-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{postgres_peer}}', 'timeout_ms' = '1000',
         'pool_test_before_acquire' = 'false'
@@ -94,7 +94,7 @@ Feature: Postgres statement deadlines
           'postgres_action' = LOWER(input.action)
         }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "pg-silent-{{test_id}}.example.com" path "/notifications"
@@ -178,20 +178,20 @@ Feature: Postgres statement deadlines
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG { 'addr' = 'postgres://127.0.0.1:5432/nervix?sslmode=disable' };
       CREATE POSTGRES TABLE EMITTER configured FROM events TO db TABLE 'events'
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "NULL requires a declared optional assignment target"
       """
       CREATE POSTGRES TABLE EMITTER refused FROM events TO db TABLE 'events'
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = NULL }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     And these Plexus statements fail with "NULL requires a declared optional assignment target"
       """

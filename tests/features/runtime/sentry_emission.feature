@@ -10,14 +10,13 @@ Feature: Sentry emission
       CREATE SCHEMA declared_event (message STRING);
       CREATE JAQ JSON CODEC declared_codec TO SCHEMA declared_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '.';
-      CREATE RELAY errors SCHEMA declared_event UNBRANCHED;
+      CREATE RELAY errors SCHEMA declared_event UNPARAMETRIZED;
       CREATE VHOST edge sentry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT error_ingress ON edge PATH '/errors';
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
-        TO errors INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
         'timeout_ms' = 5000
@@ -28,7 +27,7 @@ Feature: Sentry emission
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main <option> MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING declared_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       DESCRIBE EMITTER sentry_errors;
       """
     Then the last command output contains
@@ -123,7 +122,7 @@ Feature: Sentry emission
       CREATE WIRE JSON CODEC error_event_codec
       FROM WIRE SCHEMA error_event_wire
       TO SCHEMA error_event;
-      CREATE RELAY errors SCHEMA error_event UNBRANCHED;
+      CREATE RELAY errors SCHEMA error_event UNPARAMETRIZED;
       CREATE VHOST edge sentry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT error_ingress
       ON edge
@@ -134,9 +133,8 @@ Feature: Sentry emission
       TIMESTAMP NOW
       TO errors
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SENTRY CLIENT sentry_main
       CONFIG {
@@ -152,7 +150,6 @@ Feature: Sentry emission
         ELSE 'physical-time'
       END
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -196,15 +193,14 @@ Feature: Sentry emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE JAQ JSON CODEC refused_codec TO SCHEMA refused_event
         WITH JAQ TRANSFORMATIONS ON EMITTING '.';
-      CREATE RELAY errors SCHEMA refused_event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY errors SCHEMA refused_event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge sentry-refusal-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT error_ingress ON edge PATH '/errors';
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING refused_ingest
-        TO errors INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
         'timeout_ms' = 5000
@@ -213,7 +209,7 @@ Feature: Sentry emission
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING refused_codec INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET message = input.message,
               error_code = error.class,
               operation = error.operation,
@@ -258,14 +254,13 @@ Feature: Sentry emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE JAQ JSON CODEC retry_codec TO SCHEMA retry_event
         WITH JAQ TRANSFORMATIONS ON EMITTING '.' ON EMITTING BATCH '.[0]';
-      CREATE RELAY errors SCHEMA retry_event UNBRANCHED;
+      CREATE RELAY errors SCHEMA retry_event UNPARAMETRIZED;
       CREATE VHOST edge sentry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT error_ingress ON edge PATH '/errors';
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retry_ingest
-        TO errors INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
         'timeout_ms' = 5000
@@ -274,7 +269,7 @@ Feature: Sentry emission
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING retry_codec INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"
@@ -325,14 +320,13 @@ Feature: Sentry emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE JAQ JSON CODEC retry_codec TO SCHEMA retry_event
         WITH JAQ TRANSFORMATIONS ON EMITTING '.' ON EMITTING BATCH '.[0]';
-      CREATE RELAY errors SCHEMA retry_event UNBRANCHED;
+      CREATE RELAY errors SCHEMA retry_event UNPARAMETRIZED;
       CREATE VHOST edge sentry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT error_ingress ON edge PATH '/errors';
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retry_ingest
-        TO errors INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
         'timeout_ms' = 5000
@@ -341,7 +335,7 @@ Feature: Sentry emission
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING retry_codec INHERIT ALL
 
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"
@@ -378,14 +372,13 @@ Feature: Sentry emission
       CREATE SCHEMA declared_event (message STRING);
       CREATE JAQ JSON CODEC declared_codec TO SCHEMA declared_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '.';
-      CREATE RELAY errors SCHEMA declared_event UNBRANCHED;
+      CREATE RELAY errors SCHEMA declared_event UNPARAMETRIZED;
       CREATE VHOST edge sentry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT error_ingress ON edge PATH '/errors';
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
-        TO errors INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
         'timeout_ms' = 5000
@@ -393,7 +386,7 @@ Feature: Sentry emission
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s
         ENCODE USING declared_codec INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"

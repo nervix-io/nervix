@@ -38,10 +38,11 @@ use crate::{
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
     EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration,
-    OptionForm, OptionPresence, PositionClass, PropertyDeclaration, PropertyType, RetryPolicy,
+    IngestorDeclaration, IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities,
+    IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField,
+    IngestorMetadataType, IngestorReference, IngestorReferenceKind, IntakeFlush,
+    LocatorDeclaration, LocatorName, NodeResolverUse, OptionChoice, OptionDeclaration, OptionForm,
+    OptionPresence, PositionClass, PropertyDeclaration, PropertyType, RetryPolicy,
 };
 
 mod config;
@@ -472,7 +473,16 @@ impl IngestorDeclaration for MqttTopicIngestor {
         headers: Some(HeaderModel::exact(HeaderLayout::OrderedRepeats)),
         metadata: MQTT_TOPIC_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                // In an acknowledging mode the host takes in unacknowledged only what a quiesce
+                // retained, and each retained publish replays as an ingest group of its own, as
+                // each batch such a mode reads is.
+                flush: IntakeFlush::EachIntakeOfAcknowledgedMode,
+            },
+            resolver: NodeResolverUse::Required,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Mqtt),
         // A persistent session's broker delivers again every publish a lost connection did not
         // acknowledge, and an acknowledgement is complete once its PUBACK, or at QoS 2 its PUBREC,

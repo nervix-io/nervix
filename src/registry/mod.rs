@@ -75,8 +75,8 @@ pub(crate) use entity_gate::{
 #[cfg(test)]
 pub(crate) use entrypoint_plan::EntrypointPlanError;
 pub(crate) use entrypoint_plan::{
-    BranchInstanceAckBoundary, EntrypointPlans, InheritedBranchProjection, LoweredConstruction,
-    LoweredFilter, PlannedEntryRoute, PlannedRouteBranch,
+    BranchAckBoundary, EntrypointPlans, InheritedBranchProjection, LoweredConstruction,
+    LoweredFilter, PlannedEntryRoute, PlannedRouteParametrization,
 };
 /// What the decisions layer exposes. Everything else this module and its submodules declare is
 /// `pub(in crate::registry)` or narrower, so the control plane reaches the registry only through
@@ -90,7 +90,7 @@ pub(crate) use execution_revision::{
 };
 pub(crate) use graph::{ActiveGraph, EdgeKind};
 pub(crate) use ingestor_plan::{
-    ClientIngestorStartPlan, EndpointIntakeStartPlan, EndpointRequestPlan,
+    ClientIngestorPlan, ClientIngestorStartPlan, EndpointIntakeStartPlan, EndpointRequestPlan,
     HttpEndpointIngestorStartPlan, HttpIngestorStartPlan, HttpRequestIngestorStartPlan,
     IngestorConnectorPlan, IngestorInputPlan, IngestorSpec, IngestorStartPlan,
     KafkaDomainOffsetPlacement, KafkaIngestorStartPlan, KafkaOffsetPlan,
@@ -103,10 +103,9 @@ pub(crate) use ingestor_plan::{
     TransportInputPlan, WebsocketsConnectionIngestorStartPlan, WebsocketsEndpointIngestorStartPlan,
     WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan, ZeroMqPullIngestorStartPlan,
 };
-#[cfg(test)]
-pub(crate) use message_error_plan::MessageErrorRouteSpec;
 pub(crate) use message_error_plan::{
-    MessageErrorCompileSchemas, MessageErrorRouteKey, MessageErrorRouteSpecs,
+    ErrorArmActionSpec, ErrorArmSpec, ErrorArmsSite, ErrorArmsSpec, ErrorArmsSpecs,
+    MessageErrorCompileSchemas, MessageErrorRouteKey, MessageErrorRouteSpec,
 };
 pub(crate) use mutation::{PlannedMutations, RegistryMutation};
 pub(crate) use node_rules::{
@@ -122,12 +121,12 @@ pub(crate) use placement::{
     placement_members,
 };
 pub(crate) use processor_plan::{
-    BranchedNodeSpecs, BranchedProcessorNodeSpec, BranchedProcessorOperationSpec,
-    BranchedProcessorOutputSpec, BranchedProcessorOutputsSpec, BranchedProcessorSpec,
-    InferencerStatePlan, InferencerStatePortPlan,
+    InferencerStatePlan, InferencerStatePortPlan, ParametrizedNodeSpecs,
+    ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
+    ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
 };
 #[cfg(any(test, feature = "benchmarks"))]
-pub(crate) use processor_plan::{PlannedModel, branched_node_specs_from_models};
+pub(crate) use processor_plan::{PlannedModel, parametrized_node_specs_from_models};
 pub(crate) use rate_limit_plan::{
     IngestorRateLimitPlan, LoweredMeasure, RateLimitCharge, RateLimitClauseIssue,
     RateLimitClausePlan, clause_quota,

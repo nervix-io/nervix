@@ -10,7 +10,7 @@ Feature: Web console visual ingestor creation
       CREATE SCHEMA visual_ingest_event (message STRING);
       CREATE WIRE JSON SCHEMA visual_ingest_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC visual_ingest_codec FROM WIRE SCHEMA visual_ingest_wire TO SCHEMA visual_ingest_event;
-      CREATE RELAY visual_ingest_relay SCHEMA visual_ingest_event UNBRANCHED;
+      CREATE RELAY visual_ingest_relay SCHEMA visual_ingest_event UNPARAMETRIZED;
       CREATE VHOST visual_ingest_host ingest-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_ingest_endpoint ON visual_ingest_host PATH '/visual-ingest';
       """
@@ -31,13 +31,12 @@ Feature: Web console visual ingestor creation
     Then selector ".create-ingestor-codec [data-value='visual_ingest_codec']" exists
     When selector ".create-ingestor-codec [data-value='visual_ingest_codec']" is clicked
     And selector ".create-ingestor-timestamp [data-timestamp='now']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-ingestor-route .create-ingestor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-ingestor-route .create-ingestor-relay .create-choice-search" is filled with "visual_ingest_relay"
     Then selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_ingest_relay']" exists
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_ingest_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='log']" is clicked
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP ENDPOINT INGESTOR visual_ingest_ingestor FROM visual_ingest_endpoint"
     When selector ".create-submit" is clicked
@@ -150,7 +149,7 @@ Feature: Web console visual ingestor creation
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_tx_event (message STRING);
       CREATE WIRE JSON SCHEMA visual_tx_wire MODE STRICT (message string);
-      CREATE RELAY staged_ingest_relay SCHEMA visual_tx_event UNBRANCHED;
+      CREATE RELAY staged_ingest_relay SCHEMA visual_tx_event UNPARAMETRIZED;
       CREATE VHOST visual_tx_host tx-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_tx_endpoint ON visual_tx_host PATH '/tx';
       """
@@ -175,13 +174,12 @@ Feature: Web console visual ingestor creation
     Then selector ".create-ingestor-codec [data-value='staged_ingest_codec']" exists
     When selector ".create-ingestor-codec [data-value='staged_ingest_codec']" is clicked
     And selector ".create-ingestor-timestamp [data-timestamp='now']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-ingestor-route .create-ingestor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-ingestor-route .create-ingestor-relay .create-choice-search" is filled with "staged_ingest_relay"
     Then selector ".create-ingestor-route .create-ingestor-relay [data-value='staged_ingest_relay']" exists
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='staged_ingest_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='log']" is clicked
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP ENDPOINT INGESTOR visual_tx_ingestor FROM visual_tx_endpoint"
     When selector ".create-submit" is clicked
@@ -209,7 +207,7 @@ Feature: Web console visual ingestor creation
       CREATE SCHEMA visual_reconnect_event (message STRING);
       CREATE WIRE JSON SCHEMA visual_reconnect_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC visual_reconnect_codec FROM WIRE SCHEMA visual_reconnect_wire TO SCHEMA visual_reconnect_event;
-      CREATE RELAY visual_reconnect_relay SCHEMA visual_reconnect_event UNBRANCHED;
+      CREATE RELAY visual_reconnect_relay SCHEMA visual_reconnect_event UNPARAMETRIZED;
       CREATE VHOST visual_reconnect_host reconnect-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_reconnect_endpoint ON visual_reconnect_host PATH '/reconnect';
       """
@@ -232,13 +230,12 @@ Feature: Web console visual ingestor creation
     Then selector ".create-ingestor-codec [data-value='visual_reconnect_codec']" exists
     When selector ".create-ingestor-codec [data-value='visual_reconnect_codec']" is clicked
     And selector ".create-ingestor-timestamp [data-timestamp='now']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-ingestor-route .create-ingestor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-ingestor-route .create-ingestor-relay .create-choice-search" is filled with "visual_reconnect_relay"
     Then selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_reconnect_relay']" exists
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_reconnect_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='log']" is clicked
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     And leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     Then node "{{old_leader}}" eventually reports leader "{{new_leader}}"
@@ -265,8 +262,8 @@ Feature: Web console visual ingestor creation
       CREATE PARAMETRIZER visual_branch SCHEMA visual_branch_key TTL 5m;
       CREATE WIRE JSON SCHEMA visual_branch_wire MODE STRICT (tenant string, secret string);
       CREATE WIRE JSON CODEC visual_branch_codec FROM WIRE SCHEMA visual_branch_wire TO SCHEMA visual_branch_input;
-      CREATE RELAY visual_branch_relay SCHEMA visual_branch_output BRANCHED BY visual_branch;
-      CREATE RELAY visual_branch_error_relay SCHEMA visual_branch_error UNBRANCHED;
+      CREATE RELAY visual_branch_relay SCHEMA visual_branch_output PARAMETRIZED BY visual_branch;
+      CREATE RELAY visual_branch_error_relay SCHEMA visual_branch_error UNPARAMETRIZED;
       CREATE VHOST visual_branch_host branch-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_branch_endpoint ON visual_branch_host PATH '/branch';
       """
@@ -285,7 +282,7 @@ Feature: Web console visual ingestor creation
     Then selector ".create-ingestor-codec [data-value='visual_branch_codec']" exists
     When selector ".create-ingestor-codec [data-value='visual_branch_codec']" is clicked
     And selector ".create-ingestor-timestamp [data-timestamp='now']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-branching [data-branch='named']" is clicked
+    And selector ".create-ingestor-route .create-ingestor-parametrization [data-parametrization='parametrized']" is clicked
     And selector ".create-ingestor-route .create-ingestor-parametrizer .create-choice-search" is filled with "visual_branch"
     Then selector ".create-ingestor-route .create-ingestor-parametrizer [data-value='visual_branch']" exists
     When selector ".create-ingestor-route .create-ingestor-parametrizer [data-value='visual_branch']" is clicked
@@ -301,16 +298,18 @@ Feature: Web console visual ingestor creation
     And selector ".create-ingestor-input-fields [data-value='secret']" is clicked
     And selector ".create-ingestor-inherited-field[data-field='secret'] .create-ingestor-leak" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='send']" is clicked
-    And selector ".create-ingestor-error-relay .create-choice-search" is filled with "visual_branch_error_relay"
-    Then selector ".create-ingestor-error-relay [data-value='visual_branch_error_relay']" exists
-    When selector ".create-ingestor-error-relay [data-value='visual_branch_error_relay']" is clicked
-    Then selector ".create-ingestor-error-fields [data-value='reason']" exists
-    When selector ".create-ingestor-error-fields [data-value='reason']" is clicked
-    And selector ".create-ingestor-error-assignments .create-ingestor-assignment-expression" is filled with "error.message"
+    And selector ".create-error-arm-add" is clicked
+    And selector ".create-error-arm-class" is set to option "ANY"
+    And selector ".create-error-action-add-send" is clicked
+    And selector ".create-error-relay .create-choice-search" is filled with "visual_branch_error_relay"
+    Then selector ".create-error-relay [data-value='visual_branch_error_relay']" exists
+    When selector ".create-error-relay [data-value='visual_branch_error_relay']" is clicked
+    Then selector ".create-error-fields [data-value='reason']" exists
+    When selector ".create-error-fields [data-value='reason']" is clicked
+    And selector ".create-error-assignment-expression" is filled with "error.message"
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "LEAK SENSITIVE"
-    And selector ".create-preview" contains "ON MESSAGE ERROR SEND TO visual_branch_error_relay"
+    And selector ".create-preview" contains "ON ANY ERROR SEND TO visual_branch_error_relay"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -339,7 +338,7 @@ Feature: Web console visual ingestor creation
       CREATE SCHEMA visual_http_event (user_id I64, payload STRING);
       CREATE JAQ JSON CODEC visual_http_codec TO SCHEMA visual_http_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '{user_id, payload: "aligned"}';
-      CREATE RELAY visual_http_relay SCHEMA visual_http_event UNBRANCHED;
+      CREATE RELAY visual_http_relay SCHEMA visual_http_event UNPARAMETRIZED;
       CREATE HTTP CLIENT visual_http_client CONFIG {
         'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
         'timeout_ms' = 5000,
@@ -371,13 +370,12 @@ Feature: Web console visual ingestor creation
     Then selector ".create-ingestor-codec [data-value='visual_http_codec']" exists
     When selector ".create-ingestor-codec [data-value='visual_http_codec']" is clicked
     And selector ".create-ingestor-timestamp [data-timestamp='now']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-ingestor-route .create-ingestor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-ingestor-route .create-ingestor-relay .create-choice-search" is filled with "visual_http_relay"
     Then selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_http_relay']" exists
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_http_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='log']" is clicked
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST INGESTOR visual_http_ingestor FROM visual_http_client METHOD 'GET'"
     And selector ".create-preview" contains "HEADERS { 'x-nervix-poll' = 'visual', 'authorization' = CLIENT SECRET 'secret.visual_token' } MAX BODY SIZE 1MiB"
@@ -410,7 +408,7 @@ Feature: Web console visual ingestor creation
       CREATE SCHEMA visual_pulsar_event (user_id I64);
       CREATE WIRE JSON SCHEMA visual_pulsar_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC visual_pulsar_codec FROM WIRE SCHEMA visual_pulsar_wire TO SCHEMA visual_pulsar_event;
-      CREATE RELAY visual_pulsar_relay SCHEMA visual_pulsar_event UNBRANCHED;
+      CREATE RELAY visual_pulsar_relay SCHEMA visual_pulsar_event UNPARAMETRIZED;
       CREATE PULSAR CLIENT visual_pulsar_client CONFIG { 'addr' = '{{pulsar_addr}}' };
       """
     And the web console is opened on the leader node
@@ -435,13 +433,12 @@ Feature: Web console visual ingestor creation
     Then selector ".create-ingestor-codec [data-value='visual_pulsar_codec']" exists
     When selector ".create-ingestor-codec [data-value='visual_pulsar_codec']" is clicked
     And selector ".create-ingestor-timestamp [data-timestamp='now']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-ingestor-route .create-ingestor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-ingestor-route .create-ingestor-relay .create-choice-search" is filled with "visual_pulsar_relay"
     Then selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_pulsar_relay']" exists
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_pulsar_relay']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='log']" is clicked
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "RATE LIMIT 1: enter a positive BURST count or byte size"

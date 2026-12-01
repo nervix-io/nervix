@@ -5,8 +5,8 @@
 //! - **Owns.** One loopback listener, how many connections it accepted and how many of them are
 //!   still open, and the answers it gives the commands a pooled command connection sends.
 //! - **Depends on.** Redis's asynchronous RESP parser, and the primitives boundary's sockets, watch
-//!   channel and tasks.
-//! - **Must not know.** The command pool, the host, Pub/Sub, or a real Redis server.
+//!   channel, tasks and timers.
+//! - **Must not know.** The command pool, the host, subscriptions, or a real Redis server.
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -34,6 +34,19 @@ pub(crate) struct ConnectionCounts {
     pub(crate) open: usize,
 }
 
+/// What the stand-in answers the commands whose answers a check chooses.
+#[derive(Clone, Copy, Debug)]
+struct Answers {
+    ping: &'static [u8],
+    publish: &'static [u8],
+}
+
+/// What Redis answers a `PING`.
+const PONG: &[u8] = b"+PONG\r\n";
+
+/// What Redis answers a `PUBLISH` no subscriber received.
+const NO_RECEIVERS: &[u8] = b":0\r\n";
+
 /// A loopback Redis stand-in that answers `CLIENT`, `PING` and `PUBLISH` and counts the connections
 /// clients open to it.
 pub(crate) struct CountingRedis {
@@ -44,10 +57,26 @@ pub(crate) struct CountingRedis {
 
 impl CountingRedis {
     pub(crate) async fn start() -> Self {
-        Self::start_with_publish_response(b":0\r\n").await
+        Self::start_with_publish_response(NO_RECEIVERS).await
     }
 
     pub(crate) async fn start_with_publish_response(response: &'static [u8]) -> Self {
+        Self::start_with(Answers {
+            ping: PONG,
+            publish: response,
+        })
+        .await
+    }
+
+    pub(crate) async fn start_with_ping_response(response: &'static [u8]) -> Self {
+        Self::start_with(Answers {
+            ping: response,
+            publish: NO_RECEIVERS,
+        })
+        .await
+    }
+
+    async fn start_with(answers: Answers) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .assured("a loopback port is available to tests");
@@ -73,7 +102,7 @@ impl CountingRedis {
                 });
                 let closed = counter.clone();
                 spawn(async move {
-                    Self::answer(connection, response).await;
+                    Self::answer(connection, answers).await;
                     closed.send_modify(|counts| {
                         counts.open = counts
                             .open
@@ -119,7 +148,7 @@ impl CountingRedis {
     }
 
     /// Answer every command `connection` sends until the client closes it.
-    async fn answer(connection: TcpStream, publish_response: &'static [u8]) {
+    async fn answer(connection: TcpStream, answers: Answers) {
         let (mut input, mut output) = tokio::io::split(connection);
         let mut decoder: Decoder<AnySendSyncPartialState, PointerOffset<[u8]>> = Decoder::new();
         loop {
@@ -127,7 +156,7 @@ impl CountingRedis {
             let Ok(request) = redis::parse_redis_value_async(&mut decoder, &mut input).await else {
                 return;
             };
-            let answer = Self::answer_to(&request, publish_response);
+            let answer = Self::answer_to(&request, answers);
             if output.write_all(answer).await.is_err() {
                 return;
             }
@@ -136,7 +165,7 @@ impl CountingRedis {
 
     /// The answer to one command, by its name: the setup's `CLIENT SETINFO`, the checkout's
     /// `PING` and a publisher's `PUBLISH`.
-    fn answer_to(request: &Value, publish_response: &'static [u8]) -> &'static [u8] {
+    fn answer_to(request: &Value, answers: Answers) -> &'static [u8] {
         let Value::Array(arguments) = request else {
             return b"-ERR the request is not a command\r\n";
         };
@@ -144,9 +173,9 @@ impl CountingRedis {
             return b"-ERR the command has no name\r\n";
         };
         if name.eq_ignore_ascii_case(b"PING") {
-            b"+PONG\r\n"
+            answers.ping
         } else if name.eq_ignore_ascii_case(b"PUBLISH") {
-            publish_response
+            answers.publish
         } else if name.eq_ignore_ascii_case(b"CLIENT") {
             b"+OK\r\n"
         } else {

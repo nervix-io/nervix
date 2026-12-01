@@ -79,7 +79,7 @@ pub(super) enum ScheduledIngestorStart {
 /// One running ingestor: the tasks its source runs in and the branch runtimes its routes feed.
 pub(super) struct IngestorRuntime {
     pub(super) shutdown: watch::Sender<bool>,
-    pub(super) branched: Vec<Arc<IngestorRouteRuntime>>,
+    pub(super) parametrized: Vec<Arc<IngestorRouteRuntime>>,
     pub(super) tasks: Vec<JoinHandle<()>>,
     /// The originator a domain-offset Kafka ingestor commits through, which schedule application
     /// replaces while this instance runs; absent for every other ingestor.
@@ -351,7 +351,7 @@ impl Runtime {
     }
 
     /// Stops all locally running units of a logical ingestor for a model or domain operation, a
-    /// planned operation that waits for each unit's branched tasks to finish what they hold.
+    /// planned operation that waits for each unit's parametrized tasks to finish what they hold.
     pub(in crate::runtime) async fn stop_ingestor(
         &self,
         domain: &DomainName,
@@ -379,7 +379,7 @@ impl Runtime {
             .collect::<Vec<_>>()
     }
 
-    /// Stops one locally running unit of `ingestor`: its sources end, and its branched routes end
+    /// Stops one locally running unit of `ingestor`: its sources end, and its parametrized routes end
     /// as `route_stop` asks, with no limit of their own.
     pub(in crate::runtime) async fn stop_ingestor_unit(
         &self,
@@ -403,7 +403,7 @@ impl Runtime {
         // The stopped instance's originator ends with it, so no reassignment reaches it again.
         let IngestorRuntime {
             shutdown,
-            branched,
+            parametrized,
             tasks,
             domain_offsets: _,
         } = runtime;
@@ -420,8 +420,8 @@ impl Runtime {
             self.await_shutdown_task(task, domain, Some(ingestor), "ingestor")
                 .await;
         }
-        for branched in branched {
-            branched.stop(route_stop).await;
+        for parametrized in parametrized {
+            parametrized.stop(route_stop).await;
         }
 
         let placement = RuntimeStatePlacement {
@@ -468,7 +468,7 @@ impl Runtime {
     }
 
     /// Binds what every execution of `ingestor` dispatches through: its compiled node filter and
-    /// routes over its input schema, and the branched entrypoints its routes feed. The input
+    /// routes over its input schema, and the parametrized entrypoints its routes feed. The input
     /// schema is what a transport's codec decodes its payloads into, as the staged routing
     /// revision installed that codec, or the schema a client ingestor's batches carry.
     pub(in crate::runtime) async fn ingestor_dependencies(
@@ -526,7 +526,7 @@ impl Runtime {
         let relays = RelayRuntimeHandles {
             services: &routing.relay_services,
         };
-        let branched_templates = relays
+        let parametrized_templates = relays
             .route_templates(
                 ModelKind::Ingestor,
                 &ModelName::from(&ingestor.name),
@@ -558,7 +558,7 @@ impl Runtime {
                 output_routes: programs.routes,
                 filter_where: programs.filter_where,
                 rate_limit: programs.rate_limit,
-                branched_templates,
+                parametrized_templates,
                 metrics,
             },
         })
@@ -696,29 +696,13 @@ mod tests {
         CodecWireFormat, CreateClientMqtt, CreateCodec, CreateIngestor, CreateJsonWireSchema,
         CreateRelay, CreateSchema, DomainConfig, DomainPace, DomainSchedule, DomainState,
         DomainStatus, GeneralErrorPolicy, IngestorEntity, IngestorName, JsonType, ModelKind,
-        MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, OutputBranch,
-        ParseAsType, ProcessorOutputs, RelayBranching, RelayName, RetryPolicy, SchemaField,
-        SchemaName, WireSchemaField, WireSchemaName,
+        MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, ParseAsType,
+        ProcessorOutputs, RelayName, RelayParametrization, RetryPolicy, RouteParametrization,
+        SchemaField, SchemaName, WireSchemaField, WireSchemaName,
     };
     use nonzero_ext::nonzero;
 
     use super::*;
-
-    /// A runtime with the host's resolver installed, as every node's runtime has one.
-    async fn runtime_with_dns() -> Runtime {
-        let dns = nervix_dns::DnsResolver::load(
-            nervix_dns::DnsConfiguration::system(),
-            nervix_dns::DnsSettings::default(),
-        )
-        .await
-        .expect("the host's resolver configuration should load");
-        let environment = RuntimeEnvironment {
-            dns: Some(dns),
-            ..RuntimeEnvironment::transient(nervix_execution::Executor::default())
-        };
-        Runtime::with_environment(environment, RuntimeSettings::default())
-            .expect("a runtime without persistence builds")
-    }
 
     #[nervix_primitives::test]
     async fn scheduled_mqtt_client_id_conflicts_are_visible_on_describe() {
@@ -788,7 +772,7 @@ mod tests {
                             name: relay.clone(),
                             schema: schema.clone(),
                             buffer: nonzero!(2usize),
-                            branching: RelayBranching::unbranched(),
+                            parametrization: RelayParametrization::unparametrized(),
                             materialized_state: None,
                         })),
                         scheduled_model(nervix_models::Model::ClientMqtt(CreateClientMqtt {
@@ -816,7 +800,7 @@ mod tests {
                                 interval: "100ms".to_string(),
                                 max_batch_size: "1MiB".to_string(),
                             })
-                            .with_branch(OutputBranch::Unbranched),
+                            .with_parametrization(RouteParametrization::Unparametrized),
                             input: nervix_models::IngestorInput::Transport(
                                 nervix_models::TransportIngestorInput {
                                     source: IngestorEntity::Mqtt(MqttIngestor::Topic(
@@ -945,7 +929,7 @@ mod tests {
                     name: relay.clone(),
                     schema: schema.clone(),
                     buffer: nonzero!(2usize),
-                    branching: RelayBranching::unbranched(),
+                    parametrization: RelayParametrization::unparametrized(),
                     materialized_state: None,
                 })),
                 scheduled_model(nervix_models::Model::ClientMqtt(CreateClientMqtt {
@@ -965,7 +949,7 @@ mod tests {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         })
-                        .with_branch(OutputBranch::Unbranched),
+                        .with_parametrization(RouteParametrization::Unparametrized),
                     input: nervix_models::IngestorInput::Transport(
                         nervix_models::TransportIngestorInput {
                             source: IngestorEntity::Mqtt(MqttIngestor::Topic(MqttTopicIngestor {

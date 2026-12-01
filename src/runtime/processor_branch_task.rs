@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** Processor branch task creation, FIFO input execution, ticking, checkpointing,
 //!   handoff, and eviction.
-//! - **Depends on.** Planned processor templates, concrete branch runtimes, runtime persistence,
+//! - **Depends on.** Planned processor templates, branch runtimes, runtime persistence,
 //!   and relay boundaries.
 //! - **Must not know.** Plexus text, control-plane transactions, consensus, or connector protocols.
 
@@ -256,7 +256,7 @@ impl ProcessorRuntimeContext {
 pub(in crate::runtime) fn spawn_processor_node_runtime(
     context: ProcessorRuntimeContext,
     shutdown_tx: &watch::Sender<bool>,
-    template: BranchInstanceTemplate,
+    template: BranchTemplate,
     inputs: Vec<(RelayName, RelayRuntimeFanIn)>,
     expiration_scan_interval: Duration,
 ) -> ScheduledNodeTask {
@@ -273,7 +273,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime(
 pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     context: ProcessorRuntimeContext,
     shutdown_tx: &watch::Sender<bool>,
-    template: BranchInstanceTemplate,
+    template: BranchTemplate,
     inputs: Vec<(RelayName, RelayRuntimeFanIn)>,
     handoffs: Vec<ProcessorBranchHandoff>,
     expiration_scan_interval: Duration,
@@ -333,7 +333,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
 )]
 pub(super) async fn run_processor_node_runtime(
     context: ProcessorRuntimeContext,
-    template: BranchInstanceTemplate,
+    template: BranchTemplate,
     inputs: Vec<(RelayName, RelayRuntimeFanIn)>,
     shutdown_rx: watch::Receiver<bool>,
     channels: ProcessorNodeChannels,
@@ -354,8 +354,8 @@ pub(super) async fn run_processor_node_runtime(
     let processor = template.owner.node.identifier.clone();
     let domain_clock = match nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
-        "this task or concrete branch transition attaches its retained domain clock before \
-         executing in the selected lifetime",
+        "this task or branch transition attaches its retained domain clock before executing in \
+         the selected lifetime",
         runtime_handle.bind_domain_clock(&domain)
     ) {
         Ok(clock) => clock,
@@ -513,12 +513,12 @@ pub(super) async fn run_processor_node_runtime(
             match installed {
                 Ok(()) => {
                     pending_restore = None;
-                    if let Some(max_instances) = template.branch_max_instances {
-                        evict_processor_branch_instances_to_capacity(
+                    if let Some(max_branches) = template.branch_max_branches {
+                        evict_processor_branches_to_capacity(
                             &runtime_handle,
                             &domain,
                             &template,
-                            max_instances,
+                            max_branches,
                             &mut instances,
                         )
                         .await;
@@ -567,7 +567,7 @@ pub(super) async fn run_processor_node_runtime(
             && Instant::now() >= next_expiration_scan
         {
             if let Some(branch_ttl) = template.branch_ttl {
-                expire_processor_branch_instances(
+                expire_processor_branches(
                     &runtime_handle,
                     &domain,
                     &template,
@@ -599,7 +599,7 @@ pub(super) async fn run_processor_node_runtime(
                 nervix::lifecycle_call,
                 "explicit checkpoint cadence or terminal teardown captures one branch lifecycle \
                  generation; the record path does not invoke it",
-                persist_branch_instance_lru_snapshot(
+                persist_branch_lru_snapshot(
                     &runtime_handle,
                     &domain,
                     &template,
@@ -729,7 +729,7 @@ pub(super) async fn run_processor_node_runtime(
                     &domain,
                     template.owner.node.kind,
                     &processor,
-                    &template.error_policies,
+                    &template.general_error_policy,
                     [&failure.acks],
                     &failure.error,
                 );
@@ -773,7 +773,7 @@ pub(super) async fn run_processor_node_runtime(
                         &domain,
                         template.owner.node.kind,
                         &processor,
-                        &template.error_policies,
+                        &template.general_error_policy,
                         batch.acks.iter(),
                         &Report::new(ProcessorBranchTaskError::RestorePending),
                     );
@@ -867,11 +867,7 @@ pub(super) async fn run_processor_node_runtime(
                     let result = nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
                         "the explicit checkpoint command captures the retained branch generations",
-                        checkpoint_all_processor_branch_instances(
-                            processor.clone(),
-                            &instances,
-                            purpose
-                        )
+                        checkpoint_all_processor_branches(processor.clone(), &instances, purpose)
                     )
                     .await;
                     response
@@ -1132,7 +1128,7 @@ pub(super) async fn run_processor_node_runtime(
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the drop that destroys the processor ends its exact retained branch generations",
-            discard_all_processor_branch_instances(
+            discard_all_processor_branches(
                 &runtime_handle,
                 &domain,
                 &processor,
@@ -1180,7 +1176,7 @@ pub(super) async fn run_processor_node_runtime(
         nervix::lifecycle_call,
         "explicit checkpoint cadence or terminal teardown captures one branch lifecycle \
          generation; the record path does not invoke it",
-        persist_branch_instance_lru_snapshot(
+        persist_branch_lru_snapshot(
             &runtime_handle,
             &domain,
             &template,
@@ -1204,7 +1200,7 @@ pub(super) async fn run_processor_node_runtime(
                     nervix::lifecycle_call,
                     "the ownership transfer transition captures and detaches its retained branch \
                      generations",
-                    handoff_all_processor_branch_instances(
+                    handoff_all_processor_branches(
                         &runtime_handle,
                         &domain,
                         &processor,
@@ -1222,7 +1218,7 @@ pub(super) async fn run_processor_node_runtime(
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "terminal processor teardown ends its exact retained branch generations",
-            shutdown_all_processor_branch_instances(
+            shutdown_all_processor_branches(
                 &runtime_handle,
                 &domain,
                 &processor,
@@ -1237,7 +1233,7 @@ pub(super) async fn run_processor_node_runtime(
 pub(super) struct ProcessorNodeDispatchContext<'a> {
     pub(super) runtime_handle: &'a Runtime,
     pub(super) domain: &'a DomainName,
-    pub(super) template: &'a Arc<BranchInstanceTemplate>,
+    pub(super) template: &'a Arc<BranchTemplate>,
     pub(super) domain_clock: &'a DomainClock,
 }
 
@@ -1324,7 +1320,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                 domain,
                 template.owner.node.kind,
                 &template.owner.node.identifier,
-                &template.error_policies,
+                &template.general_error_policy,
                 batch.acks.iter(),
                 &error.change_context(ProcessorBranchTaskError::AcceptedInputClock {
                     branch: BranchScope::from(&key),
@@ -1361,8 +1357,8 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
     };
     let mut attempt = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
-        "the missing or replacement concrete branch builds one retained task under its branch key \
-         and incarnation",
+        "the missing or replacement branch builds one retained task under its branch key and \
+         incarnation",
         first.begin_build(runtime_handle, domain, template)
     );
     let progress = nervix_primitives::expect_lint!(
@@ -1479,7 +1475,7 @@ impl FirstBatch {
         &self,
         runtime: &Runtime,
         domain: &DomainName,
-        template: &Arc<BranchInstanceTemplate>,
+        template: &Arc<BranchTemplate>,
     ) -> CapacityAttempt<NewBranchBuild> {
         let waits = CapacityWaits::new();
         let opening =
@@ -1537,7 +1533,7 @@ impl FirstBatch {
                     domain,
                     template.owner.node.kind,
                     &template.owner.node.identifier,
-                    &template.error_policies,
+                    &template.general_error_policy,
                     batch.acks.iter(),
                     &error,
                 );
@@ -1554,24 +1550,20 @@ impl FirstBatch {
         let task = prepared.start(VecDeque::new());
         let state =
             instances.insert_changed(key.clone(), accepted_at, ProcessorBranchSlot::Live(task));
-        // The concrete branch creation transition registers its one metric identity.
-        runtime_handle.observe_branch_instance_created(
-            domain,
-            template.parametrizer.as_ref(),
-            &key,
-        );
+        // The branch creation transition registers its one metric identity.
+        runtime_handle.observe_branch_created(domain, template.parametrizer.as_ref(), &key);
         debug!(
             domain = domain.as_str(),
             processor = template.owner.node.identifier.as_str(),
             scope = %BranchScope::from(&key),
             "created processor branch task"
         );
-        if let Some(max_instances) = template.branch_max_instances {
-            evict_processor_branch_instances_to_capacity(
+        if let Some(max_branches) = template.branch_max_branches {
+            evict_processor_branches_to_capacity(
                 runtime_handle,
                 domain,
                 template,
-                max_instances,
+                max_branches,
                 instances,
             )
             .await;
@@ -1582,7 +1574,7 @@ impl FirstBatch {
         // checkpoint from waiting on that snapshot.
         if template.owner.node.kind == ModelKind::WasmProcessor
             && let Err(error) =
-                publish_branch_instance_lru_snapshot(runtime_handle, domain, template, instances)
+                publish_branch_lru_snapshot(runtime_handle, domain, template, instances)
         {
             warn!(
                 domain = domain.as_str(),
@@ -1640,7 +1632,7 @@ async fn deliver_processor_node_input(
             domain,
             template.owner.node.kind,
             &template.owner.node.identifier,
-            &template.error_policies,
+            &template.general_error_policy,
             input.batch.acks.iter(),
             &Report::new(ProcessorBranchTaskError::Unavailable {
                 branch: BranchScope::from(&key),
@@ -1649,9 +1641,8 @@ async fn deliver_processor_node_input(
         if let Some(entry) = instances.remove(&key) {
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "the concrete branch ending or detach transition withdraws its exact metric \
-                 identity",
-                runtime_handle.observe_branch_instance_removed(
+                "the branch ending or detach transition withdraws its exact metric identity",
+                runtime_handle.observe_branch_removed(
                     domain,
                     template.parametrizer.as_ref(),
                     &key,
@@ -1690,7 +1681,7 @@ async fn deliver_processor_node_input(
 )]
 pub(super) async fn spawn_processor_branch_task(
     context: ProcessorRuntimeContext,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     key: Option<BranchKey>,
     pending_materialized: VecDeque<PendingMaterializedBatch>,
     lifetime: ProcessorBranchLifetime,
@@ -1732,7 +1723,7 @@ impl PreparedProcessorBranch {
     )]
     pub(super) async fn prepare(
         context: ProcessorRuntimeContext,
-        template: &BranchInstanceTemplate,
+        template: &BranchTemplate,
         key: Option<BranchKey>,
         lifetime: ProcessorBranchLifetime,
         incarnation: u64,
@@ -2354,10 +2345,10 @@ pub(super) async fn stop_processor_branch_task(
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "explicit checkpoint cadence captures the concrete branch generation"
+        reason = "explicit checkpoint cadence captures the branch generation"
     )
 )]
-pub(super) async fn checkpoint_all_processor_branch_instances(
+pub(super) async fn checkpoint_all_processor_branches(
     processor: impl Into<ModelName>,
     instances: &ProcessorBranches,
     purpose: ProcessorCheckpointPurpose,
@@ -2399,10 +2390,10 @@ pub(super) async fn checkpoint_all_processor_branch_instances(
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "ownership transfer checkpoints and detaches concrete branch lifetimes"
+        reason = "ownership transfer checkpoints and detaches branch lifetimes"
     )
 )]
-pub(super) async fn handoff_all_processor_branch_instances(
+pub(super) async fn handoff_all_processor_branches(
     runtime: &Runtime,
     domain: &DomainName,
     processor: impl Into<ModelName>,
@@ -2412,7 +2403,7 @@ pub(super) async fn handoff_all_processor_branch_instances(
     let processor = processor.into();
     let mut handoffs = Vec::new();
     for (key, entry) in instances.drain() {
-        runtime.observe_branch_instance_removed(domain, parametrizer, &key, None);
+        runtime.observe_branch_removed(domain, parametrizer, &key, None);
         let task = match entry.as_ref() {
             ProcessorBranchSlot::Live(task) => task,
             ProcessorBranchSlot::Released(released) => {
@@ -2444,10 +2435,10 @@ pub(super) async fn handoff_all_processor_branch_instances(
     handoffs
 }
 
-pub(super) async fn expire_processor_branch_instances(
+pub(super) async fn expire_processor_branches(
     runtime: &Runtime,
     domain: &DomainName,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     now: Timestamp,
     expiration_after: Duration,
     instances: &mut ProcessorBranches,
@@ -2456,8 +2447,8 @@ pub(super) async fn expire_processor_branch_instances(
     for (key, entry) in instances.expire(now, expiration_after) {
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "the concrete branch ending or detach transition withdraws its exact metric identity",
-            runtime.observe_branch_instance_removed(
+            "the branch ending or detach transition withdraws its exact metric identity",
+            runtime.observe_branch_removed(
                 domain,
                 template.parametrizer.as_ref(),
                 &key,
@@ -2483,7 +2474,7 @@ pub(super) async fn expire_processor_branch_instances(
         if template.owner.node.kind == ModelKind::WindowProcessor
             && let Err(error) = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "the concrete branch eviction withdraws its exact retained window placement",
+                "the branch eviction withdraws its exact retained window placement",
                 runtime.release_evicted_window_state(domain, &processor, template.owner.unit, &key)
             )
         {
@@ -2498,19 +2489,19 @@ pub(super) async fn expire_processor_branch_instances(
     }
 }
 
-pub(super) async fn evict_processor_branch_instances_to_capacity(
+pub(super) async fn evict_processor_branches_to_capacity(
     runtime: &Runtime,
     domain: &DomainName,
-    template: &BranchInstanceTemplate,
-    max_instances: NonZeroUsize,
+    template: &BranchTemplate,
+    max_branches: NonZeroUsize,
     instances: &mut ProcessorBranches,
 ) {
     let processor = ModelName::from(&template.owner.node.identifier);
-    for (key, entry) in instances.evict_lru_to_capacity(max_instances) {
+    for (key, entry) in instances.evict_lru_to_capacity(max_branches) {
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "the concrete branch ending or detach transition withdraws its exact metric identity",
-            runtime.observe_branch_instance_removed(
+            "the branch ending or detach transition withdraws its exact metric identity",
+            runtime.observe_branch_removed(
                 domain,
                 template.parametrizer.as_ref(),
                 &key,
@@ -2536,7 +2527,7 @@ pub(super) async fn evict_processor_branch_instances_to_capacity(
         if template.owner.node.kind == ModelKind::WindowProcessor
             && let Err(error) = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "the concrete branch eviction withdraws its exact retained window placement",
+                "the branch eviction withdraws its exact retained window placement",
                 runtime.release_evicted_window_state(domain, &processor, template.owner.unit, &key)
             )
         {
@@ -2546,7 +2537,7 @@ pub(super) async fn evict_processor_branch_instances_to_capacity(
             domain = domain.as_str(),
             processor = processor.as_str(),
             scope = %BranchScope::from(&key),
-            max_instances,
+            max_branches,
             "evicted processor branch task by lru"
         );
     }
@@ -2561,7 +2552,7 @@ pub(super) async fn evict_processor_branch_instances_to_capacity(
         reason = "the drop that destroys the processor ends its exact branch lifetimes"
     )
 )]
-pub(super) async fn discard_all_processor_branch_instances(
+pub(super) async fn discard_all_processor_branches(
     runtime: &Runtime,
     domain: &DomainName,
     processor: impl Into<ModelName>,
@@ -2571,7 +2562,7 @@ pub(super) async fn discard_all_processor_branch_instances(
 ) {
     let processor = processor.into();
     for (key, entry) in instances.drain() {
-        runtime.observe_branch_instance_removed(domain, parametrizer, &key, None);
+        runtime.observe_branch_removed(domain, parametrizer, &key, None);
         // A released key's branch already stopped and holds nothing in memory.
         let Some(task) = entry.live() else {
             continue;
@@ -2605,7 +2596,7 @@ pub(super) async fn discard_all_processor_branch_instances(
         reason = "terminal teardown ends every retained branch lifetime"
     )
 )]
-pub(super) async fn shutdown_all_processor_branch_instances(
+pub(super) async fn shutdown_all_processor_branches(
     runtime: &Runtime,
     domain: &DomainName,
     processor: impl Into<ModelName>,
@@ -2614,7 +2605,7 @@ pub(super) async fn shutdown_all_processor_branch_instances(
 ) {
     let processor = processor.into();
     for (key, entry) in instances.drain() {
-        runtime.observe_branch_instance_removed(domain, parametrizer, &key, None);
+        runtime.observe_branch_removed(domain, parametrizer, &key, None);
         let Some(task) = entry.live() else {
             continue;
         };

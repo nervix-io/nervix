@@ -2,7 +2,8 @@
 //!
 //! Outside the layer order: a scenario harness.
 //!
-//! - **Owns.** Graph setup through Plexus and broker observations of session identities.
+//! - **Owns.** Graph setup through Plexus, the readiness of every instance, and broker observations
+//!   of session identities.
 //! - **Depends on.** The public client, scenario fixtures and the MQTT driver.
 //! - **Must not know.** Product runtime state or connector implementation details.
 
@@ -42,14 +43,13 @@ async fn start_session_ingestor(
             CREATE SCHEMA item (user_id I64);
             CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
             CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
-            CREATE RELAY output SCHEMA item UNBRANCHED;
+            CREATE RELAY output SCHEMA item UNPARAMETRIZED;
             CREATE MQTT CLIENT broker CONFIG {{ 'addr' = '{{{{mqtt_addr}}}}'{identity} }};
             CREATE MQTT TOPIC INGESTOR {name}
               FROM broker TOPIC 'session_{{{{test_id}}}}' INSTANCES {instances}
               SESSION PERSISTENT QOS 1 MODE NO ACK
               ON QUIESCE SUSPEND DECODE USING item_codec
-              TO output INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-              ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+              TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
             START;
             "#
         ),
@@ -64,6 +64,30 @@ async fn start_session_ingestor(
         .or_default()
         .insert(name);
     wait_for_mqtt_ingestors_ready(world).await;
+}
+
+/// `DESCRIBE INGESTOR` describes every instance, each with its own readiness.
+#[then(expr = "within {string} every instance of MQTT ingestor {string} is ready")]
+async fn then_every_instance_is_ready(world: &mut ScenarioWorld, duration: String, name: String) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let command = format!("DESCRIBE INGESTOR {};", expand_placeholders(world, &name));
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let leader = current_leader_node(world).await;
+        let output = run_plexus_commands_on_node(world, &leader, &command)
+            .await
+            .expect("describe ingestor command must succeed");
+        if output.contains("ready: true") && !output.contains("ready: false") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for every instance of MQTT ingestor '{name}' to become ready. last \
+             output: {output}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[then(expr = "the MQTT broker retains session {string}")]

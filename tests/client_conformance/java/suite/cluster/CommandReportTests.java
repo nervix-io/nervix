@@ -101,15 +101,15 @@ public final class CommandReportTests {
         for (String statement : List.of(
                 "CREATE SCHEMA reading_" + window + " ( id U32 );",
                 "CREATE SCHEMA summary_" + window + " ( samples I64 );",
-                "CREATE RELAY readings_" + window + " SCHEMA reading_" + window + " UNBRANCHED;",
-                "CREATE RELAY summaries_" + window + " SCHEMA summary_" + window + " UNBRANCHED;",
+                "CREATE RELAY readings_" + window + " SCHEMA reading_" + window + " UNPARAMETRIZED;",
+                "CREATE RELAY summaries_" + window + " SCHEMA summary_" + window + " UNPARAMETRIZED;",
                 "CREATE CLIENT PRODUCER INGESTOR readings_in_" + window + " FROM SCHEMA reading_" + window + " "
                     + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-                    + "TIMESTAMP NOW TO readings_" + window + " INHERIT ALL UNBRANCHED "
-                    + "FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
+                    + "TIMESTAMP NOW TO readings_" + window + " INHERIT ALL UNPARAMETRIZED "
+                    + "FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
                 "CREATE WINDOW PROCESSOR " + window + " FROM readings_" + window + " "
-                    + "WIDTH 100 MESSAGES STEP 100 MESSAGES UNBRANCHED "
-                    + "TO summaries_" + window + " SET samples = COUNT(input.id) ON MESSAGE ERROR LOG;")) {
+                    + "WIDTH 100 MESSAGES STEP 100 MESSAGES UNPARAMETRIZED "
+                    + "TO summaries_" + window + " SET samples = COUNT(input.id);")) {
             completed(owner, statement);
         }
         Nervix.Producer writing;
@@ -129,7 +129,7 @@ public final class CommandReportTests {
 
     private static long retainedRows(Nervix.Session owner, String window) {
         try (var cancel = deadline();
-                var outcome = owner.command("SHOW WINDOW PROCESSOR " + window + " STATE FOR UNBRANCHED FORMAT JSON;", cancel);
+                var outcome = owner.command("SHOW WINDOW PROCESSOR " + window + " STATE FOR UNPARAMETRIZED FORMAT JSON;", cancel);
                 var inspection = outcome.stateInspection()) {
             var counts = inspection == null ? null : inspection.counts();
             return counts == null ? 0 : counts.rows();

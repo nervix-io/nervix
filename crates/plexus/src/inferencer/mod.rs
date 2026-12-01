@@ -24,11 +24,11 @@ use nervix_models::{
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
-        LexedInput, ParseError, ParseFromSourceError, ack_mode, branch_selection,
-        embedded_expression, filter_where_clause, flushed_processor_outputs, from_relay_clauses,
-        if_not_exists_clause, inferencer_name, into_parse_error, kw, kw_phrase2, lex_input,
-        materialized_state_dependencies, resource_ref, resource_version_clause, string_lit,
-        suggest_from, tok,
+        LexedInput, ParseError, ParseFromSourceError, ack_mode, embedded_expression,
+        filter_where_clause, flushed_processor_outputs, from_relay_clauses, if_not_exists_clause,
+        inferencer_name, into_parse_error, kw, kw_phrase2, lex_input,
+        materialized_state_dependencies, node_parametrization, resource_ref,
+        resource_version_clause, string_lit, suggest_from, tok,
     },
 };
 
@@ -192,7 +192,7 @@ pub fn create_inferencer_parser<'src>() -> impl Parser<
             .then(input_mappings())
             .then(state_bindings().or_not())
             .then(output_schema())
-            .then(branch_selection())
+            .then(node_parametrization())
             .then(materialized_state_dependencies())
             .boxed()
             .then(flushed_processor_outputs())
@@ -213,7 +213,7 @@ pub fn create_inferencer_parser<'src>() -> impl Parser<
                                 ),
                                 output_schema,
                             ),
-                            branched_by,
+                            parametrized_by,
                         ),
                         materialized_state,
                     ),
@@ -226,7 +226,7 @@ pub fn create_inferencer_parser<'src>() -> impl Parser<
                         name,
                         from: from_input,
                         output_routes: processor_outputs,
-                        branched_by,
+                        parametrized_by,
                         resource,
                         resource_version,
                         file,
@@ -291,8 +291,7 @@ mod tests {
             "CREATE INFERENCER tested FROM incoming",
             "USING RESOURCE model VERSION 1 FILE 'model.onnx' WORKING MEMORY RELEASED INPUTS { \
              'features' DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { 'score' DENSE \
-             TENSOR<F32>[1] } UNBRANCHED TO outgoing SET value = score FLUSH IMMEDIATE ON MESSAGE \
-             ERROR LOG",
+             TENSOR<F32>[1] } UNPARAMETRIZED TO outgoing SET value = score FLUSH IMMEDIATE",
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE INFERENCER tested FROM incoming DETACHED ",
@@ -305,8 +304,8 @@ mod tests {
         format!(
             "CREATE INFERENCER scoring FROM events USING RESOURCE model VERSION 1 FILE \
              'model.onnx' {clause} INPUTS {{ 'features' DENSE TENSOR<F32>[2] = input.features }} \
-             OUTPUT SCHEMA {{ 'score' DENSE TENSOR<F32>[1] }} UNBRANCHED TO scores SET score = \
-             score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;"
+             OUTPUT SCHEMA {{ 'score' DENSE TENSOR<F32>[1] }} UNPARAMETRIZED TO scores SET score \
+             = score FLUSH IMMEDIATE;"
         )
     }
 
@@ -369,8 +368,8 @@ mod tests {
         let after_inputs = "CREATE INFERENCER scoring FROM events USING RESOURCE model VERSION 1 \
                             FILE 'model.onnx' INPUTS { 'features' DENSE TENSOR<F32>[2] = \
                             input.features } WORKING MEMORY RELEASED OUTPUT SCHEMA { 'score' \
-                            DENSE TENSOR<F32>[1] } UNBRANCHED TO scores SET score = score FLUSH \
-                            IMMEDIATE ON MESSAGE ERROR LOG;";
+                            DENSE TENSOR<F32>[1] } UNPARAMETRIZED TO scores SET score = score \
+                            FLUSH IMMEDIATE;";
         assert!(parse_create_inferencer(after_inputs).is_err());
     }
 
@@ -399,8 +398,7 @@ mod tests {
                      'running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
                      TENSOR<F32>[2] = input.features } STATE { 'state_in' FROM 'state_out' DENSE \
                      TENSOR<F32>[2] INITIAL ZEROS } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] \
-                     } UNBRANCHED TO scores SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR \
-                     LOG;";
+                     } UNPARAMETRIZED TO scores SET score = score FLUSH IMMEDIATE;";
         let parsed = parse_create_inferencer(input);
         assert!(parsed.is_ok(), "a state declaration must parse: {parsed:?}");
     }
@@ -413,8 +411,7 @@ mod tests {
                  'running_sum.onnx' WORKING MEMORY RELEASED INPUTS {{ 'features' DENSE \
                  TENSOR<F32>[2] = input.features }} STATE {{ 'state_in' FROM 'state_out' DENSE \
                  TENSOR<F32>[2] INITIAL {initial} }} OUTPUT SCHEMA {{ 'score' DENSE \
-                 TENSOR<F32>[1] }} UNBRANCHED TO scores SET score = score FLUSH IMMEDIATE ON \
-                 MESSAGE ERROR LOG;"
+                 TENSOR<F32>[1] }} UNPARAMETRIZED TO scores SET score = score FLUSH IMMEDIATE;"
             );
             let parsed = parse_create_inferencer(&text)
                 .expect("a constant expression parses independently of INITIAL ZEROS");
@@ -480,8 +477,7 @@ mod tests {
                 "CREATE INFERENCER running FROM events USING RESOURCE model VERSION 1 FILE \
                  'running_sum.onnx' WORKING MEMORY RELEASED INPUTS {{ 'features' DENSE \
                  TENSOR<F32>[2] = input.features }} {state} OUTPUT SCHEMA {{ 'score' DENSE \
-                 TENSOR<F32>[1] }} UNBRANCHED TO scores SET score = score FLUSH IMMEDIATE ON \
-                 MESSAGE ERROR LOG;"
+                 TENSOR<F32>[1] }} UNPARAMETRIZED TO scores SET score = score FLUSH IMMEDIATE;"
             );
             assert!(parse_create_inferencer(&input).is_err(), "{input}");
         }
@@ -504,11 +500,10 @@ mod tests {
             FILE 'models/fraud.onnx' WORKING MEMORY RELEASED
             INPUTS { "features" DENSE TENSOR<F32>[BATCH, 2] = input.vector }
             OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[BATCH, 1] }
-            BRANCHED BY tenant
+            PARAMETRIZED BY tenant
             TO scored SET ready = true, score = score FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-            ON MESSAGE ERROR LOG
             TO audited SET model_input = score
-            FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+            FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let parsed = parse_create_inferencer_tokens(&to_tokens(input)).expect("parse should work");
@@ -566,8 +561,8 @@ mod tests {
     fn parses_inferencer_bound_to_the_latest_resource_version() {
         let input = "CREATE INFERENCER p FROM a USING RESOURCE r VERSION LATEST FILE 'm.onnx' \
                      WORKING MEMORY RELEASED INPUTS { \"x\" DENSE TENSOR<F32>[1] = input.x } \
-                     OUTPUT SCHEMA { \"y\" DENSE TENSOR<F32>[1] } UNBRANCHED TO b SET y = y FLUSH \
-                     IMMEDIATE ON MESSAGE ERROR LOG;";
+                     OUTPUT SCHEMA { \"y\" DENSE TENSOR<F32>[1] } UNPARAMETRIZED TO b SET y = y \
+                     FLUSH IMMEDIATE;";
 
         let parsed = parse_create_inferencer(input).expect("parse should work");
 
@@ -579,7 +574,7 @@ mod tests {
         let input = "CREATE INFERENCER p FROM a USING RESOURCE r VERSION 1 FILE 'm.onnx' WORKING \
                      MEMORY RELEASED INPUTS { \"x\" DENSE TENSOR<F32>[1] = output, \"z\" DENSE \
                      TENSOR<F32>[1] = `in` } OUTPUT SCHEMA { \"y\" DENSE TENSOR<F32>[1] } \
-                     UNBRANCHED TO b SET y = y FLUSH IMMEDIATE ON MESSAGE ERROR LOG;";
+                     UNPARAMETRIZED TO b SET y = y FLUSH IMMEDIATE;";
 
         let parsed = parse_create_inferencer(input).expect("parse should work");
 
@@ -598,8 +593,7 @@ mod tests {
     fn requires_a_resource_version() {
         let input = "CREATE INFERENCER p FROM a USING RESOURCE r FILE 'm.onnx' WORKING MEMORY \
                      RELEASED INPUTS { \"x\" DENSE TENSOR<F32>[1] = input.x } OUTPUT SCHEMA { \
-                     \"y\" DENSE TENSOR<F32>[1] } UNBRANCHED TO b SET y = y FLUSH IMMEDIATE ON \
-                     MESSAGE ERROR LOG;";
+                     \"y\" DENSE TENSOR<F32>[1] } UNPARAMETRIZED TO b SET y = y FLUSH IMMEDIATE;";
 
         assert!(parse_create_inferencer(input).is_err());
     }
@@ -632,9 +626,8 @@ mod tests {
                 "tokens" DENSE TENSOR<F32>[128, BATCH] = input.tokens
             }
             OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[10, BATCH] }
-            UNBRANCHED
-            TO b SET score = score FLUSH EACH 10ms MAX BATCH SIZE 16mb
-            ON MESSAGE ERROR LOG;
+            UNPARAMETRIZED
+            TO b SET score = score FLUSH EACH 10ms MAX BATCH SIZE 16mb;
         "#;
 
         let parsed = parse_create_inferencer_tokens(&to_tokens(input)).expect("parse should work");
@@ -665,7 +658,7 @@ mod tests {
             CREATE INFERENCER p FROM a USING RESOURCE r VERSION 1 FILE 'm.onnx' WORKING MEMORY RELEASED
             INPUTS { "x" DENSE TENSOR<F32>[0] = input.x }
             OUTPUT SCHEMA { "y" DENSE TENSOR<F32>[1] }
-            UNBRANCHED TO b SET y = y FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+            UNPARAMETRIZED TO b SET y = y FLUSH IMMEDIATE;
         "#;
         assert!(parse_create_inferencer_tokens(&to_tokens(input)).is_err());
     }
@@ -676,13 +669,13 @@ mod tests {
             CREATE INFERENCER p FROM a USING RESOURCE r VERSION 1 FILE 'm.onnx' WORKING MEMORY RELEASED
             INPUTS { "x" SPARSE TENSOR<F32>[1] = input.x }
             OUTPUT SCHEMA { "y" DENSE TENSOR<F32>[1] }
-            UNBRANCHED TO b SET y = y FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+            UNPARAMETRIZED TO b SET y = y FLUSH IMMEDIATE;
         "#;
         let f64 = r#"
             CREATE INFERENCER p FROM a USING RESOURCE r VERSION 1 FILE 'm.onnx' WORKING MEMORY RELEASED
             INPUTS { "x" DENSE TENSOR<F64>[1] = input.x }
             OUTPUT SCHEMA { "y" DENSE TENSOR<F32>[1] }
-            UNBRANCHED TO b SET y = y FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+            UNPARAMETRIZED TO b SET y = y FLUSH IMMEDIATE;
         "#;
         assert!(parse_create_inferencer_tokens(&to_tokens(sparse)).is_err());
         assert!(parse_create_inferencer_tokens(&to_tokens(f64)).is_err());
@@ -691,7 +684,7 @@ mod tests {
     #[test]
     fn rejects_binding_without_complete_tensor_schema() {
         let input = r#"
-            CREATE INFERENCER p FROM a TO b FLUSH IMMEDIATE ON MESSAGE ERROR LOG UNBRANCHED USING RESOURCE r VERSION 1 FILE 'm.onnx' WORKING MEMORY RELEASED
+            CREATE INFERENCER p FROM a TO b FLUSH IMMEDIATE UNPARAMETRIZED USING RESOURCE r VERSION 1 FILE 'm.onnx' WORKING MEMORY RELEASED
             INPUTS { "x" = a.x }
             OUTPUT SCHEMA { "y" DENSE TENSOR<F32>[1] };
         "#;
@@ -701,7 +694,7 @@ mod tests {
     #[test]
     fn rejects_inferencer_without_flush_policy() {
         let input = r#"
-            CREATE INFERENCER p FROM a TO b ON MESSAGE ERROR LOG UNBRANCHED USING RESOURCE r VERSION 1 FILE 'm.onnx' WORKING MEMORY RELEASED
+            CREATE INFERENCER p FROM a TO b UNPARAMETRIZED USING RESOURCE r VERSION 1 FILE 'm.onnx' WORKING MEMORY RELEASED
             INPUTS { "x" DENSE TENSOR<F32>[1] = a.x }
             OUTPUT SCHEMA { "y" DENSE TENSOR<F32>[1] };
         "#;
@@ -725,7 +718,7 @@ mod tests {
         let suggestions = suggest_create_inferencer(input, input.len());
         assert!(suggestions.contains(&"{".to_string()));
         assert!(!suggestions.contains(&"VALUES".to_string()));
-        assert!(!suggestions.contains(&"BRANCHED BY".to_string()));
+        assert!(!suggestions.contains(&"PARAMETRIZED BY".to_string()));
     }
 
     #[test]
@@ -735,7 +728,7 @@ mod tests {
         let suggestions = suggest_create_inferencer(input, input.len());
         assert!(suggestions.contains(&"DENSE".to_string()));
         assert!(!suggestions.contains(&"OUTPUT SCHEMA".to_string()));
-        assert!(!suggestions.contains(&"BRANCHED BY".to_string()));
+        assert!(!suggestions.contains(&"PARAMETRIZED BY".to_string()));
     }
 
     #[test]

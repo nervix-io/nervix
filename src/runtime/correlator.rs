@@ -195,7 +195,7 @@ impl CorrelatorOutputCompileContext<'_> {
                 &original_parsed,
                 &local_namespaces,
                 self.runtime.available_materialized_streams,
-                self.runtime.current_branching,
+                self.runtime.current_parametrization,
             )
             .change_context_lazy(invalid_output)?;
         bindings.extend(materialized_bindings);
@@ -1068,7 +1068,7 @@ pub(super) struct CorrelatorOutputContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
 }
 
@@ -1082,7 +1082,7 @@ pub(super) async fn enqueue_correlator_output(
         branch,
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
         output_routes,
     } = context;
     if messages.is_empty() {
@@ -1102,11 +1102,10 @@ pub(super) async fn enqueue_correlator_output(
     let output_schema = match branch.relay_schema(&output_relay) {
         Ok(schema) => schema,
         Err(error) => {
-            let policy = output.message_error_policy.clone();
             for message in messages {
                 branch
                     .runtime
-                    .handle_message_error_with_policy(
+                    .handle_message_error(
                         MessageErrorSourceContext {
                             routing: branch.routing_snapshot.as_deref(),
                             domain: &branch.domain,
@@ -1114,12 +1113,11 @@ pub(super) async fn enqueue_correlator_output(
                             node: processor,
                             execution_now,
                         },
-                        &policy,
                         message,
                         // Its output relay's schema is installed with the correlator, so a missing
                         // one is Nervix breaking its own contract.
                         MessageErrorFailure::new(
-                            Some(&output_relay),
+                            Some(ErrorArmsSite::Route(output_index)),
                             MessageErrorClass::INTERNAL,
                             error.to_string(),
                             MessageErrorOperation::Finalize,
@@ -1137,7 +1135,7 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 failure.preserved.iter(),
                 &failure.error.change_context(CorrelatorError::OutputBatch),
             );
@@ -1152,7 +1150,7 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 batch.acks.iter(),
                 &error.change_context(RouteOutputError::BufferClock),
             );
@@ -1171,7 +1169,7 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 acks.iter(),
                 &error.change_context(RouteOutputError::StartFlushDeadline {
                     relay: output_relay.clone(),
@@ -1195,7 +1193,7 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 pending_acks.iter(),
                 &error.change_context(RouteOutputError::Concatenate {
                     relay: output_relay.clone(),
@@ -1222,7 +1220,7 @@ pub(super) async fn enqueue_correlator_output(
             &branch.domain,
             node_kind,
             processor,
-            error_policies,
+            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(RouteOutputError::Forward {
                 relay: output_relay.clone(),
@@ -1235,7 +1233,7 @@ pub(super) struct CorrelatorTimeoutContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) execution_now: Timestamp,
 }
 
@@ -1248,7 +1246,7 @@ pub(super) async fn handle_correlator_timeout_action(
         branch,
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
         execution_now,
     } = context;
     match action {
@@ -1263,7 +1261,6 @@ pub(super) async fn handle_correlator_timeout_action(
                     ..RouteConstruction::default()
                 },
                 flush_policy: None,
-                message_error_policy: error_policies.message.clone(),
                 pending: Vec::new(),
                 flush_timer: BranchBufferTimer::default(),
                 compiled_program: None,
@@ -1281,7 +1278,6 @@ pub(super) async fn handle_correlator_timeout_action(
                                 node: processor,
                                 execution_now,
                             },
-                            error_policies,
                             message,
                             MessageErrorFailure::new(
                                 None,
@@ -1301,7 +1297,7 @@ pub(super) async fn handle_correlator_timeout_action(
                         &branch.domain,
                         node_kind,
                         processor,
-                        error_policies,
+                        general_error_policy,
                         std::iter::empty::<&AckSet>(),
                         &error.change_context(CorrelatorError::TimeoutBatch {
                             relay: relay.clone(),
@@ -1328,7 +1324,7 @@ pub(super) async fn handle_correlator_timeout_action(
                     &branch.domain,
                     node_kind,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     batch.acks.iter(),
                     &Report::new(CorrelatorError::ForwardTimeout {
                         relay: relay.clone(),
@@ -1537,14 +1533,14 @@ mod tests {
             ("status", ParseAsType::String),
             ("score", ParseAsType::I64),
         ]);
-        let branching = test_branching(&[("tenant", ParseAsType::String)]);
+        let parametrization = test_parametrization(&[("tenant", ParseAsType::String)]);
         let state_schema = test_schema(&[("status", ParseAsType::String)]);
         let materialized_specs = HashMap::from_iter([(
             named("profiles"),
             RuntimeMaterializedRelaySpec::new(
                 state_schema.arrow_schema(),
                 VmSchemaSensitivity::default(),
-                branching.clone(),
+                parametrization.clone(),
             ),
         )]);
         let program = CorrelatorOutputCompileContext {
@@ -1564,7 +1560,7 @@ mod tests {
                 settings: offloaded_vm_settings(),
                 available_materialized_streams: &materialized_specs,
                 available_lookups: &HashMap::default(),
-                current_branching: &branching,
+                current_parametrization: &parametrization,
                 udfs: None,
             },
         }
@@ -1771,7 +1767,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &materialized_streams,
                 available_lookups: &lookups,
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         };
@@ -1801,7 +1797,7 @@ mod tests {
         };
         let fingerprint = |tenant: &str| {
             string_branch_key("tenant", tenant)
-                .assured("a tenant names a concrete branch")
+                .assured("a tenant names a branch")
                 .fingerprint()
         };
         assert_eq!(

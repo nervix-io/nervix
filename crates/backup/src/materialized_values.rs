@@ -78,8 +78,8 @@ impl Values<'_> {
         let unit = self.unit();
         let entity = ModelName::parse(match shape {
             0 => "empty_materialized",
-            1 => "unbranched_materialized",
-            _ => "branched_materialized",
+            1 => "unparametrized_materialized",
+            _ => "parametrized_materialized",
         })
         .assured("synthetic relay names are valid");
         let count = match shape {
@@ -98,13 +98,13 @@ impl Values<'_> {
             let mut identities = Vec::new();
             for row in 0..rows {
                 let branch = if shape == 1 {
-                    nervix_models::BranchKeyFields::Unbranched
+                    nervix_models::BranchKeyFields::Unparametrized
                 } else {
                     let (branch, origin) = Descriptors(self.0.clone())
                         .descriptor(true)
                         .branch
                         .into_parts()
-                        .assured("a generated branched descriptor has a key");
+                        .assured("a generated parametrized descriptor has a key");
                     let mut branch = branch.into_vec();
                     branch.push(StateField {
                         name: "zz_identity".into(),
@@ -112,7 +112,7 @@ impl Values<'_> {
                             u8::try_from(index * 3 + row).assured("the bounded row identity fits"),
                         ),
                     });
-                    nervix_models::BranchKeyFields::branched(branch.into(), origin)
+                    nervix_models::BranchKeyFields::parametrized(branch.into(), origin)
                 };
                 let low = self.timestamp();
                 let high = self.timestamp();

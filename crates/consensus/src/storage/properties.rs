@@ -18,7 +18,10 @@ use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::{DomainName, ResourceName, ResourceUploadKey};
 use tempfile::TempDir;
 
-use super::{generators::state_machine, *};
+use super::{
+    generators::{committed_node_record, state_machine},
+    *,
+};
 use crate::durable_batch::StorageReport;
 
 /// What storing one generated revision may charge its batch. A generated state holds a few
@@ -174,7 +177,7 @@ fn bolero_consensus_state_records_recover_every_stored_value() {
 
 /// The tag every keyed state-machine record family's keys begin with, in the order recovery loads
 /// them.
-const RECORD_TAGS: [u8; 24] = *b"sdaucvronfCxItPphijyklqe";
+const RECORD_TAGS: [u8; 25] = *b"sdaucvronfCgxItPphijyklqe";
 
 impl StateKeyspace {
     /// Every record the state-machine keyspace holds, keyed by its raw key.
@@ -312,6 +315,13 @@ fn assert_readers_can_rely_on(state: &StateMachineData) {
     }
     for (node, committed) in state.node_records.iter() {
         assert_eq!(committed.record.identity().node_id(), node);
+    }
+    for (node, loss) in state.node_losses.iter() {
+        let recorded = state
+            .node_records
+            .get(node)
+            .map(|committed| committed.record.identity().incarnation());
+        assert_eq!(recorded, Some(loss.incarnation));
     }
     for (id, version) in state.resources.versions.iter() {
         assert_eq!(&version.id, id);
@@ -511,6 +521,49 @@ fn recovery_refuses_two_uploads_assigned_one_version() {
     let error = recover_damaged(&state, |_| {}).expect_err("both uploads hold version 1");
 
     assert!(is_invalid_storage(&error), "{error:?}");
+}
+
+#[test]
+fn recovery_refuses_a_loss_of_a_run_its_node_does_not_record() {
+    let committed = committed_node_record(&mut Arbitrary::new(&[], Domain::Vocabulary));
+    let run = committed.record.identity().clone();
+    let mut state = StateMachineData::default();
+    state.node_records.insert(run.node_id().clone(), committed);
+    state.node_losses.insert(
+        run.node_id().clone(),
+        nervix_models::NodeLoss {
+            incarnation: run.incarnation(),
+            since: nervix_models::Timestamp::from_unix_nanos(1),
+            term: 1,
+        },
+    );
+    let recovered =
+        recover_damaged(&state, |_| {}).assured("the loss is of the run the node's record names");
+    assert_eq!(recovered, state);
+
+    let unrecorded = recover_damaged(&state, |records| {
+        let key = only_key_under(records, b'C');
+        records.remove(&key);
+    })
+    .expect_err("no record names the lost run");
+    assert!(is_invalid_storage(&unrecorded), "{unrecorded:?}");
+
+    let another = run
+        .incarnation()
+        .get()
+        .checked_add(1)
+        .assured("the generator reads a small incarnation from no input");
+    state.node_losses.insert(
+        run.node_id().clone(),
+        nervix_models::NodeLoss {
+            incarnation: nervix_models::ClusterNodeIncarnation::new(another),
+            since: nervix_models::Timestamp::from_unix_nanos(1),
+            term: 1,
+        },
+    );
+    let mismatched =
+        recover_damaged(&state, |_| {}).expect_err("the node's record names another run");
+    assert!(is_invalid_storage(&mismatched), "{mismatched:?}");
 }
 
 #[test]

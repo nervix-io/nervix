@@ -1764,7 +1764,7 @@ mod tests {
                                 FieldName::parse("tenant").assured("literal branch field"),
                                 RuntimeValue::String(tenant.to_string()),
                             )])
-                            .assured("concrete branch key"),
+                            .assured("branch key"),
                         ),
                         body: Bytes::from_static(b"arrow ipc test bytes"),
                         members: 1,

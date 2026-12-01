@@ -13,7 +13,7 @@ Choose by ownership and update path:
 | --- | --- | --- |
 | Reference data changes when an operator uploads a resource version | `HASH MAP` with `LOOKUP_HASH_MAP` | Static in-memory lookup data for the selected resource version |
 | Live state is keyed by the current branch | `USING MATERIALIZED STATE` with `relay_state.<relay>.<field>` | Branch-local state persisted and snapshot-replicated with the runtime node |
-| Live data is keyed differently from the current branch | Re-key through a `REINGESTOR` into the branch that owns the data, or join outside Nervix in an external store | Reingestion adds a graph stage and creates branch instances under the new key; an external join leaves storage and query cost outside Nervix |
+| Live data is keyed differently from the current branch | Re-key through a `REINGESTOR` into the branch that owns the data, or join outside Nervix in an external store | Reingestion adds a graph stage and creates branches under the new key; an external join leaves storage and query cost outside Nervix |
 
 Materialized dependencies require the exact compatible branch. See
 [Materialized relay state](processors.md#materialized-relay-state) for the linked `REQUIRED WAIT`,
@@ -118,14 +118,13 @@ CREATE DEDUPLICATOR enrich_zip
   FROM inbound
   DEDUPLICATE ON input.zip
   MAX TIME 10m
-  BRANCHED BY by_zip
+  PARAMETRIZED BY by_zip
   TO enriched
     INHERIT ALL
     SET city = LOOKUP_HASH_MAP("zip_codes_by_zip", input.zip, "city"),
         region = LOOKUP_HASH_MAP("zip_codes_by_zip", input.zip, "region")
     WHERE NOT is_null(output.city)
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 Lookup models are domain-owned. A hash map name must be unique within the active domain, and `CREATE IF NOT EXISTS HASH MAP ...` follows the same idempotent-create behavior as other model create statements.

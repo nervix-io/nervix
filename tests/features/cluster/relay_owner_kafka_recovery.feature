@@ -20,7 +20,7 @@ Feature: Kafka acknowledgements across relay-owner recovery
       CREATE SCHEMA relay_handoff_key ( branch_name STRING );
       CREATE PARAMETRIZER relay_handoff_branch SCHEMA relay_handoff_key TTL 5m;
       CREATE RELAY relay_handoff_records SCHEMA relay_handoff_event
-        BRANCHED BY relay_handoff_branch CAPACITY 1;
+        PARAMETRIZED BY relay_handoff_branch CAPACITY 1;
       CREATE KAFKA CLIENT relay_handoff_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -30,8 +30,8 @@ Feature: Kafka acknowledgements across relay-owner recovery
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING relay_handoff_codec
         TO relay_handoff_records INHERIT ALL
-          BRANCHED BY relay_handoff_branch SET branch_name = message.branch_name
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          PARAMETRIZED BY relay_handoff_branch SET branch_name = message.branch_name
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER relay_handoff_emitter
         FROM relay_handoff_records
@@ -39,7 +39,7 @@ Feature: Kafka acknowledgements across relay-owner recovery
         TO relay_handoff_kafka TOPIC 'relay_handoff_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING relay_handoff_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed on the leader node

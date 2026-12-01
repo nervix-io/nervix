@@ -269,11 +269,11 @@ A subscription delivers typed rows against the schema its subscribe reply announ
 `wire::CellView` of its field's exact type: a `DATETIME` is a `Timestamp`, and a `DURATION` a
 `DurationValue`, whose `nanoseconds()` is its signed 64-bit count.
 `SubscriptionRowsEvent::display_lines()` renders each row as one JSON object, prefixed with its
-concrete branch key as `key=<object> payload=<object>` on a branched relay; a sensitive field reads
-`"<masked>"`, and a duration its literal, such as `"1h 30m"`. The other subscription events report
-rows a dropping subscription could not deliver, rows it skipped, and the end of the subscription
-with its reason: `RelayChanged` when the relay was redefined, so the announced schema no longer
-describes its rows, or `RelayRemoved` when the relay or its domain no longer exists. The end is the
+concrete branch key as `key=<object> payload=<object>` on a parametrized relay. A sensitive field
+reads `"<masked>"`, and a duration uses its literal, such as `"1h 30m"`. The other subscription
+events report rows a dropping subscription could not deliver, rows it skipped, and the end of the
+subscription with its reason. `RelayChanged` means the relay was redefined and the announced schema
+no longer describes its rows. `RelayRemoved` means the relay or its domain no longer exists. The end is the
 last event of that subscription, and the client never opens it again on its own, because a new
 session would not change why it ended. `Client::subscription_lifecycle(&name)` reads it as `Ended`
 from the moment the end arrives until you subscribe again under the same name, which opens a new
@@ -660,8 +660,8 @@ Both methods return the same decoder report directly; the caller decides whether
 received data or local application input.
 
 `delivery.retry().await` keeps the same bytes and asks the server to reassign after physical
-backoff. `delivery.reject(reason).await` sends one bounded, non-sensitive reason through the
-emitter's message error policy for all members. Each reassignment carries a new reference; a
+backoff. `delivery.reject(reason).await` sends one bounded, non-sensitive reason to the emitter's
+error arms for all members. Each reassignment carries a new reference; a
 stale reference reports `StaleReference`. Reading, receiving, or decoding the batch is never an
 ACK. A server attachment ends with its session or endpoint. Applications using the sample loop
 should handle `ClientError::ConsumerInterrupted` explicitly: the first read after a session loss
@@ -691,8 +691,9 @@ C and C++ endpoint accessors, credit and ownership are described in the
 ## Inspect Cluster Nodes
 
 Read `CommandOutcome::node_inspection` after `SHOW NODES` to get the typed result in either
-presentation format. Each row includes a `ClusterNodeName`, the four membership flags and an
-optional committed record. The record preserves exact tags and the typed detections, including
+presentation format. Each row includes a `ClusterNodeName`, the four membership flags, an optional
+`NodeLoss` and an optional committed record. A `NodeLoss` says that the node's recorded run is lost:
+its incarnation, when the leader recorded that and the leader's term. The record preserves exact tags and the typed detections, including
 reasons when a value is undetected. A selector that matches no nodes returns an empty report. A
 selector error on an individual node leaves its diagnostic on the outcome. See
 [Selecting nodes](placement.md#selecting-nodes).
@@ -707,8 +708,11 @@ that runs on nodes.
 
 `CommandOutcome::stop_report` says how the stop a `STOP` requested ended. Its `StopEnding` is
 `Completed`, or `Enforced` by a `StopRequestId`: an operator's execution reference or the licensing
-stop. Its `teardown` maps every node that ran the domain to the `StopCut`s its teardown made, or to
-`NodeStopReport::Unreported`. `StopCutKind::reason` says why a kind is cut. The field is `None` for
+stop. Its `teardown` maps every node that ran the domain to the `StopCuts` its teardown made, or to
+`NodeStopReport::Unreported`. `StopCuts` holds one count for each entity and `StopCutKind`, in their
+order, and `StopCuts::list` gives each as a `StopCut`. `StopCutKind::reason` says why a kind is cut.
+The kinds that name a state of motion, such as a publish on the wire, count their own state and
+overlap, so counts of different kinds do not add up to a number of records. The field is `None` for
 every other command, and for a `STOP` that was refused or cancelled.
 
 The outcome's message renders the same values, so a program reads the fields and shows the message.
@@ -856,7 +860,7 @@ guest-state facts instead of row sections: the page's `wasm_binding` holds the p
 each unit's `wasm` holds its `WasmUnitStateInspection` with the default generation, the latest reset
 with its request reference, scope, phase, reason, generation and readiness, the complete counts of
 selected entries, checkpoint stages and recovery outcomes, and the returned `branches` in branch
-order. Each branch entry names its opaque fingerprint, absent for the unbranched execution, and
+order. Each branch entry names its opaque fingerprint, absent for the unparametrized execution, and
 carries its current-lifetime checkpoint, its recorded recovery, or both.
 
 Use `Client::execute_with_wasm_state_records` to consume each typed record as it arrives without

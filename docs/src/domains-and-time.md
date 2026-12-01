@@ -231,12 +231,33 @@ for. Its typed result has two sections: `operations` with `id` (absent for the l
 
 Every answer says how the stop ended and what it cut, node by node and entity by entity. A stop
 that cut nothing answers `stopped domain '<domain>': every message in motion finished`; an enforced
-one names the request that enforced it. A clause per reason then lists the cuts, each as
-`<node>: <kind> '<entity>': <what> (<count>)`: `cut by enforcement` for work in motion an
-enforcement ended, `cut because it cannot be saved yet` for the held kinds of step 3, and
-`discarded with the ingestor session` for what a paused ingestor's buffer retained. An entity that
-held work in several states of motion is listed once for each. The command's
-outcome carries the same facts as a typed [stop
+one names the request that enforced it. A clause per reason then lists the cuts, each entity once
+with every kind it lost, as `<node>: <kind> '<entity>': <what> (<count>), <what> (<count>)`: `cut by
+enforcement` for work in motion an enforcement ended, `cut because it cannot be saved yet` for the
+held kinds of step 3, and `discarded with the ingestor session` for what a paused ingestor's buffer
+retained. A node has at most one count of an entity for each kind.
+
+Work in motion is listed under the state it was in, the states `DESCRIBE DOMAIN` names while the
+stop waits. Each count has its own unit:
+
+| In the answer | What it counts |
+| --- | --- |
+| `steps and batches in hand` | Steps a node was running, and batches it had queued, collected or buffered for a route |
+| `batches being delivered` | Batches a relay held for consumers that take them; a batch waiting for attached and for detached consumers counts once for each of the two |
+| `a relay admitting a batch` | The relay itself, once, when it took a batch while its node looked at what the domain held |
+| `records still to publish` | Records an emitter held to publish, the records of a publish on the wire included; a batch published in part counts whole until the rest of it is published |
+| `publishes on the wire` | Publish attempts an emitter had on the wire, each one attempt however many records it carries |
+
+The counts of these states overlap. A record whose publish is on the wire is still to be published
+and is still part of the step that publishes it, so `STOP ENFORCE AFTER 0s;` can answer `cut by
+enforcement: node-1: emitter 'published': steps and batches in hand (1), records still to publish
+(1), publishes on the wire (1)` for one record. The counts of different states never add up to a
+number of records: read each as what its own state held. A completed stop waited for all motion, so
+it lists a relay admitting a batch or a publish on the wire only when held work moved again after
+its drain had rested, such as a retry that published; nobody enforced that cut, and its clause says
+`cut while still in motion`.
+
+The command's outcome carries the same facts as a typed [stop
 report](client-session-protocol.md#drop-and-stop-reports): the ending, the request that enforced it
 and every node's cuts, so a program reads what was cut without reading the answer's text.
 While the domain stops, `DESCRIBE DOMAIN` lists its stop requests and what the stop waits for per
@@ -375,7 +396,7 @@ polls and generators during quiescing do not stop or re-anchor the cadence.
 `COLLECT FOR`, `FLUSH EACH`, and the Iceberg `COMMIT EACH` are domain-logical durations, in
 emitters exactly as in every other flush-based node. A paced domain's `TIME RATE` therefore
 accelerates or slows them, and a stopped clock cannot silently turn any of them into a wall-clock
-wait. Each source relay and concrete branch owns its collection deadline; each concrete output
+wait. Each source relay and branch owns its collection deadline; each concrete output
 branch owns its route deadline. A deadline starts only when data enters an empty buffer and is
 cleared when that buffer is released by time, size, force flush, shutdown, or error handling. For
 `COMMIT EACH` that buffer is the Iceberg emitter's staged rows: its deadline starts when a flush
@@ -432,7 +453,7 @@ the helper that performs this arithmetic, which the shared C binding exposes to 
 
 Each accepted unit of domain work reads its domain clock once and uses that execution-time snapshot
 for every expression in the unit. This applies to ingestion, processor input and output programs,
-branching, deduplication, ordering, correlation and window expressions, inferencer mappings,
+parametrization, deduplication, ordering, correlation and window expressions, inferencer mappings,
 emitter filters, construction, `VALUES` and SQS FIFO-group expressions, and subscription filters.
 Buffered emitter batches and retries retain the snapshot assigned when the batch was accepted.
 Processor flushes, scheduled callbacks, and other later executions receive a new snapshot when that
@@ -454,7 +475,7 @@ physical monotonic wait.
 ## Automatic Model-Alteration Quiescing
 
 Nervix derives a quiesce level from the complete validated model diff. `ALTER SCHEMA`,
-`ALTER WIRE ... SCHEMA`, relay schema changes, and relay branching changes use an internal paused
+`ALTER WIRE ... SCHEMA`, relay schema changes, and relay parametrization changes use an internal paused
 lifecycle state when their domain is running. Dynamic changes such as relay capacity do not pause
 the domain. There is no Plexus `PAUSE` or `RESUME` statement.
 

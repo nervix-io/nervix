@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** A scenario-local peer, its bounded event channel, opening cancellations,
-//!   graceful-close observations, measured reconnect delays, subprotocol answers and measured
-//!   ping cadence.
+//!   graceful-close observations, measured reconnect delays, signaling and subprotocol answers and
+//!   measured ping cadence.
 //! - **Depends on.** The scenario world, execution primitives and the WebSocket protocol.
 //! - **Must not know.** Connector internals, host retry state or runtime ownership handles.
 
@@ -22,6 +22,7 @@ mod bounds;
 mod idle_resume;
 mod peer;
 mod pings;
+mod signaling;
 mod subprotocol;
 
 pub(super) use idle_resume::HandoffPeer;

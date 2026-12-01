@@ -475,7 +475,7 @@ A float field writes the float nearest to the value, and only when it reads back
 same nanoseconds: 100 milliseconds under `SECONDS` is `0.1`, while a `NANOS` float refuses a value
 past about 104 days, which no float holds to the nanosecond. `ISO8601` and `NANOS` carry every
 value, so they take no rounding word. A row the rule refuses is an encode failure of that row, which
-the emitter's `ON MESSAGE ERROR` policy handles like any row it cannot encode.
+the emitter's error arms handle like any row it cannot encode.
 
 Reading converts exactly or refuses the payload: an integer is that many units, and a float is the
 whole number of nanoseconds it names, so `0.1` under `SECONDS` is 100 milliseconds and
@@ -779,7 +779,7 @@ instead.
 
 The messages of one payload join one [ingest group](ingestors.md) together, so they share its
 domain execution snapshot, and every one of them sees the payload's ingestor metadata and headers.
-Each message is filtered, constructed, branched, routed, and error-handled on its own, and ingestor
+Each message is filtered, constructed, parametrized, routed, and error-handled on its own, and ingestor
 metrics count messages. Ingestor acknowledgement stays per payload: a payload is acknowledged once
 every message it unfolded into has been acknowledged, a negative acknowledgement of any of them
 negatively acknowledges the whole payload so that its already acknowledged messages are delivered

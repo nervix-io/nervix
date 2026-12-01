@@ -130,7 +130,7 @@ fn a_branch_the_lifecycle_does_not_name_waits_for_the_lifecycle_that_names_it() 
 }
 
 #[test]
-fn unbranched_work_is_caught_up_whatever_the_lifecycle_names() {
+fn unparametrized_work_is_caught_up_whatever_the_lifecycle_names() {
     let catalog = BranchCheckpointCatalog::with_epoch(1);
     let _entry = catalog.register(None, state(), 3);
     let lifecycle = named(&[]);
@@ -147,7 +147,7 @@ fn unbranched_work_is_caught_up_whatever_the_lifecycle_names() {
     assert_eq!(
         replica.held.get(&None),
         Some(&Held::Revision(3)),
-        "a lifecycle that does not name unbranched work never drops what this node holds of it"
+        "a lifecycle that does not name unparametrized work never drops what this node holds of it"
     );
 }
 
@@ -292,7 +292,7 @@ fn a_dropped_branch_is_read_again_from_this_nodes_copy_once_named_again() {
     assert_eq!(replica.plan(&with_acme), vec![step(&acme, None, 2)]);
 }
 
-/// The branches the property draws from, the absent key for unbranched work among them.
+/// The branches the property draws from, the absent key for unparametrized work among them.
 const PROPERTY_BRANCHES: usize = 4;
 
 /// One step of a catch-up sequence, decoded from fuzz input.

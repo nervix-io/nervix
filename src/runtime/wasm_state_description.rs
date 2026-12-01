@@ -538,7 +538,7 @@ impl Runtime {
             .revision
             .processors
             .processor(ModelKind::WasmProcessor, processor)?;
-        let BranchedProcessorOperationSpec::WasmProcessor {
+        let ParametrizedProcessorOperationSpec::WasmProcessor {
             output_routes,
             resource,
             resource_version,
@@ -976,14 +976,14 @@ mod tests {
 
         assert_eq!(
             format!("{failure:#}"),
-            "wasm processor 'counting_guest' state description failed (unbranched, resource \
+            "wasm processor 'counting_guest' state description failed (unparametrized, resource \
              'counting_guest' version 1 file 'guest.wasm', export 'nervix_describe_state', saved \
              state revision 3): the description does not fit one read: it carries 200 sections in \
              4096 bytes, where one read carries at most 128 sections in 1024 bytes"
         );
     }
 
-    /// The module of the unbranched `counting_guest` processor every render test describes.
+    /// The module of the unparametrized `counting_guest` processor every render test describes.
     fn counting_module() -> WasmBranchModule {
         WasmBranchModule {
             processor: ModelName::parse("counting_guest").assured("a literal name"),

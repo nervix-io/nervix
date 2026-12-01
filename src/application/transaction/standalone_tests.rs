@@ -112,8 +112,8 @@ async fn a_refused_command_answers_its_refusal_after_a_planning_change_moves_its
     for statement in [
         "CREATE SCHEMA reading (value I64);",
         "CREATE SCHEMA history (values VEC<I64>);",
-        "CREATE RELAY readings SCHEMA reading UNBRANCHED;",
-        "CREATE RELAY histories SCHEMA history UNBRANCHED;",
+        "CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;",
+        "CREATE RELAY histories SCHEMA history UNPARAMETRIZED;",
     ] {
         let created = service
             .test_command(
@@ -135,8 +135,7 @@ async fn a_refused_command_answers_its_refusal_after_a_planning_change_moves_its
             execution_reference: test_execution_reference(),
             ..test_command_request(
                 "CREATE WINDOW PROCESSOR invalid_collection FROM readings WIDTH 1s DURATION STEP \
-                 1s DURATION UNBRANCHED TO histories SET values = COLLECT_VEC(input.value) ON \
-                 MESSAGE ERROR LOG;",
+                 1s DURATION UNPARAMETRIZED TO histories SET values = COLLECT_VEC(input.value);",
                 "default",
             )
         };

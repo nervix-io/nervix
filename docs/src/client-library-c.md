@@ -123,7 +123,7 @@ captured with the same read. C++ uses the same handle with its usual RAII owner.
 
 `nx_outcome_node_inspection` retains the typed result of `SHOW NODES` for either presentation
 format. The count and indexed name accessors read the ordered matches. The JSON accessor exposes
-the membership flags and the committed records. The accessors borrow UTF-8 bytes for the lifetime
+the membership flags, the verdict about a lost node and the committed records. The accessors borrow UTF-8 bytes for the lifetime
 of the node inspection handle. Release it with `nx_node_inspection_free`. C++ can own the same
 handle with a typed deleter.
 
@@ -148,8 +148,11 @@ names borrow the report, which outlives the outcome and is released with `nx_dro
 `nx_stop_report_ending` says how it ended, and `nx_stop_report_enforcing_request` returns true with
 the execution reference of the operator's request that enforced it. `nx_stop_report_node` says
 whether a node reported and how many cuts it has; `nx_stop_report_cut` reads the entity, an
-`nx_stop_cut_kind`, an `nx_stop_cut_reason` and a count. Release it with `nx_stop_report_free`. C++
-can own both handles with a typed deleter.
+`nx_stop_cut_kind`, an `nx_stop_cut_reason` and a count. A node has at most one cut of an entity for
+each kind. The kinds that name a state of motion, such as a publish on the wire, count their own
+state and overlap, so their counts do not add up to a number of records ([Drop And Stop
+Reports](client-session-protocol.md#drop-and-stop-reports)). Release it with `nx_stop_report_free`.
+C++ can own both handles with a typed deleter.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:stop_report}}
@@ -344,7 +347,7 @@ injected `IN_TRANSACTION` refusal:
 A server notice tells your application about something that belongs to no request and deserves an
 operator's attention: a node joined or left the cluster, leadership changed, a cluster parameter
 revision was installed, a licensing event happened, or the runtime or control plane recovered from a
-failure, such as a row that a graph node's `ON MESSAGE ERROR LOG` route reported.
+failure, such as a row that no error arm of a graph node's route handled.
 `nx_session_next_notice` blocks until the next notice arrives, bounded by the same `nx_cancel`
 tokens and deadlines as every blocking call, so an application usually reads notices on a thread of
 its own. It hands out an `nx_notice` reference. A notice never changes and stays valid after the

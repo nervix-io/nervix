@@ -142,7 +142,7 @@ use crate::common::{
         create_redis_user_without_channels, delete_rabbitmq_queue, delete_sqs_queue,
         dev_tls_ca_path, ensure_rabbitmq_exchange, ensure_rabbitmq_queue, ensure_sqs_queue,
         observe_kafka_through, observe_sqs, observe_sqs_fifo_without_content_deduplication,
-        publish_kafka_record_through, publish_sqs,
+        publish_kafka_record_through, publish_sqs, wait_for_redis_channel_subscribers,
     },
     cluster_teardown::CLUSTER_TEARDOWN_BUDGET,
     command_probe::{CommandPause, CommandProbe, CommandProbes, ProbeReply},
@@ -184,6 +184,7 @@ use crate::common::{
         PreparedCommand, TestSubscriptionEvent, TestUpload, TestUploadPart, WireOutcome as _,
         command_output, fresh_execution_reference,
     },
+    restricted_tls_endpoint::RestrictedTlsEndpoint,
     runner_lag::{RunnerLagObserver, purge_freed_memory_in_the_background},
     runner_observation::ArrivalObservation,
     scenario_phase::{
@@ -265,6 +266,7 @@ mod nats_authentication;
 mod nats_delivery;
 mod nats_stream_consumers;
 mod node_capabilities;
+mod node_loss;
 mod node_record;
 mod outward_tls_policy;
 mod paced_replication;
@@ -276,11 +278,13 @@ mod processor_state_inspection;
 mod pulsar_delivery;
 mod pulsar_emission;
 mod pulsar_metadata;
+mod pulsar_producers;
 mod pulsar_readiness;
 mod pulsar_subscription_types;
 mod pulsar_subscriptions;
 mod rabbitmq_envelope;
 mod rabbitmq_properties;
+mod redis_tls;
 mod relay_partitions;
 mod restarted_voter;
 mod runtime_settings;
@@ -518,6 +522,8 @@ struct ScenarioWorld {
     mqtt_publication_endpoint: Option<mqtt_publish_properties::Endpoint>,
     rabbitmq_envelope_broker:
         Option<nervix_test_environment::restartable_rabbitmq::RestartableRabbitMq>,
+    rabbitmq_publisher_connection: Option<String>,
+    pulsar_producers: pulsar_producers::PulsarProducers,
     mqtt_fixture_publication: Option<mqtt_fixtures::Publication>,
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
     postgres_fixture_observations: Option<postgres_fixtures::Observations>,
@@ -719,6 +725,8 @@ struct ScenarioWorld {
     placeholders: BTreeMap<String, String>,
     saved_healthy_placements: Vec<SavedHealthyPlacement>,
     health_fault_started_at: Option<Instant>,
+    /// The verdict a step first saw about each node reported lost, by node name.
+    reported_losses: BTreeMap<String, node_loss::ReportedLoss>,
     /// When the scenario last released a held application progress path: progress reports or
     /// revision replies.
     progress_hold_released_at: Option<Instant>,
@@ -792,6 +800,9 @@ struct ScenarioWorld {
     /// The forwarder a scenario stood in front of the SQS service to hold the answer that carries a
     /// chosen message.
     sqs_answer_hold: Option<SqsAnswerHold>,
+    /// The TLS endpoint a scenario stood in front of a plaintext dependency to offer only algorithms
+    /// the default outward TLS policy excludes.
+    restricted_tls_endpoint: Option<RestrictedTlsEndpoint>,
     /// The gate a scenario stood in front of the Iceberg REST catalog to hold, refuse or pass the
     /// commits to one table.
     iceberg_catalog_gate: Option<IcebergCatalogGate>,
@@ -951,6 +962,7 @@ impl fmt::Debug for ScenarioWorld {
             .field("kafka_mock_broker", &self.kafka_mock_broker)
             .field("mqtt_publish_filter", &self.mqtt_publish_filter)
             .field("sqs_answer_hold", &self.sqs_answer_hold)
+            .field("restricted_tls_endpoint", &self.restricted_tls_endpoint)
             .field("iceberg_catalog_gate", &self.iceberg_catalog_gate)
             .field("nats_endpoint", &self.nats_endpoint)
             .field("tcp_forwarders", &self.tcp_forwarders)
@@ -7684,7 +7696,7 @@ fn build_ingestor_logic_commands(
       CREATE IF NOT EXISTS PARAMETRIZER by_logic_ingestor
         SCHEMA tenant_branch
         TTL 5m;
-      CREATE RELAY logic_notifications SCHEMA {} BRANCHED BY by_logic_ingestor;
+      CREATE RELAY logic_notifications SCHEMA {} PARAMETRIZED BY by_logic_ingestor;
       {}
       CREATE {} INGESTOR logic_ingestor
         {}
@@ -7693,10 +7705,9 @@ fn build_ingestor_logic_commands(
         {}
         TO logic_notifications
         {}
-        BRANCHED BY by_logic_ingestor
+        PARAMETRIZED BY by_logic_ingestor
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       {}
 "#,
@@ -9489,8 +9500,8 @@ async fn when_wasm_processor_state_is_reset_for_all_branches(
         .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error:#}"));
 }
 
-#[when(expr = "WASM processor {string} unbranched state is reset")]
-async fn when_unbranched_wasm_processor_state_is_reset(
+#[when(expr = "WASM processor {string} unparametrized state is reset")]
+async fn when_unparametrized_wasm_processor_state_is_reset(
     world: &mut ScenarioWorld,
     processor: String,
 ) {
@@ -9502,7 +9513,7 @@ async fn when_unbranched_wasm_processor_state_is_reset(
         .expect("the scenario WASM processor name must be valid");
     world
         .fault_injection
-        .reset_unbranched_wasm_processor(
+        .reset_unparametrized_wasm_processor(
             &crate::common::cluster::node_name(&leader),
             domain,
             processor,
@@ -9522,19 +9533,19 @@ async fn given_partitioned_state_counting_wasm_reset_graph(
         world,
         WasmStateResetGraph {
             partitions,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("a branched state-counting WASM reset graph is running")]
-async fn given_branched_state_counting_wasm_reset_graph_is_running(world: &mut ScenarioWorld) {
-    configure_wasm_state_reset_graph(world, WasmStateResetGraph::branched()).await;
+#[given("a parametrized state-counting WASM reset graph is running")]
+async fn given_parametrized_state_counting_wasm_reset_graph_is_running(world: &mut ScenarioWorld) {
+    configure_wasm_state_reset_graph(world, WasmStateResetGraph::parametrized()).await;
 }
 
-#[given(expr = "a branched state-counting WASM reset graph is running on host {string}")]
-async fn given_branched_state_counting_wasm_reset_graph_is_running_on_host(
+#[given(expr = "a parametrized state-counting WASM reset graph is running on host {string}")]
+async fn given_parametrized_state_counting_wasm_reset_graph_is_running_on_host(
     world: &mut ScenarioWorld,
     host: String,
 ) {
@@ -9542,102 +9553,108 @@ async fn given_branched_state_counting_wasm_reset_graph_is_running_on_host(
         world,
         WasmStateResetGraph {
             host: Some(host),
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("a branched state-counting WASM reset graph is running in the existing domain")]
-async fn given_branched_state_counting_wasm_reset_graph_is_running_in_the_existing_domain(
+#[given("a parametrized state-counting WASM reset graph is running in the existing domain")]
+async fn given_parametrized_state_counting_wasm_reset_graph_is_running_in_the_existing_domain(
     world: &mut ScenarioWorld,
 ) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
             create_domain: false,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("a node-1-owned branched state-counting WASM reset graph is running")]
-async fn given_node_one_owned_branched_state_counting_wasm_reset_graph_is_running(
+#[given("a node-1-owned parametrized state-counting WASM reset graph is running")]
+async fn given_node_one_owned_parametrized_state_counting_wasm_reset_graph_is_running(
     world: &mut ScenarioWorld,
 ) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
             placement: WasmStateResetGraphPlacement::NodeOne,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("a non-node-1-owned branched state-counting WASM reset graph is running")]
-async fn given_non_node_one_owned_branched_state_counting_wasm_reset_graph_is_running(
+#[given("a non-node-1-owned parametrized state-counting WASM reset graph is running")]
+async fn given_non_node_one_owned_parametrized_state_counting_wasm_reset_graph_is_running(
     world: &mut ScenarioWorld,
 ) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
             placement: WasmStateResetGraphPlacement::AwayFromNodeOne,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("an unbranched state-counting WASM reset graph is running")]
-async fn given_unbranched_state_counting_wasm_reset_graph_is_running(world: &mut ScenarioWorld) {
+#[given("an unparametrized state-counting WASM reset graph is running")]
+async fn given_unparametrized_state_counting_wasm_reset_graph_is_running(
+    world: &mut ScenarioWorld,
+) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
-            branched: false,
-            ..WasmStateResetGraph::branched()
+            parametrized: false,
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("a branched timeout-buffering WASM reset graph is running")]
-async fn given_branched_timeout_buffering_wasm_reset_graph_is_running(world: &mut ScenarioWorld) {
+#[given("a parametrized timeout-buffering WASM reset graph is running")]
+async fn given_parametrized_timeout_buffering_wasm_reset_graph_is_running(
+    world: &mut ScenarioWorld,
+) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
             timeout_buffering: true,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
 #[given(
-    "a branched state-counting WASM reset graph with a second usage of its resource is running"
+    "a parametrized state-counting WASM reset graph with a second usage of its resource is running"
 )]
-async fn given_branched_state_counting_wasm_reset_graph_with_a_second_usage_is_running(
+async fn given_parametrized_state_counting_wasm_reset_graph_with_a_second_usage_is_running(
     world: &mut ScenarioWorld,
 ) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
             second_wasm_usage: true,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
 }
 
-#[given("an unbranched timeout-buffering WASM reset graph is running")]
-async fn given_unbranched_timeout_buffering_wasm_reset_graph_is_running(world: &mut ScenarioWorld) {
+#[given("an unparametrized timeout-buffering WASM reset graph is running")]
+async fn given_unparametrized_timeout_buffering_wasm_reset_graph_is_running(
+    world: &mut ScenarioWorld,
+) {
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
-            branched: false,
+            parametrized: false,
             timeout_buffering: true,
-            ..WasmStateResetGraph::branched()
+            ..WasmStateResetGraph::parametrized()
         },
     )
     .await;
@@ -9653,7 +9670,7 @@ enum WasmStateResetGraphPlacement {
 /// The shape of the guest-state graph a WASM reset or rebind scenario runs on.
 #[derive(Clone)]
 struct WasmStateResetGraph {
-    branched: bool,
+    parametrized: bool,
     partitions: u16,
     timeout_buffering: bool,
     placement: WasmStateResetGraphPlacement,
@@ -9668,9 +9685,9 @@ struct WasmStateResetGraph {
 }
 
 impl WasmStateResetGraph {
-    fn branched() -> Self {
+    fn parametrized() -> Self {
         Self {
-            branched: true,
+            parametrized: true,
             partitions: 1,
             timeout_buffering: false,
             placement: WasmStateResetGraphPlacement::Unconstrained,
@@ -9683,7 +9700,7 @@ impl WasmStateResetGraph {
 
 async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: WasmStateResetGraph) {
     let WasmStateResetGraph {
-        branched,
+        parametrized,
         partitions,
         timeout_buffering,
         placement,
@@ -9769,7 +9786,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
     } else {
         "even"
     };
-    let branch_schema = if branched {
+    let branch_schema = if parametrized {
         format!(
             "CREATE SCHEMA tenant_branch ( tenant STRING );\nCREATE PARAMETRIZER by_tenant SCHEMA \
              tenant_branch TTL 5m PARTITIONS {partitions};"
@@ -9777,30 +9794,30 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
     } else {
         String::new()
     };
-    let relay_branching = if branched {
-        " BRANCHED BY by_tenant"
+    let relay_parametrization = if parametrized {
+        " PARAMETRIZED BY by_tenant"
     } else {
-        " UNBRANCHED"
+        " UNPARAMETRIZED"
     };
-    let ingestor_branching = if branched {
-        "BRANCHED BY by_tenant\n        SET tenant = message.tenant"
+    let ingestor_parametrization = if parametrized {
+        "PARAMETRIZED BY by_tenant\n        SET tenant = message.tenant"
     } else {
-        "UNBRANCHED"
+        "UNPARAMETRIZED"
     };
-    let processor_branching = if branched {
-        "BRANCHED BY by_tenant"
+    let processor_parametrization = if parametrized {
+        "PARAMETRIZED BY by_tenant"
     } else {
-        "UNBRANCHED"
+        "UNPARAMETRIZED"
     };
-    let tenant_expression = if branched {
+    let tenant_expression = if parametrized {
         "branch.tenant"
     } else {
-        "\"unbranched\""
+        "\"unparametrized\""
     };
     let second_usage_commands = if second_wasm_usage {
         format!(
             r#"
-        CREATE RELAY counted_secondary_events SCHEMA counted_output_event{relay_branching};
+        CREATE RELAY counted_secondary_events SCHEMA counted_output_event{relay_parametrization};
         CREATE WASM PROCESSOR secondary_guest FROM counted_input_events
           FILTER WHERE input.sequence < 0 AS I32
           USING RESOURCE wasm_reset_guest VERSION 1
@@ -9808,11 +9825,10 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           MAX FUEL 1000000000
           MAX MEMORY 64MiB
           MAX TABLE ELEMENTS 4096
-          {processor_branching}
+          {processor_parametrization}
           TO counted_secondary_events
           SET tenant = {tenant_expression},
               note = coalesce(note, "{output_note}")
-          ON MESSAGE ERROR LOG
           ON GLOBAL ERROR LOG;
         "#
         )
@@ -9826,8 +9842,8 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
         CREATE WIRE JSON SCHEMA counted_input_wire MODE STRICT ( tenant string, sequence integer );
         CREATE WIRE JSON CODEC counted_input_codec FROM WIRE SCHEMA counted_input_wire TO SCHEMA counted_input_event;
         {branch_schema}
-        CREATE RELAY counted_input_events SCHEMA counted_input_event{relay_branching};
-        CREATE RELAY {output_relay} SCHEMA counted_output_event{relay_branching};
+        CREATE RELAY counted_input_events SCHEMA counted_input_event{relay_parametrization};
+        CREATE RELAY {output_relay} SCHEMA counted_output_event{relay_parametrization};
         CREATE VHOST edge {host};
         CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
         CREATE HTTP ENDPOINT INGESTOR counted_source
@@ -9835,9 +9851,8 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING counted_input_codec
           TO counted_input_events
           INHERIT ALL
-          {ingestor_branching}
+          {ingestor_parametrization}
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
           ON GENERAL ERROR LOG;
         CREATE WASM PROCESSOR counting_guest FROM counted_input_events
           USING RESOURCE wasm_reset_guest VERSION 1
@@ -9845,11 +9860,10 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           MAX FUEL 1000000000
           MAX MEMORY 64MiB
           MAX TABLE ELEMENTS 4096
-          {processor_branching}
+          {processor_parametrization}
           TO {output_relay}
           SET tenant = {tenant_expression},
               note = coalesce(note, "{output_note}")
-          ON MESSAGE ERROR LOG
           ON GLOBAL ERROR LOG;
         {second_usage_commands}
         CREATE SUBSCRIPTION {subscription} TO {output_relay};
@@ -11140,8 +11154,8 @@ fn parse_internal_transport_mode(value: &str) -> InternalTransportMode {
     }
 }
 
-#[given(expr = "branched relay expiration scan interval is configured as {string}")]
-async fn given_branched_relay_expiration_scan_interval_is_configured(
+#[given(expr = "branch expiration scan interval is configured as {string}")]
+async fn given_parametrized_relay_expiration_scan_interval_is_configured(
     world: &mut ScenarioWorld,
     scan_interval: String,
 ) {
@@ -13824,6 +13838,7 @@ async fn when_directed_health_probes_fail(
 ) {
     let probing_node_id = expand_placeholders(world, &probing_node_id);
     let responding_node_id = expand_placeholders(world, &responding_node_id);
+    world.health_fault_started_at = Some(Instant::now());
     world
         .cluster()
         .fail_health_responses_between(&probing_node_id, &responding_node_id);
@@ -14519,7 +14534,7 @@ async fn then_accepted_work_window_rows(
     for payload in matched {
         let (_, payload) = payload
             .split_once(" payload=")
-            .assured("the branched row displays separate key and payload objects");
+            .assured("the parametrized row displays separate key and payload objects");
         let row: serde_json::Value =
             serde_json::from_str(payload).assured("the subscription row payload is JSON");
         let id = row["id"].as_str().assured("the original id is preserved");
@@ -15521,6 +15536,80 @@ fn when_command_reconciliation_pause_is_released(
     world
         .fault_injection
         .resume_command_reconciliation_on(&crate::common::cluster::node_name(&node_id), &reference);
+}
+
+/// The write of a command a hold's step names.
+fn held_command_write(name: &str) -> nervix_consensus::CommandWrite {
+    match name {
+        "admission" => nervix_consensus::CommandWrite::Admission,
+        "outcome" => nervix_consensus::CommandWrite::Finalization,
+        _ => panic!("undeclared command write {name}"),
+    }
+}
+
+/// The node keeps replicating while it holds the entry back, so leadership can move to it before it
+/// applied the entry and whatever its predecessor committed after it.
+#[given(
+    expr = "node {string} holds back its application of the {string} of execution reference \
+            {string}"
+)]
+fn given_node_holds_back_a_command_application(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    write: String,
+    execution_reference: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let reference = command_execution_reference(world, &execution_reference);
+    let reference = nervix_models::CommandExecutionReference::parse(reference)
+        .assured("scenario execution references are UUIDv7 values");
+    world.fault_injection.hold_command_application(
+        &crate::common::cluster::node_name(&node_id),
+        reference,
+        held_command_write(&write),
+    );
+}
+
+#[then(
+    expr = "node {string} holds back its application of the committed {string} of execution \
+            reference {string}"
+)]
+async fn then_node_holds_back_a_command_application(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    write: String,
+    execution_reference: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let reference = command_execution_reference(world, &execution_reference);
+    let reference = nervix_models::CommandExecutionReference::parse(reference)
+        .assured("scenario execution references are UUIDv7 values");
+    let node = crate::common::cluster::node_name(&node_id);
+    let held = held_command_write(&write);
+    nervix_primitives::time::timeout(common::status_request::STATUS_WAIT_BUDGET, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if world
+                .fault_injection
+                .holds_command_application(&node, &reference, held)
+            {
+                break;
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node}' was handed no committed {write} of '{reference}' to apply")
+    });
+}
+
+#[when(expr = "node {string} applies the entries it held back")]
+fn when_node_applies_the_entries_it_held_back(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .release_held_application(&crate::common::cluster::node_name(&node_id));
 }
 
 #[then(expr = "the command finalization pause on node {string} is reached")]
@@ -17701,6 +17790,16 @@ async fn when_ingestor_leaves_fault_mode(world: &mut ScenarioWorld, ingestor: St
     world.cluster().clear_ingestor_fault_on_all_nodes(&ingestor);
 }
 
+/// The test peer refuses the ingestor's connection at every resume, as a peer that is down does,
+/// until the ingestor leaves fault mode.
+#[when(expr = "ingestor {string} has its connection refused by the test peer")]
+async fn when_ingestor_connection_is_refused(world: &mut ScenarioWorld, ingestor: String) {
+    let ingestor = expand_placeholders(world, &ingestor);
+    world
+        .cluster()
+        .refuse_ingestor_connection_on_all_nodes(&ingestor);
+}
+
 #[when(expr = "ingestor {string} has its credentials refused by the test peer")]
 async fn when_ingestor_credentials_are_refused(world: &mut ScenarioWorld, ingestor: String) {
     let ingestor = expand_placeholders(world, &ingestor);
@@ -18130,9 +18229,7 @@ async fn then_redis_channel_eventually_has_subscribers(
     expected: usize,
 ) {
     let channel = expand_placeholders(world, &channel);
-    world
-        .cluster()
-        .wait_for_redis_channel_subscribers(&channel, expected)
+    wait_for_redis_channel_subscribers(world.dependencies.endpoints(), &channel, expected)
         .await
         .expect("redis channel did not reach expected subscriber count");
 }
@@ -19123,12 +19220,18 @@ async fn then_within_named_background_plexus_execution_reaches_a_successful_outc
     world.last_command_output = Some(output);
 }
 
-fn command_probe(world: &ScenarioWorld, reference: &str) -> Option<CommandProbe> {
+fn command_probe(world: &mut ScenarioWorld, reference: &str) -> Option<CommandProbe> {
     let reference = nervix_models::CommandExecutionReference::parse(reference)
         .assured("scenario references are UUIDv7 execution references");
     world
         .command_probes
         .for_command(&reference, world.fault_injection.clone())
+}
+
+/// A scenario whose requests outlive a delayed quorum, but not a move of the leadership, arms this.
+#[given("a background command request is repeated while its leader cannot confirm its lease")]
+fn given_background_requests_are_repeated_without_a_confirmed_lease(world: &mut ScenarioWorld) {
+    world.command_probes.repeat_without_confirmed_lease();
 }
 
 /// A raw probe keeps the answer after its intended boundary. Only earlier unresolved attempts
@@ -19248,6 +19351,22 @@ async fn when_referenced_command_request_begins_in_background(
     )));
 }
 
+/// Begins a command request beside the background one, in a session of its own, and keeps the
+/// answer of the attempt the background one would keep.
+#[when(
+    expr = "this Plexus command request with execution reference {string} begins in parallel on \
+            the leader node"
+)]
+async fn when_referenced_command_request_begins_in_parallel(
+    world: &mut ScenarioWorld,
+    execution_reference: String,
+    #[step] step: &Step,
+) {
+    let execution_reference = command_execution_reference(world, &execution_reference);
+    let probe = command_probe(world, &execution_reference);
+    begin_parallel_request(world, execution_reference, probe, step).await;
+}
+
 #[when(
     expr = "an exact retry of this Plexus command request with execution reference {string} \
             begins in parallel on the leader node"
@@ -19257,28 +19376,44 @@ async fn when_exact_command_retry_begins_in_parallel(
     execution_reference: String,
     #[step] step: &Step,
 ) {
+    let execution_reference = command_execution_reference(world, &execution_reference);
+    begin_parallel_request(world, execution_reference, None, step).await;
+}
+
+async fn begin_parallel_request(
+    world: &mut ScenarioWorld,
+    execution_reference: String,
+    probe: Option<CommandProbe>,
+    step: &Step,
+) {
     assert!(
         world.background_plexus.is_none(),
         "a background Plexus execution is already active"
     );
     let query = expand_placeholders(world, docstring(step));
-    let execution_reference = command_execution_reference(world, &execution_reference);
     let leader = current_leader_node(world).await;
-    let mut session = world
+    let session = world
         .cluster()
         .open_session(&leader, &world.domain)
         .await
-        .unwrap_or_else(|error| panic!("failed to open the exact retry session: {error}"));
+        .unwrap_or_else(|error| panic!("failed to open the parallel command session: {error}"));
+    let routes = world.cluster().leader_routes();
     world.background_plexus = Some(AbortOnDropHandle::new(nervix_primitives::task::spawn(
         async move {
-            let result = session
-                .run_command_result_with_reference(&query, &execution_reference)
-                .await
-                .map_err(|error| error.to_string())?;
-            if result.succeeded() {
-                Ok(result.message)
+            let outcome = background_command_outcome(
+                routes,
+                session,
+                query,
+                execution_reference,
+                Some(leader),
+                probe,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            if outcome.succeeded() {
+                Ok(outcome.message)
             } else {
-                Err(result.message)
+                Err(outcome.message)
             }
         },
     )));
@@ -22366,7 +22501,7 @@ async fn given_stopped_transaction_qualification_graph(
         nervix_primitives::task::consume_budget().await;
         let relay = format!("qualification_relay_{index:04}");
         let command =
-            format!("CREATE RELAY {relay} SCHEMA qualification_event UNBRANCHED CAPACITY 1;");
+            format!("CREATE RELAY {relay} SCHEMA qualification_event UNPARAMETRIZED CAPACITY 1;");
         let outcome = client
             .execute(command)
             .await
@@ -23290,7 +23425,7 @@ async fn then_every_node_reserves_only_held_bulk_memory(
 /// What DESCRIBE EMITTER reports while an Iceberg commit waits for room in the bulk memory class:
 /// the staged bytes the commit asked the class for.
 fn iceberg_commit_waiting_for_bulk_memory(output: &str) -> Option<u64> {
-    let error = DescribedEmitterRetry::from_describe_output(output).transient_error?;
+    let error = DescribedRetry::from_describe_output(output).transient_error?;
     let request =
         error.strip_prefix("Iceberg commit waits for room in the bulk memory class for ")?;
     let bytes = request.strip_suffix(" staged bytes")?;
@@ -23751,12 +23886,12 @@ impl UnacknowledgedSourceFixture {
       CREATE SCHEMA unacknowledged_event ( user_id I64 );
       CREATE JAQ JSON CODEC unacknowledged_codec TO SCHEMA unacknowledged_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      CREATE RELAY unacknowledged_events SCHEMA unacknowledged_event UNBRANCHED;{client}
+      CREATE RELAY unacknowledged_events SCHEMA unacknowledged_event UNPARAMETRIZED;{client}
       CREATE {head} INGESTOR {UNACKNOWLEDGED_SOURCE_INGESTOR}
         {source}
         DECODE USING unacknowledged_codec
-        TO unacknowledged_events INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO unacknowledged_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION unacknowledged_subscription TO unacknowledged_events;
 "#,
             client = self.client_fragment(),
@@ -28978,7 +29113,7 @@ async fn then_describe_emitter_on_leader_reports_no_transient_error_for(
                 .await
                 .expect("describe emitter command must succeed");
         world.last_command_output = Some(output.clone());
-        if let Some(error) = DescribedEmitterRetry::from_describe_output(&output).transient_error {
+        if let Some(error) = DescribedRetry::from_describe_output(&output).transient_error {
             panic!(
                 "DESCRIBE EMITTER {emitter} reported a transient error while its work waited for \
                  a place: {error}"
@@ -28991,15 +29126,15 @@ async fn then_describe_emitter_on_leader_reports_no_transient_error_for(
     }
 }
 
-/// What DESCRIBE EMITTER reports about an emitter's failed attempt and its next one.
-struct DescribedEmitterRetry {
+/// What `DESCRIBE INGESTOR` or `DESCRIBE EMITTER` reports about a failed attempt and the next one.
+struct DescribedRetry {
     /// The failure DESCRIBE reports, absent while there is none.
     transient_error: Option<String>,
-    /// How long the emitter waits before its next attempt, absent while none is scheduled.
+    /// How long remains before the next attempt, absent while none is scheduled.
     reconnect_wait: Option<Duration>,
 }
 
-impl DescribedEmitterRetry {
+impl DescribedRetry {
     fn from_describe_output(output: &str) -> Self {
         let mut described = Self {
             transient_error: None,
@@ -29016,21 +29151,20 @@ impl DescribedEmitterRetry {
             let Some(wait) = line.strip_prefix("reconnect wait: ") else {
                 continue;
             };
-            let Some(millis) = wait.strip_suffix("ms") else {
+            if wait == "-" {
                 continue;
-            };
-            let millis = millis
-                .parse::<u64>()
-                .expect("DESCRIBE EMITTER reports the reconnect wait in whole milliseconds");
-            described.reconnect_wait = Some(Duration::from_millis(millis));
+            }
+            let wait = parse_duration_text(wait)
+                .expect("DESCRIBE reports the reconnect wait as a duration");
+            described.reconnect_wait = Some(wait);
         }
         described
     }
 
-    /// Whether the emitter failed and its next attempt, which has not started yet, is at most
-    /// `wait` away.
+    /// Whether an attempt failed and the next one, which has not started yet, is at most `wait`
+    /// away.
     ///
-    /// DESCRIBE keeps reporting a failure until a publish succeeds, so once the next attempt is
+    /// DESCRIBE keeps reporting a failure until work succeeds again, so once the next attempt is
     /// due it reports a wait of zero while that attempt runs.
     fn retries_within(&self, wait: Duration) -> bool {
         if self.transient_error.is_none() {
@@ -29069,12 +29203,50 @@ async fn then_within_duration_describe_emitter_reports_transient_error_with_next
                 .await
                 .expect("describe emitter command must succeed");
         world.last_command_output = Some(output.clone());
-        if DescribedEmitterRetry::from_describe_output(&output).retries_within(wait) {
+        if DescribedRetry::from_describe_output(&output).retries_within(wait) {
             return;
         }
         assert!(
             Instant::now() < deadline,
             "timed out waiting for DESCRIBE EMITTER {emitter} to report a transient error with \
+             its next attempt at most {wait:?} away. last output: {output}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits until DESCRIBE INGESTOR reports a transient error with the ingestor's next attempt at most
+/// `wait` away, so a scenario observes the wait while it runs.
+#[then(
+    expr = "within {string} DESCRIBE INGESTOR {string} on the leader node reports a transient \
+            error with its next attempt at most {string} away"
+)]
+async fn then_within_duration_describe_ingestor_reports_transient_error_with_next_attempt_within(
+    world: &mut ScenarioWorld,
+    duration: String,
+    ingestor: String,
+    wait: String,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let wait =
+        parse_duration_text(&wait).expect("the next attempt's wait must be a valid duration");
+    let ingestor = expand_placeholders(world, &ingestor);
+    let deadline = Instant::now() + duration;
+
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let leader = current_leader_node(world).await;
+        let output =
+            run_plexus_commands_on_node(world, &leader, &format!("DESCRIBE INGESTOR {ingestor};"))
+                .await
+                .expect("describe ingestor command must succeed");
+        world.last_command_output = Some(output.clone());
+        if DescribedRetry::from_describe_output(&output).retries_within(wait) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for DESCRIBE INGESTOR {ingestor} to report a transient error with \
              its next attempt at most {wait:?} away. last output: {output}"
         );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
@@ -40793,6 +40965,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.fault_injection.release_all_health_responses();
                 world.fault_injection.release_all_domain_clock_progress();
                 world.fault_injection.release_all_command_pauses();
+                world.fault_injection.release_all_held_applications();
                 let backup_gates_released = world.fault_injection.release_all_backup_cut_pauses();
                 world.fault_injection.release_all_wasm_checkpoint_pauses();
                 for node in std::mem::take(&mut world.occupied_bulk_nodes) {
@@ -40916,6 +41089,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.mqtt_publication_endpoint = None;
                 world.rabbitmq_confirm_order = None;
                 world.sqs_answer_hold = None;
+                world.restricted_tls_endpoint = None;
                 world.iceberg_catalog_gate = None;
                 world.nats_endpoint = None;
                 world.tcp_forwarders = None;
@@ -40944,6 +41118,12 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                         "scenario teardown failed: isolated RabbitMQ: {error}"
                     ));
                 }
+                let pulsar_cleanup = world.pulsar_producers.shutdown().await;
+                if let Some(Err(error)) = &pulsar_cleanup {
+                    append_cucumber_log_line(&format!(
+                        "scenario teardown failed: isolated Pulsar: {error}"
+                    ));
+                }
                 world.enter_phase(
                     ScenarioPhase::Finished,
                     &format!("body={body} {cluster_cleanup}"),
@@ -40957,6 +41137,11 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 if let Some(cleanup) = rabbitmq_cleanup {
                     cleanup.assured(
                         "the scenario-owned RabbitMQ broker is removed after all other cleanup",
+                    );
+                }
+                if let Some(cleanup) = pulsar_cleanup {
+                    cleanup.assured(
+                        "the scenario-owned Pulsar broker is removed after all other cleanup",
                     );
                 }
             })

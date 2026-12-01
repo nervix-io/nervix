@@ -248,7 +248,7 @@ def test_a_relay_dropped_while_the_session_was_lost_ends_the_subscription(
 ) -> None:
     doomed = f"doomed_{unique}"
     name = f"removed_{unique}"
-    completed(session, f"CREATE RELAY {doomed} SCHEMA suite_row BRANCHED BY by_tenant;")
+    completed(session, f"CREATE RELAY {doomed} SCHEMA suite_row PARAMETRIZED BY by_tenant;")
     log: list[str] = []
     with cluster.connect(relay.uri) as watching:
         completed(watching, f"CREATE SUBSCRIPTION {name} TO {doomed};")
@@ -274,7 +274,7 @@ def test_a_relay_redefined_while_the_session_was_lost_ends_the_subscription(
 ) -> None:
     redefined = f"redefined_{unique}"
     name = f"changed_{unique}"
-    completed(session, f"CREATE RELAY {redefined} SCHEMA suite_row BRANCHED BY by_tenant;")
+    completed(session, f"CREATE RELAY {redefined} SCHEMA suite_row PARAMETRIZED BY by_tenant;")
     with cluster.connect(relay.uri) as watching:
         completed(watching, f"CREATE SUBSCRIPTION {name} TO {redefined};")
         relay.cut()
@@ -282,7 +282,7 @@ def test_a_relay_redefined_while_the_session_was_lost_ends_the_subscription(
         # The relay comes back under its name, announcing another schema.
         completed(session, f"DROP RELAY {redefined};")
         completed(session, f"CREATE SCHEMA other_{unique} ( value I64 );")
-        completed(session, f"CREATE RELAY {redefined} SCHEMA other_{unique} UNBRANCHED;")
+        completed(session, f"CREATE RELAY {redefined} SCHEMA other_{unique} UNPARAMETRIZED;")
         relay.restore()
         event = watching.next_event(cancel=deadline())
         assert event.kind == nx.EventKind.ENDED
@@ -295,7 +295,7 @@ def test_a_subscription_the_server_ended_reports_its_end(
 ) -> None:
     ending = f"ending_{unique}"
     name = f"ended_{unique}"
-    completed(session, f"CREATE RELAY {ending} SCHEMA suite_row BRANCHED BY by_tenant;")
+    completed(session, f"CREATE RELAY {ending} SCHEMA suite_row PARAMETRIZED BY by_tenant;")
     completed(session, f"CREATE SUBSCRIPTION {name} TO {ending};")
     completed(session, f"DROP RELAY {ending};")
     # ANCHOR: ended

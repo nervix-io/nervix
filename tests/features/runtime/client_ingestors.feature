@@ -5,7 +5,7 @@ Feature: Client ingestors
   docs/src/ingestors.md#client-ingestors and docs/src/client-library.md#producers.
 
   @client_ingestor
-  Scenario Outline: Producers publish typed batches through transforming and branched routes to an acknowledging emitter
+  Scenario Outline: Producers publish typed batches through transforming and parametrized routes to an acknowledging emitter
     Given HTTP receiver "emitter" is running
     And HTTP receiver "emitter" answers with
       """
@@ -25,8 +25,8 @@ Feature: Client ingestors
       );
       CREATE SCHEMA region_key (region STRING);
       CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
-      CREATE RELAY orders_by_region SCHEMA order_record BRANCHED BY by_region;
-      CREATE RELAY orders_deduped SCHEMA order_record BRANCHED BY by_region;
+      CREATE RELAY orders_by_region SCHEMA order_record PARAMETRIZED BY by_region;
+      CREATE RELAY orders_deduped SCHEMA order_record PARAMETRIZED BY by_region;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -35,19 +35,17 @@ Feature: Client ingestors
         TO orders_by_region
           INHERIT region, order_id, card
           SET amount_cents = input.amount * 100
-          BRANCHED BY by_region SET region = message.region
+          PARAMETRIZED BY by_region SET region = message.region
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedupe_orders
         FROM orders_by_region
         DEDUPLICATE ON input.order_id
         MAX TIME 5m
-        BRANCHED BY by_region
+        PARAMETRIZED BY by_region
         TO orders_deduped
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SCHEMA order_body (order_id STRING, amount_cents I64, card STRING SENSITIVE);
       CREATE WIRE JSON SCHEMA order_body_wire MODE STRICT (
         order_id string, amount_cents integer, card string
@@ -64,7 +62,6 @@ Feature: Client ingestors
         INHERIT order_id, amount_cents
         SET card = leak_sensitive(input.card)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -162,8 +159,8 @@ Feature: Client ingestors
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
       CREATE SCHEMA order_error (order_id STRING, code STRING);
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
-      CREATE RELAY order_errors SCHEMA order_error UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
+      CREATE RELAY order_errors SCHEMA order_error UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -172,9 +169,8 @@ Feature: Client ingestors
         TO orders
           INHERIT ALL
           SET amount = input.amount * 100
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE CLIENT PRODUCER INGESTOR routed_in
         FROM SCHEMA order_in
@@ -184,9 +180,9 @@ Feature: Client ingestors
         TO orders
           INHERIT ALL
           SET amount = input.amount * 100
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO order_errors
+          ON ANY ERROR SEND TO order_errors
             SET order_id = input.order_id,
                 code = error.class
         ON GENERAL ERROR LOG;
@@ -198,9 +194,9 @@ Feature: Client ingestors
         TO orders
           INHERIT ALL
           SET amount = input.amount * 100
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR IGNORE
+          ON ANY ERROR DROP
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -211,7 +207,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER diverted FROM order_errors
         TO sink_api
@@ -219,7 +214,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -231,8 +225,8 @@ Feature: Client ingestors
     Then batch "foreign" is not admitted because "invalid batch: schema mismatch"
     When producer "orders" submits batch "doubled" that is "two record batches"
     Then batch "doubled" is not admitted because "invalid batch: not one batch"
-    # The second row's amount overflows its route assignment. The route's ON MESSAGE ERROR policy
-    # handles that row exactly as it does for any ingestor: LOG negatively acknowledges it, so the
+    # The second row's amount overflows its route assignment. The route writes no error arm, so the
+    # error is uncaught exactly as it is for any ingestor: the row is negatively acknowledged, so the
     # batch fails processing, while the other row is still published.
     When producer "orders" submits batch "overflowing" with rows
       | region | order_id | amount              | card   |
@@ -292,13 +286,13 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE WIRE JSON SCHEMA order_wire MODE STRICT (
         region string, order_id string, amount integer, card string
@@ -309,7 +303,7 @@ Feature: Client ingestors
       CREATE HTTP ENDPOINT INGESTOR orders_http
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -320,7 +314,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -369,13 +362,13 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -386,7 +379,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -436,13 +428,13 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -453,7 +445,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START AT '2030-01-01T00:00:00Z' TIME RATE 2.0;
       """
@@ -535,22 +526,22 @@ Feature: Client ingestors
       );
       CREATE SCHEMA region_key (region STRING);
       CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
-      CREATE RELAY orders SCHEMA order_in BRANCHED BY by_region;
+      CREATE RELAY orders SCHEMA order_in PARAMETRIZED BY by_region;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL BRANCHED BY by_region SET region = message.region
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE CLIENT PRODUCER INGESTOR other_orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL BRANCHED BY by_region SET region = message.region
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -561,7 +552,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -585,8 +575,8 @@ Feature: Client ingestors
       """
       BEGIN;
       ALTER CLIENT PRODUCER INGESTOR orders_in REPLACE ROUTE TO orders
-        INHERIT ALL BRANCHED BY by_region SET region = message.region
-        FLUSH EACH 10ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+        FLUSH EACH 10ms MAX BATCH SIZE 1MiB;
       """
     Then client "alter owner" transaction id is saved as placeholder "alter_transaction"
     When client "alter owner" begins executing these Plexus commands in the background
@@ -672,22 +662,22 @@ Feature: Client ingestors
       );
       CREATE SCHEMA region_key (region STRING);
       CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
-      CREATE RELAY orders SCHEMA order_in BRANCHED BY by_region;
+      CREATE RELAY orders SCHEMA order_in PARAMETRIZED BY by_region;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL BRANCHED BY by_region SET region = message.region
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE CLIENT PRODUCER INGESTOR other_orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL BRANCHED BY by_region SET region = message.region
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -698,7 +688,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -760,8 +749,8 @@ Feature: Client ingestors
     And these Plexus commands are executed on the leader node
       """
       ALTER CLIENT PRODUCER INGESTOR orders_in REPLACE ROUTE TO orders
-        INHERIT ALL BRANCHED BY by_region SET region = message.region
-        FLUSH EACH 10ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;
+        INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+        FLUSH EACH 10ms MAX BATCH SIZE 1MiB;
       """
     Then batch "held" completes
     And batch "after rollback" completes
@@ -803,13 +792,13 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -820,7 +809,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -879,13 +867,13 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -896,7 +884,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -934,13 +921,13 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -951,7 +938,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -992,13 +978,13 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -1009,7 +995,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -1068,13 +1053,13 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -1085,7 +1070,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -1122,13 +1106,13 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -1139,7 +1123,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -1173,11 +1156,11 @@ Feature: Client ingestors
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_in (region STRING, order_id STRING);
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA order_in
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
       """
@@ -1208,11 +1191,11 @@ Feature: Client ingestors
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_in (region STRING, order_id STRING);
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA order_in
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
       """
@@ -1250,13 +1233,13 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
-      CREATE RELAY orders SCHEMA order_in UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -1267,7 +1250,6 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

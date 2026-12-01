@@ -19,7 +19,7 @@ Feature: Header models
       CREATE SCHEMA event (event_id STRING, tenant STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (event_id string, tenant string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:6650' };
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE HTTP CLIENT api CONFIG {
@@ -36,7 +36,7 @@ Feature: Header models
         INVOKE write_header('route', 'a'),
                write_header('tenant', input.tenant),
                write_header('route', 'b')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "writes header 'x-route' at INVOKE #1 and again at #2, but HTTP REQUEST emitters keep one value per header name"
       """
@@ -46,7 +46,7 @@ Feature: Header models
           WITHOUT BODY
         INVOKE write_header('X-Route', 'a'),
                write_header('x-route', 'b')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements are executed on the leader node
       """
@@ -57,7 +57,7 @@ Feature: Header models
         INHERIT ALL
         INVOKE write_header('route', 'a'),
                write_header('route', 'b')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       DESCRIBE EMITTER repeated;
       """
     Then the last command output contains
@@ -74,7 +74,7 @@ Feature: Header models
           ENCODE USING event_codec
         INHERIT ALL
         INVOKE write_header('route', 'a'), write_header('route', 'b')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       COMMIT;
       """
     When these Plexus statements are executed on the leader node
@@ -86,7 +86,7 @@ Feature: Header models
         INHERIT ALL
         INVOKE write_header(input.tenant, 'a'),
                write_header(input.tenant, 'b')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       DESCRIBE EMITTER computed;
       """
     Then the last command output contains
@@ -112,7 +112,7 @@ Feature: Header models
       CREATE SCHEMA event (event_id STRING, tenant STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (event_id string, tenant string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge header-models-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events_ingestor
@@ -120,9 +120,8 @@ Feature: Header models
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://127.0.0.1:19080', 'timeout_ms' = 5000
@@ -132,7 +131,7 @@ Feature: Header models
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           WITHOUT BODY
         INVOKE write_header('X-Tenant', input.tenant)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT pushes CONFIG {
         'addr' = 'tcp://127.0.0.1:63001', 'bind' = 'false'
       };
@@ -141,7 +140,7 @@ Feature: Header models
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       DESCRIBE INGESTOR events_ingestor;
       """
     Then the last command output contains
@@ -183,7 +182,7 @@ Feature: Header models
       CREATE SCHEMA event (event_id STRING, attempt I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (event_id string, attempt integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:1',
@@ -200,7 +199,7 @@ Feature: Header models
           ENCODE USING event_codec
         INHERIT ALL
         INVOKE write_header('attempt', input.attempt)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements are executed on the leader node
       """
@@ -210,7 +209,7 @@ Feature: Header models
           ENCODE USING event_codec
         INHERIT ALL
         INVOKE write_header('attempt', input.attempt)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       DESCRIBE EMITTER attempts;
       """
     Then the last command output contains

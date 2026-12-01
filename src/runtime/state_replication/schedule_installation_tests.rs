@@ -10,7 +10,8 @@
 
 use nervix_models::{
     ClusterSchedule, CreateRelay, CreateSchema, DomainSchedule, DomainStatus, ParseAsType,
-    RelayBranching, ResolvedBranching, ScheduledNode, SchemaField, SchemaFingerprint, SchemaName,
+    RelayParametrization, ResolvedParametrization, ScheduledNode, SchemaField, SchemaFingerprint,
+    SchemaName,
 };
 use nonzero_ext::nonzero;
 
@@ -47,12 +48,12 @@ impl InstallationFixture {
                 name: named("events"),
                 schema,
                 buffer: nonzero!(4usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             }),
             SchemaFingerprint::from_digest([3; 32]),
         )
-        .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+        .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
         .placed_on(Some(source.clone()), vec![source]);
         let node = relay.identity();
         let schedule = DomainSchedule::new(domain.clone(), vec![schema_node, relay], Vec::new());

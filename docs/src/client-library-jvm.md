@@ -121,8 +121,8 @@ captured policy revision and acceptance limits. Revision values retain all 64 bi
 
 `outcome.nodeInspection()` returns an independently retained `NodeInspection` for either
 presentation of `SHOW NODES`. It returns `null` when the outcome has no node inspection.
-Read `names()` for the ordered matches and `json()` for the full membership and committed
-record data. Close the handle when finished.
+Read `names()` for the ordered matches and `json()` for the full membership, the verdict about a lost
+node and the committed record data. Close the handle when finished.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:node_inspection}}
@@ -143,7 +143,10 @@ known. The records are copies, so they outlive the outcome, and their counts kee
 `outcome.stopReport()` returns a `StopReport` record after a `STOP` whose stop ended, and `null`
 otherwise. `ending()` is a `StopEnding`, and `enforcingRequest()` is the execution reference of the
 operator's request that enforced the stop. Each `StopNode` has its `cuts()`, or `null` when the node
-did not report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count.
+did not report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count. A node
+has at most one cut of an entity for each kind, and the counts of the kinds that name a state of motion
+overlap, so they do not add up to a number of records ([Drop And Stop
+Reports](client-session-protocol.md#drop-and-stop-reports)).
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:stop_report}}
@@ -308,8 +311,8 @@ such as `"evaluation"` or `"refused"`, `errorNodeKind()` the kind of node that p
 `"junction"`, and `errorNode()` that node's name. The three are present together; all three are `null` on every other notice, including
 a runtime failure that is not a classified error of a graph node. Select errors by these fields.
 
-The suite creates a junction whose division always fails. Its route's `ON MESSAGE ERROR LOG`
-publishes each failure as a runtime notice to every session on every node, and also negatively
+The suite creates a junction whose division always fails. Its route writes no error arm, so each
+failure is published as a runtime notice to every session on every node, and also negatively
 acknowledges the failed row, so the producer's submission fails processing as `REJECTED`:
 
 ```java
@@ -399,8 +402,8 @@ negotiated contract and policy.
 ```
 
 Settle each attempt explicitly. `ack` confirms successful application handling; `retry` requests
-another attempt with the same identity and a new reference; `reject` invokes the emitter's message
-error policy. Closing or collecting a delivery settles nothing.
+another attempt with the same identity and a new reference; `reject` offers its rows to the
+emitter's error arms. Closing or collecting a delivery settles nothing.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:retry}}

@@ -51,8 +51,8 @@ fn lifetime_field<'tcx>(tcx: TyCtxt<'tcx>, value: &Expr<'tcx>, base: &Expr<'tcx>
     let field = &owner.non_enum_variant().fields[typeck.field_index(value.hir_id)];
     matches!(
         definition_path(tcx, field.did).as_str(),
-        "nervix_branch_instances::registry::BranchInstanceSnapshotEntry::incarnation"
-            | "nervix_branch_instances::registry::BranchInstanceEntry::incarnation"
+        "nervix_branches::registry::BranchSnapshotEntry::incarnation"
+            | "nervix_branches::registry::BranchEntry::incarnation"
             | "nervix_lint_fixtures::BranchSnapshot::incarnation"
     ) && matches!(
         field.ty(tcx, *arguments).skip_norm_wip().kind(),

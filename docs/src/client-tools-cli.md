@@ -306,7 +306,7 @@ A window processor route's `SET` value also offers the collection aggregates its
 by the rule the window applies when it is created: `COLLECT_ARRAY` after `WIDTH <n> MESSAGES` with
 no duration, and `COLLECT_VEC` after a message `WIDTH` or a `MAX STATE SIZE`. They are offered
 beside the ordinary functions, so typing `COLLECT_` in
-`CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNBRANCHED TO histories SET cpu_values = `
+`CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET cpu_values = `
 offers both, and the route can still wrap one in a list function. Inside an aggregate's argument,
 in the route's `WHERE` and in every other processor's routes, expression positions keep the
 ordinary functions alone.
@@ -315,11 +315,11 @@ Codec and relay names follow what the statement can accept, by the same rules th
 forms apply to their choices. After `DECODE USING` only codecs that decode are offered, and after
 `ENCODE USING` only codecs that encode. A relay is offered where it agrees with the relays the
 statement has already named: after `CREATE JUNCTION copy FROM readings,` only relays with the
-schema and branch of `readings` are suggested, and a junction's `TO` and `ON MESSAGE ERROR SEND TO`
-offer only relays on that branch. A correlator's first `RIGHT FROM` relay keeps the branch of its
-`LEFT FROM` relays, and `CREATE GENERATOR synth USING MATERIALIZED STATE` offers only relays with
-materialized state. The first relay of a statement's first `FROM` list offers every relay, since
-the clauses that would narrow it come after it.
+schema and branch of `readings` are suggested, and a junction's `TO` and the `SEND TO` of its error
+arms offer only relays on that branch. A correlator's first `RIGHT FROM` relay keeps the branch of
+its `LEFT FROM` relays, and `CREATE GENERATOR synth USING MATERIALIZED STATE` offers only relays
+with materialized state. The first relay of a statement's first `FROM` list offers every relay,
+since the clauses that would narrow it come after it.
 
 Scripts can request the same candidates with `--suggest 'DROP SCHEMA ord' --cursor 15`.
 The cursor is a UTF-8 byte offset; omitting it selects the end of the input. The CLI prints JSON

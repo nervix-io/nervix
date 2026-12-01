@@ -93,7 +93,7 @@ fn row(value: i64, low: i64, high: i64) -> RuntimeRow {
 fn owner(state: &Arc<ReplicatedMaterializedRelayState>) -> MaterializedRelayStateOriginator {
     ReplicatedMaterializedRelayState::bind(state, StateReplicationRoles::owned_by(None), None, 2)
         .originator
-        .assured("an unassigned concrete branch originates locally")
+        .assured("an unassigned branch originates locally")
 }
 
 fn assert_row(actual: &RuntimeRow, expected: &RuntimeRow) {
@@ -377,7 +377,7 @@ async fn each_materialized_relay_installs_its_branch_owner_in_the_same_routing_e
             RuntimeMaterializedRelaySpec::new(
                 row(1, 1, 1).arrow_schema(),
                 VmSchemaSensitivity::default(),
-                ResolvedBranching::unbranched(),
+                ResolvedParametrization::unparametrized(),
             ),
         );
     }
@@ -481,7 +481,7 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                 first.arrow_schema(),
             ));
             let mut originator = owner(&state);
-            // One relay is either unbranched or has concrete branch identities throughout its
+            // One relay is either unparametrized or has branch identities throughout its
             // lifecycle. Exercise both layouts while preserving that public container contract.
             let keys = if bytes.first().is_some_and(|byte| byte & 1 == 0) {
                 vec![key("acme"), key("beta"), key("gamma")]
@@ -783,7 +783,7 @@ mod shuttle_checks {
                 RuntimeMaterializedRelaySpec::new(
                     state_schema,
                     VmSchemaSensitivity::default(),
-                    ResolvedBranching::unbranched(),
+                    ResolvedParametrization::unparametrized(),
                 ),
             )]);
             let routing = DomainRoutingSnapshot {

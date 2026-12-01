@@ -1571,7 +1571,7 @@ mod tests {
         assert!(accepted.is_none(), "the batch must remain collected");
         let deadlines = interaction.inputs.collection_deadlines();
         let [(clock, deadline)] = deadlines.as_slice() else {
-            panic!("one collected unbranched batch must have one collection deadline");
+            panic!("one collected unparametrized batch must have one collection deadline");
         };
         wait_for_branch_buffer_deadline(clock, deadline.clone())
             .await
@@ -1794,7 +1794,7 @@ mod tests {
             broadcast
                 .broadcast(batch_with(value, branch(tenant), AckSet::empty()))
                 .await
-                .expect("branched batch must queue");
+                .expect("parametrized batch must queue");
         }
         let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
         let (force_flush, force_participant) = force_flush_participant(None);

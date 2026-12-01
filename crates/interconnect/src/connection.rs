@@ -276,9 +276,18 @@ struct SlotControl {
     /// The slot worker publishes each authenticated connection here. A stream lease retains that
     /// exact connection, including its cancellation and peer incarnation, after the load ends.
     connection: ArcSwapOption<ClientConnection>,
+    /// Ends the slot worker's present wait for its next dial, or its next one.
+    redial: Notify,
 }
 
 impl SlotControl {
+    /// Dials at once instead of waiting out the reconnect delay, unless the slot is connected.
+    fn redial(&self) {
+        if self.connection.load().is_none() {
+            self.redial.notify_one();
+        }
+    }
+
     fn claim_worker(&self) -> bool {
         if self.cancel.is_cancelled() || self.started.load(Ordering::Relaxed) {
             return false;
@@ -381,6 +390,7 @@ impl OutboundTarget {
                 cancel: CancellationToken::new(),
                 started: AtomicBool::new(false),
                 connection: ArcSwapOption::empty(),
+                redial: Notify::new(),
             }));
         }
         keys.into_boxed_slice()
@@ -389,6 +399,15 @@ impl OutboundTarget {
     /// The retained connection slots in `class`, in slot order.
     fn slots(&self, class: PoolClass) -> &[Arc<SlotControl>] {
         &self.pool.slots[class.index()]
+    }
+
+    /// Dials every slot that is not connected at once instead of waiting out its reconnect delay.
+    fn redial(&self) {
+        for slots in &self.pool.slots {
+            for slot in slots {
+                slot.redial();
+            }
+        }
     }
 }
 
@@ -973,6 +992,9 @@ pub(crate) struct TransportStateInner {
     tls: PublishedTls,
     tls_changed: Notify,
     targets: ArcSwap<OutboundTargets>,
+    /// The nodes whose target stays although membership does not hold them live. A replaced live
+    /// set and a replaced set of targets read it, so neither is a recurring path.
+    kept_targets: ArcSwap<BTreeSet<ClusterNodeName>>,
     connections: DashMap<ConnectionSlotKey, StdArc<ClientConnection>, RandomState>,
     peer_connections: DashMap<ClusterNodeName, PeerConnections, RandomState>,
     inbound_pool_connections: DashMap<InboundPoolKey, usize, RandomState>,
@@ -1073,6 +1095,7 @@ impl TransportState {
                 tls: PublishedTls::new(tls),
                 tls_changed: Notify::new(),
                 targets: ArcSwap::from_pointee(OutboundTargets::default()),
+                kept_targets: ArcSwap::from_pointee(BTreeSet::new()),
                 connections: DashMap::default(),
                 peer_connections: DashMap::default(),
                 inbound_pool_connections: DashMap::default(),
@@ -1283,20 +1306,6 @@ impl TransportState {
         bootstrapped
     }
 
-    pub(crate) fn retire_departed_connections(&self, live_nodes: &BTreeSet<ClusterNodeName>) {
-        self.retire_departed_relay_owners(live_nodes);
-        let departed = self
-            .targets
-            .load()
-            .iter()
-            .filter(|target| !live_nodes.contains(target.0))
-            .map(|target| target.0.clone())
-            .collect::<BTreeSet<_>>();
-        for node in departed {
-            self.remove_target(&node);
-        }
-    }
-
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1443,6 +1452,7 @@ impl TransportState {
                 _ = slot_cancel.cancelled() => break,
                 _ = self.admission_closed.cancelled() => break,
                 _ = sleep(self.options.retry_delay(backoff)) => {}
+                _ = slot.redial.notified() => {}
             }
             backoff = backoff
                 .checked_mul(2)

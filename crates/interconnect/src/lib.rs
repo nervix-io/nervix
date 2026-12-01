@@ -45,6 +45,7 @@ mod relay_slicing;
 pub use relay_slicing::RelaySliceCursor;
 mod connection;
 mod entropy;
+mod health;
 mod identity;
 mod inferencer_description;
 mod kafka_start;
@@ -72,6 +73,10 @@ pub use connection::{
     RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
+pub use health::{
+    HealthProbeAnswer, LossRuling, ProbeEvidence, ProbeFinding, ProbeHistory, ProbeStanding,
+    RunProbes, RunStanding,
+};
 pub use identity::{
     ClusterIdError, JoinTerms, MAX_CLUSTER_ID_BYTES, TlsConfigBundle, TransportIdentity,
     validate_cluster_id,
@@ -1250,11 +1255,21 @@ impl Transport {
         RelayCancellationGuard::new(self.inner.clone(), peer_node_id, delivery, timing)
     }
 
-    /// Make `endpoints` the complete set of peers this node dials, each at its advertised endpoint.
-    /// Every connection attempt resolves the endpoint again, so a changed DNS answer reaches the
-    /// next connection without retiring the established ones.
+    /// Make `endpoints` the complete set of peers this node dials, each at its advertised endpoint,
+    /// beside the ones [`Self::keep_outbound_targets`] keeps. Every connection attempt resolves the
+    /// endpoint again, so a changed DNS answer reaches the next connection without retiring the
+    /// established ones.
     pub fn replace_outbound_targets(&self, endpoints: &BTreeMap<ClusterNodeName, NodeEndpoint>) {
         self.inner.replace_outbound_targets(endpoints);
+    }
+
+    /// Make `kept` the nodes this node goes on dialling although membership does not hold them live,
+    /// which lets an exchange that requires no live target reach them. Each keeps the target it has,
+    /// with its connections, and gets one at its endpoint only when it has none. A replaced live set
+    /// and a replaced set of targets retire none of them, and a target published for one takes its
+    /// place. Every exchange that requires a live target still ends once membership removes it.
+    pub fn keep_outbound_targets(&self, kept: &BTreeMap<ClusterNodeName, NodeEndpoint>) {
+        self.inner.keep_outbound_targets(kept);
     }
 
     /// Authenticate an endpoint whose node identity is not known yet, then add its pool target.

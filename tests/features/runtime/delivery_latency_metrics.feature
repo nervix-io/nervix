@@ -19,27 +19,27 @@ Feature: Delivery latency metrics
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, sequence integer, occurred_at string );
       CREATE WIRE JSON CODEC reading_wire_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading
         ENCODE occurred_at AS RFC3339;
-      CREATE RELAY raw_readings SCHEMA reading BRANCHED BY tenants;
-      CREATE RELAY admitted_readings SCHEMA reading BRANCHED BY tenants;
-      CREATE RELAY reingested_readings SCHEMA reading BRANCHED BY reingested_tenants;
-      CREATE RELAY emitted_readings SCHEMA reading BRANCHED BY reingested_tenants;
+      CREATE RELAY raw_readings SCHEMA reading PARAMETRIZED BY tenants;
+      CREATE RELAY admitted_readings SCHEMA reading PARAMETRIZED BY tenants;
+      CREATE RELAY reingested_readings SCHEMA reading PARAMETRIZED BY reingested_tenants;
+      CREATE RELAY emitted_readings SCHEMA reading PARAMETRIZED BY reingested_tenants;
       CREATE VHOST edge delivery-latency-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_batch_codec
         TIMESTAMP AT occurred_at
-        TO raw_readings INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO raw_readings INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE JUNCTION admit FROM raw_readings
         FILTER WHERE input.sequence < 100
-        BRANCHED BY tenants
-        TO admitted_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY tenants
+        TO admitted_readings INHERIT ALL FLUSH IMMEDIATE;
       CREATE REINGESTOR reingest FROM admitted_readings
-        TO reingested_readings INHERIT ALL BRANCHED BY reingested_tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO reingested_readings INHERIT ALL PARAMETRIZED BY reingested_tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE;
       CREATE JUNCTION forward FROM reingested_readings
-        BRANCHED BY reingested_tenants
-        TO emitted_readings INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY reingested_tenants
+        TO emitted_readings INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
@@ -47,7 +47,7 @@ Feature: Delivery latency metrics
         };
       CREATE ZEROMQ PUSH EMITTER publish FROM emitted_readings TO zeromq_main MODE NO ACK
         RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING reading_wire_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:01:00Z' TIME RATE 1e-300;
       """
     # Each tenant's first batch holds one row 100 ms or 2.5 s before the domain time and one row

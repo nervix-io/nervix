@@ -266,7 +266,7 @@ pub(crate) fn completion_probe(tokens: &[Token], source: &str) -> bool {
             ..
         ]
     );
-    if !selected && !crate::show_nodes::has_head(tokens) {
+    if !selected && !crate::show_nodes::has_head(tokens) && !may_continue_error_arms(tokens) {
         return false;
     }
     let mut depth = 0usize;
@@ -279,6 +279,30 @@ pub(crate) fn completion_probe(tokens: &[Token], source: &str) -> bool {
         }
     }
     depth == 0
+}
+
+/// Whether `tokens` are an `ALTER` that may write error arms, of which a complete statement can
+/// always hold another: it writes a route, whose `FLUSH` they follow, or an arm's `ERROR` already.
+fn may_continue_error_arms(tokens: &[Token]) -> bool {
+    let [
+        Token::Word(Word::KnownWord {
+            iden: Identifier::Alter,
+            ..
+        }),
+        rest @ ..,
+    ] = tokens
+    else {
+        return false;
+    };
+    rest.iter().any(|token| {
+        matches!(
+            token,
+            Token::Word(Word::KnownWord {
+                iden: Identifier::Flush | Identifier::Error,
+                ..
+            })
+        )
+    })
 }
 
 pub(crate) fn statement_tail(

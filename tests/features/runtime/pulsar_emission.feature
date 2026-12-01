@@ -22,7 +22,7 @@ Feature: Pulsar emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_pulsar_ingress SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_pulsar_ingress;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_pulsar_ingress;
         CREATE PULSAR CLIENT pulsar_main
         CONFIG {
           'addr' = '{{pulsar_addr}}'
@@ -32,15 +32,13 @@ Feature: Pulsar emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_pulsar_ingress
+        PARAMETRIZED BY by_pulsar_ingress
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE PULSAR TOPIC EMITTER pulsar_notifications FROM notifications TO pulsar_main TOPIC 'notifications_out_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -91,7 +89,7 @@ Feature: Pulsar emission
         TO SCHEMA notification;
       CREATE SCHEMA user_id_branch ( user_id I64 );
       CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -103,10 +101,9 @@ Feature: Pulsar emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_kafka_notifications
+          PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_sink CONFIG {
         'addr' = '{{pulsar_stallable_addr}}'
@@ -119,7 +116,6 @@ Feature: Pulsar emission
         INHERIT ALL
         <batch>
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -174,8 +170,8 @@ Feature: Pulsar emission
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer, event_at string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event
         ENCODE event_at AS RFC3339;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge event-time-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -183,9 +179,8 @@ Feature: Pulsar emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER timestamped FROM events
@@ -195,7 +190,7 @@ Feature: Pulsar emission
           TIMESTAMP input.event_at
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -275,7 +270,7 @@ Feature: Pulsar emission
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge delayed-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -283,9 +278,8 @@ Feature: Pulsar emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER delayed FROM events
@@ -296,7 +290,6 @@ Feature: Pulsar emission
           DELIVER AFTER 4s
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -352,7 +345,7 @@ Feature: Pulsar emission
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge resent-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -360,9 +353,8 @@ Feature: Pulsar emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC EMITTER resent FROM events
@@ -373,7 +365,6 @@ Feature: Pulsar emission
           DELIVER AFTER 5s
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -413,7 +404,7 @@ Feature: Pulsar emission
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge altered-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -421,9 +412,8 @@ Feature: Pulsar emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER altered FROM events
@@ -432,7 +422,6 @@ Feature: Pulsar emission
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -492,8 +481,8 @@ Feature: Pulsar emission
       | 3            |
 
   # A topic's delivery policy may bound how far ahead a message asks to be delivered. The broker
-  # refuses a message past that bound for good, so it follows ON MESSAGE ERROR instead of being sent
-  # again, and a message within the bound is delivered.
+  # refuses a message past that bound for good, so it reaches the emitter's error arms instead of
+  # being sent again, and a message within the bound is delivered.
   @pulsar_emitter_envelope
   Scenario Outline: A delay past the topic's maximum delivery delay rejects its record
     Given Pulsar is running
@@ -517,8 +506,8 @@ Feature: Pulsar emission
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge delay-limit-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -526,9 +515,8 @@ Feature: Pulsar emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER delayed FROM events
@@ -538,7 +526,7 @@ Feature: Pulsar emission
           DELIVER AFTER 2h
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -587,8 +575,8 @@ Feature: Pulsar emission
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge last-time-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -597,9 +585,8 @@ Feature: Pulsar emission
         TIMESTAMP NOW
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER delayed FROM events
@@ -609,7 +596,7 @@ Feature: Pulsar emission
           DELIVER AFTER 876000h
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -631,3 +618,313 @@ Feature: Pulsar emission
       | cluster_size |
       | 1            |
       | 3            |
+
+  # A broker that ends takes every producer and connection it had with it. The emitter registers the
+  # producer it opened again, under the id and the name the broker knew it by, so a broker that
+  # tracks a producer's messages sees one producer before and after the restart. Records that arrive
+  # meanwhile wait in the emitter.
+  @pulsar_emitter_resume @slots_2
+  Scenario Outline: A Pulsar emitter goes on with the same producer after its broker restarts
+    Given a scenario-owned Pulsar broker is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Pulsar topic "restarted_{{test_id}}" exists with subscription "kept"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge restarted-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{owned_pulsar_addr}}' };
+      CREATE PULSAR TOPIC EMITTER restarted FROM events
+        TO pulsar_sink TOPIC 'restarted_{{test_id}}'
+          MODE <mode>
+          ENCODE USING event_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "restarted-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then within "30s" DESCRIBE EMITTER "restarted" on the leader node reports "messages_total" "sent" relay "events" totalling "1"
+    And within "30s" Pulsar topic "restarted_{{test_id}}" has one producer, remembered as "the emitter's"
+    When the scenario-owned Pulsar broker stops
+    And http payload is posted to host "restarted-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    And http payload is posted to host "restarted-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":3}
+      """
+    Then within "30s" DESCRIBE EMITTER "restarted" on the leader node reports a transient error with its next attempt at most "1s" away
+    When the scenario-owned Pulsar broker starts again
+    Then within "60s" Pulsar topic "restarted_{{test_id}}" has only the producer "the emitter's" again
+    When http payload is posted to host "restarted-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":4}
+      """
+    Then within "60s" subscription "kept" of Pulsar topic "restarted_{{test_id}}" delivers these payloads, each at least once
+      """
+      {"seq":1}
+      {"seq":2}
+      {"seq":3}
+      {"seq":4}
+      """
+
+    Examples:
+      | cluster_size | mode                                                                |
+      | 1            | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s     |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s     |
+      | 1            | ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s |
+      | 3            | ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s |
+
+  # A topic at its producer limit refuses an emitter that lost its connection while another client
+  # took its place. The emitter keeps its records until the broker takes its producer back. That
+  # holds in NO ACK too, where no receipt would tell that a broker ignored a record of a producer it
+  # does not know.
+  @pulsar_emitter_resume
+  Scenario Outline: A Pulsar emitter keeps its records while its broker refuses its producer
+    Given Pulsar is running
+    And a stallable Pulsar endpoint is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Pulsar topic "refused_{{test_id}}" is observed
+    And Pulsar topic "refused_{{test_id}}" admits at most 1 producer
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge refused-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
+      CREATE PULSAR TOPIC EMITTER refused FROM events
+        TO pulsar_sink TOPIC 'refused_{{test_id}}'
+          MODE <mode>
+          ENCODE USING event_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "refused-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then within "30s" the observed broker receives payloads
+      """
+      {"seq":1}
+      """
+    And within "30s" Pulsar topic "refused_{{test_id}}" has one producer, remembered as "the emitter's"
+    When the stallable endpoint "pulsar" is paused
+    And the stallable endpoint "pulsar" resets its connections and each one ends
+    And another client's producer takes the only place of Pulsar topic "refused_{{test_id}}"
+    And the stallable endpoint "pulsar" is resumed
+    And http payload is posted to host "refused-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    Then within "30s" DESCRIBE EMITTER "refused" on the leader node reports a transient error with its next attempt at most "1s" away
+    When http payload is posted to host "refused-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":3}
+      """
+    And the other client's producer leaves Pulsar topic "refused_{{test_id}}"
+    Then within "60s" the observed broker receives exactly these payloads
+      """
+      {"seq":2}
+      {"seq":3}
+      """
+    And within "30s" Pulsar topic "refused_{{test_id}}" has only the producer "the emitter's" again
+
+    Examples:
+      | cluster_size | mode                                                            |
+      | 1            | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s |
+      | 1            | NO ACK RETRY POLICY BACKOFF 50ms MAX 1s                         |
+      | 3            | NO ACK RETRY POLICY BACKOFF 50ms MAX 1s                         |
+
+  # An emitter that gives up on a record while its broker refuses its producer names that refusal,
+  # whichever attempt was the last one. What the emitter holds later is published once the broker
+  # takes the producer back.
+  @pulsar_emitter_resume
+  Scenario Outline: A record a Pulsar emitter gives up on names its broker's refusal of the producer
+    Given Pulsar is running
+    And a stallable Pulsar endpoint is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Pulsar topic "given_up_{{test_id}}" is observed
+    And Pulsar topic "given_up_{{test_id}}" admits at most 1 producer
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE SCHEMA failed_event (
+        seq I64, error_code STRING, operation STRING, external_code STRING OPTIONAL
+      );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
+      CREATE VHOST edge given-up-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
+      CREATE PULSAR TOPIC EMITTER given_up FROM events
+        TO pulsar_sink TOPIC 'given_up_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 3s
+          ENCODE USING event_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO failed_events
+          SET seq = input.seq,
+              error_code = error.class,
+              operation = error.operation,
+              external_code = error.external_code
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
+      START;
+      """
+    And http payload is posted to host "given-up-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then within "30s" the observed broker receives payloads
+      """
+      {"seq":1}
+      """
+    When the stallable endpoint "pulsar" is paused
+    And the stallable endpoint "pulsar" resets its connections and each one ends
+    And another client's producer takes the only place of Pulsar topic "given_up_{{test_id}}"
+    And the stallable endpoint "pulsar" is resumed
+    And http payload is posted to host "given-up-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    Then within "60s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":2 | "error_code":"unavailable" | "operation":"publish" | "external_code":"ProducerBusy"
+      """
+    When the other client's producer leaves Pulsar topic "given_up_{{test_id}}"
+    And http payload is posted to host "given-up-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":3}
+      """
+    Then within "60s" the observed broker receives exactly these payloads
+      """
+      {"seq":3}
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A broker that moves a topic closes the producers on it and leaves their connections open. The
+  # emitter registers its producer again before it sends the next record, so that record neither
+  # waits for a receipt until ACK TIMEOUT nor goes to a broker that ignores it.
+  @pulsar_emitter_resume
+  Scenario Outline: A Pulsar emitter registers its producer again after its broker closes it
+    Given Pulsar is running
+    And a stallable Pulsar endpoint is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Pulsar topic "closed_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge closed-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
+      CREATE PULSAR TOPIC EMITTER closed FROM events
+        TO pulsar_sink TOPIC 'closed_{{test_id}}'
+          MODE <mode>
+          ENCODE USING event_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "closed-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then within "30s" the observed broker receives payloads
+      """
+      {"seq":1}
+      """
+    And within "30s" Pulsar topic "closed_{{test_id}}" has one producer, remembered as "the emitter's"
+    When the operator unloads Pulsar topic "closed_{{test_id}}"
+    Then within "30s" the Pulsar endpoint has passed on a close of its producer
+    When http payload is posted to host "closed-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"seq":2}
+      """
+    And within "30s" Pulsar topic "closed_{{test_id}}" has only the producer "the emitter's" again
+
+    Examples:
+      | cluster_size | mode                                                             |
+      | 1            | ACK SEQUENTIAL ACK TIMEOUT 120s RETRY POLICY BACKOFF 50ms MAX 1s |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 120s RETRY POLICY BACKOFF 50ms MAX 1s |
+      | 1            | NO ACK RETRY POLICY BACKOFF 50ms MAX 1s                          |
+      | 3            | NO ACK RETRY POLICY BACKOFF 50ms MAX 1s                          |

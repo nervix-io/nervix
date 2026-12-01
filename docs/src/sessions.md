@@ -35,7 +35,7 @@ Current session behavior:
 - subscription names are unique within one connected session and may refer to relays in different domains
 - `DELETE SUBSCRIPTION` resolves only the session-local subscription name, independent of the currently active domain
 - subscribing to a relay collects records from all active branch groups for that relay
-- a branched subscription reports the concrete branch key of every batch of rows it delivers, and
+- a parametrized subscription reports the branch key of every batch of rows it delivers, and
   the text view repeats it on each row; sensitive branch-key fields are masked using the same rules
   as sensitive relay fields
 - subscriptions are read-only views; only an optional `WHERE` predicate is supported, and a
@@ -90,7 +90,7 @@ subscription belongs to the session that created it and moves through one lifecy
   ended, or the reply did not fit the session limits, the subscription is abandoned before it
   delivers anything.
 - **Ended by the server.** When its relay is redefined, so that a field's name, position, type,
-  nullability, or sensitivity changes, the relay becomes branched or unbranched, or its branch or
+  nullability, or sensitivity changes, the relay becomes parametrized or unparametrized, or its branch or
   branch key schema changes, the subscription receives `SubscriptionEnded` with reason
   `RelayChanged`. When its relay or the relay's domain is removed, the reason is `RelayRemoved`.
   Either is the last frame about that generation, and no row of a redefined relay reaches a
@@ -312,17 +312,17 @@ header writes.
 A codec reference after `DECODE USING`, in an ingestor or a hash map, offers only codecs that
 decode, and after `ENCODE USING` only codecs that encode. A relay reference offers the relays that
 agree with the relays its statement names before the cursor, by the rules the matching structured
-choices apply. A processor's further input shares the first input's schema and exact branch
-declaration. Its message-error relays, and the route relays of a processor that keeps its input's
-branch, share that branch declaration, and its materialized-state relay shares it and has
-materialized state. A correlator side's further relays share that side's first relay's schema and
-branch declaration. Its first right relay and its timeout relays share the first left relay's
-branch declaration, since a correlator's branch declaration covers both sides, and validation then
+choices apply. Each additional processor input shares the first input's schema and exact
+parametrization. The message-error relays and the output relays of a branch-preserving processor
+share that parametrization. A materialized-state relay also needs materialized state. Each
+additional relay on one side of a correlator shares that side's first relay's schema and
+parametrization. The first right relay and the timeout relays share the first left relay's
+parametrization, since a correlator's parametrization covers both sides, and validation then
 checks that a timeout relay's schema provides the fields of the side's records. A generator's
-materialized relay has materialized state, on any branch declaration, since the generator declares
-its own branch after it. An emitter's further input shares the first input's schema, and its
-materialized-state and message-error relays share the branch declaration every input has. An
-ingestor's message-error relay is unbranched. Any other relay position, such as a statement's
+materialized relay has materialized state on any parametrization, since the generator declares
+its parametrization after it. An emitter's further input shares the first input's schema, and its
+materialized-state and message-error relays share the parametrization every input has. An
+ingestor's message-error relay is unparametrized. Any other relay position, such as a statement's
 first input, a reingestor's route relay or a processor's or emitter's relay in an `ALTER`
 statement, offers every relay.
 
@@ -435,20 +435,19 @@ connection that closes before that chunk ends the call as a failed gRPC call doe
 `ChoiceLookupRequest` resolves values for structured client controls without constructing partial
 Plexus. It carries a semantic target, typed dependent selections, search text, a page size from 1
 through 100, and an optional page cursor. Targets resolve domain pace, placement policy, and a
-domain's internal schemas, each wire-schema format, branches, relays, codecs, VHOSTs, signaling
+domain's internal schemas, each wire-schema format, parametrizers, relays, codecs, VHOSTs, signaling
 protocols, relay fields, codec output fields, resource catalogs, and completed resource versions.
 Ingestor controls additionally ask for an ingestor reference by connector and entity, a decoding
-codec, relays with exact branch declarations, and fields of a selected branch's key schema. Each
+codec, relays with exact parametrizations, and fields of a selected parametrizer's key schema. Each
 ingestor target requires a domain and returns what its entity reads through: clients of its
 connector, or for `HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT` the endpoints of that `TYPE`. The
 decoding-codec target, which ingestor and hash-map controls ask, requires a domain and filters out
 codecs without decoding.
-An unbranched relay target requires a domain and also supplies ingestor error relay choices, while
-a branched relay target requires a domain then a branch model reference. Branch fields require the
-same pair. Decoded fields and output fields use the existing codec-field and relay-field targets.
-A generator's materialized-relay target requires a domain alone for an unbranched generator, or the
-domain then a branch model reference for a branched one, and offers only relays with materialized
-state on exactly that branch declaration.
+The unparametrized relay target requires a domain and also supplies ingestor error relay choices.
+The parametrized relay and branch field targets require a domain followed by a parametrizer
+reference. Decoded fields and output fields use the codec-field and relay-field targets.
+A generator's materialized-relay target uses the same domain and parametrizer selection rules. It
+offers only relays with materialized state on exactly that parametrization.
 The placement-member target requires a domain and offers the runtime nodes a placement rule may
 name as a `FROM` or `TO` member, ordered by name with each candidate's kind as its detail. It applies
 the rule that validates a placement's members: an ingestor that executes on every cluster node, an

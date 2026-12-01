@@ -74,7 +74,7 @@ mod forced_recovery;
 mod handoff_gate_link;
 mod health_links;
 mod ingestor_fault;
-pub(crate) use ingestor_fault::IngestorCredentialsRefused;
+pub(crate) use ingestor_fault::IngestorResumeFault;
 mod interest_visibility;
 mod licensing;
 mod listener_accept;
@@ -158,7 +158,7 @@ use relocation_commit::RelocationCommitRefusal;
 use resource_publication::ResourcePublicationRefusal;
 use resource_upload_reply::ResourceUploadReplyLoss;
 use resource_upload_start::ResourceUploadStartRefusal;
-use restarted_voter::{StartupObservationEnd, StartupVoterGossip};
+use restarted_voter::{RelayedVoterGossip, RestartedVoterJudgement};
 use restore_publication::RestorePublicationFailure;
 pub use restore_staging::RestoreStagingKind;
 use restore_staging::{RestoreStagingFailure, RestoreStagingTarget};
@@ -366,13 +366,16 @@ struct FaultInjectionState {
     executions: DashMap<ClusterNodeName, NodeExecution, RandomState>,
     failed_health_responders: DashMap<ClusterNodeName, (), RandomState>,
     failed_health_links: DashMap<HealthResponsePauseKey, (), RandomState>,
-    /// A blocked peer drops gossip requests until the scenario restores its links.
+    /// A blocked peer answers and sends no gossip request until the scenario restores its links.
     blocked_gossip_nodes: DashMap<ClusterNodeName, Duration, RandomState>,
+    /// Published whenever a gossip link may have become open, which an exchange held by a blocked
+    /// one waits for.
+    gossip_links: watch::Sender<()>,
     /// Restart regressions retain one relayed heartbeat until the first scheduling pass finishes.
-    startup_voter_gossip: DashMap<ClusterNodeName, StartupVoterGossip, RandomState>,
-    /// Whether a restart fixture waits for the restarted cluster's leader to end its startup voter
-    /// observation, and whether one has.
-    startup_observation_end: watch::Sender<StartupObservationEnd>,
+    relayed_voter_gossip: DashMap<ClusterNodeName, RelayedVoterGossip, RandomState>,
+    /// Whether a restart fixture waits for a leader of the restarted cluster to judge every voter,
+    /// and whether one has.
+    restarted_voter_judgement: watch::Sender<RestartedVoterJudgement>,
     /// Application health handlers clone a pause so it remains alive after its map guard drops.
     health_response_pauses: DashMap<HealthResponsePauseKey, Arc<TestPause>, RandomState>,
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
@@ -493,7 +496,7 @@ pub(crate) struct WasmStateResetRequest {
 }
 
 pub(crate) enum WasmStateResetRequestTarget {
-    Unbranched,
+    Unparametrized,
     Branch(Vec<RemoteRuntimeField>),
     AllBranches,
 }
@@ -608,7 +611,7 @@ impl Default for FaultInjection {
         let (syslog_listener_faults, _) = watch::channel(None);
         let (listener_accept_failures, _) = watch::channel(ListenerAcceptFailures::default());
         let (session_backpressure, _) = watch::channel(None);
-        let (startup_observation_end, _) = watch::channel(StartupObservationEnd::Unarmed);
+        let (restarted_voter_judgement, _) = watch::channel(RestartedVoterJudgement::Unarmed);
         let (published_live_targets, _) = watch::channel(live_targets::PublishedLiveTargets::new());
         Self {
             inner: Arc::new(FaultInjectionState {
@@ -663,8 +666,9 @@ impl Default for FaultInjection {
                 failed_health_responders: DashMap::default(),
                 failed_health_links: DashMap::default(),
                 blocked_gossip_nodes: DashMap::default(),
-                startup_voter_gossip: DashMap::default(),
-                startup_observation_end,
+                gossip_links: watch::channel(()).0,
+                relayed_voter_gossip: DashMap::default(),
+                restarted_voter_judgement,
                 health_response_pauses: DashMap::default(),
                 command_pauses: DashMap::default(),
                 backup_cut_gates: DashMap::default(),
@@ -925,7 +929,7 @@ impl FaultInjection {
         .await
     }
 
-    pub async fn reset_unbranched_wasm_processor(
+    pub async fn reset_unparametrized_wasm_processor(
         &self,
         node: &ClusterNodeName,
         domain: DomainName,
@@ -937,7 +941,7 @@ impl FaultInjection {
             domain,
             processor,
             reference,
-            WasmStateResetRequestTarget::Unbranched,
+            WasmStateResetRequestTarget::Unparametrized,
         )
         .await
     }
@@ -1765,7 +1769,7 @@ impl FaultInjection {
         pause.release();
     }
 
-    /// Holds a concrete branch before creating its buffer and arming its flush deadline.
+    /// Holds a branch before creating its buffer and arming its flush deadline.
     pub fn pause_ingestor_branch_buffer(
         &self,
         ingestor: DomainNodeRef,

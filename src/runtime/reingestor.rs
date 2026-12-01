@@ -52,10 +52,10 @@ pub(super) struct PlannedReingestorInput {
     pub(super) consumer: ReingestorInputConsumer,
 }
 
-/// The branched entrypoints and input tasks of the reingestors one build started.
+/// The parametrized entrypoints and input tasks of the reingestors one build started.
 #[derive(Default)]
 pub(super) struct ReingestorRuntimes {
-    pub(super) branched_entrypoints: HashMap<ModelName, Vec<Arc<IngestorRouteRuntime>>>,
+    pub(super) parametrized_entrypoints: HashMap<ModelName, Vec<Arc<IngestorRouteRuntime>>>,
     pub(super) tasks: HashMap<NodeRef, Vec<ReingestorTask>>,
 }
 
@@ -100,8 +100,8 @@ pub(super) struct ReingestorDispatchContext<'a> {
     pub(super) domain: &'a DomainName,
     pub(super) reingestor: &'a ReingestorName,
     pub(super) mode: AckMode,
-    pub(super) error_policies: &'a ErrorPolicies,
-    pub(super) branched_senders: &'a HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
+    pub(super) parametrized_senders: &'a HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     pub(super) domain_clock: &'a DomainClock,
     pub(super) execution_now: Timestamp,
     /// The node's installed remote acknowledgement timing, kept from the reingestor task's start.
@@ -115,8 +115,8 @@ impl<'a> ReingestorDispatchContext<'a> {
             domain: self.domain,
             reingestor: self.reingestor,
             mode: self.mode,
-            error_policies: self.error_policies,
-            branched_senders: self.branched_senders,
+            general_error_policy: self.general_error_policy,
+            parametrized_senders: self.parametrized_senders,
             domain_clock: self.domain_clock,
         }
     }
@@ -127,8 +127,8 @@ struct ReingestorOutputFlushContext<'a> {
     domain: &'a DomainName,
     reingestor: &'a ReingestorName,
     mode: AckMode,
-    error_policies: &'a ErrorPolicies,
-    branched_senders: &'a HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+    general_error_policy: &'a GeneralErrorPolicy,
+    parametrized_senders: &'a HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     domain_clock: &'a DomainClock,
 }
 
@@ -270,7 +270,7 @@ impl ReingestorOutputBuffers {
 }
 
 impl Runtime {
-    /// Starts every planned reingestor input: the branched entrypoints of each reingestor once, then
+    /// Starts every planned reingestor input: the parametrized entrypoints of each reingestor once, then
     /// one task per input relay with that input's programs bound.
     ///
     /// Every entrypoint template is prepared and every input bound before anything starts, so a
@@ -316,16 +316,14 @@ impl Runtime {
         }
 
         let mut runtimes = ReingestorRuntimes::default();
-        let mut senders_by_reingestor = HashMap::<
-            ReingestorName,
-            HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
-        >::default();
+        let mut senders_by_reingestor =
+            HashMap::<ReingestorName, HashMap<RelayName, mpsc::Sender<EntrypointInput>>>::default();
         for (reingestor, templates) in templates_by_reingestor {
             let identifier = ModelName::from(&reingestor);
             let entrypoints =
-                self.start_branched_entrypoint_runtimes(deps.domain, &identifier, templates);
+                self.start_parametrized_entrypoint_runtimes(deps.domain, &identifier, templates);
             runtimes
-                .branched_entrypoints
+                .parametrized_entrypoints
                 .insert(identifier, entrypoints.runtimes);
             senders_by_reingestor.insert(reingestor, entrypoints.senders);
         }
@@ -463,15 +461,17 @@ impl Runtime {
                 "the program selects rows of this batch, whose metadata has one entry for every \
                  row",
             );
-            let keys = match &output.branch {
-                BoundRouteBranch::Inherited(_) => {
+            let keys = match &output.parametrization {
+                BoundRouteParametrization::Inherited(_) => {
                     return Err(PlannedGeneralFailure::new(
                         Report::new(PlannedGeneralError::InheritedBranchConstruction),
                         batch.acks.clone(),
                     ));
                 }
-                BoundRouteBranch::Unbranched => vec![None; output_batch.batch().num_rows()],
-                BoundRouteBranch::Constructed(branch_program) => {
+                BoundRouteParametrization::Unparametrized => {
+                    vec![None; output_batch.batch().num_rows()]
+                }
+                BoundRouteParametrization::Constructed(branch_program) => {
                     let input_batch = batch.batch.take(&success_input_rows).map_err(|error| {
                         PlannedGeneralFailure::new(
                             error.change_context(PlannedGeneralError::SelectBranchInputs),
@@ -553,8 +553,8 @@ impl Runtime {
             routing,
             domain,
             reingestor,
-            error_policies,
-            branched_senders,
+            general_error_policy,
+            parametrized_senders,
             execution_now,
             ..
         } = context;
@@ -597,7 +597,7 @@ impl Runtime {
                         domain,
                         ModelKind::Reingestor,
                         reingestor,
-                        error_policies,
+                        general_error_policy,
                         batch.acks.iter(),
                         &error,
                     );
@@ -633,7 +633,7 @@ impl Runtime {
                         domain,
                         ModelKind::Reingestor,
                         reingestor,
-                        error_policies,
+                        general_error_policy,
                         failure.acks.iter(),
                         &failure.error,
                     );
@@ -685,7 +685,7 @@ impl Runtime {
                     domain,
                     ModelKind::Reingestor,
                     reingestor,
-                    error_policies,
+                    general_error_policy,
                     batch_acks.iter(),
                     &Report::new(ProcessorOutputError::SelectedRowAcks),
                 );
@@ -700,7 +700,7 @@ impl Runtime {
                         domain,
                         ModelKind::Reingestor,
                         reingestor,
-                        error_policies,
+                        general_error_policy,
                         error_acks.iter(),
                         &error,
                     );
@@ -713,14 +713,12 @@ impl Runtime {
             let Some(acks) = ack_queues[error.row].pop_front() else {
                 continue;
             };
-            let route = &input.routes[output_index].route;
             self.handle_structured_message_error(MessageErrorHandling {
                 routing: Some(routing),
                 domain,
                 node_kind: ModelKind::Reingestor,
                 node: &ModelName::from(reingestor),
-                source_route: Some(&route.relay),
-                policy: &route.message_error_policy,
+                arms: Some(ErrorArmsSite::Route(output_index)),
                 message: RelayMessage {
                     key: error.key,
                     record: error.record,
@@ -745,7 +743,7 @@ impl Runtime {
                     domain,
                     ModelKind::Reingestor,
                     reingestor,
-                    error_policies,
+                    general_error_policy,
                     batches_by_output
                         .iter()
                         .flatten()
@@ -758,13 +756,13 @@ impl Runtime {
         for (output_index, mut batches) in batches_by_output.into_iter().enumerate() {
             nervix_primitives::task::consume_budget().await;
             let relay = &output_relays[output_index];
-            if !branched_senders.contains_key(relay) {
+            if !parametrized_senders.contains_key(relay) {
                 for batch in batches {
                     self.handle_internal_processor_error_for_acks(
                         domain,
                         ModelKind::Reingestor,
                         reingestor,
-                        error_policies,
+                        general_error_policy,
                         batch.acks.iter(),
                         &Report::new(RouteOutputError::MissingEntrypoint {
                             relay: relay.clone(),
@@ -798,7 +796,7 @@ impl Runtime {
                             domain,
                             ModelKind::Reingestor,
                             reingestor,
-                            error_policies,
+                            general_error_policy,
                             batch_acks.iter(),
                             &error.change_context(RouteOutputError::StartFlushDeadline {
                                 relay: relay.clone(),
@@ -820,8 +818,8 @@ impl Runtime {
             domain,
             reingestor,
             mode,
-            error_policies,
-            branched_senders,
+            general_error_policy,
+            parametrized_senders,
             ..
         } = context;
         if pending.is_empty() {
@@ -838,7 +836,7 @@ impl Runtime {
                     domain,
                     ModelKind::Reingestor,
                     reingestor,
-                    error_policies,
+                    general_error_policy,
                     pending_acks.iter(),
                     &error.change_context(RouteOutputError::Concatenate {
                         relay: output_relay.clone(),
@@ -847,12 +845,12 @@ impl Runtime {
                 return;
             }
         };
-        let Some(branched_sender) = branched_senders.get(output_relay) else {
+        let Some(parametrized_sender) = parametrized_senders.get(output_relay) else {
             self.handle_internal_processor_error_for_acks(
                 domain,
                 ModelKind::Reingestor,
                 reingestor,
-                error_policies,
+                general_error_policy,
                 forwarded.acks.iter(),
                 &Report::new(RouteOutputError::MissingEntrypoint {
                     relay: output_relay.clone(),
@@ -860,7 +858,7 @@ impl Runtime {
             );
             return;
         };
-        if let Err(error) = branched_sender.send(forwarded).await {
+        if let Err(error) = parametrized_sender.send(forwarded).await {
             let batch = error.0;
             if mode == AckMode::Detached {
                 for ack in batch.acks {
@@ -872,7 +870,7 @@ impl Runtime {
                 domain,
                 ModelKind::Reingestor,
                 reingestor,
-                error_policies,
+                general_error_policy,
                 batch.acks.iter(),
                 &Report::new(RouteOutputError::Forward {
                     relay: output_relay.clone(),
@@ -904,7 +902,7 @@ impl Runtime {
                         context.domain,
                         ModelKind::Reingestor,
                         context.reingestor,
-                        context.error_policies,
+                        context.general_error_policy,
                         acks.iter(),
                         &error.change_context(RouteOutputError::ReleaseClock),
                     );
@@ -938,7 +936,7 @@ impl Runtime {
                             context.domain,
                             ModelKind::Reingestor,
                             context.reingestor,
-                            context.error_policies,
+                            context.general_error_policy,
                             acks.iter(),
                             &error.change_context(RouteOutputError::InspectFlushDeadline {
                                 relay: relay.clone(),
@@ -971,7 +969,7 @@ impl Runtime {
         let ReingestorDispatchContext {
             domain,
             reingestor,
-            error_policies,
+            general_error_policy,
             execution_now,
             routing,
             remote_ack_timing,
@@ -998,7 +996,7 @@ impl Runtime {
                     domain,
                     ModelKind::Reingestor,
                     reingestor,
-                    error_policies,
+                    general_error_policy,
                     failure.acks.iter(),
                     &failure.error,
                 );
@@ -1008,9 +1006,8 @@ impl Runtime {
         self.handle_planned_message_errors(
             Some(routing),
             domain,
-            ModelKind::Reingestor,
-            reingestor,
-            error_policies,
+            NodeRef::new(ModelKind::Reingestor, reingestor),
+            None,
             plan.message_errors,
         )
         .await;
@@ -1018,13 +1015,13 @@ impl Runtime {
     }
 
     /// Starts the task that runs one bound reingestor input over the batches `receiver` delivers,
-    /// handing each route's records to the branched entrypoint `task_branched_senders` names for
+    /// handing each route's records to the parametrized entrypoint `task_parametrized_senders` names for
     /// its relay.
     fn spawn_reingestor_task(
         &self,
         domain: &DomainName,
         shutdown_tx: &watch::Sender<bool>,
-        task_branched_senders: HashMap<RelayName, mpsc::Sender<BranchedEntrypointInput>>,
+        task_parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
         input: BoundReingestorInput,
         receiver: RelayRuntimeFanIn,
     ) -> ReingestorTask {
@@ -1034,7 +1031,7 @@ impl Runtime {
         let task_reingestor = input.reingestor.clone();
         let task_from_relay = input.relay.clone();
         let task_mode = input.mode;
-        let task_error_policies = internal_processor_error_policies(GeneralErrorPolicy::Log);
+        let task_general_error_policy = GeneralErrorPolicy::Log;
         let quiesce_counters = self.node_quiesce_counters(
             domain,
             NodeRef::new(ModelKind::Reingestor, &input.reingestor),
@@ -1094,8 +1091,8 @@ impl Runtime {
                 domain: &task_domain,
                 reingestor: &task_reingestor,
                 mode: task_mode,
-                error_policies: &task_error_policies,
-                branched_senders: &task_branched_senders,
+                general_error_policy: &task_general_error_policy,
+                parametrized_senders: &task_parametrized_senders,
                 domain_clock: &domain_clock,
             };
             let interaction_input = match input.collect_policy {
@@ -1168,7 +1165,7 @@ impl Runtime {
                             &task_domain,
                             ModelKind::Reingestor,
                             &task_reingestor,
-                            &task_error_policies,
+                            &task_general_error_policy,
                             [&failure.acks],
                             &failure.error,
                         );
@@ -1223,7 +1220,7 @@ impl Runtime {
                                     &task_domain,
                                     ModelKind::Reingestor,
                                     ModelName::from(&task_reingestor),
-                                    &task_error_policies,
+                                    &task_general_error_policy,
                                     batch.acks.iter(),
                                     &error.change_context(ReingestorError::AcceptedInputClock),
                                 );
@@ -1260,7 +1257,7 @@ impl Runtime {
                                     &task_domain,
                                     ModelKind::Reingestor,
                                     &task_reingestor,
-                                    &task_error_policies,
+                                    &task_general_error_policy,
                                     dependency_error_acks.iter(),
                                     &error,
                                 );
@@ -1276,8 +1273,8 @@ impl Runtime {
                                     domain: &task_domain,
                                     reingestor: &task_reingestor,
                                     mode: task_mode,
-                                    error_policies: &task_error_policies,
-                                    branched_senders: &task_branched_senders,
+                                    general_error_policy: &task_general_error_policy,
+                                    parametrized_senders: &task_parametrized_senders,
                                     domain_clock: &domain_clock,
                                     execution_now,
                                     remote_ack_timing: &remote_ack_timing,
@@ -1394,8 +1391,8 @@ mod tests {
 
     use ahash::HashMap;
     use nervix_models::{
-        AckMode, CreateReingestor, ErrorPolicies, ModelKind, NodeRef, ParseAsType, ProcessorInputs,
-        ProcessorOutputs, ReingestorName, RelayName,
+        AckMode, CreateReingestor, GeneralErrorPolicy, ModelKind, NodeRef, ParseAsType,
+        ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName,
     };
     use nervix_primitives::{
         sync::{Arc, mpsc, watch},
@@ -1414,7 +1411,7 @@ mod tests {
         runtime_schema::{RuntimeValue, test_runtime_row},
     };
     #[nervix_primitives::test]
-    async fn reingestor_branched_entrypoint_splits_precomputed_keys_with_arrow_filters() {
+    async fn reingestor_parametrized_entrypoint_splits_precomputed_keys_with_arrow_filters() {
         let runtime = Runtime::default();
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
@@ -1443,7 +1440,7 @@ mod tests {
             )
             .expect("a whole relay schedules its single unit");
         let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
-        let template = BranchInstanceTemplate {
+        let template = BranchTemplate {
             revision: ProcessorPlanRevision::new(),
             owner: NodeUnitRef::new(
                 NodeRef::new(
@@ -1455,8 +1452,8 @@ mod tests {
             root_relay: root_relay.clone(),
             parametrizer: None,
             branch_ttl: None,
-            branch_max_instances: None,
-            error_policies: ErrorPolicies::handled_by_log(),
+            branch_max_branches: None,
+            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 root_relay.clone(),
                 RelayProcessorRelayTemplate {
@@ -1516,7 +1513,7 @@ mod tests {
             named("tenant_partition"),
             IngestorRouteTemplate {
                 branch: template,
-                ack_boundary: BranchInstanceAckBoundary::Reingestor(AckMode::Attached),
+                ack_boundary: BranchAckBoundary::Reingestor(AckMode::Attached),
                 flush_policy: RuntimeFlushPolicy::Immediate {
                     minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
                 },
@@ -1608,7 +1605,7 @@ mod tests {
         let batch = accepted_large_value_batch(acks);
         let routing = DomainRoutingSnapshot::default();
         let reingestor = named("node");
-        let policies = ErrorPolicies::handled_by_log();
+        let policies = GeneralErrorPolicy::Log;
         let senders = HashMap::default();
         let mut events = runtime.subscribe_events();
         let output = accepted_work_after_cpu_room(
@@ -1620,8 +1617,8 @@ mod tests {
                     domain: &domain,
                     reingestor: &reingestor,
                     mode: AckMode::Attached,
-                    error_policies: &policies,
-                    branched_senders: &senders,
+                    general_error_policy: &policies,
+                    parametrized_senders: &senders,
                     domain_clock: &clock,
                     execution_now: clock.snapshot().assured("the clock is running").now(),
                     remote_ack_timing: &SharedRemoteAckTiming::default(),
@@ -1657,7 +1654,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn reingestor_branched_entrypoint_reuses_existing_branches() {
+    async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
         let runtime = Runtime::default();
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
@@ -1681,7 +1678,7 @@ mod tests {
             )
             .expect("a whole relay schedules its single unit");
         let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
-        let template = BranchInstanceTemplate {
+        let template = BranchTemplate {
             revision: ProcessorPlanRevision::new(),
             owner: NodeUnitRef::new(
                 NodeRef::new(
@@ -1693,8 +1690,8 @@ mod tests {
             root_relay: root_relay.clone(),
             parametrizer: None,
             branch_ttl: None,
-            branch_max_instances: None,
-            error_policies: ErrorPolicies::handled_by_log(),
+            branch_max_branches: None,
+            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 root_relay.clone(),
                 RelayProcessorRelayTemplate {
@@ -1707,7 +1704,7 @@ mod tests {
             wasm_state_reset: None,
             partition_transition: None,
         };
-        let mut instances = BranchInstanceRegistry::new();
+        let mut instances = BranchRegistry::new();
         let (branch_sender, _) = mpsc::channel(1);
         let route_task = IngestorRouteTask {
             remote_ack_timing: runtime.remote_ack_timing().clone(),
@@ -1716,7 +1713,7 @@ mod tests {
             ingestor: named("tenant_partition"),
             template: IngestorRouteTemplate {
                 branch: template.clone(),
-                ack_boundary: BranchInstanceAckBoundary::Reingestor(AckMode::Detached),
+                ack_boundary: BranchAckBoundary::Reingestor(AckMode::Detached),
                 flush_policy: RuntimeFlushPolicy::Immediate {
                     minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
                 },
@@ -1777,7 +1774,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn reingestor_propagates_attached_ack_into_branched_entrypoint() {
+    async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
         use futures_util::FutureExt as _;
         use nervix_models::{DomainClockState, DomainTimeRate};
 
@@ -1819,7 +1816,7 @@ mod tests {
             ("tenant", ParseAsType::String),
             ("user_id", ParseAsType::U32),
         ]);
-        let branching = test_branching(&[("tenant", ParseAsType::String)]);
+        let parametrization = test_parametrization(&[("tenant", ParseAsType::String)]);
         let (execution_shutdown, _) = watch::channel(false);
         runtime.install_domain_execution(
             &domain,
@@ -1838,9 +1835,9 @@ mod tests {
                         ]
                         .into_iter()
                         .collect(),
-                        relay_branchings: [
-                            (named("orders"), branching.clone()),
-                            (relay.clone(), branching),
+                        relay_parametrizations: [
+                            (named("orders"), parametrization.clone()),
+                            (relay.clone(), parametrization),
                         ]
                         .into_iter()
                         .collect(),
@@ -1848,7 +1845,7 @@ mod tests {
                     },
                 ),
 
-                branched_entrypoints: HashMap::default(),
+                parametrized_entrypoints: HashMap::default(),
                 endpoint_routes: HashMap::default(),
                 node_tasks: HashMap::default(),
                 emitter_tasks: HashMap::default(),
@@ -1860,12 +1857,12 @@ mod tests {
                 tasks: Vec::new(),
             },
         );
-        let branched_runtime = IngestorRouteRuntime::new(
+        let parametrized_runtime = IngestorRouteRuntime::new(
             runtime.clone(),
             domain.clone(),
             named("tenant_partition"),
             IngestorRouteTemplate {
-                branch: BranchInstanceTemplate {
+                branch: BranchTemplate {
                     revision: ProcessorPlanRevision::new(),
                     owner: NodeUnitRef::new(
                         NodeRef::new(
@@ -1877,8 +1874,8 @@ mod tests {
                     root_relay: relay.clone(),
                     parametrizer: None,
                     branch_ttl: Some(Duration::from_secs(30)),
-                    branch_max_instances: None,
-                    error_policies: ErrorPolicies::handled_by_log(),
+                    branch_max_branches: None,
+                    general_error_policy: GeneralErrorPolicy::Log,
                     relays: [(
                         relay.clone(),
                         RelayProcessorRelayTemplate {
@@ -1891,7 +1888,7 @@ mod tests {
                     wasm_state_reset: None,
                     partition_transition: None,
                 },
-                ack_boundary: BranchInstanceAckBoundary::Reingestor(AckMode::Attached),
+                ack_boundary: BranchAckBoundary::Reingestor(AckMode::Attached),
                 flush_policy: RuntimeFlushPolicy::Immediate {
                     minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
                 },
@@ -1899,11 +1896,11 @@ mod tests {
             Duration::from_secs(30),
         );
         assert_eq!(
-            branched_runtime.sender().max_capacity(),
+            parametrized_runtime.sender().max_capacity(),
             STUPID_CHANNEL_CAPACITY_REMOVE_ME.get()
         );
-        let mut branched_entrypoint_senders = HashMap::default();
-        branched_entrypoint_senders.insert(relay, branched_runtime.sender());
+        let mut parametrized_entrypoint_senders = HashMap::default();
+        parametrized_entrypoint_senders.insert(relay, parametrized_runtime.sender());
         let plan = EntrypointTestDomain {
             relays: &["orders", "tenant_orders"],
             fields: &[
@@ -1923,7 +1920,7 @@ mod tests {
                         interval: "500ms".to_string(),
                         max_batch_size: "1MiB".to_string(),
                     })
-                    .with_branch(branched_by("tenant_orders", &["tenant"])),
+                    .with_parametrization(parametrized_by("tenant_orders", &["tenant"])),
                 mode: AckMode::Attached,
                 filter_where: None,
                 materialized_state: Vec::new(),
@@ -1952,15 +1949,15 @@ mod tests {
                 named::<ReingestorName>("tenant_partition"),
             ),
         );
-        let error_policies = internal_processor_error_policies(GeneralErrorPolicy::Log);
+        let general_error_policy = GeneralErrorPolicy::Log;
         let remote_ack_timing = SharedRemoteAckTiming::default();
         let mut context = ReingestorDispatchContext {
             routing: &routing,
             domain: &domain,
             reingestor: &input.reingestor,
             mode: AckMode::Attached,
-            error_policies: &error_policies,
-            branched_senders: &branched_entrypoint_senders,
+            general_error_policy: &general_error_policy,
+            parametrized_senders: &parametrized_entrypoint_senders,
             domain_clock: &domain_clock,
             execution_now: domain_clock
                 .snapshot()
@@ -2136,7 +2133,7 @@ mod tests {
             AckOutcome::Ack
         );
 
-        branched_runtime.stop(RouteStop::Finish).await;
+        parametrized_runtime.stop(RouteStop::Finish).await;
         owner_task
             .stop(TaskStopWait::Teardown {
                 grace: Duration::from_secs(1),
@@ -2154,7 +2151,7 @@ mod tests {
         clock_lifecycle: DomainClockLifecycle,
         shutdown_tx: watch::Sender<bool>,
         broadcast: RelayBroadcast<RelayRecordBatch>,
-        output_rx: mpsc::Receiver<BranchedEntrypointInput>,
+        output_rx: mpsc::Receiver<EntrypointInput>,
         output_counters: Arc<NodeQuiesceCounters>,
         task: ReingestorTask,
     }
@@ -2203,9 +2200,15 @@ mod tests {
                             ]
                             .into_iter()
                             .collect(),
-                            relay_branchings: [
-                                (input_relay.clone(), ResolvedBranching::unbranched()),
-                                (output_relay.clone(), ResolvedBranching::unbranched()),
+                            relay_parametrizations: [
+                                (
+                                    input_relay.clone(),
+                                    ResolvedParametrization::unparametrized(),
+                                ),
+                                (
+                                    output_relay.clone(),
+                                    ResolvedParametrization::unparametrized(),
+                                ),
                             ]
                             .into_iter()
                             .collect(),
@@ -2213,7 +2216,7 @@ mod tests {
                         },
                     ),
 
-                    branched_entrypoints: HashMap::default(),
+                    parametrized_entrypoints: HashMap::default(),
                     endpoint_routes: HashMap::default(),
                     node_tasks: HashMap::default(),
                     emitter_tasks: HashMap::default(),
@@ -2248,7 +2251,7 @@ mod tests {
                             interval: "10s".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         })
-                        .with_branch(OutputBranch::Unbranched),
+                        .with_parametrization(RouteParametrization::Unparametrized),
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
@@ -2568,7 +2571,7 @@ mod tests {
         );
     }
 
-    /// A reingestor route whose relay has no branched entrypoint on this node fails the input that
+    /// A reingestor route whose relay has no parametrized entrypoint on this node fails the input that
     /// built its output, as one internal error naming the relay.
     #[nervix_primitives::test]
     async fn reingestor_output_without_an_entrypoint_fails_its_input_as_an_internal_error() {
@@ -2598,16 +2601,22 @@ mod tests {
                         ]
                         .into_iter()
                         .collect(),
-                        relay_branchings: [
-                            (input_relay.clone(), ResolvedBranching::unbranched()),
-                            (output_relay.clone(), ResolvedBranching::unbranched()),
+                        relay_parametrizations: [
+                            (
+                                input_relay.clone(),
+                                ResolvedParametrization::unparametrized(),
+                            ),
+                            (
+                                output_relay.clone(),
+                                ResolvedParametrization::unparametrized(),
+                            ),
                         ]
                         .into_iter()
                         .collect(),
                         ..DomainRoutingSnapshot::default()
                     },
                 ),
-                branched_entrypoints: HashMap::default(),
+                parametrized_entrypoints: HashMap::default(),
                 endpoint_routes: HashMap::default(),
                 node_tasks: HashMap::default(),
                 emitter_tasks: HashMap::default(),
@@ -2638,7 +2647,7 @@ mod tests {
                 from: ProcessorInputs::single(input_relay.clone()),
                 output_routes: with_inherit_all(ProcessorOutputs::single(output_relay.clone()))
                     .with_flush_policy(FlushPolicy::Immediate)
-                    .with_branch(OutputBranch::Unbranched),
+                    .with_parametrization(RouteParametrization::Unparametrized),
                 mode: AckMode::Attached,
                 filter_where: None,
                 materialized_state: Vec::new(),
@@ -2657,7 +2666,7 @@ mod tests {
                 )
                 .expect("the planned reingestor input binds");
         let mut events = runtime.subscribe_events();
-        // No branched entrypoint is installed for the route's relay on this node.
+        // No parametrized entrypoint is installed for the route's relay on this node.
         let task =
             runtime.spawn_reingestor_task(&domain, &shutdown_tx, HashMap::default(), input, fan_in);
         let (acks, completion) = AckSet::root();
@@ -2685,7 +2694,7 @@ mod tests {
             .expect("the reingestor reports the failure within its test deadline")
             .expect("the runtime keeps publishing its events");
         let expected = "reingestor 'tenant_partition' internal error in domain 'default': relay \
-                        'tenant_orders' has no branched entrypoint on this node";
+                        'tenant_orders' has no parametrized entrypoint on this node";
         assert_eq!(message.message, expected);
         assert_eq!(
             timeout(Duration::from_secs(10), completion.wait())

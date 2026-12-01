@@ -75,7 +75,7 @@ use super::{
         placement_rule_coverage_status, placement_rule_endpoint_nodes,
         placement_rule_runtime_nodes, placement_rule_scope, runtime_ingestor_describe_to_envelope,
     },
-    model_mutation::{command_error, command_failure, command_ok},
+    model_mutation::{command_described, command_error, command_failure, command_ok},
     placement_groups::PlacementGroupIndex,
     session_service::SessionServiceImpl,
     subscription::{
@@ -218,7 +218,7 @@ impl SessionServiceImpl {
         }
         let SubscriptionTarget {
             relay: ack_model,
-            branching,
+            parametrization,
             ..
         } = target;
         let schedule = self.inner.consensus.current_schedule().await;
@@ -230,20 +230,19 @@ impl SessionServiceImpl {
         } else {
             None
         };
-        let filter =
-            match validate_subscription_bindings(&ack_model.name, &branching, &describe.bindings) {
-                Ok(filter) => filter,
-                Err(message) => {
-                    return command_error(format!("{message:#}"));
-                }
-            };
-        let key = match branch_key_from_filter(&branching, &filter) {
-            Ok(key) => key,
-            Err(message) => {
-                return command_error(format!("{message:#}"));
-            }
+        let filter = match validate_subscription_bindings(
+            &ack_model.name,
+            &parametrization,
+            &describe.bindings,
+        ) {
+            Ok(filter) => filter,
+            Err(message) => return command_error(format!("{message:#}")),
         };
-        let unit = match RelayPartitioning::of(Some(&branching)).unit_of(&key) {
+        let key = match branch_key_from_filter(&parametrization, &filter) {
+            Ok(key) => key,
+            Err(message) => return command_error(format!("{message:#}")),
+        };
+        let unit = match RelayPartitioning::of(Some(&parametrization)).unit_of(&key) {
             Ok(unit) => unit,
             Err(error) => return command_error(format!("{error:#}")),
         };
@@ -346,11 +345,13 @@ impl SessionServiceImpl {
         target: SubscriptionTarget,
     ) -> CommandResult {
         let SubscriptionTarget {
-            relay, branching, ..
+            relay,
+            parametrization,
+            ..
         } = target;
         if relay.materialized_state.is_some() {
             return self
-                .describe_materialized_relay(domain, &relay, &branching)
+                .describe_materialized_relay(domain, &relay, &parametrization)
                 .await;
         }
         let schedule = self.inner.consensus.current_schedule().await;
@@ -368,7 +369,7 @@ impl SessionServiceImpl {
             Err(message) => return command_error(format!("{message:#}")),
         };
         command_ok(append_metrics_lines(
-            format_relay_describe_output(&relay, &branching, scheduled),
+            format_relay_describe_output(&relay, &parametrization, scheduled),
             metrics,
         ))
     }
@@ -391,25 +392,26 @@ impl SessionServiceImpl {
             })?;
         let Some(SubscriptionTarget {
             relay: ack_model,
-            branching,
+            parametrization,
             ..
         }) = target
         else {
             return Err(RemoteOperationFailure::Unavailable { subject });
         };
 
-        let filter = validate_subscription_bindings(&ack_model.name, &branching, &request.bindings)
-            .map_err(|reason| RemoteOperationFailure::Failed {
-                subject: subject.clone(),
-                reason: format!("{reason:#}"),
-            })?;
-        let key = branch_key_from_filter(&branching, &filter).map_err(|reason| {
+        let filter =
+            validate_subscription_bindings(&ack_model.name, &parametrization, &request.bindings)
+                .map_err(|reason| RemoteOperationFailure::Failed {
+                    subject: subject.clone(),
+                    reason: format!("{reason:#}"),
+                })?;
+        let key = branch_key_from_filter(&parametrization, &filter).map_err(|reason| {
             RemoteOperationFailure::Failed {
                 subject: subject.clone(),
                 reason: format!("{reason:#}"),
             }
         })?;
-        let unit = RelayPartitioning::of(Some(&branching))
+        let unit = RelayPartitioning::of(Some(&parametrization))
             .unit_of(&key)
             .map_err(|reason| RemoteOperationFailure::Failed {
                 subject: subject.clone(),
@@ -1364,10 +1366,10 @@ impl SessionServiceImpl {
             Ok(metrics) => metrics,
             Err(message) => return command_error(format!("{message:#}")),
         };
-        command_ok(append_metrics_lines(
+        command_described(
             format_junction_describe_output(&describe.name, &junction, scheduled_node.as_ref()),
             metrics,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_reingestor(
@@ -1411,10 +1413,10 @@ impl SessionServiceImpl {
             Ok(metrics) => metrics,
             Err(message) => return command_error(format!("{message:#}")),
         };
-        command_ok(append_metrics_lines(
+        command_described(
             format_reingestor_describe_output(&describe.name, &reingestor, scheduled_node.as_ref()),
             metrics,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_correlator(
@@ -1467,10 +1469,10 @@ impl SessionServiceImpl {
             None => Vec::new(),
         };
         lines.extend(metrics);
-        command_ok(append_metrics_lines(
+        command_described(
             format_correlator_describe_output(&describe.name, &correlator, scheduled_node.as_ref()),
             lines,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_reorderer(
@@ -1523,10 +1525,10 @@ impl SessionServiceImpl {
             None => Vec::new(),
         };
         lines.extend(metrics);
-        command_ok(append_metrics_lines(
+        command_described(
             format_reorderer_describe_output(&describe.name, &reorderer, scheduled_node.as_ref()),
             lines,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_emitter(
@@ -1602,18 +1604,17 @@ impl SessionServiceImpl {
             }
             _ => Vec::new(),
         };
-        let description = match format_emitter_describe_output(
-            &describe.name,
-            &emitter,
-            &payload,
-            scheduled_node.as_ref(),
-            Some(&status),
-            &instances,
-        ) {
-            Ok(description) => description,
-            Err(error) => return command_error(error.to_string()),
-        };
-        command_ok(append_metrics_lines(description, metrics))
+        command_described(
+            format_emitter_describe_output(
+                &describe.name,
+                &emitter,
+                &payload,
+                scheduled_node.as_ref(),
+                Some(&status),
+                &instances,
+            ),
+            metrics,
+        )
     }
 
     pub(in crate::application) async fn describe_wasm_processor(
@@ -1710,7 +1711,7 @@ impl SessionServiceImpl {
             }
             None => Vec::new(),
         };
-        command_ok(append_metrics_lines(
+        command_described(
             format_wasm_processor_describe_output(
                 &describe.name,
                 &processor,
@@ -1718,7 +1719,7 @@ impl SessionServiceImpl {
                 &summaries,
             ),
             runtime_details.metrics,
-        ))
+        )
     }
 
     /// The `M` named `identifier` in `domain`, with the schedule entry that places it.
@@ -2699,13 +2700,13 @@ mod tests {
             .test_command(
                 CommandRequest {
                     query: "BEGIN; CREATE SCHEMA placement_event ( id I64 ); CREATE RELAY \
-                            placement_input SCHEMA placement_event UNBRANCHED; CREATE RELAY \
-                            placement_middle SCHEMA placement_event UNBRANCHED; CREATE RELAY \
-                            placement_output SCHEMA placement_event UNBRANCHED; CREATE JUNCTION \
-                            corridor_source FROM placement_input UNBRANCHED TO placement_middle \
-                            INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG; CREATE JUNCTION \
-                            corridor_emitter FROM placement_middle UNBRANCHED TO placement_output \
-                            INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG; CREATE PLACEMENT \
+                            placement_input SCHEMA placement_event UNPARAMETRIZED; CREATE RELAY \
+                            placement_middle SCHEMA placement_event UNPARAMETRIZED; CREATE RELAY \
+                            placement_output SCHEMA placement_event UNPARAMETRIZED; CREATE \
+                            JUNCTION corridor_source FROM placement_input UNPARAMETRIZED TO \
+                            placement_middle INHERIT ALL FLUSH IMMEDIATE; CREATE JUNCTION \
+                            corridor_emitter FROM placement_middle UNPARAMETRIZED TO \
+                            placement_output INHERIT ALL FLUSH IMMEDIATE; CREATE PLACEMENT \
                             weak_glue FROM corridor_source TO corridor_emitter REQUIRE COLOCATION \
                             RANK 2; CREATE PLACEMENT strong_cut FROM corridor_source TO \
                             corridor_emitter NEUTRAL RANK 1; COMMIT;"

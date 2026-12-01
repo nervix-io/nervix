@@ -60,13 +60,13 @@ impl std::fmt::Display for KeyProjectionTarget {
 #[derive(Debug, Error)]
 pub(in crate::runtime) enum RuntimeVmCompileError {
     #[error(
-        "materialized relay 'relay_state.{relay}' uses branch fields {materialized_branching:?} \
-         but current input uses {current_branching:?}"
+        "materialized relay 'relay_state.{relay}' uses branch fields \
+         {materialized_parametrization:?} but current input uses {current_parametrization:?}"
     )]
     MaterializedBranchMismatch {
         relay: RelayName,
-        materialized_branching: ResolvedBranching,
-        current_branching: ResolvedBranching,
+        materialized_parametrization: ResolvedParametrization,
+        current_parametrization: ResolvedParametrization,
     },
     #[error("materialized relay '{relay}' has no field '{field}'")]
     MissingMaterializedField { relay: RelayName, field: String },
@@ -85,12 +85,15 @@ pub(in crate::runtime) enum RuntimeVmCompileError {
     },
     #[error("message-error metadata is missing the filter operation")]
     MissingMessageErrorFilterOperation,
-    #[error("failed to rewrite LOOKUP_HASH_MAP calls in message-error SET for '{node}'")]
+    #[error("failed to rewrite LOOKUP_HASH_MAP calls in an error arm of '{node}'")]
     RewriteMessageErrorLookups { node: ModelName },
-    #[error("failed to compile LOOKUP_HASH_MAP calls in message-error SET for '{node}'")]
+    #[error("failed to compile LOOKUP_HASH_MAP calls in an error arm of '{node}'")]
     CompileMessageErrorLookups { node: ModelName },
-    #[error("message-error SET compile failed for '{node}'")]
-    CompileMessageErrorSet { node: ModelName },
+    #[error("error arm {} compile failed for '{node}'", .part.clause())]
+    CompileMessageError {
+        node: ModelName,
+        part: MessageErrorProgramPart,
+    },
     #[error("{target} requires at least one input relay")]
     MissingKeyProjectionInput { target: KeyProjectionTarget },
     #[error("{target} is invalid")]
@@ -176,7 +179,7 @@ pub(crate) struct MaterializedProgramInterest {
 pub(crate) struct RuntimeMaterializedRelaySpec {
     pub(in crate::runtime) schema: StdArc<arrow_schema::Schema>,
     pub(in crate::runtime) sensitivity: VmSchemaSensitivity,
-    pub(in crate::runtime) branching: ResolvedBranching,
+    pub(in crate::runtime) parametrization: ResolvedParametrization,
     pub(super) fields: Arc<Vec<MaterializedFieldInterest>>,
 }
 
@@ -184,7 +187,7 @@ impl RuntimeMaterializedRelaySpec {
     pub(crate) fn new(
         schema: StdArc<arrow_schema::Schema>,
         sensitivity: VmSchemaSensitivity,
-        branching: ResolvedBranching,
+        parametrization: ResolvedParametrization,
     ) -> Self {
         let fields = Arc::new(
             schema
@@ -200,7 +203,7 @@ impl RuntimeMaterializedRelaySpec {
         Self {
             schema,
             sensitivity,
-            branching,
+            parametrization,
             fields,
         }
     }
@@ -305,7 +308,7 @@ pub(crate) struct RuntimeVmCompileContext<'a> {
     pub(crate) settings: nervix_vm::VmSettings,
     pub(crate) available_materialized_streams: &'a HashMap<RelayName, RuntimeMaterializedRelaySpec>,
     pub(crate) available_lookups: &'a HashMap<LookupName, Arc<LookupRuntime>>,
-    pub(crate) current_branching: &'a ResolvedBranching,
+    pub(crate) current_parametrization: &'a ResolvedParametrization,
     pub(crate) udfs: Option<&'a UdfExecutor>,
 }
 
@@ -316,8 +319,8 @@ pub(super) struct RuntimeVmSchema {
 }
 
 impl RuntimeVmSchema {
-    pub(super) fn from_branching(branching: &ResolvedBranching) -> Option<Self> {
-        let schema = compile_schema(branching.schema()?);
+    pub(super) fn from_parametrization(parametrization: &ResolvedParametrization) -> Option<Self> {
+        let schema = compile_schema(parametrization.schema()?);
         Some(Self {
             schema: schema.arrow_schema(),
             sensitivity: schema.vm_sensitivity(),
@@ -327,7 +330,7 @@ impl RuntimeVmSchema {
 
 impl RuntimeVmCompileContext<'_> {
     pub(super) fn branch_binding(&self) -> Option<VmCompileBinding> {
-        let schema = self.current_branching.schema()?;
+        let schema = self.current_parametrization.schema()?;
         let schema = compile_schema(schema);
         Some(
             VmCompileBinding::readonly(BRANCH_NAMESPACE, schema.arrow_schema())
@@ -379,7 +382,7 @@ pub(super) fn referenced_materialized_stream_bindings(
     parsed: &nervix_vm::program::SpannedNode<nervix_vm::program::Program>,
     writable_namespaces: &HashSet<String>,
     available_materialized_streams: &HashMap<RelayName, RuntimeMaterializedRelaySpec>,
-    current_branching: &ResolvedBranching,
+    current_parametrization: &ResolvedParametrization,
 ) -> RuntimeVmCompileResult<(Vec<VmCompileBinding>, MaterializedProgramInterest)> {
     let mut fields_by_relay = HashMap::<RelayName, BTreeSet<String>>::default();
     for (relay, field) in collect_program_field_refs(&parsed.inner) {
@@ -401,12 +404,14 @@ pub(super) fn referenced_materialized_stream_bindings(
         // A program reads the materialized relay by its key's fields, which are the same under
         // every partition count of the branch; while a count change activates, the relay and its
         // readers are rebound in turn and may name the branch with different counts.
-        if !spec.branching.is_unbranched() && !spec.branching.same_key_as(current_branching) {
+        if !spec.parametrization.is_unparametrized()
+            && !spec.parametrization.same_key_as(current_parametrization)
+        {
             return Err(Report::new(
                 RuntimeVmCompileError::MaterializedBranchMismatch {
                     relay,
-                    materialized_branching: spec.branching.clone(),
-                    current_branching: current_branching.clone(),
+                    materialized_parametrization: spec.parametrization.clone(),
+                    current_parametrization: current_parametrization.clone(),
                 },
             ));
         }
@@ -467,7 +472,7 @@ pub(super) fn referenced_materialized_stream_bindings(
             relay,
             schema: spec.schema.clone(),
             fields: field_interests,
-            key_mode: if spec.branching.is_unbranched() {
+            key_mode: if spec.parametrization.is_unparametrized() {
                 MaterializedLookupKeyMode::Root
             } else {
                 MaterializedLookupKeyMode::CurrentBranch
@@ -611,6 +616,24 @@ pub(super) fn all_optional_arrow_schema(schema: &CompiledSchema) -> StdArc<arrow
     ))
 }
 
+/// The part of an error arm a program computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MessageErrorProgramPart {
+    Where,
+    Set,
+}
+
+impl MessageErrorProgramPart {
+    const fn clause(self) -> &'static str {
+        match self {
+            Self::Where => "WHERE",
+            Self::Set => "SET",
+        }
+    }
+}
+
+/// Compiles the `SET` that constructs the record a `SEND TO` of an error arm sends to a relay of
+/// `output_schema`.
 pub(super) fn compile_message_error_set_program(
     node: &ModelName,
     program: &nervix_vm::program::SpannedNode<nervix_vm::program::Program>,
@@ -618,11 +641,62 @@ pub(super) fn compile_message_error_set_program(
     schemas: MessageErrorCompileSchemas,
     context: RuntimeVmCompileContext<'_>,
 ) -> RuntimeVmCompileResult<CompiledProgramWithMaterializedInterest> {
+    compile_message_error_program(
+        node,
+        program,
+        MessageErrorProgramPart::Set,
+        RuntimeVmSchema {
+            schema: output_schema.arrow_schema(),
+            sensitivity: output_schema.vm_sensitivity(),
+        },
+        schemas,
+        context,
+    )
+}
+
+/// Compiles the `WHERE` that decides whether an error arm handles an error. It constructs nothing,
+/// so its output namespace holds no field.
+pub(super) fn compile_message_error_condition(
+    node: &ModelName,
+    program: &nervix_vm::program::SpannedNode<nervix_vm::program::Program>,
+    schemas: MessageErrorCompileSchemas,
+    context: RuntimeVmCompileContext<'_>,
+) -> RuntimeVmCompileResult<CompiledProgramWithMaterializedInterest> {
+    compile_message_error_program(
+        node,
+        program,
+        MessageErrorProgramPart::Where,
+        RuntimeVmSchema {
+            schema: StdArc::new(arrow_schema::Schema::empty()),
+            sensitivity: VmSchemaSensitivity::default(),
+        },
+        schemas,
+        context,
+    )
+}
+
+/// Compiles one program of an error arm against every scope an arm reads.
+fn compile_message_error_program(
+    node: &ModelName,
+    program: &nervix_vm::program::SpannedNode<nervix_vm::program::Program>,
+    part: MessageErrorProgramPart,
+    output: RuntimeVmSchema,
+    schemas: MessageErrorCompileSchemas,
+    context: RuntimeVmCompileContext<'_>,
+) -> RuntimeVmCompileResult<CompiledProgramWithMaterializedInterest> {
+    let RuntimeVmSchema {
+        schema: output_schema,
+        sensitivity: output_sensitivity,
+    } = output;
     let set_operations = vec![MessageErrorOperation::Set; program.inner.set.len()];
-    let error_sites = compiled_message_error_sites(program, &set_operations, None)?;
+    let error_sites = compiled_message_error_sites(
+        program,
+        &set_operations,
+        Some(MessageErrorOperation::RouteWhere),
+    )?;
     let mut bindings = vec![
-        VmCompileBinding::writable("error_output", output_schema.arrow_schema())
-            .with_sensitivity(output_schema.vm_sensitivity()),
+        VmCompileBinding::writable("error_output", output_schema.clone())
+            .with_sensitivity(output_sensitivity.clone()),
     ];
     if let Some(input) = schemas.input {
         bindings.push(
@@ -668,7 +742,7 @@ pub(super) fn compile_message_error_set_program(
         program,
         &local_namespaces,
         context.available_materialized_streams,
-        &schemas.current_branching,
+        &schemas.current_parametrization,
     )?;
     bindings.extend(materialized_bindings);
     let (parsed, pending_lookup_calls) =
@@ -688,11 +762,10 @@ pub(super) fn compile_message_error_set_program(
     if let Some(lookup_binding) = lookup_binding {
         bindings.push(lookup_binding);
     }
-    let output_sensitivity = output_schema.vm_sensitivity();
     let compiled = compile_vm_program_with_options_for_bindings_with_sensitivity(
         &parsed,
-        output_schema.arrow_schema(),
-        output_sensitivity.clone(),
+        output_schema,
+        output_sensitivity,
         bindings,
         context.compile_options(VmCompileOptions {
             output_mode: VmOutputMode::ExplicitOnly,
@@ -700,7 +773,10 @@ pub(super) fn compile_message_error_set_program(
             ..VmCompileOptions::default()
         }),
     )
-    .change_context(RuntimeVmCompileError::CompileMessageErrorSet { node: node.clone() })?;
+    .change_context_lazy(|| RuntimeVmCompileError::CompileMessageError {
+        node: node.clone(),
+        part,
+    })?;
     Ok(CompiledProgramWithMaterializedInterest {
         compiled: Arc::new(compiled),
         materialized_interest,
@@ -852,7 +928,7 @@ pub(super) fn bind_scoped_filter_program(
         parsed,
         &local_namespaces,
         context.available_materialized_streams,
-        context.current_branching,
+        context.current_parametrization,
     )
     .change_context_lazy(failure)?;
     bindings.extend(materialized_bindings);
@@ -1094,7 +1170,7 @@ pub(super) fn bind_processor_output_filter_map_program(
         parsed,
         &local_namespaces,
         context.available_materialized_streams,
-        context.current_branching,
+        context.current_parametrization,
     )
     .change_context_lazy(failure)?;
     bindings.extend(materialized_bindings);
@@ -1169,7 +1245,7 @@ pub(super) fn bind_output_branch_program(
         parsed,
         &local_namespaces,
         context.available_materialized_streams,
-        context.current_branching,
+        context.current_parametrization,
     )
     .change_context_lazy(failure)?;
     bindings.extend(materialized_bindings);
@@ -1249,7 +1325,7 @@ pub(super) fn compile_wasm_output_filter_map_program(
         &original_parsed,
         &local_namespaces,
         context.available_materialized_streams,
-        context.current_branching,
+        context.current_parametrization,
     )
     .change_context_lazy(failure)?;
     bindings.extend(materialized_bindings);
@@ -1388,7 +1464,7 @@ pub(super) fn compile_emitter_filter_map_part(
         &parsed,
         &local_namespaces,
         context.available_materialized_streams,
-        context.current_branching,
+        context.current_parametrization,
     )
     .change_context_lazy(failure)?;
     bindings.extend(materialized_bindings);
@@ -1688,7 +1764,7 @@ pub(super) fn bind_ingestor_filter_map_program(
         parsed,
         &writable_namespaces,
         context.available_materialized_streams,
-        context.current_branching,
+        context.current_parametrization,
     )
     .change_context_lazy(failure)?;
     bindings.extend(materialized_bindings);
@@ -1899,10 +1975,10 @@ mod tests {
     fn materialized_binding_errors_carry_relay_fields_and_branches() {
         let relay = named::<RelayName>("state");
         let value = named::<FieldName>("value");
-        let expected_materialized_branching =
-            test_named_branching("state_branch", &[("tenant", ParseAsType::String)]);
-        let expected_current_branching =
-            test_named_branching("input_branch", &[("tenant", ParseAsType::String)]);
+        let expected_materialized_parametrization =
+            test_named_parametrization("state_branch", &[("tenant", ParseAsType::String)]);
+        let expected_current_parametrization =
+            test_named_parametrization("input_branch", &[("tenant", ParseAsType::String)]);
         let schema = StdArc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
             value.as_str(),
             ArrowDataType::Int64,
@@ -1914,7 +1990,7 @@ mod tests {
             RuntimeMaterializedRelaySpec::new(
                 schema.clone(),
                 VmSchemaSensitivity::default(),
-                expected_materialized_branching.clone(),
+                expected_materialized_parametrization.clone(),
             ),
         );
 
@@ -1923,27 +1999,30 @@ mod tests {
             &program,
             &HashSet::default(),
             &available,
-            &expected_current_branching,
+            &expected_current_parametrization,
         )
         .expect_err("different branch contracts must be rejected");
         let RuntimeVmCompileError::MaterializedBranchMismatch {
             relay: actual_relay,
-            materialized_branching,
-            current_branching,
+            materialized_parametrization,
+            current_parametrization,
         } = error.current_context()
         else {
             panic!("unexpected VM compile error: {error:#}");
         };
         assert_eq!(actual_relay, &relay);
-        assert_eq!(materialized_branching, &expected_materialized_branching);
-        assert_eq!(current_branching, &expected_current_branching);
+        assert_eq!(
+            materialized_parametrization,
+            &expected_materialized_parametrization
+        );
+        assert_eq!(current_parametrization, &expected_current_parametrization);
 
         available.insert(
             relay.clone(),
             RuntimeMaterializedRelaySpec::new(
                 schema,
                 VmSchemaSensitivity::default(),
-                ResolvedBranching::unbranched(),
+                ResolvedParametrization::unparametrized(),
             ),
         );
         let missing = "missing";
@@ -1952,7 +2031,7 @@ mod tests {
             &program,
             &HashSet::default(),
             &available,
-            &ResolvedBranching::unbranched(),
+            &ResolvedParametrization::unparametrized(),
         )
         .expect_err("an unknown materialized field must be rejected");
         let RuntimeVmCompileError::MissingMaterializedField {
@@ -2068,7 +2147,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &HashMap::default(),
                 available_lookups: &HashMap::default(),
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         )
@@ -2089,12 +2168,12 @@ mod tests {
         let route = construction("SET value = \"text\"");
         let available_materialized_streams = HashMap::default();
         let available_lookups = HashMap::default();
-        let branching = ResolvedBranching::unbranched();
+        let parametrization = ResolvedParametrization::unparametrized();
         let context = || RuntimeVmCompileContext {
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &available_materialized_streams,
             available_lookups: &available_lookups,
-            current_branching: &branching,
+            current_parametrization: &parametrization,
             udfs: None,
         };
         let schemas = || RuntimeVmSchemaPair {
@@ -2223,7 +2302,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &HashMap::default(),
                 available_lookups: &HashMap::default(),
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         )
@@ -2264,7 +2343,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &HashMap::default(),
                 available_lookups: &HashMap::default(),
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         )
@@ -2320,7 +2399,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &HashMap::default(),
                 available_lookups: &HashMap::default(),
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         )
@@ -2337,7 +2416,7 @@ mod tests {
         let schema = test_schema(&[("value", ParseAsType::I64)]);
         let available_materialized_streams = HashMap::default();
         let available_lookups = HashMap::default();
-        let branching = ResolvedBranching::unbranched();
+        let parametrization = ResolvedParametrization::unparametrized();
         let error = compile_wasm_output_filter_map_program(
             &named("enrich"),
             &construction("SET value = 1 INVOKE write_header('tenant', 'acme')"),
@@ -2347,7 +2426,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &available_materialized_streams,
                 available_lookups: &available_lookups,
-                current_branching: &branching,
+                current_parametrization: &parametrization,
                 udfs: None,
             },
         )
@@ -2372,7 +2451,7 @@ mod tests {
         let schema = test_schema(&[("value", ParseAsType::I64)]).arrow_schema();
         let available_materialized_streams = HashMap::default();
         let available_lookups = HashMap::default();
-        let branching = ResolvedBranching::unbranched();
+        let parametrization = ResolvedParametrization::unparametrized();
 
         let error = compile_processor_output_filter_map_program(
             &named("enrich"),
@@ -2390,7 +2469,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &available_materialized_streams,
                 available_lookups: &available_lookups,
-                current_branching: &branching,
+                current_parametrization: &parametrization,
                 udfs: None,
             },
         )

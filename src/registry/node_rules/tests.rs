@@ -30,13 +30,13 @@ use crate::registry::{
 const GRAPH: &str = "
 CREATE UNPACED DOMAIN rules;
 CREATE SCHEMA rule_event ( id I64 );
-CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-CREATE RELAY rule_middle SCHEMA rule_event UNBRANCHED;
-CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-  TO rule_middle INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-CREATE JUNCTION archiver FROM rule_middle UNBRANCHED
-  TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+CREATE RELAY rule_middle SCHEMA rule_event UNPARAMETRIZED;
+CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+  TO rule_middle INHERIT ALL FLUSH IMMEDIATE;
+CREATE JUNCTION archiver FROM rule_middle UNPARAMETRIZED
+  TO rule_output INHERIT ALL FLUSH IMMEDIATE;
 ";
 
 /// A registry holding [`GRAPH`] and `rules`, removed when dropped.

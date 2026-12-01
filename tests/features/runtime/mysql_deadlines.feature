@@ -13,13 +13,12 @@ Feature: MySQL operation deadlines
       CREATE SCHEMA notification ( user_id I64, action STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge deadline-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{mysql_addr}}', 'timeout_ms' = '3000'
       };
@@ -30,8 +29,7 @@ Feature: MySQL operation deadlines
           'mysql_now' = NOW() AS STRING,
           'mysql_action' = LOWER(input.action)
         } ON CONFLICT DO UPDATE
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "deadline-{{test_id}}.example.com" path "/notifications"
@@ -73,7 +71,7 @@ Feature: MySQL operation deadlines
     When these Plexus statements are executed on the leader node
       """
       CREATE SCHEMA notification ( user_id I64 );
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'mysql://{{mysql_peer}}/nervix',
         'timeout_ms' = '1000'
@@ -81,8 +79,7 @@ Feature: MySQL operation deadlines
       CREATE MYSQL TABLE EMITTER outgoing FROM notifications TO db TABLE 'notifications'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'mysql_user_id' = input.user_id }
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the silent endpoint "mysql_peer" eventually accepts a connection
@@ -110,13 +107,12 @@ Feature: MySQL operation deadlines
       CREATE SCHEMA notification ( user_id I64, action STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge deadline-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{mysql_addr}}', 'timeout_ms' = '3000'
       };
@@ -127,18 +123,15 @@ Feature: MySQL operation deadlines
           'mysql_now' = NOW() AS STRING,
           'mysql_action' = LOWER(input.action)
         } ON CONFLICT DO UPDATE
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MYSQL TABLE EMITTER second FROM notifications
         TO db TABLE 'deadline_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
         VALUES { 'mysql_user_id' = input.user_id, 'mysql_now' = NOW() AS STRING, 'mysql_action' = LOWER(input.action) }
-        ON CONFLICT DO UPDATE BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ON CONFLICT DO UPDATE BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MYSQL TABLE EMITTER third FROM notifications
         TO db TABLE 'deadline_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
         VALUES { 'mysql_user_id' = input.user_id, 'mysql_now' = NOW() AS STRING, 'mysql_action' = LOWER(input.action) }
-        ON CONFLICT DO UPDATE BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        ON CONFLICT DO UPDATE BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "deadline-{{test_id}}.example.com" path "/notifications"

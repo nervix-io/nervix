@@ -29,23 +29,21 @@ Feature: HTTP client transport contract
       CREATE WIRE JSON SCHEMA polled_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
       CREATE SCHEMA rejected_request (event_id STRING, message STRING);
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY polled SCHEMA polled_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-transport-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -54,7 +52,7 @@ Feature: HTTP client transport contract
           ENCODE USING event_body_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id, message = error.message
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
@@ -105,22 +103,20 @@ Feature: HTTP client transport contract
       CREATE SCHEMA polled_event (user_id I64);
       CREATE WIRE JSON SCHEMA polled_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY polled SCHEMA polled_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
       CREATE VHOST edge http-transport-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -129,7 +125,7 @@ Feature: HTTP client transport contract
           ENCODE USING event_body_codec
         INHERIT ALL
         INVOKE write_header('X-Tenant', 'north')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -192,23 +188,21 @@ Feature: HTTP client transport contract
       CREATE WIRE JSON SCHEMA polled_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
       CREATE SCHEMA rejected_request (event_id STRING, message STRING);
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY polled SCHEMA polled_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-transport-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -217,7 +211,7 @@ Feature: HTTP client transport contract
           ENCODE USING event_body_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id, message = error.message
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
@@ -266,22 +260,20 @@ Feature: HTTP client transport contract
       CREATE WIRE JSON SCHEMA polled_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
       CREATE SCHEMA routed_event (user_id I64, event_id STRING OPTIONAL, message STRING OPTIONAL);
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY observed SCHEMA routed_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY observed SCHEMA routed_event UNPARAMETRIZED;
       CREATE VHOST edge http-transport-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO observed INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO observed INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -290,7 +282,7 @@ Feature: HTTP client transport contract
           ENCODE USING event_body_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO observed
+        ON ANY ERROR SEND TO observed
           SET user_id = 0, event_id = input.event_id, message = error.message
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observed_subscription TO observed;
@@ -335,15 +327,14 @@ Feature: HTTP client transport contract
       CREATE WIRE JSON SCHEMA event_body_wire MODE STRICT (event_id string, payload string);
       CREATE WIRE JSON CODEC event_body_codec FROM WIRE SCHEMA event_body_wire TO SCHEMA outbound_event;
       CREATE SCHEMA rejected_request (event_id STRING, message STRING);
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-transport-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
       };
@@ -355,7 +346,7 @@ Feature: HTTP client transport contract
           ENCODE USING event_body_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id, message = error.message
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
@@ -398,15 +389,14 @@ Feature: HTTP client transport contract
       CREATE SCHEMA polled_event (user_id I64);
       CREATE WIRE JSON SCHEMA polled_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY polled SCHEMA polled_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
       CREATE VHOST edge http-transport-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://receiver-{{test_id}}.invalid:{{http_receiver_port.api}}',
         'timeout_ms' = 5000,
@@ -414,8 +404,7 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -423,7 +412,7 @@ Feature: HTTP client transport contract
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -481,15 +470,14 @@ Feature: HTTP client transport contract
       CREATE SCHEMA polled_event (user_id I64);
       CREATE WIRE JSON SCHEMA polled_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY polled SCHEMA polled_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
       CREATE VHOST edge http-transport-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
         'endpoint' = 'https://receiver-{{test_id}}.invalid:{{http_receiver_port.secure}}',
         'timeout_ms' = 5000,
@@ -498,8 +486,7 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -507,7 +494,7 @@ Feature: HTTP client transport contract
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -563,15 +550,14 @@ Feature: HTTP client transport contract
       CREATE SCHEMA polled_event (user_id I64);
       CREATE WIRE JSON SCHEMA polled_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY polled SCHEMA polled_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
       CREATE VHOST edge http-transport-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
         'endpoint' = 'https://127.0.0.1:{{http_receiver_port.secure}}',
         'timeout_ms' = 5000,
@@ -581,8 +567,7 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -590,7 +575,7 @@ Feature: HTTP client transport contract
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -641,15 +626,14 @@ Feature: HTTP client transport contract
       CREATE SCHEMA polled_event (user_id I64);
       CREATE WIRE JSON SCHEMA polled_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY polled SCHEMA polled_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
       CREATE VHOST edge http-transport-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
         'endpoint' = 'https://receiver-{{test_id}}.invalid:{{http_receiver_port.secure}}',
         'timeout_ms' = 5000,
@@ -658,8 +642,7 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -667,7 +650,7 @@ Feature: HTTP client transport contract
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -700,18 +683,17 @@ Feature: HTTP client transport contract
       CREATE SCHEMA polled_event (user_id I64);
       CREATE WIRE JSON SCHEMA polled_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
-      CREATE RELAY polled SCHEMA polled_event UNBRANCHED;
+      CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER published FROM polled
         TO api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING polled_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then HTTP receiver "api" eventually captures a request with request line "GET /"
@@ -735,14 +717,13 @@ Feature: HTTP client transport contract
       CREATE SCHEMA polled_event (user_id I64);
       CREATE WIRE JSON SCHEMA polled_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
-      CREATE RELAY polled SCHEMA polled_event UNBRANCHED;
+      CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER published FROM polled
         TO api
           METHOD 'POST'
@@ -750,7 +731,7 @@ Feature: HTTP client transport contract
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING polled_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then HTTP receiver "api" eventually captures a request with request line "GET /"
@@ -777,15 +758,14 @@ Feature: HTTP client transport contract
       CREATE SCHEMA polled_event (user_id I64);
       CREATE WIRE JSON SCHEMA polled_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
-      CREATE RELAY polled SCHEMA polled_event UNBRANCHED;
+      CREATE RELAY polled SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}/private/{{test_id}}?token=secret-{{test_id}}',
         'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "20s" DESCRIBE INGESTOR "poller" on the leader node contains

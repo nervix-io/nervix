@@ -23,9 +23,9 @@ use nervix_wasm::WasmGuestReportExt as _;
 
 use super::{state_replication::StateReplicationError, *};
 
-/// Every way a WASM processor's module, or one of its branch instances, fails.
+/// Every way a WASM processor's module, or one of its branches, fails.
 ///
-/// A module failure belongs to the processor. Every later failure belongs to one branch instance
+/// A module failure belongs to the processor. Every later failure belongs to one branch
 /// and names the lifecycle stage it happened at, because the stage decides what the failure says
 /// about the saved state: only a guest's rejection of the state it was asked to restore classifies
 /// those bytes, and every other failure leaves them as usable as they were.
@@ -96,11 +96,11 @@ pub(crate) enum WasmInstanceError {
     NoOutputs,
     #[error("the processor has no input relays")]
     NoInputs,
-    #[error("the branch instance is unavailable")]
+    #[error("the branch is unavailable")]
     InstanceUnavailable,
 }
 
-/// The stage of a WASM processor branch instance's lifecycle at which a failure happened.
+/// The stage of a WASM processor branch's lifecycle at which a failure happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
 pub(crate) enum WasmLifecycleStage {
     /// Resolving, reading, or compiling the pinned module file.
@@ -198,7 +198,7 @@ impl WasmInstanceError {
     }
 }
 
-/// One WASM processor branch instance and the pinned module file it runs, as a diagnostic names
+/// One WASM processor branch and the pinned module file it runs, as a diagnostic names
 /// them. The pinned resource version carries the owning domain, which the node reporting the
 /// failure already renders beside it.
 #[derive(Debug, Clone)]
@@ -327,7 +327,7 @@ impl std::fmt::Display for WasmBranchModule {
 #[derive(Debug)]
 pub(super) struct WasmLiveInstance {
     pub(super) module: WasmBranchModule,
-    pub(super) guest: nervix_wasm::WasmBranchInstance,
+    pub(super) guest: nervix_wasm::BranchWasmGuest,
 }
 
 impl WasmCompiledBranchProcessor {
@@ -401,7 +401,7 @@ pub(super) async fn flush_branch_wasm_processor(
         branch,
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
         input_relays,
         output_routes,
         resource,
@@ -438,7 +438,7 @@ pub(super) async fn flush_branch_wasm_processor(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 grouped_batches.iter().flat_map(|batch| batch.acks.iter()),
                 &error.change_context(WasmInstanceError::ConcatenateInput),
             );
@@ -451,7 +451,7 @@ pub(super) async fn flush_branch_wasm_processor(
             &branch.domain,
             node_kind,
             processor,
-            error_policies,
+            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(WasmInstanceError::NoOutputs),
         );
@@ -462,7 +462,7 @@ pub(super) async fn flush_branch_wasm_processor(
             &branch.domain,
             node_kind,
             processor,
-            error_policies,
+            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(WasmInstanceError::NoInputs),
         );
@@ -475,7 +475,7 @@ pub(super) async fn flush_branch_wasm_processor(
                 &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
                 forwarded.acks.iter(),
                 &error,
             );
@@ -491,7 +491,7 @@ pub(super) async fn flush_branch_wasm_processor(
                     &branch.domain,
                     node_kind,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     forwarded.acks.iter(),
                     &error,
                 );
@@ -523,7 +523,7 @@ pub(super) async fn flush_branch_wasm_processor(
         branch.runtime.handle_general_error_for_acks(
             &branch.domain,
             &NodeRef::new(node_kind, processor),
-            error_policies,
+            general_error_policy,
             forwarded.acks.iter(),
             MessageErrorClass::INTERNAL,
             &error,
@@ -535,7 +535,7 @@ pub(super) async fn flush_branch_wasm_processor(
             &branch.domain,
             node_kind,
             processor,
-            error_policies,
+            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(WasmInstanceError::InstanceUnavailable),
         );
@@ -555,7 +555,7 @@ pub(super) async fn flush_branch_wasm_processor(
             branch.runtime.handle_general_error_for_acks(
                 &branch.domain,
                 &NodeRef::new(node_kind, processor),
-                error_policies,
+                general_error_policy,
                 forwarded.acks.iter(),
                 MessageErrorClass::INTERNAL,
                 &error,
@@ -600,7 +600,7 @@ pub(super) async fn flush_branch_wasm_processor(
                     branch,
                     node_kind,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     output_routes,
                     input_schema: &input_schema,
                     output_schemas: &output_schemas,
@@ -624,7 +624,7 @@ pub(super) async fn flush_branch_wasm_processor(
                     &branch.domain,
                     node_kind,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     holds.acks(),
                     &error,
                 );
@@ -636,7 +636,7 @@ pub(super) async fn flush_branch_wasm_processor(
                 domain: &branch.domain,
                 node_kind,
                 processor,
-                error_policies,
+                general_error_policy,
             };
             reporting.fail_callback(error, instance, ack_map, &mut holds);
         }
@@ -646,7 +646,7 @@ pub(super) async fn flush_branch_wasm_processor(
         domain: &branch.domain,
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
     };
     reporting
         .complete_callback(
@@ -923,7 +923,7 @@ pub(super) async fn wasm_envelope_from_relay_batch(
         let token = *next_ack_token;
         *next_ack_token = next_ack_token
             .checked_add(1)
-            .assured("a branch instance cannot issue 2^64 ACK tokens");
+            .assured("a branch cannot issue 2^64 ACK tokens");
         rows.push(WasmOutputRow {
             tokens: vec![WasmAckToken(token)],
             source_token: Some(WasmAckToken(token)),
@@ -1117,7 +1117,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unbranched_guest_failure_diagnostic_renders_every_cause_once() {
+    fn an_unparametrized_guest_failure_diagnostic_renders_every_cause_once() {
         let exhausted = Report::new(nervix_wasm::WasmGuestCallError::FuelExhausted {
             limit: nonzero!(1_000u64),
             export: Some("nervix_process_batch"),
@@ -1130,7 +1130,7 @@ mod tests {
 
         assert_eq!(
             format!("{failure:#}"),
-            "wasm processor 'sessionizer' batch processing failed (unbranched, resource \
+            "wasm processor 'sessionizer' batch processing failed (unparametrized, resource \
              'sessionizer' version 3 file 'sessionizer.wasm', export 'nervix_process_batch'): \
              wasm guest batch processing failed: wasm guest exhausted MAX FUEL 1000"
         );
@@ -1434,7 +1434,7 @@ mod tests {
                 output_routes: nervix_models::ProcessorOutputs::single(
                     RelayName::parse("sessions").expect("valid identifier"),
                 ),
-                branched_by: nervix_models::BranchSelection::unbranched(),
+                parametrized_by: nervix_models::NodeParametrization::unparametrized(),
                 resource: resource.clone(),
                 resource_version: 3,
                 file: "sessionizer.wasm".to_string(),
@@ -1471,7 +1471,7 @@ mod tests {
                 name: RelayName::parse(name).expect("valid relay name"),
                 schema: schema.clone(),
                 buffer: nonzero!(2usize),
-                branching: nervix_models::RelayBranching::unbranched(),
+                parametrization: nervix_models::RelayParametrization::unparametrized(),
                 materialized_state: None,
             }))
         };
