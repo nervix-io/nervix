@@ -139,6 +139,21 @@ impl Runtime {
             .await;
     }
 
+    /// A test holds the swap here, where it has bound the placement of the reassigned `entity` to
+    /// the roles the change gives this node and has done nothing else of the entity's step yet.
+    #[cfg(feature = "testing")]
+    pub(super) async fn hold_rebound_entity(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        local_node_id: &ClusterNodeName,
+    ) {
+        self.inner
+            .fault_injection
+            .pause_rebound_entity_if_armed(local_node_id, domain, entity)
+            .await;
+    }
+
     /// Finishes the deferred work of a swap once nothing else of it can fail. Every stored state
     /// is deleted before any state held in memory is dropped, so a deletion that fails leaves each
     /// deleted entity's state in memory, where its restored task reads it.

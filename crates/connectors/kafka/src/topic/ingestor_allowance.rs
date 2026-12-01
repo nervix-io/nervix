@@ -275,7 +275,7 @@ impl KafkaTopicIngestor {
             InstanceOffsetMode::ConsumerGroup {
                 committed_partitions: Some(read),
                 ..
-            } => read.paused_for_topology.as_ref(),
+            } => Some(&read.paused_for_topology),
             _ => None,
         };
         let topic = self.topic.as_str().to_owned();

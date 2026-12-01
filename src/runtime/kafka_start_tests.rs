@@ -1,7 +1,8 @@
 //! Kafka startup through the production runtime coordinator and native durable state.
 //!
 //! Layer: test harness.
-//! - **Owns.** A delayed unit's canonical positions, competing offers and generation resumption.
+//! - **Owns.** A delayed unit's canonical positions, competing offers and generation resumption, and
+//!   the offsets a layout change or a failed swap leaves the units it keeps.
 //! - **Depends on.** Current Plexus fixtures, installed plans, a loopback node and native storage.
 //! - **Must not know.** Kafka driver internals or a copied startup algorithm.
 
@@ -211,7 +212,7 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
     // carries its committed next offset into the new layout.
     runtime
         .commit_domain_kafka_offset(
-            source,
+            &UnitOffsetOriginator::new(source.clone()),
             DomainOffsetPosition {
                 topic: "events".to_owned(),
                 partition: 0,
@@ -296,6 +297,114 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
     runtime.shutdown().await;
 }
 
+/// A swap replaces the replicas of both units and fails while it places the second one, whose
+/// stored offsets do not read. It had bound the first unit's offsets to their new replica by then,
+/// and the restore binds them back. The first unit keeps running throughout, so both bindings hand
+/// it the originator they issue and refuse none of its commits.
+#[nervix_primitives::test]
+async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
+    let fixture = Fixture::new(2).await;
+    let runtime = &fixture.runtime;
+    let dispatcher = runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .assured("the fixture has a loopback dispatcher");
+    let node = dispatcher.local_node_id();
+    let kept = StdArc::new(UnitOffsetOriginator::new(fixture.states[0].clone()));
+    let unit_ref = kept.placement().unit_ref();
+    let (shutdown, _) = watch::channel(false);
+    runtime.inner.ingestors.insert(
+        unit_ref.clone(),
+        IngestorRuntime {
+            shutdown,
+            parametrized: Vec::new(),
+            tasks: Vec::new(),
+            domain_offsets: Some(kept.clone()),
+        },
+    );
+    let next_offset = |offset| DomainOffsetPosition {
+        topic: "events".to_owned(),
+        partition: 0,
+        offset,
+    };
+    kept.apply_committed_offset(&next_offset(1))
+        .assured("the unit commits under the binding it started with");
+
+    let unreadable = fixture.states[1].placement();
+    runtime
+        .inner
+        .replicated_kafka_offset_states
+        .remove(unreadable);
+    runtime
+        .inner
+        .state_store
+        .as_ref()
+        .assured("the fixture uses native storage")
+        .persist_latest_snapshot(unreadable, 1, b"not an offset checkpoint")
+        .assured("the checkpoint is stored as it is given");
+    let replica = ClusterNodeName::parse("node-2").assured("the replica name is valid");
+    let mut desired = fixture.schedule.clone();
+    let mut source = desired
+        .take_node(&unit_ref.entity.node)
+        .assured("the fixture schedules the source");
+    source
+        .placement
+        .place_every_unit(Some(node.clone()), vec![node.clone(), replica]);
+    desired.placement.place(source.identity(), source.placement);
+    desired
+        .schedule
+        .nodes
+        .insert(source.node.identity(), source.node);
+    let revision = ExecutionRevision::from_scheduled(&desired)
+        .assured("the replicated source has a complete execution plan");
+    let previous = runtime
+        .inner
+        .executions
+        .get(&fixture.domain)
+        .assured("the fixture installed the domain")
+        .revision
+        .clone();
+    let mut journal = EntitySwapJournal::new(Some(previous));
+
+    let started = kept.current();
+    let swapped = runtime
+        .rebind_reassigned_nodes(
+            &fixture.domain,
+            &revision,
+            std::slice::from_ref(&unit_ref.entity.node),
+            Some(node),
+            &BTreeSet::new(),
+            &mut journal,
+        )
+        .await;
+    assert!(
+        swapped.is_err(),
+        "the second unit's stored offsets do not read"
+    );
+    assert!(
+        started.apply_committed_offset(&next_offset(9)).is_err(),
+        "the swap bound the first unit's offsets to their new replica before it failed"
+    );
+    kept.apply_committed_offset(&next_offset(2))
+        .assured("the kept unit commits under the binding of the failed swap");
+
+    let swapped_to = kept.current();
+    assert!(
+        !runtime.restore_entity_swap(&fixture.domain, journal).await,
+        "the second unit's stored offsets still do not read"
+    );
+    assert!(
+        swapped_to.apply_committed_offset(&next_offset(9)).is_err(),
+        "the restore bound the first unit's offsets to their previous roles"
+    );
+    kept.apply_committed_offset(&next_offset(3))
+        .assured("the kept unit commits under the binding of the restore");
+    assert_eq!(fixture.states[0].read().required_replica_acks(), 0);
+    assert_eq!(fixture.states[0].read().next_offset("events", 0), Some(3));
+    runtime.shutdown().await;
+}
+
 #[nervix_primitives::test]
 async fn a_single_unit_selects_and_persists_its_canonical_start_directly() {
     let fixture = Fixture::new(1).await;
@@ -343,7 +452,7 @@ async fn a_late_unit_adopts_the_canonical_cut_after_a_plain_resume() {
     fixture
         .runtime
         .commit_domain_kafka_offset(
-            &fixture.states[1],
+            &UnitOffsetOriginator::new(fixture.states[1].clone()),
             DomainOffsetPosition {
                 topic: "events".to_owned(),
                 partition: 1,

@@ -174,12 +174,12 @@ use crate::{
         ErrorArmsSpecs, ExecutionDelta, ExecutionNode, ExecutionRevision, ExecutionUnit,
         GeneratorExecutionPlan, GeneratorRoutePlan, HttpEndpointIngestorStartPlan,
         HttpIngestorStartPlan, HttpRequestIngestorStartPlan, IngestorConnectorPlan,
-        IngestorInputPlan, IngestorSpec, IngestorStartPlan, KafkaDomainOffsetPlacement,
-        KafkaIngestorStartPlan, KafkaOffsetPlan, KafkaTopicIngestorStartPlan, LookupResourcePlan,
-        LoweredConstruction, MessageErrorCompileSchemas, MessageErrorRouteKey,
-        MessageErrorRouteSpec, MqttIngestorStartPlan, MqttTopicIngestorStartPlan,
-        NatsIngestorStartPlan, NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan,
-        ParametrizedNodeSpecs, ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
+        IngestorInputPlan, IngestorSpec, IngestorStartPlan, KafkaIngestorStartPlan,
+        KafkaOffsetPlan, KafkaTopicIngestorStartPlan, LookupResourcePlan, LoweredConstruction,
+        MessageErrorCompileSchemas, MessageErrorRouteKey, MessageErrorRouteSpec,
+        MqttIngestorStartPlan, MqttTopicIngestorStartPlan, NatsIngestorStartPlan,
+        NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan, ParametrizedNodeSpecs,
+        ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
         ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec,
         ParametrizedProcessorSpec, PlannedClusterRevision, PlannedCodec, PlannedCodecWireFormat,
         PlannedEntryRoute, PlannedRouteParametrization, PlannedSignalingProtocol,
@@ -566,8 +566,9 @@ use ingestor_quiesce::{
 };
 use ingestor_start::IngestorRuntime;
 use kafka_offset_state::{
-    KafkaOffsetOriginatorSlot, KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment,
+    CommittedUnitOffset, KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment,
     KafkaOffsetStateOriginator, KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState,
+    UnitOffsetOriginator,
 };
 use local_drain::LocalIntake;
 use local_save::NodeSave;
@@ -705,8 +706,9 @@ pub(in crate::runtime) use state_store::{
     ForcedRuntimeStateRecoveryAuthorization, ForcedRuntimeStateRecoveryIdentity,
     ForcedRuntimeStateRecoveryTransition, RuntimeState, RuntimeStateHandoffTransition,
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStateResult, RuntimeStateStore,
-    ScheduledStateIdentity, StateAssignmentAuthority, StateAssignmentToken, StateAuthorityError,
-    StateCapability, StateIdentityError, StateReplicationRoles, StoredStateIssue,
+    ScheduledStateIdentity, StateAssignmentAuthority, StateAssignmentBinding, StateAssignmentToken,
+    StateAuthorityError, StateCapability, StateIdentityError, StateReplicationRoles,
+    StoredStateIssue,
 };
 #[cfg(test)]
 pub(in crate::runtime) use test_fixtures::STUPID_CHANNEL_CAPACITY_REMOVE_ME;

@@ -629,7 +629,7 @@ async fn committed_offset_after_replica_delay(delay: Duration) {
         async move {
             runtime
                 .commit_domain_kafka_offset(
-                    &originator,
+                    &UnitOffsetOriginator::new(originator),
                     DomainOffsetPosition {
                         topic: "orders".to_string(),
                         partition: 0,

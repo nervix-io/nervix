@@ -4077,6 +4077,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/ingestors/__fuzz__/runtime__ingestors__kafka__properties__bolero_the_plan_a_kafka_ingestors_connector_opens_with_reads_back_as_its_declaration/corpus"
+domain_version = 1
+features = []
+id = "kafka-ingestor-plan"
+invariant = "The plan a Kafka ingestor's connector opens with, read back, is what its statement declares over the partitions the cluster committed for it: the client's entries in their order, the topic, and either the consumer group with its START AT, who commits its positions and those partitions, or the group of the ingestor whose domain keeps its offsets, under which it opens with nothing of their placement."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/ingestors/kafka_properties.rs"
+test = "runtime::ingestors::kafka::properties::bolero_the_plan_a_kafka_ingestors_connector_opens_with_reads_back_as_its_declaration"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__pulsar__properties__bolero_the_plan_a_pulsar_connector_opens_with_reads_back_as_its_declaration/corpus"
 domain_version = 1
 features = []

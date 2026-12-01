@@ -523,6 +523,27 @@ impl StateAssignmentAuthority {
         local_node: Option<&ClusterNodeName>,
         parallelism: usize,
     ) -> StateAssignmentBinding {
+        self.rebind_publishing(roles, local_node, parallelism, |_| {})
+    }
+
+    /// Rebind, and run `publish` with the binding this issues before the barrier is released.
+    ///
+    /// An operation refused under the binding this replaces that then takes the barrier observes
+    /// what `publish` did, because the two run in one critical section. Every operation admitted
+    /// under the replaced binding has finished by the time `publish` runs, so what it did happens
+    /// before anything a holder of the new binding does. `publish` must not take the barrier.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the publication of the binding this \
+                                   rebind issues; local actions remain analyzed")
+    )]
+    pub(in crate::runtime) fn rebind_publishing(
+        &self,
+        roles: StateReplicationRoles,
+        local_node: Option<&ClusterNodeName>,
+        parallelism: usize,
+        publish: impl FnOnce(StateAssignmentBinding),
+    ) -> StateAssignmentBinding {
         let _barrier = self.barrier.lock();
         let superseded = self.current_binding();
         let binding = superseded.successor(roles.local_capability(local_node));
@@ -531,6 +552,7 @@ impl StateAssignmentAuthority {
         self.binding.store(binding.packed, Ordering::Release);
         self.admissions
             .wait_until_finished(superseded.generation(), parallelism);
+        publish(binding);
         binding
     }
 

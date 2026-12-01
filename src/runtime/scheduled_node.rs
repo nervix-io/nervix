@@ -104,7 +104,6 @@ impl PlacedNodeState {
 #[derive(Default)]
 pub(super) struct ScheduledNodePlacement {
     pub(super) tasks: BTreeMap<Unit, PlacementTasks>,
-    pub(super) kafka_offset_states: BTreeMap<Unit, KafkaOffsetStateOriginator>,
     /// The originator of the materialized state of each unit of a materialized relay this node
     /// owns, handed to that unit's state task.
     pub(super) materialized_states: BTreeMap<Unit, MaterializedRelayStateOriginator>,

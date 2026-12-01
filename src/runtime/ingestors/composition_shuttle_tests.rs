@@ -1,11 +1,14 @@
-//! A pause meeting a composed unit under Shuttle.
+//! A pause, or a rebind of its domain offsets, meeting a composed unit under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariant that a unit the composition path composed takes in what its connector
 //!   read around a pause as its entity declares, however the pause's engagement and release
-//!   interleave with the read, the dispatch and the replay.
-//! - **Depends on.** The production composition path, broker loop, ingestor host and quiesce
-//!   control, the composing-node fixture, the scripted connectors and Shuttle.
+//!   interleave with the read, the dispatch and the replay. And the invariant that a unit that keeps
+//!   its positions in its domain commits each record it acknowledges, however the rebinds that keep
+//!   it running interleave with its commits.
+//! - **Depends on.** The production composition path, broker loop, ingestor host, quiesce control,
+//!   domain-offset provider and replicated offset state, the composing-node fixture, the scripted
+//!   connectors and Shuttle.
 //! - **Must not know.** Broker drivers, relays or a cluster.
 //!
 //! Shuttle's sleeps take no time, so an ingest group's idle flush follows its intake at once in
@@ -19,7 +22,7 @@
 
 use nervix_connector_fake::{
     FakeIngestor, FakeIngestorEntity, FakeKafkaTopic, FakeMqttTopic, FakeNatsSubject,
-    FakeWebsocketsConnection, IngestorObservations,
+    FakeOffsetPartition, FakeWebsocketsConnection, IngestorObservations,
 };
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{IngestQuiesceMode, IngestQuiesceOverflow};
@@ -28,7 +31,9 @@ use nervix_primitives::sync::blocking::Mutex;
 use super::{
     super::*,
     composition::BrokerLoop,
-    composition_fixture::{ComposingNode, FakeMode, FakeStartPlan, HostedUnit, message},
+    composition_fixture::{
+        ComposingNode, FakeMode, FakeStartPlan, HostedUnit, LOCAL_NODE, OFFSET_TOPIC, message,
+    },
 };
 
 const JOIN: &str = "the unit runs until the check stops it";
@@ -261,6 +266,101 @@ fn shuttle_a_pause_decides_on_what_a_composed_unit_of_an_acknowledging_entity_re
     for mode in [FakeMode::NoAck, FakeMode::AckSequential] {
         explore::<FakeMqttTopic>(&deciding_pauses(mode));
     }
+}
+
+/// A unit that keeps its positions in its domain, composed through the production path, delivers
+/// and acknowledges two records while the node that keeps running it binds its offsets to one
+/// replica after another.
+///
+/// A rebind that keeps the unit running refuses none of its commits, so no record is rejected, which
+/// would have the transport deliver it again, each is delivered exactly once, and the domain ends
+/// with the position after the last one. A refused commit ends the execution where the host reports
+/// it, because Shuttle does not model the runtime's event channel.
+fn rebinds_meet_a_composed_unit_that_keeps_its_positions_in_its_domain() {
+    shuttle::future::block_on(async move {
+        let mut node = ComposingNode::resolving().await;
+        let offsets = node.offsets();
+        let originator = offsets
+            .bind(LOCAL_NODE, "node-2")
+            .assured("the node originates the offsets it is bound as the primary of");
+        let (messages, receiver) = mpsc::channel(2);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let mut connector = FakeIngestor::new(receiver);
+        connector.offset_partition = Some(FakeOffsetPartition {
+            topic: OFFSET_TOPIC.to_owned(),
+            partition: 0,
+        });
+        let observations = connector.observations.clone();
+        let plan = FakeStartPlan::<FakeKafkaTopic, BrokerLoop>::opening(connector)
+            .in_mode(FakeMode::AckSequential)
+            .committing_through(originator);
+        let start = node.compose(plan).await;
+        node.run(&start);
+        let quiesce = node.quiesce(IngestQuiesceMode::Suspend);
+        let HostedUnit { instance, host } = node.host::<FakeStartPlan<FakeKafkaTopic, BrokerLoop>>(
+            start,
+            quiesce,
+            shutdown_rx.clone(),
+        );
+        let unit = nervix_primitives::task::spawn(instance.start(host, shutdown_rx));
+        for value in [1, 2] {
+            messages
+                .send(message(value))
+                .await
+                .assured("the unit keeps its transport until the check stops it");
+        }
+        let rebinding = nervix_primitives::task::spawn({
+            let offsets = offsets.clone();
+            async move {
+                for replica in ["node-3", "node-2"] {
+                    nervix_primitives::task::yield_now().await;
+                    let bound = offsets.bind(LOCAL_NODE, replica);
+                    assert!(bound.is_some(), "the node keeps originating the offsets");
+                }
+            }
+        });
+
+        let mut delivered = Vec::new();
+        let mut turns = 0;
+        while offsets.recorded() != Some(3) {
+            nervix_primitives::task::consume_budget().await;
+            delivered.extend(node.delivered_now());
+            turns += 1;
+            assert!(
+                turns < ACCOUNTING_TURNS && observations.lock().rejected.is_empty(),
+                "the unit did not commit both records: {delivered:?}, {:?}, {:?}",
+                observations.lock().rejected,
+                offsets.recorded()
+            );
+            nervix_primitives::task::yield_now().await;
+        }
+        rebinding.await.assured(JOIN);
+        shutdown.send_replace(true);
+        unit.await.assured(JOIN);
+        drop(messages);
+
+        delivered.extend(node.delivered_now());
+        assert_eq!(delivered, [1, 2]);
+        let observations = observations.lock();
+        assert_eq!(observations.acknowledged, [[1], [2]]);
+        assert!(observations.rejected.is_empty());
+        assert_eq!(offsets.recorded(), Some(3));
+    });
+}
+
+/// The offsets of a unit that keeps its positions in its domain, which its connector reaches only
+/// through its host handle, follow every rebind of their replica.
+#[test]
+fn shuttle_a_composed_unit_commits_its_domain_offsets_through_every_rebind() {
+    check_random(
+        rebinds_meet_a_composed_unit_that_keeps_its_positions_in_its_domain,
+        100,
+    );
+    check_pct(
+        rebinds_meet_a_composed_unit_that_keeps_its_positions_in_its_domain,
+        100,
+        3,
+    );
 }
 
 /// An entity that only suspends loses nothing it had read, not even to memory pressure, whose
