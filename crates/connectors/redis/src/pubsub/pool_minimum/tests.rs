@@ -1,3 +1,11 @@
+//! Checks of how many checkouts restore a command pool to its declared minimum.
+//!
+//! Outside the layer order: a test harness.
+//!
+//! - **Owns.** Readings of a pool, minimums, and the checkouts each reading must ask for.
+//! - **Depends on.** The production keeper's counting of established connections.
+//! - **Must not know.** The keeper's task, sockets, `bb8`, or a Redis server.
+
 use std::num::NonZeroU32;
 
 use super::*;

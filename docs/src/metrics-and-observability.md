@@ -937,9 +937,10 @@ emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) gives up the oldest unit it
 milliseconds, or `-` when no unit's clock runs.
 
 `DESCRIBE INGESTOR` reports transient transport errors and setup refusals on the corresponding
-`transient error:` and `misconfigured:` lines. It shows the active retry interval and remaining
-wait. A setup refusal uses the ingestor's retry maximum or, for a paced ingestor or a broker
-ingestor without its own retry policy, the node's `runtime-reconnect-max`.
+`transient error:` and `misconfigured:` lines. `reconnect backoff:` shows the length of the wait
+before the next attempt, which the ingestor's [retry cadence](ingestors.md#retry-cadence) gives, and
+`reconnect wait:` what remains of it. Both keep their last values while the next attempt runs, the
+remaining wait at `0s`, and read `-` once the failure clears.
 
 `DESCRIBE INGESTOR` also reports the declared `quiesce:` policy, current `quiesce state:`, all
 four quiesce values and the node's `nervix_ingestor_transport_redeliveries_total`,

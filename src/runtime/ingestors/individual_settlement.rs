@@ -219,8 +219,10 @@ where
                 // The transport cannot settle the remaining positions. Keep their graph waits
                 // owned until they complete before opening a consumer that replays their work.
                 BatchDisposition::Retry(mut next) => {
-                    if let Some(previous) = retry.take() {
-                        next.misconfiguration = next.misconfiguration.or(previous.misconfiguration);
+                    if let Some(previous) = retry.take()
+                        && let Some(failure) = previous.failure
+                    {
+                        next.keep_failure(failure);
                     }
                     retry = Some(next);
                 }

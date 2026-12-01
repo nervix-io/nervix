@@ -5,8 +5,8 @@
 //! - **Owns.** Temporary resolver files, one loopback DNS authority, the host handles of a node
 //!   that resolves through it, and a hold on the file workers of a node's executor.
 //! - **Depends on.** The DNS engine, the bounded executor, the connector contract's handles, the
-//!   scripted ingestor host and test environment.
-//! - **Must not know.** The server's graph, Redis broker, or runtime host.
+//!   scripted ingestor host and test environment, and the primitives boundary's channels and tasks.
+//! - **Must not know.** The server's graph, a Redis server, or the runtime host.
 
 use std::{fmt::Display, net::IpAddr, time::Duration};
 

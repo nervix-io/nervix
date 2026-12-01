@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** Generated clients and subscriptions, the entries that declare them, and the complete
 //!   settings their conversion must yield.
-//! - **Depends on.** Bolero, the `url` crate, and the connector's production readers.
+//! - **Depends on.** Bolero, the `url` crate, the driver's connection settings, and the connector's
+//!   production readers.
 //! - **Must not know.** A server, a host, or the statements the entries come from.
 
 use std::{

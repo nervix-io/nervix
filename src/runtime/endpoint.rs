@@ -358,19 +358,6 @@ impl Runtime {
     ) -> EndpointResolution<ResolvedEndpointRoute> {
         self.inner.endpoint_intake_routes.resolve(host, path)
     }
-
-    pub(in crate::runtime) async fn signaling_protocol(
-        &self,
-        domain: &DomainName,
-        signaling_protocol: &SignalingProtocolName,
-    ) -> Option<Arc<CompiledSignalingProtocol>> {
-        let routing = self.domain_routing(domain)?;
-        routing
-            .load()
-            .signaling_protocols
-            .get(signaling_protocol)
-            .cloned()
-    }
 }
 
 impl EndpointIntakeRoute<EndpointIngestBinding> {

@@ -294,6 +294,9 @@ pub enum IngestorError {
     Suspend { connector: &'static str },
     #[error("failed to resume {connector} ingestor")]
     Resume { connector: &'static str },
+    /// A read found no transport to read from, so the host takes it up again before the next one.
+    #[error("the {connector} ingestor lost its transport and has to take it up again")]
+    ResumeRequired { connector: &'static str },
     #[error("failed to close {connector} ingestor")]
     Close { connector: &'static str },
     /// The external setup prevents this operation. The report retains the typed cause.
@@ -312,6 +315,7 @@ impl IngestorError {
             | Self::Reject { .. }
             | Self::Suspend { .. }
             | Self::Resume { .. }
+            | Self::ResumeRequired { .. }
             | Self::Close { .. } => ConnectorOutcome::Transient,
         }
     }
@@ -348,6 +352,23 @@ pub trait IngestorConnector: Send + Sized + 'static {
         host: &IngestorHost,
         instance_index: u64,
     ) -> IngestorResult<Self>;
+
+    /// Opens an instance from a plan prepared for it alone. A connector can move values it needs
+    /// for the life of the instance directly out of this plan.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the host opens the unit's prepared plan before admitting ingestor work"
+        )
+    )]
+    fn open_owned(
+        plan: Self::Plan,
+        host: &IngestorHost,
+        instance_index: u64,
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move { Self::open(&plan, host, instance_index).await }
+    }
 
     fn needs_resume(&mut self) -> bool {
         false

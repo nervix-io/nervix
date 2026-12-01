@@ -52,7 +52,7 @@ including through transaction planning and commit wrappers. Resource resolution,
 worker admission and cancellation have distinct contexts. Admission failure never claims that a
 key failed validation. Rendered WebSockets and Prometheus values retain their owning configuration
 errors; the public projection uses their value-free key contexts. Redis's capacity refusal keeps
-the ingestor plan's typed range error beneath `OfflineClientConfigError` for
+the ingestor's typed range error beneath `OfflineClientConfigError` for
 `subscription_buffer_messages`. See [Connector Contract](connector-contract.md) for the offline boundary.
 
 Kafka's offline check retains `rdkafka::error::KafkaError` beneath `OfflineClientConfigError`.
@@ -1268,7 +1268,8 @@ Pulsar input retirement reports `RuntimeError::RetireIngestorEntity` above the c
 `PulsarTopicIngestorError::RemoveSubscription`, which names the subscription and its qualified topic.
 Beneath it is the step that failed: the client's connection failure, `JoinSubscription` or
 `Unsubscribe` above the driver's `pulsar::Error`, which keeps a refusal's server error and reason,
-or `RemovalDeadline` with the connection budget it exceeded. A client whose configuration does not
+or `RemovalDeadline` with the connection budget it exceeded, also when a removal the broker refused
+has no time left to try again. A client whose configuration does not
 resolve keeps `IngestorConnectorStartError::ClientConfiguration` beneath the retirement context instead. Each
 report is rendered once into runtime error events and never fails the drop or replacement.
 Comparing a replacement's subscription retains URL parse causes beneath `PulsarTopicIngestorError::ClientConfig`,
@@ -1814,9 +1815,10 @@ not lower or compile is a `SubscriptionPredicateCompileError` naming the subscri
 failure beneath, and the failed command renders the whole chain.
 
 Domain activation has typed failures for a relay or codec missing its schema, a codec missing its
-wire definition, a relay missing its branch or carrying an invalid branch TTL, and an endpoint
-missing its VHOST or signaling protocol. The report identifies the owning relay, codec, or
-endpoint and the missing reference. The control plane builds activation, resources, entrypoints,
+wire definition, a relay missing its branch or carrying an invalid branch TTL, an endpoint missing
+its VHOST or signaling protocol, and a signaling protocol whose `TIMEOUT` is not a duration. The
+report identifies the owning relay, codec, endpoint or protocol, and the missing reference or the
+text it could not read with the reason. The control plane builds activation, resources, entrypoints,
 emitters, processors, message-error routes, placement and the ownership fingerprint as one typed
 revision before runtime installation. A planning failure installs nothing, so each domain keeps the
 schedule its execution runs as the predecessor for a retry; runtime installation adds domain
@@ -1833,7 +1835,9 @@ Resource planning checks the committed lookup key and codec, generator materiali
 output branch and route construction, and WASM guest-state generation before runtime binding.
 These failures name the owning node and relevant relay, codec, or field. A missing
 lookup file is rejected during candidate binding validation; malformed records remain a loader
-failure when the pinned file is decoded. Neither failure silently selects another resource version.
+failure when the pinned file is decoded. A signaling protocol whose pinned version does not describe
+its protobuf messages is rejected there too, as `invalid SIGNALING PROTOCOL` with its domain and the
+descriptor failure beneath. None of these failures silently selects another resource version.
 
 ONNX binding preflight preserves the distinction between invalid tensor bindings, an ONNX loading
 failure, worker refusal, worker panic and inspection timeout. Worker refusal retains the bounded
@@ -1934,13 +1938,14 @@ after its cut's deadline therefore retains the installation refusal beneath the 
 ### Ingestors, Emitters And Generators
 
 Ingestor and reingestor planning has typed failures for an ingestor whose connector is missing or
-resolves to another kind or name, a missing codec, a route or input relay missing from the domain,
-a route whose declared branch is not the branch of its relay, reingestor inputs whose schemas
-differ, a node without inputs or routes, and a filter, route or branch construction that cannot be
-lowered. The report names the ingestor or reingestor, the route or input relay where the contract
-is route-local, and the operation. Binding the lowered programs on a node has its own typed
-failures: a relay or branch schema the node has not instantiated, a program that does not compile
-against the node's schemas, lookups, state and UDFs, and a route or input the node cannot prepare.
+resolves to another kind or name, a missing codec, a signaling protocol its client names that the
+domain does not hold, a route or input relay missing from the domain, a route whose declared branch
+is not the branch of its relay, reingestor inputs whose schemas differ, a node without inputs or
+routes, and a filter, route or branch construction that cannot be lowered. The report names the
+ingestor or reingestor, the route or input relay where the contract is route-local, and the
+operation. Binding the lowered programs on a node has its own typed failures: a relay or branch
+schema the node has not instantiated, a program that does not compile against the node's schemas,
+lookups, state and UDFs, and a route or input the node cannot prepare.
 The last carries the runtime planning failure beneath it, such as a relay without its registry or
 an unparseable flush or collection cadence, rather than restating it. Runtime installation adds
 domain context to either report, and an ingestor that fails to start while its domain execution is
@@ -1952,10 +1957,10 @@ Starting an ingestor on a node returns an `IngestorStartError` report. An ingest
 a domain execution or codec the node has not instantiated, and a binding failure beneath the
 binding context are start failures of their own. Every failure to compose or open the ingestor is
 `IngestorStartError::Initialize`, naming the ingestor and its domain, with the cause beneath it: a
-`IngestorConnectorStartError` for a missing node resolver, signaling protocol or endpoint, Kafka `DOMAIN`
-offsets this node does not own, or a delivery-mode duration that does not parse, or else the report
-of the client configuration, connector plan, ingestor instance or domain cadence that failed. The
-runtime keeps the whole report beneath its own context: the domain build's
+`IngestorConnectorStartError` for a missing node resolver or endpoint, Kafka `DOMAIN` offsets this
+node does not own, or a delivery-mode duration that does not parse, or else the report of the client
+configuration, signaling protocol, connector plan, ingestor instance or domain cadence that failed.
+The runtime keeps the whole report beneath its own context: the domain build's
 `RuntimeError::BuildDomainExecution`, or `RuntimeError::StartIngestors` when the session service
 starts the ingestors of a prepared revision. The ingestor's transient status shows the start
 report's chain, such as `failed to initialize ingestor 'syslog_source' in domain 'edge': invalid
@@ -3779,9 +3784,9 @@ failed commit, and the Rust client reads the deliveries a node wrote.
 `DurationTextError` describes only the reason, `humantime`'s own for malformed text or
 `it is longer than a duration can be`, so each owner keeps its diagnostic around it: the setting,
 the text it could not read, then that reason. An owner with a typed error of its own, such as the
-command line, an ingestor's start, the activation, entrypoint, runtime and emitter plans, the
-WebSockets signaling compiler, and the benchmark settings, also keeps the `DurationTextError`
-beneath it. The benchmark settings name the parameter and the value it could not use in
+command line, an ingestor's start, the activation, entrypoint, runtime and emitter plans, and the
+benchmark settings, also keeps the `DurationTextError` beneath it. The benchmark settings name the
+parameter and the value it could not use in
 `SettingsError::InvalidParameter`, with the parser's own error, a `ByteSizeError`, or a
 `ParameterValueError` beneath it: a value that is not a scalar or not a string, one beyond the
 template integer range, or a flush interval that would need a run longer than any benchmark can

@@ -63,6 +63,17 @@ users on three nodes maintains six connections cluster-wide and may reach 24. Th
 cluster-wide database quota, and capacity planning must also account for separately named clients
 and other applications using the same database.
 
+A Redis pool is opened by the node and lent to the client's emitters; a Pub/Sub ingestor of the
+client borrows nothing from it. The node opens the pool for the first local emitter that starts,
+before that emitter opens, with the client's rendered configuration and mounted files, and
+establishes `MIN` connections. With `MIN 0` it contacts no Redis server until a publish needs a
+connection. An emitter keeps the pool it was lent for as long as it runs, its retries included, and
+opens no connection of its own. When the pool cannot open, the emitter that asked for it does not
+open either: `DESCRIBE EMITTER` shows the reason, such as a TLS file that cannot be read or a
+certificate that names another host, and the node opens the pool again on that emitter's
+`RETRY POLICY`. [Redis Pub/Sub](emitters.md#redis-pubsub) describes how each command connection is
+resolved and secured.
+
 ## Borrowing and waiting
 
 A borrower holds a connection only while it performs an external operation or its necessary
@@ -130,6 +141,7 @@ bound. Omitting `timeout_ms` leaves validation after checkout and inserts withou
 deadline; checkout remains bounded. Each isolated row's insert receives its own operation bound,
 so neither key is a deadline for the entire flush or its retries. See the
 [MySQL emitter contract](emitters.md#mysql) for insert sizing, TLS identity and exact value bindings.
+
 A Redis publish checks its connection out within the client's
 `connect_timeout_ms`, 30 seconds by default, the same deadline that bounds opening each new command
 connection: a checkout that runs out of it reports `checking out a Redis command connection did not
@@ -141,12 +153,17 @@ a connection that failed, after 400 ms and then twice as long each time, at most
 `connect_timeout_ms`, and stops at the first failure after `connect_timeout_ms` has passed since its
 first try; a checkout that ends without a connection fails its publish once, for the emitter's
 `RETRY POLICY` to try again. No key turns the test off, as a
-Postgres client's `pool_test_before_acquire` does. A MongoDB write has only its driver's deadlines:
-server selection ends after `serverSelectionTimeoutMS`, 30 seconds by default, and opening a
-connection's TCP and TLS session after `connectTimeoutMS`, 10 seconds by default, both set in
-`addr`. The wait for a pooled connection, the connection handshake and each command's answer have
-no deadline. The driver implements neither `waitQueueTimeoutMS` nor `socketTimeoutMS`, so setting
-them in `addr` bounds none of these waits.
+Postgres client's `pool_test_before_acquire` does. Because Redis must answer the test first, every
+publish waits for its connection, if only for one round trip, even while other connections sit
+idle. `DESCRIBE EMITTER` can therefore show a healthy emitter as `WAITING`, and
+`nervix_emitter_pool_waits_total` counts one wait for each checkout.
+
+A MongoDB write has only its driver's deadlines: server selection ends after
+`serverSelectionTimeoutMS`, 30 seconds by default, and opening a connection's TCP and TLS session
+after `connectTimeoutMS`, 10 seconds by default, both set in `addr`. The wait for a pooled
+connection, the connection handshake and each command's answer have no deadline. The driver
+implements neither `waitQueueTimeoutMS` nor `socketTimeoutMS`, so setting them in `addr` bounds none
+of these waits.
 
 ## What each bound counts
 
@@ -179,11 +196,11 @@ driver leaves out:
 | `REDIS` | Counts idle connections only, so every checkout would make the driver open another beside the connection in use, up to `MAX`. Nervix does not use it. | Opening the pool establishes `MIN` command connections. Whenever the pool closes one, Nervix counts the connections still established, the ones publishers hold included, and has the pool open the missing ones. |
 
 For Redis, opening the pool establishes each of its `MIN` connections within the client's
-`connect_timeout_ms`. A connection that cannot be opened fails the open with its cause, and the
-emitter opens the pool again on its retry policy. When the pool later closes a connection, at a
-lifetime or after a failed `PING`, Nervix brings it back to `MIN` at once. If Redis cannot be
-reached then, each attempt waits up to `connect_timeout_ms` and the next follows as soon as it ends,
-while a publisher that finds no connection idle still opens one for itself.
+`connect_timeout_ms`. A connection that cannot be opened fails the open with its cause, and the node
+opens the pool again on the `RETRY POLICY` of the emitter that asked for it. When the pool later
+closes a connection, at a lifetime or after a failed `PING`, Nervix brings it back to `MIN` at once.
+If Redis cannot be reached then, each attempt waits up to `connect_timeout_ms` and the next follows
+as soon as it ends, while a publisher that finds no connection idle still opens one for itself.
 
 For MySQL, opening the pool validates one connection, even with `MIN 0`. The maintenance task
 waits `pool_maintenance_interval_ms` before its first pass and after each completed pass; the

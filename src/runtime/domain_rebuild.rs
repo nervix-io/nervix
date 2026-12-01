@@ -18,11 +18,10 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector_websockets::CompiledSignalingProtocol;
 
 use super::{
     emitter_supervision::EmitterInput, partition_claims::UnitPartitionTransition,
-    relay_repartition::relay_transitions, *,
+    relay_repartition::relay_transitions, signaling_protocols::DomainSignalingProtocols, *,
 };
 use crate::emitter_execution_plan::EmitterInputUnits;
 
@@ -35,7 +34,7 @@ struct EmitterSpec {
 
 pub(super) struct ActivatedDomainSurfaces {
     pub(super) codecs: HashMap<CodecName, Arc<CompiledCodec>>,
-    pub(super) signaling_protocols: HashMap<SignalingProtocolName, Arc<CompiledSignalingProtocol>>,
+    pub(super) signaling_protocols: DomainSignalingProtocols,
     pub(super) endpoint_routes: HashMap<EndpointName, EndpointRoute>,
 }
 
@@ -97,10 +96,10 @@ impl Runtime {
         domain: &DomainName,
         plan: &DomainActivationPlan,
     ) -> error_stack::Result<ActivatedDomainSurfaces, RuntimeError> {
-        let mut signaling_protocols = HashMap::new();
+        let mut signaling_protocols = DomainSignalingProtocols::default();
         for protocol in plan.signaling_protocols.values() {
             let compiled = Box::pin(self.compile_signaling_protocol(domain, protocol)).await?;
-            signaling_protocols.insert(protocol.name.clone(), compiled);
+            signaling_protocols.install(protocol.clone(), compiled);
         }
 
         let mut codecs = HashMap::new();
@@ -117,7 +116,7 @@ impl Runtime {
                     let signaling_protocol = match signaling_protocol {
                         None => None,
                         Some(name) => {
-                            let compiled = signaling_protocols.get(name).assured(
+                            let compiled = signaling_protocols.compiled(name).assured(
                                 "the domain plan resolved each endpoint signaling protocol",
                             );
                             Some(compiled.clone())
@@ -314,24 +313,17 @@ impl Runtime {
             Some(local_node_id),
         ))
         .await?;
-        // What a replaced MQTT input leaves at its broker is retired on every node that runs units of
-        // the domain, and the instances that start here owe their sessions what it leaves behind.
-        // Nothing here fails the rebuild: a broker that does not answer is the transient error of
-        // the instance that retires its session as it starts.
-        let mut retiring_mqtt = BTreeMap::new();
-        for (name, retirement) in retiring {
-            nervix_primitives::task::consume_budget().await;
-            if retirement.mqtt_previous().is_some() {
-                retiring_mqtt.insert(name, retirement);
-            } else {
-                Box::pin(self.retire_ingestor_input(retirement)).await;
-            }
-        }
-        Box::pin(self.retire_rebuilt_mqtt_inputs(
+        // What the replaced inputs leave at their brokers is retired here, and the MQTT instances
+        // that start here owe their sessions what could not be retired. Nothing here fails the
+        // rebuild: a broker that does not answer is the transient error of the instance that
+        // retires its session as it starts. The inputs retire at once, because the previous
+        // execution stays installed meanwhile and the cluster ends the pause when this node takes
+        // longer than it is waited for.
+        Box::pin(self.retire_rebuilt_ingestor_inputs(
             previous_revision.as_deref(),
             revision.as_deref(),
             Some(local_node_id),
-            retiring_mqtt,
+            retiring,
         ))
         .await;
 

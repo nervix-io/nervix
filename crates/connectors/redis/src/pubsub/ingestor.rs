@@ -1,15 +1,20 @@
-//! Redis Pub/Sub ingestor transport.
+//! Redis Pub/Sub ingestor.
 //!
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The dedicated subscription connection each ingestor instance reads a channel or the
-//!   channels of a pattern through, whose protocol setup shares the client's `connect_timeout_ms`
-//!   with its opening, the bounded read-ahead handoff, liveness probes within `idle_timeout_ms`,
-//!   and the channel and pattern each delivered message carries as metadata.
-//! - **Depends on.** The connector contract, the connections of the plan's client, typed client
-//!   configuration entries, `error-stack`, Tokio and `redis`.
-//! - **Must not know.** How the server is resolved, dialled or secured, runtime collectors, relays,
-//!   branches, schedules, registry state, or Plexus.
+//!   channels of a pattern through: reading its client and the bounds of its reader once, when the
+//!   instance opens, trying the server's addresses in turn, and keeping Redis's setup of the
+//!   subscription within the same `connect_timeout_ms` as its opening. The rule for
+//!   `subscription_buffer_messages`, and the channel and pattern each delivered message carries as
+//!   metadata.
+//! - **Depends on.** The connector contract's broker ingestor and its host handle, this crate's
+//!   connections of a client and its subscription, the node's DNS resolver, typed client
+//!   configuration entries, the vocabulary's subscription target, `error-stack`, and the primitives
+//!   boundary's timers and its limit on a channel's capacity.
+//! - **Must not know.** How a name is looked up, an address dialled or a connection secured, how
+//!   Redis's protocol is spoken, the command pool, runtime collectors, relays, branches, schedules,
+//!   registry state, or Plexus.
 
 #![cfg_attr(
     nervix_lint,
