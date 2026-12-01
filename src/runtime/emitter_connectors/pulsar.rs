@@ -11,6 +11,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_connector::EmitterStartResult;
 use nervix_connector_pulsar::{PulsarTopicEmitter, PulsarTopicEmitterConfig};
 
 use super::{
@@ -43,8 +44,8 @@ impl EmitterComposition for PulsarTopicEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
-    ) -> PulsarTopicEmitterConfig {
-        self.connector_config()
+    ) -> EmitterStartResult<PulsarTopicEmitterConfig> {
+        Ok(self.connector_config())
     }
 }
 

@@ -103,7 +103,9 @@ connector's plan, opens the connector, and pairs it with the host loop and the i
 [declares](#ingestor-host-policy). A plan that pairs its entity with a loop the entity does not
 declare fails compilation. An emitter's path prepares the input the host hands the connector, which
 is its codec, its request body or its compiled `VALUES` columns, takes the handle with the lease of a
-client its entity shares, converts its start plan, opens the connector, and pairs it with that input.
+client its entity shares, converts its start plan to its connector's plan, opens the connector, and
+pairs it with that input. Either conversion can refuse a plan its connector could never open with,
+before anything of that connector opens.
 A plan that prepares another input than the body its entity declares fails compilation too.
 A step that fails ends the composition before the next one runs, and an ingestor unit is registered
 only after the last, so one that cannot start leaves nothing running.
@@ -2800,7 +2802,11 @@ retains its ordered source relay edges and lowered source predicates, and lowers
 request fields, SQS ordering group, envelope and the mappings of row and row request emitters. It
 also converts OTEL resource literals and the Iceberg commit cadence and size into connector values.
 A Pulsar emitter's plan keeps the window and timeout its `MODE` declares, and the composition root
-converts them to the confirmation its connector publishes under.
+converts them to the confirmation its connector publishes under. A Sentry emitter's plan keeps its
+client and its effective platform, and the composition root converts the rendered client to the
+project its `dsn` names, read by Sentry's own parser, beside the client's other settings in their
+order. A `dsn` that names no project makes no plan: the conversion refuses it as a configuration the
+emitter could never open with, and never shows it.
 Initial startup, reassignment and an entity swap use that same plan. A swap publishes new ingestor and
 remote consumer edges from the new plan; it does not reconstruct the emitter from a Model in the
 host. The host resolves resource mounts and binds the lowered VM programs to installed schemas and
@@ -3384,7 +3390,7 @@ only when the field is absent, and fills an absent `timestamp` from the batch's 
 An absent `platform` takes the typed plan's platform, resolved from the entity's `PLATFORM` option
 or its declared `other` default. A codec-supplied platform is preserved. The strict Sentry client
 schema requires a positive request timeout, and its native DSN parser runs at the existing
-pre-commit offline boundary without network I/O. Both the
+pre-commit offline boundary without network I/O, and again when the emitter's plan is converted. Both the
 envelope header and the event carry that identity, and every attempt sends the retained envelope
 byte for byte, including after the host resumes the emitter. Preparation checks the final event
 against the vocabulary-owned 1 MB decompressed event limit. It writes every other member with the value it
@@ -3499,8 +3505,10 @@ The shared client owns that file through its last clone; its final drop deletes 
 The generated path and combined contents
 are not added to stored client configuration. Uploaded resources keep their own storage contract.
 `sentry-prepared-envelopes` checks complete event preservation, defaults, framing and attempt
-bytes; the one- and three-node Sentry scenarios qualify those bytes through a resumed connector
-after a mock endpoint's `503` response. See
+bytes, and `sentry-emitter-plan` the plan the composition root converts a client and its platform
+to. The one- and three-node Sentry scenarios qualify those bytes through a resumed connector after
+a mock endpoint's `503` response, and the client that sends them, whose TLS files are removed before
+the retry, as the one the emitter opened with. See
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md#behavioral-properties).
 
 Iceberg is a row emitter. It appends every staged batch as its own Arrow IPC record-batch message

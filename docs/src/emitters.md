@@ -3066,8 +3066,8 @@ Each envelope carries exactly one `event` item: an envelope header with the even
 an item header with the event's byte length, and the event, each followed by a newline. Nervix
 sends no other item; Sentry's transaction, attachment, session and check-in items are not
 offered. The envelope is prepared once per payload, before the first publish attempt, and
-retained: every retry sends the same bytes, the event id and the defaults included, even after
-the host reopens the connector following a failed request.
+retained: every retry sends the same bytes, the event id and the defaults included. A failed
+request keeps the HTTP client the emitter opened with, which read its TLS files once.
 
 An event is limited to 1,000,000 bytes, Sentry's decompressed event limit. The limit counts the
 serialized event after the defaults are added; the envelope header, the item header and the

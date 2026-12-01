@@ -494,6 +494,7 @@ class InventoryTests(unittest.TestCase):
             "iceberg-staging-file-spans",
             "sentry-prepared-envelopes",
             "sentry-event-models",
+            "sentry-emitter-plan",
             "http-poll-response-headers",
             "http-emitter-requests",
             "mqtt-publish-packets",
